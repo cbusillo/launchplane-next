@@ -12,7 +12,7 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
-from psycopg2 import OperationalError
+from psycopg2 import IntegrityError, OperationalError
 from pydantic import TypeAdapter
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -44,7 +44,7 @@ from . import hosts, inventory
 from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake, wake_reason
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import has_group, is_director_client, visible_products
+from .people import can_work_on, has_group, is_director_client, is_seat, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
@@ -53,6 +53,8 @@ from .store import RequestStore, check_preview_limit, last_lane_request, preview
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 MERGEABILITY_RECHECK_DELAY = 1.0
+# In place of a head: whichever version the approval covers.
+APPROVED_HEAD = "approved"
 REASON_LIMIT = 2000
 NO_SERVER = "no_server"
 
@@ -79,16 +81,20 @@ class MergeReceipt(models.Model):
     approved_by_id = fields.Many2one("res.users", ondelete="restrict")
     declined_by_id = fields.Many2one("res.users", ondelete="restrict")
     review_id = fields.Many2one("launchplane.merge.receipt", ondelete="restrict")
+    # Why an approved change has not merged yet, from the worker's last look.
+    merge_wait = fields.Char()
+    merge_next_actor = fields.Char()
     _one_in_flight = models.UniqueIndex("(repository) WHERE finished IS NOT TRUE AND tree IS NOT NULL")
 
 
+ALREADY_MERGING = "This change is already being merged."
 REVIEW_CHANGED = "The review changed. Open the current review."
 REVIEW_ENDED = "This review has ended. Open the current review."
 DECLINE_ENDED = "This change closed or changed. Your answer stays."
-ALREADY_APPROVED = "This change has already been approved."
 STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
 PREVIEW_NOT_READY = "Try again when the preview is ready."
 PREVIEW_WAKING = "The preview is starting. Try again in a minute."
+PREVIEW_CHECKING = "Checking the change."
 PREVIEW_STARTING = "Getting the preview ready."
 PREVIEW_CANCELLED = "The preview's start was cancelled."
 PREVIEW_FAILED = "The preview couldn't start."
@@ -123,11 +129,17 @@ RESULT = TypeAdapter(Result)
 CHECKS_WAIT = "A required check hasn't passed, or another check is pending or failing."
 
 
-ASK_REFUSED = Result("refused", "Only a signed-in administrator can ask for final preview review.", status=HTTPStatus.FORBIDDEN)
+ASK_REFUSED = Result(
+    "refused", "Only an administrator or the seat that holds this product can ask its Client.", status=HTTPStatus.FORBIDDEN
+)
 
 
 def waiting(reason: str, actor: str = "Administrator") -> Result:
     return Result("waiting", reason, actor)
+
+
+def behind(reason: str = "The change is behind the default branch.") -> Result:
+    return Result("behind", reason, "Change author")
 
 
 def unknown(reason: str) -> Result:
@@ -146,6 +158,11 @@ def succeeded(commit: Commit, *, already: bool) -> Result:
 
 def manages_changes(env: api.Environment) -> bool:
     return not env.su and env.is_system() and not has_group(env, "launchplane.group_client")
+
+
+def can_ask_client(env: api.Environment, product: str) -> bool:
+    may_ask = manages_changes(env) or (not env.su and is_seat(env) and can_work_on(env, product))
+    return bool(env.user["active"]) and may_ask
 
 
 def admin_session(env: api.Environment) -> bool:
@@ -167,7 +184,8 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
         raise MergeRefused("The product's description needs a publisher before its changes can be reviewed or merged.")
     if description.single_instance and not internal:
         raise MergeRefused("A bot has no preview for a Client to review. Ask the Director how this bot's Client sees changes.")
-    if row.production_use == PRELAUNCH:
+    # A seat may ask, but may not read the stage itself.
+    if row.sudo().production_use == PRELAUNCH:
         if not internal:
             raise MergeRefused("Prelaunch uses standing acceptance. Merge the checked change without a Client review.")
         return row, source
@@ -234,6 +252,11 @@ def lock_repository(env: api.Environment, repository: int | str) -> bool:
     return env.cr.fetchone() == (True,)
 
 
+# Held only while records are saved, never during a call to GitHub, so waiting for it is short.
+def lock_answers(env: api.Environment, repository: str) -> None:
+    env.cr.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"merge/{repository}"])  # pyright: ignore[reportUnknownMemberType]
+
+
 def waiting_on_review(review: MergeReceipt) -> Result:
     return Result(
         "client_review",
@@ -244,7 +267,11 @@ def waiting_on_review(review: MergeReceipt) -> Result:
 
 
 def approved(review: MergeReceipt) -> Result:
-    return Result("approved", "The Client approved this change.", "Administrator", status=HTTPStatus.OK, review=review.ids[0])
+    return Result("approved", "The Client approved this change.", "Launchplane", status=HTTPStatus.OK, review=review.ids[0])
+
+
+def changed_since_approval() -> Result:
+    return Result("changed", "The approved change differs or could not be compared. Ask the Client again.", "Change author")
 
 
 def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: str) -> bool:
@@ -381,7 +408,7 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
 
 # With `pending`, the worker finishes what an administrator's session asked for.
 def prepare_review(env: api.Environment, product: str, number: int, pending: Pending | None = None) -> Result:
-    if not env.user["active"] or not manages_changes(env):
+    if not can_ask_client(env, product):
         return ASK_REFUSED
     try:
         row, source = change_source(env, product, internal=False)
@@ -466,7 +493,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     if change.readiness == MergeReadiness.CONFLICT:
         return waiting("The change has conflicts.", "Change author")
     if change.readiness == MergeReadiness.BEHIND:
-        return None if preview else waiting("The change is behind the default branch.", "Change author")
+        return None if preview else behind()
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
             return waiting("Waiting for a requested or required review on the git host.", "Reviewer")
@@ -481,9 +508,10 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
 
 def ready_change(host: MergeHost, source: Publisher, change: Change) -> CheckedChange | Result:
     if wait := check_readiness(host, change, preview=False):
-        return wait
+        running = wait.next_actor == "CI or change author" and host.checks_running(change)
+        return replace(wait, outcome="running", next_actor="CI") if running else wait
     if host.merge_base(change) != change.base:
-        return waiting("The change is behind the default branch.", "Change author")
+        return behind()
     host.rules(change.base)
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
@@ -561,6 +589,7 @@ def run_merge(
     ):
         time.sleep(MERGEABILITY_RECHECK_DELAY)
         change = host.change(number)
+    head = change.head if head == APPROVED_HEAD else head
     if change.merged:
         if not pending and change.candidate:
             pending = receipts.search([*repository, ("change", "=", number), ("tree", "!=", False)], order="id desc", limit=1)
@@ -637,7 +666,9 @@ def reserve_merge(
             product, current_source = change_source(journal, name, internal=not review)
             if current_source != source:
                 return waiting("The publisher changed. Check the change again.")
-            if review and (review.finished or current_review(journal, product, change.number, identity.repository_id) != review):
+            # Read here, because the Client can take their answer back until this reservation is saved.
+            standing = current_review(journal, product, change.number, identity.repository_id)
+            if review and (standing != review or standing.finished or not standing["approved_by_id"]):
                 return waiting("The preview review changed. Check the change again.")
             if review and (product.id, product["client_id"].id) != (review["product_id"].id, review["client_id"].id):
                 return waiting("The Client changed. Prepare the current preview again.")
@@ -681,7 +712,7 @@ def evaluate_attempt(
         )
     if review:
         if not matches_review(host, review, change, change.base):
-            return waiting("The approved change differs or could not be compared. Prepare a new preview review.")
+            return changed_since_approval()
         reason = "The Client approved this change."
     if not head:
         return Result("ready", "Ready to merge", "Administrator", status=HTTPStatus.OK, review=review.ids[0] if review else None)
@@ -728,6 +759,11 @@ def merge_with_host(
 def run(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
     if not manages_changes(env):
         return Result("refused", "Only a signed-in administrator can merge a change.", status=HTTPStatus.FORBIDDEN)
+    return merge_change(env, product, number, head, reason)
+
+
+# The caller has checked who may merge.
+def merge_change(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
     try:
         row = RequestStore.registration(env, product)
         internal = merges_without_client(row)
@@ -759,7 +795,7 @@ def unread_checks(refusal: MergeRefused) -> Result:
 
 
 def read_checks(env: api.Environment, product: str, number: int, head: str) -> Result:
-    if not manages_changes(env):
+    if not can_ask_client(env, product):
         return Result("refused", "Only a signed-in administrator can read a change.", status=HTTPStatus.FORBIDDEN)
     try:
         _, source = change_source(env, product, internal=False)
@@ -802,17 +838,35 @@ def ask_worker(env: api.Environment, product: str, number: int, head: str = "", 
     return RESULT.validate_python(reply.body)
 
 
+def is_merge_sent(review: MergeReceipt) -> bool:
+    return bool(merge_receipts(review.env).search_count([("review_id", "=", review.ids[0]), ("finished", "=", False)]))
+
+
+# Apart from the answer, so it never costs the Client theirs. Without it, the worker's next look still finds the approval.
+def wake_merge(env: api.Environment, number: int) -> None:
+    try:
+        with env.registry.cursor() as cursor:
+            env = env(cr=cursor, su=True)
+            review = merge_receipts(env).browse(number)
+            source = RequestStore.description(review["product_id"]).publishing_source
+            if source:
+                keep_wake(env, WakeHint(source.repository, int(str(review.repository)), None))
+    except IntegrityError, OperationalError, ProductError:
+        _logger.warning("Could not wake the merge of approved review %s. The worker looks again by itself.", number)
+
+
 def record_decision(env: api.Environment, number: int, *, approve: bool) -> Result:
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True):
         return waiting(REVIEW_CHANGED, "Client")
     if review.finished:
         return waiting(REVIEW_ENDED, "Client")
-    if review["approved_by_id"]:
-        return approved(review) if approve else waiting(ALREADY_APPROVED, "Administrator")
     if approve:
-        review.write({"approved_by_id": env.uid})
+        if not review["approved_by_id"]:
+            review.write({"approved_by_id": env.uid})
         return approved(review)
+    if is_merge_sent(review):
+        return waiting(ALREADY_MERGING, "Launchplane")
     review.write({"declined_by_id": env.uid, "finished": True})
     return Result("declined", "The Client declined this preview.", "Change author", status=HTTPStatus.OK)
 
@@ -845,8 +899,14 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
             return waiting(REVIEW_ENDED, "Client")
         if approve and (wait := approval_wait(env, review)):
             return wait
-        with env.registry.cursor() as cursor:
-            return record_decision(env(cr=cursor), number, approve=approve)
+        # A merge reserves under the same lock, so an answer is either in time or too late.
+        with env.registry.cursor() as guard:
+            lock_answers(env(cr=guard), str(review.repository))
+            with env.registry.cursor() as cursor:
+                result = record_decision(env(cr=cursor), number, approve=approve)
+        if approve and result.outcome == "approved":
+            wake_merge(env, number)
+        return result
     except (ProductError, Refused) as error:
         return waiting(str(error))
     except AccessError:
@@ -1018,7 +1078,7 @@ def client_answer(result: Result) -> str:
         REVIEW_CHANGED: "This changed. Open it again from Changes.",
         REVIEW_ENDED: "This changed. Open it again from Changes.",
         DECLINE_ENDED: DECLINE_ENDED,
-        ALREADY_APPROVED: "Already answered.",
+        ALREADY_MERGING: "Too late. This change is already going in.",
         STALE_PREVIEW_TAB: "This changed. Open it again from Changes.",
         PREVIEW_NOT_READY: "The preview isn't ready yet.",
         PREVIEW_WAKING: PREVIEW_WAKING,

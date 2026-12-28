@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -376,6 +377,50 @@ def test_checks_pass_only_when_every_required_check_ran_and_succeeded_and_none_f
 def test_a_check_counts_by_its_newest_run(reported: list[dict[str, object]], passed: bool) -> None:
     with GitHub(transport=httpx2.MockTransport(partial(answer_checks, [*reported, check("security", workflow=9)]))) as client:
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
+
+
+@pytest.mark.parametrize(
+    ("reported", "running"),
+    (
+        (None, False),
+        ([check("build", "FAILURE")], False),
+        ([check("build", "FAILURE"), check("optional", None, workflow=2)], True),
+        ([check("build", None), check("build", run=2)], False),
+        ([check("build"), {"name": "security", "state": "PENDING"}], False),
+    ),
+)
+def test_a_finished_failure_is_told_from_a_check_still_running(reported: list[dict[str, object]] | None, running: bool) -> None:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, reported))) as client:
+        assert MergeHost(client, FIXTURE).checks_running(BLOCKED) is running
+
+
+@pytest.mark.parametrize("status", [202, 403, 422])
+def test_a_branch_update_names_the_exact_head_and_a_refusal_is_told(status: int) -> None:
+    sent: list[tuple[str, str, object]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx2.Response(status, json={"message": "fixture"})
+
+    refusal = nullcontext() if status == 202 else pytest.raises(MergeRefused, match="up to date")
+    with GitHub(transport=httpx2.MockTransport(respond), auto_retry=False) as client, refusal:
+        MergeHost(client, FIXTURE).update_branch(BLOCKED)
+    assert sent == [("PUT", f"{REPOSITORY}/pulls/42/update-branch", {"expected_head_sha": BLOCKED.head})]
+
+
+def test_only_commits_that_merged_another_branch_in_count_as_an_update() -> None:
+    reviewed, updated, twice, pushed = (letter * 40 for letter in "1234")
+    parents = {updated: [reviewed, BASE], twice: [updated, BASE], pushed: [updated], reviewed: [BASE]}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        revision = request.url.path.rsplit("/", 1)[-1]
+        commit = {"sha": revision, "tree": {"sha": BASE}, "parents": [{"sha": parent} for parent in parents[revision]]}
+        return httpx2.Response(200, json=commit)
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        assert [host.was_only_updated(reviewed, head) for head in (updated, twice, pushed)] == [True, True, False]
+        assert not host.was_only_updated(pushed, twice)
 
 
 @pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])

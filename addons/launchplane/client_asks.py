@@ -1,32 +1,41 @@
 import logging
+import re
+from http import HTTPStatus
 from threading import Event
 from typing import cast
 
 from docker.errors import DockerException
-from odoo import api, fields, models
+from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
-from psycopg2 import OperationalError
+from psycopg2 import IntegrityError, OperationalError
 
 from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import MergeRefused
 from launchplane.product import ProductError
-from launchplane.record import Stands
+from launchplane.record import Refused, Stands
+from launchplane.secret_boundary import JsonValue
 
+from .controllers import bearer_get, bearer_post, current, json_response
 from .merges import (
+    PREVIEW_CHECKING,
     PREVIEW_STARTING,
     MergeReceipt,
     Pending,
     Result,
+    can_ask_client,
+    change_source,
     check_approval,
     current_review,
     is_current_decline,
     prepare_review,
+    waiting,
 )
-from .people import AUTOMATIC
+from .people import AUTOMATIC, is_seat
 from .reports import Product
 from .requests import records
-from .store import last_lane_request
+from .store import RequestStore, last_lane_request
 
 _logger = logging.getLogger(__name__)
 NEW_CLIENT = "The site's Client changed."
@@ -115,5 +124,79 @@ def continue_asks(registry: Registry, stopped: Event) -> None:
                 ask = records(api.Environment(cursor, SUPERUSER_ID, {}), ClientAsk).browse(number).exists()
                 if ask and not ask.stopped:
                     continue_ask(ask)
-        except (AccessError, ContainerHostError, DockerException, OperationalError, OSError, ProductError, ValueError) as error:
+        except (
+            AccessError,
+            ContainerHostError,
+            DockerException,
+            IntegrityError,
+            OperationalError,
+            OSError,
+            ProductError,
+            ValueError,
+        ) as error:
             _logger.warning("Could not continue a waiting Client question (%s). The lane worker will retry.", type(error).__name__)
+
+
+# A reason meant for an administrator can name another product.
+def reason_for_seat(reason: str, actor: str) -> str:
+    return "An administrator has to look at this." if actor == "Administrator" else reason
+
+
+def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
+    review, ask = current_review(product.env, product, change), find_ask(product.env, product, change)
+    if review.landed:
+        did, waits, who = "Merged", None, None
+    elif ask:
+        who = str(ask.next_actor or "")
+        did, waits = "Not asked" if ask.stopped else "Not asked yet", reason_for_seat(str(ask.reason), who)
+    elif is_current_decline(review):
+        did, waits, who = "The Client said it isn't right", "A newer version", "Change author"
+    elif not review or review.finished:
+        did, waits, who = "Not asked", None, None
+    elif review["approved_by_id"]:
+        who = str(review.merge_next_actor or "Launchplane")
+        waits = reason_for_seat(str(review.merge_wait or "Launchplane merges it once every check passes"), who)
+        did = "The Client approved it"
+    else:
+        did, waits, who = "The Client was asked", "The Client's answer", "Client"
+    head = str(ask.head if ask and not review.landed else review.head) if ask or review else None
+    return {"did": did, "waiting": waits, "next_actor": who, "head": head}
+
+
+def ask_from_seat(env: api.Environment, name: str, change: int, head: str) -> http.Response:
+    try:
+        product, _ = change_source(env, name, internal=False)
+    except (MergeRefused, ProductError, Refused) as error:
+        return json_response({"error": str(error)}, HTTPStatus.CONFLICT)
+    ask, review = find_ask(env, product, change), current_review(env, product, change)
+    pending = ask.head == head and not ask.stopped
+    asked = review.head == head and review["client_id"] == product["client_id"] and not review.finished
+    if not pending and not asked and not is_answered(product, review, head):
+        started = waiting(PREVIEW_CHECKING, "Launchplane")
+        keep_ask(product, product["client_id"], change, head, ended_start(env, product, change), started)
+    return json_response(describe_question(product, change), HTTPStatus.ACCEPTED)
+
+
+class ClientQuestions(http.Controller):
+    @staticmethod
+    def _refusal(product: str, number: int) -> http.Response | None:
+        env = current.env
+        if not is_seat(env) or not can_ask_client(env, product):
+            return json_response({"error": "Only the seat that holds this product can ask its Client."}, HTTPStatus.FORBIDDEN)
+        if not 0 < number < 10**9:
+            return json_response({"error": "Name a change."}, HTTPStatus.UNPROCESSABLE_ENTITY)
+        return None
+
+    @bearer_post("/lanes/<product>/changes/<int:number>/ask")
+    def ask(self, product: str, number: int, head: object = None, **other: object) -> http.Response:
+        if refusal := self._refusal(product, number):
+            return refusal
+        if other or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            return json_response({"error": "Give the exact head you reviewed."}, HTTPStatus.UNPROCESSABLE_ENTITY)
+        return ask_from_seat(current.env, product, number, head)
+
+    @bearer_get("/lanes/<product>/changes/<int:number>/ask")
+    def question(self, product: str, number: int) -> http.Response:
+        if refusal := self._refusal(product, number):
+            return refusal
+        return json_response(describe_question(RequestStore.registration(current.env, product), number))

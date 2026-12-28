@@ -152,6 +152,11 @@ class FixtureGit:
         self.revisions.add(tip)
         self.receipt.record("verified fixture landing", {"change": change, "head": commit, "default": tip})
 
+    # Launchplane merges by itself once the Client approved, so nothing before this asks it to.
+    def await_merge(self, change: int, commit: str) -> None:
+        wait_for("Launchplane's own merge", lambda: self.read(f"pulls/{change}")["merged"])
+        self.confirmed_merge(change, commit)
+
     def restore_starting_files(self) -> None:
         tip = self.tip()
         if self.tree_of(tip) == self.tree:
