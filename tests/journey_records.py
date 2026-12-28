@@ -50,7 +50,6 @@ import json
 
 product, attachment = payload
 products = env["launchplane.product"].search([("name", "=", product)])
-teams = products["team_id"]
 host = env["launchplane.host"].search([("name", "=", attachment)])
 requests = env["launchplane.request"].search([("product", "=", product), ("product_id", "in", products.ids)])
 reviews = env["launchplane.release.review"].search([("product_id", "in", products.ids)])
@@ -62,8 +61,8 @@ requests.unlink()
 env["launchplane.merge.receipt"].search([("product_id", "in", products.ids)]).unlink()
 env["launchplane.backup"].search([("product_id", "in", products.ids)]).unlink()
 env["launchplane.lane.registration"].search([("product_id", "in", products.ids)]).unlink()
+env["launchplane.public.check"].search([("product_id", "in", products.ids)]).unlink()
 products.unlink()
-teams.unlink()
 host.unlink()
 users = env["res.users"].search([("login", "in", [f"{product}-director", f"{product}-client"])])
 director = users.filtered(lambda user: user.login == f"{product}-director")

@@ -11,13 +11,14 @@ from odoo.exceptions import AccessDenied
 from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
-from .client import is_client
+from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
-from .controllers import IncomingHTTP, current
+from .controllers import IncomingHTTP, client_home, current
 from .people import Configuration, is_seat, production_id
 
 HOME = "/odoo/launchplane-home"
-CLIENT_HOME = "/release-reviews"
+# Where Odoo opens when nobody asked for a page.
+STARTS = (HOME, "/odoo", "/web")
 
 
 class SignInRequest(Protocol):
@@ -48,9 +49,11 @@ class ProductionLogin(AuthentikOAuthLogin):
 
     @http.route()
     def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response:
-        # Home is the Director's. A Client's own page is their releases.
-        if current.httprequest.path.rstrip("/") == HOME and current.session.uid and is_client(current.env(user=current.session.uid)):
-            return http.Response(status=303, headers={"Location": CLIENT_HOME})
+        # Home is the Director's. A Client starts on their own site.
+        if current.httprequest.path.rstrip("/") in STARTS and current.session.uid:
+            client = current.env(user=current.session.uid)
+            if is_client(client):
+                return http.Response(status=303, headers={"Location": client_home(client)})
         return cast(WebRoot, super()).web_client(s_action=s_action, **kwargs)
 
     @http.route()
@@ -196,10 +199,8 @@ class Users(models.Model):
         address = email_normalize(email)  # pyright: ignore[reportUnknownVariableType]
         if not isinstance(address, str) or not address:
             raise AccessDenied()
-        products = self.env["launchplane.product"].sudo().with_context({"active_test": False})  # pyright: ignore[reportUnknownMemberType]
-        products = products.search([("client_id.email_normalized", "=", address)])
-        contact = products["client_id"]
-        if len(contact) != 1 or not contact.active or contact.user_ids:
+        contact = first_visitor(self.env, address)
+        if not contact:
             raise AccessDenied()
         return contact
 

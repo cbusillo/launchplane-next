@@ -252,11 +252,12 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
         and not review.temporary_hotfix
         and not was_review_testing_replaced(review)
     ):
-        from .release_reviews import review_wait
+        from .release_reviews import review_wait, telling_wait
 
         waiting = review_wait(review, env, include_lane_work=False)
         if waiting is None:
-            return "A release review awaits a decision.", "Client"
+            untold = telling_wait(review)
+            return (str(untold["error"]), str(untold["next_actor"])) if untold else ("A release review awaits a decision.", "Client")
         if waiting["error"] == RELEASE_HELD:
             return RELEASE_HELD, "Control administrator"
     if is_testing_held(env, product.ids[0]):
@@ -2587,7 +2588,7 @@ class RequestStore:
             if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
-            waits = row.stands == Stands.WAITING and waits_for_release_window(row)
+            waits = row.stands == Stands.WAITING and (row.lane == "testing" or waits_for_release_window(row))
             if not unless_started or waits or is_unopened_release(row):
                 self.cancel_locked(row, by)
             return as_request(row)

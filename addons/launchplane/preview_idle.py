@@ -31,7 +31,7 @@ from launchplane.workflow import Publisher
 
 from . import inventory
 from .boundary import process_secrets
-from .controllers import browser_problem, current, json_response, prefers_html
+from .controllers import browser_problem, client_home, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
 from .reports import Product
@@ -366,8 +366,8 @@ def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "")
         "Preview not found" if status == HTTPStatus.NOT_FOUND else "Preview not available",
         "" if status == HTTPStatus.NOT_FOUND else "Try again in a few minutes, or tell us in Helpdesk.",
         status,
-        link=link or "/change-reviews",
-        label="Try again" if link else "Changes",
+        link=link or client_home(current.env),
+        label="Try again" if link else "Your site",
     )
 
 
