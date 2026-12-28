@@ -65,7 +65,7 @@ from .backups import (
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import current, has_browser_session, json_response
-from .description import goes_offline, product_description, site_or_bot
+from .description import goes_offline, site_or_bot
 from .hosts import default_host_record, lane_host
 from .merges import ReleaseChange, client_note, note_title, read_changes, without_form_words
 from .moves import SLUG, admit_accepted, release_blocker, review_work
@@ -1799,8 +1799,12 @@ def waits_for_us(move: MoveRequest) -> bool:
 
 
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
+    from .release_state import waits_for_resume
+
+    if waits_for_resume(move):
+        return "Waiting for us."
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
-        on_time = move.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not review["product_id"].sudo()["releases_held"]
+        on_time = move.retry_at.replace(tzinfo=UTC) > datetime.now(UTC)
         return f"Goes live {client_time(review['client_id'], move.retry_at)}." if on_time else "Waiting for us."
     if move["blocked_by_id"]:
         return "Waiting its turn."
@@ -1833,18 +1837,6 @@ def release_outcome(review: ReleaseReview, move: MoveRequest) -> str:
     if move.stands == Stands.DONE:
         return finished_line(review, move)
     return "Replaced by a newer one." if move.stands == Stands.REPLACED else ended_line(review, move)
-
-
-# Two people can share one Client, so an answer names who gave it.
-def answerer(user: models.BaseModel) -> str:
-    return "You" if user.id == user.env.uid else str(user["name"])
-
-
-def release_answer(review: ReleaseReview, move: MoveRequest) -> str:
-    if not review.decision:
-        return ""
-    said = "accepted" if review.decision == "accept" else "rejected"
-    return f"{answerer(review['decided_by_id'])} {said} it. {release_outcome(review, move)}".strip()
 
 
 def human_name(user: models.BaseModel) -> str:
@@ -1903,47 +1895,42 @@ def offline_note(review: ReleaseReview) -> str:
     adoption = review.sudo()["adoption"]
     if adoption and "pause_seconds" in adoption:
         seconds = round(Adoption.model_validate(adoption).pause_seconds, 1)
-        moves = f"Your site moves to our new system. It is offline for longer than {seconds} seconds."
-        return f"{moves} Once the new site opens, we can't go back to the old one."
+        return f" The site is offline for longer than {seconds} seconds, and the old system can't come back."
     if pause := review._last_release_pause():  # pyright: ignore[reportPrivateUsage]
-        seconds = f"{pause} {'second' if pause == 1 else 'seconds'}"
-        return f"The {site_or_bot(review['product_id'])} is offline briefly, {seconds} last time."
-    return offline_line(review)
+        return f" The {site_or_bot(review['product_id'])} is offline for about {pause} {'second' if pause == 1 else 'seconds'}."
+    offline = offline_line(review)
+    return f" {offline}" if offline else ""
 
 
 @dataclass(frozen=True)
 class Consequence:
-    says: str
+    says: str = ""
     possible: bool = True
     waits: bool = False
 
 
+# Accepting sends this exact build to production, and this is where the Client is told.
+def goes_live(review: ReleaseReview, when: str = "right away") -> str:
+    return f"Exactly this version goes live {when}.{offline_note(review)}"
+
+
 def accepting_means(review: ReleaseReview) -> Consequence:
     if review.temporary_hotfix:
-        return Consequence("It stays live.")
+        return Consequence()
     client, now = review["client_id"], datetime.now(UTC)
-    exact = f"Your live {site_or_bot(review['product_id'])} gets exactly this version."
-    at, has_hours = release_schedule(review, now), bool(client["launchplane_release_calendar_id"])
+    at = release_schedule(review, now)
     if at is None:
-        no_time = "No time outside business hours in the next 15 days. Ask us to check your hours."
-        return Consequence(no_time, possible=False, waits=has_hours)
-    if at > now:
-        return Consequence(f"{exact} Goes live {client_time(client, at)}. {offline_note(review)}".strip(), waits=True)
-    if has_hours or client["launchplane_release_any_time"]:
-        return Consequence(f"{exact} Goes live as soon as you accept. {offline_note(review)}".strip())
-    now_line = f"{exact} Goes live as soon as you accept, even during your workday. {offline_note(review)}".strip()
-    return Consequence(f"{now_line}\n\nTo wait until you close, ask us to set your business hours.")
+        has_hours = bool(client["launchplane_release_calendar_id"])
+        return Consequence("No time outside business hours in the next 15 days.", possible=False, waits=has_hours)
+    return Consequence(goes_live(review, client_time(client, at)), waits=True) if at > now else Consequence(goes_live(review))
 
 
 def rejecting_means(review: ReleaseReview) -> str:
-    if review.decision == "accept":
-        return "Stops this release."
     if not review.temporary_hotfix:
         return ""
     if hotfix_without_fallback(review):
-        return HOTFIX_WITHOUT_FALLBACK
-    stays = "Your data stays. " if product_description(review["product_id"].sudo()["description"]).database else ""
-    return f"Goes back right away to the version you accepted before. {stays}{offline_line(review)}".strip()
+        return "There's no earlier version, so this fix stays live."
+    return "The earlier version comes back right away."
 
 
 def release_details(review: ReleaseReview) -> str:
@@ -1954,6 +1941,8 @@ def release_details(review: ReleaseReview) -> str:
 
     refreshes = review["baseline_id"] and not review.temporary_hotfix and RequestStore.description(product.sudo()).odoo
     lines = [
+        ("Now", release_outcome(review, decision_request(review)) if review.decision else open_answers(review).alert),
+        ("Answered by", str(review["decided_by_id"]["name"] or "")),
         ("Asked for by", human_name(review["asked_by_id"])),
         ("Sent by", human_name(review["relayed_by_id"])),
         ("Sent", at(review["create_date"])),

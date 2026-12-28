@@ -355,7 +355,7 @@ class TestClientBar(ClientBarCase):
         followed = self._open(self.client, urlsplit(address).path).headers["Location"]
         self.assertEqual(urlsplit(followed).path, f"/release-reviews/{refreshed.id}/testing")
         refreshed.build = BASELINE
-        self.assertNotIn(str(refreshed.id), urlsplit(self._open(self.client, urlsplit(address).path).headers["Location"]).path)
+        self.assertEqual(self._open(self.client, urlsplit(address).path).headers["Location"], self._form())
 
     def test_only_a_client_whose_first_sign_in_would_work_is_emailed_before_it(self) -> None:
         partners = self.env["res.partner"]

@@ -15,7 +15,7 @@ from .merges import (
     REPLACED,
     MergeReceipt,
     can_undo_decline,
-    change_answer,
+    change_label,
     client_answer,
     client_review,
     decide_review,
@@ -31,30 +31,55 @@ from .release_reviews import (
     can_undo_rejection,
     client_release_message,
     decision_request,
+    goes_live,
     listed_changes,
-    offline_note,
     open_answers,
     rejecting_means,
-    release_answer,
     release_details,
     release_note,
+    review_expired,
     send_decision,
 )
+from .release_state import ReleaseState, Stage, release_state
 from .report_links import product_report_link
-from .requests import records
+from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews
 from .rollback import can_retry_rejection
 from .sites import actionable
 
 TITLES = {
     "accept": {"change": "Looks right?", "release": "Accept this version?", "urgent": "Keep this version?"},
-    "reject": {"change": "Not right?", "release": "Reject this version?", "urgent": "Reject this version?"},
-    "release_now": {"release": "Release it now?"},
+    "reject": {"change": "What's wrong?", "release": "What's wrong?", "urgent": "What's wrong?"},
+    "release_now": {"release": "Why now?"},
 }
-STILL_GOING = "We can't reach your site and we've been alerted. Your answer was not saved, so this release still goes ahead."
+STILL_GOING = "We can't reach your site. Your answer was not saved, so this release still goes ahead."
 KINDS = [("change", "Change"), ("release", "Release"), ("urgent", "Urgent fix")]
 ASKING = {"change": "New change", "release": "New version ready", "urgent": "Urgent fix, already live"}
-CHANGED = "This changed. Reload the page."
+
+
+# A label for where a release stands, in the words of the Director's own page.
+STATES = {
+    Stage.SCHEDULED: "Scheduled",
+    Stage.GOING: "Going live",
+    Stage.LIVE: "Live",
+    Stage.WENT_BACK: "Went back",
+    Stage.UNDONE: "Went back",
+    Stage.FAILED: "Failed",
+    Stage.CANCELLED: "Cancelled",
+    Stage.REPLACED: "Replaced",
+    Stage.ENDED: "Replaced",
+}
+
+
+def release_label(review: ReleaseReview, move: MoveRequest) -> str:
+    if not review.decision:
+        return "Expired" if review_expired(review) and not review.temporary_hotfix else "Replaced"
+    if review.decision == "accept" and review.temporary_hotfix:
+        return "Kept"
+    if review.decision == "reject" and not move["rollback_to_id"]:
+        return "Rejected"
+    state = release_state(review, move) if move else ReleaseState(Stage.WAITING)
+    return "Going back" if state.stage == Stage.GOING and state.going_back else STATES.get(state.stage, "Waiting")
 
 
 # A change on its preview and a release on Testing are the same thing to a Client: something that asks for their answer.
@@ -101,12 +126,11 @@ class ClientQuestion(models.Model):
     asked_at = fields.Datetime(readonly=True)
     headline = fields.Char(compute="_compute_words")
     changes = fields.Text(compute="_compute_words")
-    answer = fields.Char(compute="_compute_words")
+    state = fields.Char(compute="_compute_words")
     can_undo = fields.Boolean(compute="_compute_words")
     # Read only on the question's own form.
     told = fields.Text(compute="_compute_form")
     look = fields.Char(compute="_compute_form")
-    alert = fields.Text(compute="_compute_form")
     said = fields.Text(compute="_compute_form")
     details = fields.Text(compute="_compute_form")
     source_link = fields.Char(compute="_compute_form")
@@ -122,15 +146,16 @@ class ClientQuestion(models.Model):
             asked = question.sudo()
             if release := cast(ReleaseReview, asked["release_id"]):
                 question.changes = "\n".join(f"• {change.text}" for change in listed_changes(release))
-                question.answer = release_answer(release, decision_request(release))
-                question.can_undo = can_undo_rejection(release, self.env.uid)
                 asks = is_waiting(release)
+                asked_now = "Asked" if asks and open_answers(release).accept else "Waiting"
+                question.state = asked_now if asks else release_label(release, decision_request(release))
+                question.can_undo = can_undo_rejection(release, self.env.uid)
             else:
                 change = cast(MergeReceipt, asked["change_id"])
                 question.changes = change.title or "No description"
-                question.answer = change_answer(change)
-                question.can_undo = can_undo_decline(change, self.env.uid)
                 asks = not change.finished and not change["approved_by_id"]
+                question.state = "Asked" if asks else change_label(change) or "Changed"
+                question.can_undo = can_undo_decline(change, self.env.uid)
             question.headline = (ASKING if asks else dict(KINDS))[str(question.kind)]
 
     def action_undo(self) -> dict[str, Any]:
@@ -151,12 +176,13 @@ class ClientQuestion(models.Model):
 
     def _describe_change(self, change: MergeReceipt) -> dict[str, Any]:
         active = not change.finished and not change["approved_by_id"]
+        answerer = change["approved_by_id"] or change["declined_by_id"]
+        facts = (("Answered by", answerer["name"]), ("Change", change.change), ("Exact version", change.preview_build))
         return {
             "told": review_note(change) or change.title or "No description",
             "look": preview_link(str(change["product_id"].name), change.change) if active else False,
-            "alert": False if active or change_answer(change) else REPLACED,
             "said": change.declined_because,
-            "details": f"Change: {change.change}\nExact version: {change.preview_build}",
+            "details": "\n".join(f"{label}: {value}" for label, value in facts if value),
             "source_link": False,
             "can_agree": active,
             "can_refuse": active,
@@ -171,7 +197,6 @@ class ClientQuestion(models.Model):
         return {
             "told": bullets(f"{note.title}\n{note.summary}"),
             "look": f"/release-reviews/{release.id}/testing?look=1" if can_look_on_testing(release) else False,
-            "alert": still.alert,
             "said": release.reason,
             "details": release_details(release),
             "source_link": release.source_link,
@@ -196,7 +221,7 @@ class ClientQuestion(models.Model):
         self.check_access("read")
         release = cast(ReleaseReview, self.sudo()["release_id"])
         if not release or not can_retry_rejection(release, self.env.uid):
-            raise UserError(CHANGED)
+            raise UserError(REPLACED)
         return self._answer("reject", str(release.reason))
 
     def _ask(self, decision: str) -> dict[str, Any]:
@@ -204,8 +229,8 @@ class ClientQuestion(models.Model):
         self.check_access("read")
         release = cast(ReleaseReview, self.sudo()["release_id"])
         if self.kind not in TITLES[decision]:
-            raise UserError(CHANGED)
-        means, possible, waits, scheduled = "It doesn't go live yet." if decision == "accept" else "", True, False, 0
+            raise UserError(REPLACED)
+        means, possible, waits, scheduled = "You can't take this back." if decision == "accept" else "", True, False, 0
         if release and decision == "accept":
             consequence = accepting_means(release)
             means, possible, waits = consequence.says, consequence.possible, consequence.waits
@@ -213,7 +238,7 @@ class ClientQuestion(models.Model):
             means = rejecting_means(release)
         elif release:
             scheduled = decision_request(release).id if release.decision else 0
-            means = f"{'Starts' if release.decision else 'Accepts it and starts'} right away. {offline_note(release)}".strip()
+            means = goes_live(release)
         asked = {"question": self.ids[0], "kind": self.kind, "decision": decision, "means": means}
         window = self.env["launchplane.client.answer"].create(
             [asked | {"possible": possible, "can_release_now": waits, "scheduled": scheduled}]
@@ -240,7 +265,7 @@ class ClientQuestion(models.Model):
         if decision == "undo":
             result = undo_decline(self.env, number)
         elif self.kind not in TITLES[decision]:
-            raise UserError(CHANGED)
+            raise UserError(REPLACED)
         else:
             shown = (str(change.head), str(change.preview_build))
             result = decide_review(self.env, number, *shown, reason, approve=decision == "accept")
@@ -279,7 +304,7 @@ def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
 
 def sort_changes(changes: MergeReceipt) -> tuple[list[int], list[int]]:
     waiting = changes.filtered(lambda row: not row.finished and not row["approved_by_id"])
-    answered = changes.filtered(lambda row: bool(change_answer(row)))
+    answered = changes.filtered(lambda row: bool(change_label(row)))
     return [2 * number for number in waiting.ids], [2 * number for number in answered.ids]
 
 

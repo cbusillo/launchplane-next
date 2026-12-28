@@ -978,6 +978,8 @@ def note_line(parts: list[Token], *, keep_links: bool = False) -> str:
 
 
 CLIENT_CHANGE = re.compile(r"(?im)^(?:[-*+] )?client change:\s*(?=\S)")
+# An agent's session, which some tools add to the end of a pull request.
+SESSION_LINK = re.compile(r"(?m)^\s*https://claude\.ai/\S+\s*$")
 
 
 def without_form_words(text: str) -> str:
@@ -999,7 +1001,7 @@ def client_note(body: str, *, keep_links: bool = False) -> str:
             text.append(note_line(block.children or [], keep_links=keep_links) + "\n")
         elif reading and block.type in ("code_block", "fence"):
             text.append(block.content + "\n")
-    return without_form_words("".join(text).strip())
+    return without_form_words(SESSION_LINK.sub("", "".join(text)).strip())
 
 
 def review_note(review: MergeReceipt) -> str | None:
@@ -1026,19 +1028,14 @@ def note_title(note: str | None) -> str:
     return read_change(first_line(note or "")).text
 
 
-def change_answer(review: MergeReceipt) -> str:
-    answerer = review["approved_by_id"] or review["declined_by_id"]
-    if not answerer or review.withdrawn:
+# What the Client said about this version, or nothing when they took it back.
+def change_label(review: MergeReceipt) -> str:
+    if review.withdrawn:
         return ""
-    who = "You" if answerer.id == review.env.uid else str(answerer["name"])
-    said = f"{who} said it looks right." if review["approved_by_id"] else f"{who} said it isn't right."
-    if review.landed:
-        return f"{said} This change is in."
-    latest = current_review(review.env, review["product_id"], review.change, str(review.repository))
-    return said if latest == review else f"{said} We asked again since."
+    return "Approved" if review["approved_by_id"] else "Declined" if review["declined_by_id"] else ""
 
 
-REPLACED = "This changed. If it needs you again, it's on your site's page."
+REPLACED = "This changed. Reload the page."
 
 
 def client_answer(result: Result) -> str:
@@ -1053,7 +1050,7 @@ def client_answer(result: Result) -> str:
         CHANGED_PREVIEW: "The preview changed. We need to prepare it again.",
         REQUEST_CONTAINS_PRIVATE_VALUE: "Leave passwords and keys out of the reason.",
         NEEDS_REASON: NEEDS_REASON,
-    }.get(result.reason, "Something went wrong. Try again, or tell us in Helpdesk.")
+    }.get(result.reason, "Something went wrong. Try again.")
 
 
 class Changes(http.Controller):

@@ -206,8 +206,7 @@ class SiteChange(models.TransientModel):
         client = str(self["product_id"]["client_id"].display_name)
         same = review.head == self.head
         if same and is_current_decline(review):
-            words = f' "{review.declined_because}"' if review.declined_because else ""
-            return f"{client} said it isn't right.{words}", "An agent"
+            return f"{client} said it isn't right.", "An agent"
         if internal:
             answer, who = "Ready to merge.", "You"
         elif approved and (same or not ask):

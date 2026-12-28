@@ -1092,6 +1092,8 @@ class TestPreviewReview(HttpCase):
                 self.assertNotIn(private, record["told"])
             self.assertIn(str(CHANGE.number), record["details"])
             self.assertEqual(record["look"], preview_link(PRODUCT, CHANGE.number))
+            pull["body"] = "## Client test notes\nOpen an order.\n\nhttps://claude.ai/code/session_example"
+            self.assertEqual(self._record(review)["told"], "Open an order.")
             updated = "Check the new total."
             pull["body"] = (
                 f"## Client test notes\n{updated}\n\n1. Open [Orders](/orders).\n2. Add shipping.\n\n```\n## Shipping\n```"

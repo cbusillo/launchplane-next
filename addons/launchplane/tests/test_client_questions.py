@@ -52,10 +52,10 @@ class TestClientQuestions(ClientBarCase):
     def _site(self, person: models.BaseModel, product: Product | None = None) -> dict[str, list[tuple[str, str]]]:
         self.authenticate(person["login"], person["login"])  # pyright: ignore[reportUnknownMemberType]
         lists = ("site_waiting", "site_answers")
-        words: dict[str, dict[str, str]] = {"changes": {}, "answer": {}}
+        words: dict[str, dict[str, str]] = {"changes": {}, "state": {}}
         asked = {name: {"fields": words} for name in lists}
         (shown,) = self._call("launchplane.product", "web_read", (product or self.product).ids, specification=asked)["result"]
-        return {name: [(row["changes"].splitlines()[0], row["answer"]) for row in shown[name]] for name in lists}
+        return {name: [(row["changes"].splitlines()[0], row["state"]) for row in shown[name]] for name in lists}
 
     def test_a_client_starts_on_their_only_site_and_on_the_list_when_they_have_more(self) -> None:
         def landed(path: str) -> str:
@@ -75,11 +75,11 @@ class TestClientQuestions(ClientBarCase):
         )
         self._ask_change(7, product_id=theirs.id, client_id=self.other["partner_id"].id, title="Someone else's change")
         release = "• Each part shows which bikes it fits."
-        self.assertEqual(self._site(self.client), {"site_waiting": [(release, ""), (TITLE, "")], "site_answers": []})
+        self.assertEqual(self._site(self.client), {"site_waiting": [(release, "Asked"), (TITLE, "Asked")], "site_answers": []})
         mine = self._call("launchplane.client.question", "search_read", [], ["changes"])["result"]
         self.assertNotIn("Someone else's change", [row["changes"] for row in mine])
         self.assertIn("error", self._call("launchplane.merge.receipt", "search_read", [], ["head"]))
-        self.assertEqual(self._site(self.other, theirs)["site_waiting"], [("Someone else's change", "")])
+        self.assertEqual(self._site(self.other, theirs)["site_waiting"], [("Someone else's change", "Asked")])
         self.assertIn("error", self._call("launchplane.product", "web_read", self.product.ids, specification={"site_waiting": {}}))
 
     def test_a_question_that_no_longer_counts_does_not_wait(self) -> None:
@@ -87,20 +87,20 @@ class TestClientQuestions(ClientBarCase):
         self.review.invited_at = self._ago(hours=25)
         self.assertEqual(self._site(self.client), {"site_waiting": [], "site_answers": []})
         self._ask_change(CHANGE.number, head=LANDED)
-        self.assertEqual(self._site(self.client)["site_waiting"], [(TITLE, "")])
+        self.assertEqual(self._site(self.client)["site_waiting"], [(TITLE, "Asked")])
         self.review.invited_at = self._ago(hours=1)
         self.assertEqual(len(self._site(self.client)["site_waiting"]), 2)
         self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))
-        self.assertEqual(self._site(self.client)["site_waiting"], [(TITLE, "")], "Testing moved on to another version.")
+        self.assertEqual(self._site(self.client)["site_waiting"], [(TITLE, "Asked")], "Testing moved on to another version.")
 
     def test_an_answer_about_an_earlier_version_stays_when_we_ask_again(self) -> None:
         self.change.write({"declined_by_id": self.client.id, "finished": True})
         self._ask_change(CHANGE.number, head=LANDED)
         shown = self._site(self.client)
-        self.assertEqual(shown["site_waiting"][-1], (TITLE, ""))
+        self.assertEqual(shown["site_waiting"][-1], (TITLE, "Asked"))
         ((title, answer),) = shown["site_answers"]
         self.assertEqual(title, TITLE)
-        self.assertNotEqual(answer, "You said it isn't right.")
+        self.assertEqual(answer, "Declined")
 
     def test_a_release_nobody_asked_the_client_about_is_not_theirs_to_read(self) -> None:
         self.review.write({"production_use": PRELAUNCH, "decision": "accept"})
@@ -130,7 +130,7 @@ class TestClientQuestions(ClientBarCase):
         self.assertNotIn("error", self._answer(question, "action_refuse", "The total is wrong"))
         self.assertEqual(self.change.declined_because, "The total is wrong")
         shown = self._site(self.client)
-        self.assertNotIn((TITLE, ""), shown["site_waiting"])
+        self.assertNotIn((TITLE, "Asked"), shown["site_waiting"])
         self.assertEqual([title for title, _answer in shown["site_answers"]], [TITLE])
         host = Mock(spec=MergeHost, identity=FIXTURE)
         host.change.return_value = CHANGE
@@ -141,7 +141,7 @@ class TestClientQuestions(ClientBarCase):
         self.assertTrue(undone["url"].startswith(f"/odoo/launchplane-products/{self.product.id}/"))
         self.env.invalidate_all()
         shown = self._site(self.client)
-        self.assertIn((TITLE, ""), shown["site_waiting"])
+        self.assertIn((TITLE, "Asked"), shown["site_waiting"])
         self.assertEqual(shown["site_answers"], [])
         self._ask_change(CHANGE.number, head=LANDED)
         self.assertEqual(self._site(self.client)["site_answers"], [], "An answer they took back returned.")
@@ -162,7 +162,7 @@ class TestClientQuestions(ClientBarCase):
         shown = self._site(self.client)
         self.assertEqual(shown["site_waiting"], [])
         self.assertEqual(len(shown["site_answers"]), 2)
-        self.assertTrue(all(answer for _title, answer in shown["site_answers"]))
+        self.assertCountEqual([state for _title, state in shown["site_answers"]], ["Approved", "Going live"])
 
     def test_a_released_version_says_what_it_changed(self) -> None:
         released = self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(minutes=1))
@@ -200,21 +200,25 @@ class TestClientQuestions(ClientBarCase):
 
         def said() -> str:
             question = [2 * self.review.ids[0] + 1]
-            return self._call("launchplane.client.question", "read", question, ["answer"])["result"][0]["answer"]
+            return self._call("launchplane.client.question", "read", question, ["state"])["result"][0]["state"]
 
         scheduled = said()
         self.product.releases_held = True
         held = said()
+        release.write({"waiting_for": "Lane worker", "retry_at": False})
+        self.assertEqual(said(), held, "A release about to start ignored the pause.")
         self.product.releases_held = False
+        release.write({"waiting_for": "Release window", "retry_at": self._ago(hours=-3)})
         self.assertEqual(said(), scheduled)
         release.retry_at = self._ago(minutes=1)
         self.assertNotEqual(scheduled, held)
         self.assertEqual(said(), held)
 
-    def test_an_answer_names_the_person_when_someone_else_gave_it(self) -> None:
+    def test_the_form_names_who_answered(self) -> None:
         self.change.write({"approved_by_id": self.other.ids[0]})
-        ((_title, answer),) = self._site(self.client)["site_answers"]
-        self.assertIn(self.other["name"], answer)
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        (form,) = self._call("launchplane.client.question", "read", [2 * self.change.ids[0]], ["details"])["result"]
+        self.assertIn(self.other["name"], form["details"])
 
     def test_an_accepted_release_can_be_rejected_on_its_form_until_it_starts(self) -> None:
         release = self._accept(Stands.WAITING)

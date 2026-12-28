@@ -337,7 +337,7 @@ class TestReleaseReviews(HttpCase):
 
     def _record(self, number: int | None = None) -> dict[str, Any]:
         asked = [2 * (number or self.number) + 1]
-        shown = ["headline", "answer", "told", "alert", "said", "details", "source_link"]
+        shown = ["headline", "state", "told", "said", "details", "source_link"]
         offered = ["can_agree", "can_refuse", "can_release_now", "can_retry", "can_undo"]
         return self._call("launchplane.client.question", "read", asked, shown + offered)["result"][0]
 
@@ -395,13 +395,12 @@ class TestReleaseReviews(HttpCase):
             opening = (datetime.now(UTC) + timedelta(days=1)).replace(hour=22, minute=0, second=0, microsecond=123456)
             with patch.object(ReleaseReview, "_release_at", return_value=opening):
                 scheduled = self._window("accept")
-            self.assertNotIn("workday", scheduled["means"])
             self.assertTrue(scheduled["can_release_now"])
             local = opening.astimezone(ZoneInfo("America/New_York"))
             self.assertIn(local.strftime("%I:%M %p").lstrip("0"), scheduled["means"])
             contact.write({"launchplane_release_calendar_id": False})
             now = self._window("accept")
-            self.assertIn("even during your workday", now["means"])
+            self.assertIn("right away", now["means"])
             self.assertEqual((now["possible"], now["can_release_now"]), (True, False))
             self.assertIn(BUILD, self._record()["details"])
             self._accept_immediate_release()
@@ -417,7 +416,7 @@ class TestReleaseReviews(HttpCase):
             accept = self._window("accept")
             sooner = self._window("release_now")
         self.assertEqual((accept["possible"], accept["can_release_now"]), (False, True))
-        self.assertTrue(sooner["means"])
+        self.assertIn("Exactly this version", sooner["means"])
 
     def test_after_hours_plain_accept_says_it_starts_now_and_needs_no_override(self) -> None:
         self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
@@ -430,7 +429,7 @@ class TestReleaseReviews(HttpCase):
         ):
             accept = self._window("accept")
         self.assertEqual((accept["possible"], accept["can_release_now"]), (True, False))
-        self.assertIn("as soon as you accept", accept["means"])
+        self.assertIn("Exactly this version goes live right away", accept["means"])
         self.assertIn("offline", accept["means"])
 
     def test_control_cancel_waits_for_the_gate_before_ending_the_request(self) -> None:
@@ -712,7 +711,6 @@ class TestReleaseReviews(HttpCase):
         ):
             accept = self._window("accept")
             self.assertEqual((accept["possible"], accept["can_release_now"]), (True, False))
-            self.assertNotIn("workday", accept["means"])
             self._accept_immediate_release()
 
     def test_measured_pause_is_plain_text_alongside_after_hours_acceptance(self) -> None:
@@ -952,7 +950,7 @@ class TestReleaseReviews(HttpCase):
             outcome = release_reviews.release_outcome(review, row)
             self.assertTrue(outcome)
             record = self._record(review.ids[0])
-            self.assertIn(outcome, record["answer"])
+            self.assertIn(outcome, record["details"])
             # A start that is refused with the answer is rolled back, so the release still waits.
             self.assertEqual(record["can_refuse"], row.stands == Stands.WAITING)
             self.assertEqual((review.decision, row["release_review_id"]), ("accept", review))
@@ -1874,7 +1872,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIn(f"took {proof.pause_seconds:.1f} seconds", self._record(review.ids[0])["details"])
         means = self._window("accept", review.ids[0])["means"]
         self.assertIn(f"longer than {proof.pause_seconds:.1f} seconds", means)
-        self.assertIn("go back to the old one", means)
+        self.assertIn("can't come back", means)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
@@ -3301,7 +3299,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with patch.object(requests, "executor_running", return_value=True):
             record = self._record()
-        self.assertTrue(record["alert"])
+        self.assertEqual(record["state"], "Waiting")
         self.assertFalse(record["can_agree"])
         self.assertTrue(record["can_refuse"])
 
@@ -4219,7 +4217,9 @@ class TestReleaseReviews(HttpCase):
                 patch.object(release_reviews, "call_operation", self._socket),
                 patch.object(release_reviews, "observe", return_value=replace(self.reading, proof=proof)) as observe,
             ):
-                self.assertEqual(self._record()["alert"], release_reviews.REVIEW_EXPIRED)
+                record = self._record()
+                self.assertEqual(record["state"], "Expired")
+                self.assertIn(release_reviews.REVIEW_EXPIRED, record["details"])
                 answer = self._post("accept")
                 self.assertEqual(answer.status_code, 409, answer.text)
                 self.assertEqual(answer.json()["next_actor"], "Release requester")
@@ -5553,7 +5553,7 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(review.decision)
         self._age_review(review)
         expired = self._record()
-        self.assertTrue(expired["alert"])
+        self.assertEqual(expired["state"], "Expired")
         self.assertFalse(expired["can_agree"])
 
     def test_client_acceptance_binds_one_request_even_after_a_lost_reply(self) -> None:
@@ -6224,7 +6224,7 @@ class TestReleaseReviews(HttpCase):
             refused = self._post("reject", number=another, reason="Keep the current build")
         self.assertEqual(refused.status_code, 409)
         record = self._record(another)
-        self.assertTrue(record["alert"])
+        self.assertNotEqual(record["state"], "Asked")
         self.assertFalse(record["can_refuse"])
 
     def test_another_client_cannot_read_or_answer_a_release_and_lands_at_home(self) -> None:
@@ -6340,7 +6340,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         self.assertTrue(self._record(replacement)["can_agree"])
         old = self._record()
-        self.assertTrue(old["alert"])
+        self.assertEqual(old["state"], "Replaced")
         self.assertFalse(old["can_agree"] or old["can_refuse"])
         with patch.object(release_reviews, "call_operation", self._socket):
             refused = self._post("accept")
@@ -7782,7 +7782,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual((answer.json()["request"], answer.json()["next_actor"]), (None, "Director"))
             self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", original.id)]))
             self.assertEqual(original.stands, Stands.DONE)
-            self.assertEqual(window["means"], release_reviews.HOTFIX_WITHOUT_FALLBACK)
+            self.assertIn("stays live", window["means"])
             repeated = self._post("reject", number=number, reason=reason)
             self.assertEqual(repeated.status_code, 200, repeated.text)
             self.assertEqual(self._record(number)["said"], reason)

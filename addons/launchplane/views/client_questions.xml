@@ -13,11 +13,13 @@
                     <field name="can_undo" invisible="1"/>
                     <field name="release_unsettled" invisible="1"/>
                     <field name="product_id" class="text-muted" options="{'no_open': True}"/>
-                    <h1><field name="headline"/></h1>
-                    <p role="status" invisible="not answer"><strong><field name="answer"/></strong></p>
-                    <p role="alert" class="lp_changes" invisible="not alert"><field name="alert"/></p>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <h1 class="mb-0"><field name="headline"/></h1>
+                        <field name="state" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'" invisible="state == 'Asked'"/>
+                    </div>
+                    <div class="lp_changes text-break my-2" invisible="not said"><field name="said"/></div>
                     <!-- Not in the header: a phone shows only the first header button. -->
-                    <div class="d-flex flex-wrap gap-2 mb-3" invisible="not (can_agree or can_refuse or can_release_now or can_retry or can_undo)">
+                    <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_release_now or can_retry or can_undo)">
                         <button name="action_agree" type="object" string="Looks right" class="btn-primary" invisible="not can_agree or kind != 'change'"/>
                         <button name="action_agree" type="object" string="Accept" class="btn-primary" invisible="not can_agree or kind != 'release'"/>
                         <button name="action_agree" type="object" string="Keep" class="btn-primary" invisible="not can_agree or kind != 'urgent'"/>
@@ -31,7 +33,6 @@
                     <p invisible="not look or kind == 'change'"><field name="look" widget="url" text="Open testing"/></p>
                     <notebook>
                         <page string="Changes" name="changes"><div class="lp_changes text-break"><field name="told"/></div></page>
-                        <page string="Reason" name="said" invisible="not said"><div class="lp_changes text-break"><field name="said"/></div></page>
                         <page string="Details" name="details">
                             <div class="lp_changes text-break"><field name="details"/></div>
                             <p invisible="not source_link"><field name="source_link" widget="url" text="Original request"/></p>
@@ -52,8 +53,6 @@
                 <field name="can_release_now" invisible="1"/>
                 <div class="lp_changes mb-3" invisible="not means"><field name="means"/></div>
                 <div invisible="decision == 'accept'">
-                    <label for="reason" string="What's wrong?" invisible="decision != 'reject'"/>
-                    <label for="reason" string="Reason" invisible="decision != 'release_now'"/>
                     <field name="reason"/>
                 </div>
                 <footer>
@@ -97,7 +96,7 @@
                         <list create="0" edit="0" delete="0" no_open="1" limit="20">
                             <field name="asked_at" string="Asked" width="140px"/>
                             <field name="changes" string="Changes"/>
-                            <field name="answer" string="Your answer"/>
+                            <field name="state" string="Status" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/>
                             <field name="can_undo" column_invisible="1"/>
                             <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
                             <button name="action_open" type="object" string="Open" class="btn-link"/>
@@ -106,7 +105,7 @@
                             <templates><t t-name="card">
                                 <field name="can_undo" invisible="1"/>
                                 <div class="lp_changes"><field name="changes" class="fw-bold"/></div>
-                                <field name="answer"/>
+                                <div><field name="state" widget="badge" decoration-success="state in ('Approved', 'Live', 'Kept')" decoration-info="state in ('Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/></div>
                                 <div class="text-muted">Asked <field name="asked_at"/></div>
                                 <div class="d-flex gap-2 mt-2">
                                     <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
