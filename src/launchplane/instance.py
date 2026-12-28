@@ -101,7 +101,7 @@ class RunningInstance(BaseModel, frozen=True):
     generation: Stamp | None = None
     # The image it runs, where its build names a digest and the host has another image for that digest, or none.
     other_image: str | None = None
-    settings_revision: str | None = Field(default=None, exclude=True)
+    settings_revision: str | None = None
     # The build run once to update a copy of the lane's data. It is no web part: it answers nobody and is sent nobody.
     is_update: bool = False
     size_mark: str | None = Field(default=None, exclude=True)
