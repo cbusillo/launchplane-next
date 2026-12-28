@@ -1,6 +1,7 @@
 import os
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from http import HTTPStatus
 from threading import Event
 from types import SimpleNamespace
@@ -10,13 +11,19 @@ from unittest.mock import Mock, patch
 from odoo import fields, models
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
+from launchplane.container_host import PreviewRoom
 from launchplane.git_host import Change, Commit, GitHostError, MergeReadiness, MergeRefused, NoMergeKey, OpenChange
+from launchplane.host_secrets import HostSecrets
+from launchplane.instance import ProxySeen
+from launchplane.judge import Work
 from launchplane.product import ProductError
+from launchplane.record import Gate, Stands
 
-from .. import approved_merges, client_asks, event_intake, merges
+from .. import approved_merges, client_asks, event_intake, merges, preview_idle
 from ..people import SEAT
 from ..preview_idle import PreviewReading
-from ..requests import records
+from ..requests import LaneRegistration, MoveRequest, records
+from ..store import EVENT_ACTOR, ROOM_WAIT, RequestStore, check_event_requests
 from .test_merges import BASE, BUILD, CHANGE, FIXTURE, HEAD, LANDED, PRODUCT, SOURCE, TREE, MergeFixture
 
 UPDATED = "f" * 40
@@ -145,6 +152,27 @@ class TestApprovedMerges(MergeFixture):
         self.host.submit_merge.assert_called_once_with(ready)
         self.host.same_change.assert_called_with(BASE, HEAD, TREE, UPDATED, strict=False)
         self.assertEqual(review.landed, LANDED)
+
+    def test_an_approved_change_merges_and_closes_while_its_preview_makes_way_for_the_updated_version(self) -> None:
+        name, lane = str(self.product.name), f"preview-{CHANGE.number}"
+        registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
+        base = {"product": name, "product_id": self.product.id, "lane": lane, "lane_id": registration.id, "asked_by": EVENT_ACTOR}
+        update = records(self.env, MoveRequest).create(base | {"work": Work.MOVE, "build": BUILD, "error": ROOM_WAIT})
+        host, proxy = Mock(), Mock()
+        awake = {(name, lane): (500, datetime.now(UTC))}
+        host.room_for_previews.return_value = PreviewRoom(0, {(name, "testing"): 500}, awake)
+        host.storage.is_nearly_full.return_value = False
+        host.read_log_since.return_value = ""
+        proxy.read.return_value = ProxySeen(True, True)
+        store = RequestStore(self.env.registry, Gate(HostSecrets()))
+        with patch.object(store, "transaction", side_effect=lambda: nullcontext(self.env)):
+            self.assertTrue(preview_idle.has_room(store, host, proxy, update.ids[0]), "The server has room for one copy.")
+        update.write({"stands": Stands.WORKING, "error": False})
+        review = self._approved()
+        self.assertFalse(self._work())
+        self.assertEqual(review.landed, LANDED)
+        self.assertEqual(update.stands, Stands.WORKING, "The merge leaves the preview's own work alone.")
+        check_event_requests(update, Work.RETIRE)
 
     def test_the_client_is_asked_again_when_only_the_update_changed_the_content(self) -> None:
         review = self._approved()
