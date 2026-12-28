@@ -1018,6 +1018,49 @@ class TestReleaseReviews(HttpCase):
             self.product.with_user(director).write({"production_use": PRELAUNCH})
         self.assertIsNotNone(self.store.release_permission(str(release.generation)))
 
+    def test_only_the_director_can_put_a_wrong_stage_right(self) -> None:
+        director = self._director()
+        admin = self.env.ref("base.user_admin")
+        self.assertEqual(self.product.production_use, LIVE)
+        for stage in (FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, LIVE, FIRST_LIVE_RELEASE, PRELAUNCH, FIRST_LIVE_RELEASE):
+            with self.subTest(before=self.product.production_use, picked=stage):
+                with cast(TestCase, self).assertRaises(AccessError):
+                    self.product.with_user(admin).write({"production_use": stage})
+                self.product.with_user(director).write({"production_use": stage})
+                self.assertEqual(self.product.production_use, stage)
+
+    def test_a_client_accepted_release_waits_out_a_wrong_stage(self) -> None:
+        release = self._accept_release()
+        director = self._director()
+        generation = str(release.generation)
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        self.assertTrue(self.store.release_permission(generation))
+        with cast(TestCase, self).assertRaises(ValidationError):
+            self.product.with_user(director).write({"production_use": PRELAUNCH})
+        self.product.with_user(director).write({"production_use": LIVE})
+        self.assertIsNone(self.store.release_permission(generation))
+        self._finish_production(release)
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        with cast(TestCase, self).assertRaises(ValidationError):
+            self.product.with_user(director).write({"production_use": PRELAUNCH})
+
+    def test_no_stage_turns_an_unanswered_review_into_a_release(self) -> None:
+        director = self._director()
+        review = records(self.env, ReleaseReview).browse(self.number)
+        for stage in (FIRST_LIVE_RELEASE, PRELAUNCH, LIVE):
+            self.product.with_user(director).write({"production_use": stage})
+            release_reviews.reconcile_opening(self.store)
+            self.assertFalse(review.decision)
+            self.assertFalse(records(self.env, MoveRequest).search([("release_review_id.product_id", "=", self.product.id)]))
+
+    def test_a_prelaunch_release_never_starts_on_a_site_set_live(self) -> None:
+        director = self._director()
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        release = self._queue_prelaunch_release()
+        self.assertIsNone(self.store.release_permission(str(release.generation)))
+        self.product.with_user(director).write({"production_use": LIVE})
+        self.assertTrue(self.store.release_permission(str(release.generation)))
+
     def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
         director = self._director()
         self.product.sudo().write({"client_id": director["partner_id"].id})
@@ -1846,6 +1889,11 @@ class TestReleaseReviews(HttpCase):
 
         row, release = accept()
         self.assertEqual((release.invitation, release.old_site, release.first_production), (invitation, old_site, True))
+        director = self._director()
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        self.assertTrue(self.store.release_permission(str(row.generation)))
+        self.product.with_user(director).write({"production_use": LIVE})
+        self.assertIsNone(self.store.release_permission(str(row.generation)))
         with cast(TestCase, self).assertRaisesRegex(Stopped, "changed since the review"):
             worker_ends(row, release, Outcome.SWITCHED, old_site.model_copy(update={"port": 1}))
         self.assertFalse(row.release_switch_sent)
@@ -7889,6 +7937,10 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(self.store.accepted_release(str(request.generation)))
             self.assertTrue(self.store.release_permission(str(request.generation)))
             director_setting.write({"value": str(director.id)})
+            self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+            self.assertTrue(self.store.release_permission(str(request.generation)))
+            self.product.with_user(director).write({"production_use": LIVE})
+            self.assertIsNone(self.store.release_permission(str(request.generation)))
             accepted = self.store.accepted_release(str(request.generation))
             if accepted is None:
                 raise AssertionError("The worker cannot resolve the rollback.")
