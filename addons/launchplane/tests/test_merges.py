@@ -90,7 +90,6 @@ class MergeFixture(TransactionCase):
         self.host.same_change.return_value = True
         self.host.checks_passed.return_value = True
         self.host.waiting_for_review.return_value = False
-        self.host.changes_workflows.return_value = False
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
         TestCase.enterContext(self, patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)))
@@ -168,7 +167,7 @@ class TestMerges(MergeFixture):
 
     def _read_without_checks(self, change: Change) -> None:
         reader = Mock(spec=MergeHost, identity=FIXTURE)
-        for answer in ("preview", "merge_base", "same_change", "changes_workflows"):
+        for answer in ("preview", "merge_base", "same_change"):
             setattr(reader, answer, getattr(self.host, answer))
         reader.change.return_value = change
         reader.waiting_for_review.return_value = False
@@ -226,7 +225,7 @@ class TestMerges(MergeFixture):
         other = replace(SOURCE, repository="fixture/shop")
         shop = self.product.copy({"name": "shop", "description": {"publisher": asdict(other)}})
         shop_host = Mock(spec=MergeHost, identity=RepositoryIdentity(repository=other.repository, repository_id=43))
-        for answer in ("change", "preview", "merge_base", "same_change", "changes_workflows"):
+        for answer in ("change", "preview", "merge_base", "same_change"):
             getattr(shop_host, answer).return_value = getattr(self.host, answer).return_value
         hosts_by_name = {SOURCE.repository: self.host, other.repository: shop_host}
 
@@ -323,16 +322,6 @@ class TestMerges(MergeFixture):
         self.assertIsNone(result.review)
         self.assertEqual(result.next_actor, "Administrator")
         self.assertTrue(self._open_review())
-
-    def test_a_change_to_workflow_files_is_neither_asked_about_nor_merged(self) -> None:
-        review = self._approved()
-        self.host.changes_workflows.return_value = True
-        admin = self.env(user=self.admin.ids[0], su=False)
-        self.request.session.uid = self.admin.ids[0]
-        for result in (merges.prepare_client_review(admin, PRODUCT, CHANGE.number), self._merge()):
-            self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, "Change author"))
-        self.assertFalse(review.landed)
-        self.host.submit_merge.assert_not_called()
 
     def test_an_approval_from_another_repository_never_merges(self) -> None:
         review = self._approved()
@@ -681,14 +670,25 @@ class TestMerges(MergeFixture):
         self.assertTrue(invitation.finished)
         self.assertEqual(merges.in_flight(self.receipts, FIXTURE), attempt)
 
-    def test_internal_merge_requires_preview_only_and_director_standing_before_host_access(self) -> None:
+    def test_a_live_product_merges_on_a_reason_only_while_the_director_is_its_client(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
         self.product.public_address = "https://example.com"
-        self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
-        self.product.public_address = False
-        production = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
-        self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
-        production.unlink()
+        records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
+        odoo = {
+            "database": {"image": "postgres:16"},
+            "odoo": asdict(SOURCE)
+            | {"addons_path": ["/odoo/addons"], "modules": ["base"], "attachment": "Fixture", "sha256": "a" * 64},
+        }
+        bot = {"publisher": asdict(SOURCE), "single_instance": True, "health_path": "/health", "port": 8787}
+        for description in (odoo, bot):
+            self.product["description"] = description
+            self.assertEqual(merges.run(admin, PRODUCT, 42).outcome, "ready")
+            self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD).status, HTTPStatus.CONFLICT)
+        self.host.submit_merge.assert_not_called()
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").landed, LANDED)
+        self.host.change.reset_mock(side_effect=True)
         self._assign_client()
         self.assertEqual(merges.run(admin, PRODUCT, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
         self.host.change.assert_not_called()

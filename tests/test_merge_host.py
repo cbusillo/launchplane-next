@@ -119,7 +119,7 @@ def merge_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.usefixtures("merge_app")
 @pytest.mark.parametrize("installed", [True, False])
-def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_only_a_merge_asks_to_write_and_for_one_repository(installed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     grants: list[dict[str, Any]] = []
     refusal = {"message": "The repository is not accessible to the installation.", "documentation_url": "https://docs.github.com"}
     repository = {
@@ -152,8 +152,11 @@ def test_a_merge_asks_for_one_repository_and_never_for_workflow_access(installed
             assert "write" not in grants.pop()["permissions"].values()
     [grant] = grants
     assert grant["repositories"] == ["site"]
-    assert {name for name, level in grant["permissions"].items() if level == "write"} == {"contents", "pull_requests"}
-    assert "workflows" not in grant["permissions"]
+    assert {name for name, level in grant["permissions"].items() if level == "write"} == {
+        "contents",
+        "pull_requests",
+        "workflows",
+    }
 
 
 @pytest.mark.parametrize(("instance", "own"), [("prod", "private-key.pem"), ("", "installation-token")])
@@ -560,9 +563,6 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
         assert host.same_change(BASE, head, newer, rebased)
-        assert not host.changes_workflows(BASE, head)
-        files[rebased] = [after, unrelated, blob(".github/workflows/build.yml", b"on: push")]
-        assert host.changes_workflows(newer, rebased)
         for changed in (
             blob("file", b"new \n"),
             blob("file", b"new\0"),
