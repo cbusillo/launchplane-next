@@ -407,11 +407,15 @@ remove_one_off() {
 
 # The restart ends requests the door let in before it was closed.
 door_shows_closed() {
-    local origin
+    local origin status=000
     origin=$(sed -n 's/^LAUNCHPLANE_PUBLIC_ORIGIN=//p' .env)
     docker compose restart door >/dev/null 2>&1 || return 1
-    test "$(curl --connect-timeout 2 --max-time 5 --retry 10 --retry-connrefused --retry-max-time 10 --retry-delay 1 -sS \
-        -o /dev/null -w '%{http_code}' -H "Host: ${origin#https://}" -d '{}' 'http://127.0.0.1:8780/web/dataset/call_kw')" = 503
+    for _ in {1..20}; do
+        status=$(curl --connect-timeout 2 --max-time 5 -s -o /dev/null -w '%{http_code}' -H "Host: ${origin#https://}" \
+            -d '{}' 'http://127.0.0.1:8780/web/dataset/call_kw') && break
+        sleep 0.25
+    done
+    test "$status" = 503
 }
 
 # People see the door's own page meanwhile. A door that doesn't refuse a write is stopped.
@@ -419,6 +423,8 @@ close_production_door() {
     local door
     install -d -m 0755 "$release_status"
     touch "$release_status/closed"
+    # An interrupted check can have left a private copy on the ports the door sends people to.
+    remove_one_off
     if door_shows_closed; then return; fi
     door=$(docker compose ps -aq door)
     if [[ -n $door ]]; then
@@ -621,8 +627,7 @@ activation_failed() {
     local ready=false
     if [[ ! -f $work/door-rejected ]] && worker_ready "$(docker compose ps -q worker)"; then ready=true; fi
     touch "$release_status/closed"
-    docker compose up -d --no-deps --wait --wait-timeout 15 door >&2 || true
-    if "$ready"; then rm -f "$release_status/closed"; fi
+    if docker compose up -d --no-deps --wait --wait-timeout 15 door >&2 && "$ready"; then rm -f "$release_status/closed"; fi
     echo 'Production release needs a person. See /launchplane/release-status.' >&2
 }
 

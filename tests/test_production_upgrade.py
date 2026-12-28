@@ -76,6 +76,7 @@ case "$1:$*" in
         exit "${BACKUP_EXIT:-75}" ;;
     compose:*"ps -aq odoo worker reader") echo roles ;;
     compose:*"restart door") ;;
+    ps:*"--filter name="*) ;;
     update:*) ;;
     stop:*) exit 91 ;;
     *) exit 92 ;;
