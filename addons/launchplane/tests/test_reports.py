@@ -255,9 +255,10 @@ class TestReports(HttpCase):
         response.raise_for_status()
         ticket = self.env["helpdesk.ticket"].search([("launchplane_request_id", "=", row.id)])
         self.assertEqual(ticket["launchplane_product_id"], product)
-        about: dict[str, Any] = {"launchplane_request_id": {"fields": {"display_name": {}}}}
-        shown = self._rpc("helpdesk.ticket", "web_read", [ticket.ids, about])["result"][0]
-        self.assertEqual(shown["launchplane_request_id"]["display_name"], row["display_name"])
+        self._sign_in(self.staff)
+        page = self._open(f"/my/ticket/{ticket['id']}")
+        self.assertIn(f'href="/odoo/launchplane-requests/{row.id}"', page.text)
+        self._sign_in(client)
         related = self._rpc("launchplane.request", "action_issues", [row.ids])["result"]
         listing = self._open(related["url"])
         listing.raise_for_status()

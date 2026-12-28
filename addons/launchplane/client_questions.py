@@ -1,6 +1,7 @@
 from http import HTTPStatus
 from typing import Any, ClassVar, cast
 
+# noinspection PyProtectedMember
 from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
 from odoo import api, fields, models
 from odoo.exceptions import RedirectWarning, UserError
@@ -403,7 +404,7 @@ class AskedTicket(models.Model):
 
     # Launchplane has no mail server for tickets. An email to us fails, and marks the Client's message as undelivered.
     # A Client can't read who follows a ticket, and our reply fails if it goes to their inbox.
-    def _notify_get_recipients(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, Any]]:
+    def _notify_get_recipients(self, message: models.Model, **kwargs: object) -> list[dict[str, Any]]:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
         recipients = cast(list[dict[str, Any]], super()._notify_get_recipients(message, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         for recipient in recipients:
@@ -411,18 +412,12 @@ class AskedTicket(models.Model):
                 recipient["notif"] = "email" if is_client(self.env(user=recipient["uid"], su=False)) else "inbox"
         return recipients
 
-    # A Client writes to everyone who follows the ticket. Suggesting people asks the Client for our addresses.
-    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
-        if is_client(self.env):
-            return {number: [] for number in self.ids}
-        # noinspection PyProtectedMember,PyUnresolvedReferences
-        return super()._message_get_suggested_recipients_batch(*args, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-
     def action_open_ticket(self) -> dict[str, Any]:
-        # noinspection PyUnresolvedReferences
-        return self.get_formview_action()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        self.ensure_one()
+        # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
+        return cast(dict[str, Any], self._get_records_action())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
     def action_close_ticket(self) -> dict[str, Any]:
         self.ensure_one()
-        context = cast(dict[str, object], self.env.context)  # pyright: ignore[reportUnknownMemberType]
+        context = cast(dict[str, int], self.env.context)  # pyright: ignore[reportUnknownMemberType]
         return leave_for(f"/ticket/close?ticket_id={self.id}&stage_id={context['stage']}")

@@ -65,6 +65,14 @@ class Users(models.Model):
 class Thread(models.AbstractModel):
     _inherit = "mail.thread"
 
+    # A Client writes to everyone who follows. Suggesting people asks the Client for our addresses.
+    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
+        if is_client(self.env):
+            # noinspection PyUnnecessaryCast
+            return {cast(int, record.id): [] for record in self}
+        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
+        return cast(dict[int, list[dict[str, Any]]], super()._message_get_suggested_recipients_batch(*args, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
     # Odoo reads every message here to suggest who to write to, and fails on one the reader can't open.
     def _sort_suggested_messages(self, messages: models.BaseModel) -> models.BaseModel:
         # noinspection PyProtectedMember,PyUnresolvedReferences

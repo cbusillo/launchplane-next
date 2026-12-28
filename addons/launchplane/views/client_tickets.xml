@@ -13,7 +13,6 @@
                         <field name="stage_id" widget="badge" decoration-success="closed" decoration-info="not closed"/>
                     </div>
                     <div class="text-muted">Opened <field name="create_date" class="w-auto"/></div>
-                    <div class="text-muted" invisible="not launchplane_request_id">About <field name="launchplane_request_id" class="w-auto" options="{'no_open': True}"/></div>
                     <div class="text-break my-3"><field name="description"/></div>
                     <!-- Not in the header: a phone shows only the first header button. -->
                     <div class="d-flex flex-wrap gap-2" invisible="closed">

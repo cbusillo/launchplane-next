@@ -49,17 +49,22 @@ class TestClientTickets(ClientBarCase):
         return self.env["mail.message"].browse(posted)
 
     def test_a_ticket_link_opens_the_form_only_for_its_client(self) -> None:
+        self.ticket.active = False
         link = f"/my/ticket/{self.ticket.id}"
         for person, landing in ((self.client, f"/odoo/helpdesk.ticket/{self.ticket.id}"), (self.other, "/my")):
             self.assertEqual(urlsplit(self._open(person, link).headers["Location"]).path, landing)
             self.assertEqual("error" in self._call("web_read", self.ticket.ids, specification={"name": {}}), person == self.other)
         self.assertEqual(self._open(self.staff, link).status_code, HTTPStatus.OK)
+        self._sign_in(self.client)
+        opened = self._call("action_open_ticket", self.ticket.ids)["result"]
+        self.assertEqual((opened["type"], opened["res_model"]), ("ir.actions.act_window", "helpdesk.ticket"))
+        self.assertEqual(opened["res_id"], self.ticket.id)
 
     def test_staff_keep_their_own_form_after_a_client_opens_theirs(self) -> None:
         forms: list[str] = []
         for person in (self.client, self.staff, self.client):
             self._sign_in(person)
-            forms.append(self._call("get_view", False, "form")["result"]["arch"])
+            forms.append(self._call("get_view", view_type="form")["result"]["arch"])
         self.assertEqual(["action_close_ticket" in form for form in forms], [True, False, True])
         self.assertEqual(['name="notes"' in form for form in forms], [False, True, False])
 
@@ -75,7 +80,7 @@ class TestClientTickets(ClientBarCase):
         self._write(self.staff, "We see it too")
         self._sign_in(self.client)
         for shown in (self._panel("helpdesk.ticket", self.ticket.id), self._panel("res.partner", card.id)):
-            self.assertNotIn("odoo.exceptions", shown)
+            self.assertIn("'result'", shown)
             self.assertNotIn("Staff secret", shown)
         self.assertIn("We see it too", self._panel("helpdesk.ticket", self.ticket.id))
         self._sign_in(self.staff)
@@ -99,10 +104,11 @@ class TestClientTickets(ClientBarCase):
 
     def test_only_its_client_can_close_a_ticket_from_the_form(self) -> None:
         self._sign_in(self.client)
-        form = etree.fromstring(self._call("get_view", False, "form")["result"]["arch"])
+        form = etree.fromstring(self._call("get_view", view_type="form")["result"]["arch"])
         stages = [literal_eval(button.get("context", ""))["stage"] for button in form.iterfind(".//button")]
         self.assertTrue(stages)
         for stage in self.env["helpdesk.ticket.stage"].browse(stages):
+            self.assertTrue(stage["closed"])
             before = self.ticket.stage_id
             for person in (self.other, self.client):
                 self._sign_in(person)

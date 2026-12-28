@@ -12,17 +12,17 @@ def reported_record(model: str, identifier: str) -> models.BaseModel:
     try:
         number = int(identifier)
     except (TypeError, ValueError) as error:
-        raise BadRequest() from error
+        raise BadRequest from error
     row = current.env[model].search([("id", "=", number)], limit=1)
     if not row:
-        raise NotFound()
+        raise NotFound
     return row
 
 
 def reported_request(identifier: str) -> models.BaseModel:
     row = reported_record("launchplane.request", identifier)
     if not row["product_id"]:
-        raise NotFound()
+        raise NotFound
     row["product_id"].check_access("read")
     return row
 
@@ -41,7 +41,7 @@ class RequestFiling(Filing):
             product = reported_record("launchplane.product", identifier)
             teams = values["teams"] & product["team_id"]
             if not teams:
-                raise NotFound()
+                raise NotFound
             values.update(report_product=product.id, teams=teams, ticket_team_id_required=True)
         return values
 
@@ -50,19 +50,20 @@ class RequestFiling(Filing):
         if identifier := kw.get("move_request"):
             row = reported_request(identifier)
             if values.get("team_id") != row["product_id"].team_id.id:
-                raise BadRequest()
+                raise BadRequest
             values["launchplane_request_id"] = row.id
         elif identifier := kw.get("product"):
             product = reported_record("launchplane.product", identifier)
             if values.get("team_id") != product["team_id"].id:
-                raise BadRequest()
+                raise BadRequest
         return values
 
 
 class RequestTickets(Tickets):
     @http.route()
     def portal_my_ticket(self, ticket_id: int, access_token: str | None = None, **kw: str) -> http.Response:  # pyright: ignore[reportIncompatibleMethodOverride]
-        if is_client(current.env) and current.env["helpdesk.ticket"].search_count([("id", "=", ticket_id)]):
+        tickets = current.env["helpdesk.ticket"].with_context({"active_test": False})  # pyright: ignore[reportUnknownMemberType]
+        if is_client(current.env) and tickets.search_count([("id", "=", ticket_id)]):
             return http.request.redirect(f"/odoo/helpdesk.ticket/{ticket_id}")  # pyright: ignore[reportUnknownMemberType]
         return super().portal_my_ticket(ticket_id, access_token, **kw)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
