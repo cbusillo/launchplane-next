@@ -2,6 +2,7 @@ import json
 import sys
 from collections import Counter
 from http.client import IncompleteRead
+from ipaddress import IPv4Interface
 from pathlib import Path
 from subprocess import PIPE, Popen, TimeoutExpired
 from threading import Barrier
@@ -96,7 +97,8 @@ def test_checkpoint_timeout_preserves_worker_and_request_evidence(
 class PretendPool(bed_host.Pool):
     def __init__(self) -> None:
         self.node = "/nodes/test"
-        self.settings = Mock(spec=bed_host.PoolSettings, pool="tests", storage="disks")
+        gateway = IPv4Interface("192.0.2.1/24")
+        self.settings = Mock(spec=bed_host.PoolSettings, pool="tests", storage="disks", network="name=eth0", gateway=gateway)
         self.guests: dict[int, dict[str, object]] = {}
         self.deleted: list[int] = []
         self.stopped: set[int] = set()
@@ -120,6 +122,8 @@ class PretendPool(bed_host.Pool):
                 return self.guests[int(guest)]
             case "GET", ["lxc", _, "status", "current"]:
                 return {"status": "running"}
+            case "PUT", ["lxc", guest, "config"]:
+                self.guests[int(guest)] |= fields
             case "POST", ["lxc", guest, "status", "stop"]:
                 self.stopped.add(int(guest))
             case "DELETE", ["lxc", guest]:
@@ -157,6 +161,18 @@ def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_
     replies = [json.loads(reply) for reply in capsys.readouterr().out.splitlines()]
     assert replies == [{"failed": "allocating interrupted"}, {"control": 412}, "retired"]
     assert pool.deleted == [412, 413, 412, 413]
+
+
+def test_every_test_server_starts_with_its_own_address_and_card_clear_of_the_ones_the_network_uses() -> None:
+    pool = PretendPool()
+    for control in bed_host.PAIR_NUMBERS:
+        pair = bed_host.Pair(control)
+        pool.hold(pair)
+        pair.start(pool)
+    cards = [dict(part.split("=") for part in str(config["net0"]).split(",")) for config in pool.guests.values()]
+    hosts = {int(IPv4Interface(card["ip"]).ip) - int(pool.settings.gateway.network.network_address) for card in cards}
+    assert len(hosts) == len({card["hwaddr"] for card in cards}) == len(bed_host.TEST_GUESTS)
+    assert hosts.isdisjoint({0, 1, 4, 255, *range(50, 200)})
 
 
 def test_retirement_waits_for_a_clone_that_proxmox_is_still_making(monkeypatch: pytest.MonkeyPatch) -> None:
