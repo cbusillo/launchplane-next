@@ -237,10 +237,8 @@ def assigned_host(product: models.BaseModel, lane: str) -> HostRecord:
     if not PREVIEW.fullmatch(lane):
         return own["host_id"] if own else product["host_id"]
     default = default_host_record(product.env)
-    for registration in own + registrations.filtered(lambda row: row["name"] == "testing"):
-        if host := registration["host_id"] or default:
-            return host
-    return product["host_id"]
+    placed = own + registrations.filtered(lambda row: row["name"] == "testing")
+    return next((row["host_id"] or default for row in placed if row["host_id"] or default), product["host_id"])
 
 
 def lane_host(env: api.Environment, product: str, lane: str) -> Host | None:
