@@ -50,10 +50,12 @@ class TestClientTickets(ClientBarCase):
 
     def test_a_ticket_link_opens_the_form_only_for_its_client(self) -> None:
         self.ticket.active = False
+        self.product.active = False
+        shown: dict[str, Any] = {"name": {}, "launchplane_product_id": {"fields": {"display_name": {}}}}
         link = f"/my/ticket/{self.ticket.id}"
         for person, landing in ((self.client, f"/odoo/helpdesk.ticket/{self.ticket.id}"), (self.other, "/my")):
             self.assertEqual(urlsplit(self._open(person, link).headers["Location"]).path, landing)
-            self.assertEqual("error" in self._call("web_read", self.ticket.ids, specification={"name": {}}), person == self.other)
+            self.assertEqual("error" in self._call("web_read", self.ticket.ids, specification=shown), person == self.other)
         self.assertEqual(self._open(self.staff, link).status_code, HTTPStatus.OK)
         self._sign_in(self.client)
         opened = self._call("action_open_ticket", self.ticket.ids)["result"]

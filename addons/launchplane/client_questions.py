@@ -17,10 +17,12 @@ from .controllers import question_path
 from .merges import (
     REPLACED,
     MergeReceipt,
+    Said,
     can_undo_decline,
     change_label,
     client_answer,
     client_review,
+    client_says,
     decide_review,
     note_title,
     review_note,
@@ -101,7 +103,7 @@ class ClientQuestion(models.Model):
     _order = "asked_at desc, id desc"
     _depends: ClassVar = {  # pyright: ignore[reportIncompatibleVariableOverride]
         "launchplane.merge.receipt": ["client_id", "product_id", "tree"],
-        "launchplane.product": ["client_id", "production_use"],
+        "launchplane.product": ["active", "client_id", "production_use"],
         "launchplane.release.review": [
             "client_id",
             "decision",
@@ -112,6 +114,7 @@ class ClientQuestion(models.Model):
         ],
     }
     # Only what the site's own Client was asked. Before a site is live, nobody asks them.
+    # An archived one asks only about an urgent fix, which is live already.
     _table_sql = SQL(  # pyright: ignore[reportAssignmentType, reportIncompatibleMethodOverride]
         """(
         SELECT asked.* FROM (
@@ -124,7 +127,7 @@ class ClientQuestion(models.Model):
               FROM launchplane_release_review
              WHERE production_use <> 'prelaunch' AND (reopened_review_id IS NULL OR decision = 'reject')
         ) asked JOIN launchplane_product site ON (site.id, site.client_id) = (asked.product_id, asked.client_id)
-         WHERE site.production_use <> 'prelaunch'
+         WHERE site.production_use <> 'prelaunch' AND (site.active OR asked.kind = 'urgent')
         )"""
     )
 
@@ -170,7 +173,7 @@ class ClientQuestion(models.Model):
                 change = cast(MergeReceipt, asked["change_id"])
                 question.headline = change.title or f"Change {change.change}"
                 question.changes = False
-                asks = not change.finished and not change["approved_by_id"]
+                asks = client_says(change) == Said.ASKED
                 question.state = "Asked" if asks else change_label(change) or ("Taken back" if change.withdrawn else "Changed")
                 question.can_undo = can_undo_decline(change, self.env.uid)
 
@@ -191,8 +194,8 @@ class ClientQuestion(models.Model):
             question.update(question._describe_change(change) if change else question._describe_release())
 
     def _describe_change(self, change: MergeReceipt) -> dict[str, Any]:
-        active = not change.finished and not change["approved_by_id"]
-        answerer = change["approved_by_id"] or change["declined_by_id"]
+        active = client_says(change) == Said.ASKED
+        answerer = change["declined_by_id"] or change["approved_by_id"]
         facts = (("Answered by", answerer["name"]), ("Change", change.change), ("Exact version", change.preview_build))
         title, _, rest = (review_note(change) or "").partition("\n")
         # The form is already named after the note's first line.
@@ -337,7 +340,7 @@ def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
 
 
 def sort_changes(changes: MergeReceipt) -> tuple[list[int], list[int]]:
-    waiting = changes.filtered(lambda row: not row.finished and not row["approved_by_id"])
+    waiting = changes.filtered(lambda row: client_says(row) == Said.ASKED)
     answered = changes.filtered(lambda row: bool(change_label(row)))
     return [2 * number for number in waiting.ids], [2 * number for number in answered.ids]
 

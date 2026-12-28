@@ -33,7 +33,7 @@ Data set networks and volumes carry the product, lane and data set labels too.
 
 | Field | Each entry has |
 | --- | --- |
-| `instances` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `generation`, `other_image`, `is_update`, `receives_visitors_for`. An instance is its web part, or with `is_update` the build run once to update a copy, which is no web part: it is on its data set's network alone and never receives visitors. `other_image` is `null` unless [it runs another image than its build's digest](odoo.md#a-build-is-a-publishing-run). A missing lane or build label is `null`. |
+| `instances` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `generation`, `other_image`, `settings_revision`, `is_update`, `receives_visitors_for`. An instance is its web part, or with `is_update` the build run once to update a copy, which is no web part: it is on its data set's network alone and never receives visitors. `other_image` is `null` unless [it runs another image than its build's digest](odoo.md#a-build-is-a-publishing-run). A missing lane or build label is `null`. |
 | `background_services` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `instance`, and `running_for_seconds` by Docker's clock, `null` unless it is running and not restarting or paused. |
 | `data_sets` | `product`, `lane`, `data_set`, `networks` (each `name` and `is_quiet`), `volumes` (names, of the database), `files` (names, of [the files volume](odoo.md#the-data-set)) and `databases` (each `container`, `state`, `networks`, `mounts`, `accepts_connections`, `exit_code`, `image`, `unheld_logins`). An empty list is a missing part and two are two. For [a copy](copying.md#standalone-copies) also `copy_of`, `generation` and `copies`. |
 | `networks` | every network on the host, with `name` and `is_quiet`. |
@@ -87,6 +87,7 @@ Each web worker checks history against short-lived redaction fingerprints scoped
 ## Measured
 
 - Listing the instances takes about 1 ms, reading the proxy's routes about 30 ms, and asking one web address through the proxy about 30 ms.
+- Every server is read at the same time, so `/running` takes as long as the slowest one. A server with ten sites was read in 0.8 s, and in 1.9 s with a 21 ms round trip to it.
 - On bed 1, `/running` checked 34 routed web addresses in an inventory of 85 containers. Each visit keeps its 2 s timeout. Up to four visits run at once. The inventory’s 15 s budget covers scratch, request reads and website checks. When it expires, the call answers `503` and can be retried. The Client bed test allows 20 s end to end for an authenticated inventory with recent request history.
 - During a move, a poll every 0.2 s saw the second instance at 0.5 s and the web address pass to it at 5.8 s, so a poll a second shows each stage.
 - Reaching Docker over TLS with a 5 s limit: an unreachable host answers in 5.0 s with `Connection to docker-lp-scratch.shiny timed out`, and a stopped Docker at once with `Connection refused`. Over SSH the real error was lost or no answer came within 120 s, so TLS is used.

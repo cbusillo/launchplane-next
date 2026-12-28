@@ -213,6 +213,9 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
             *COUNTED,
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
+            "|",
+            ("temporary_hotfix", "=", True),
+            ("product_id.active", "=", True),
             ("production_use", "!=", PRELAUNCH),
             ("product_id.production_use", "!=", PRELAUNCH),
         ]
