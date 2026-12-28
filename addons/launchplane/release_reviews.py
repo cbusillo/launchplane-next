@@ -65,7 +65,7 @@ from .backups import (
     WebsiteInvitation,
 )
 from .boundary import process_secrets
-from .client import is_client
+from .client import client_address, is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .description import goes_offline, product_description, site_or_bot
 from .hosts import default_host_record, lane_host
@@ -100,6 +100,7 @@ from .reviews import (
     open_rejection_incidents,
     review_lock,
     uses_standing_acceptance,
+    was_emailed,
 )
 from .self_move import BedLanes, InvitationCheck
 from .store import (
@@ -116,6 +117,7 @@ from .store import (
 REVIEW_LIMIT = 4000
 ANSWERS = ("accept", "reject", "release_now")
 CHECKING_REVIEW = "Checking the release review."
+NOT_EMAILED = "The Client has not been emailed about this release yet."
 CHECKING_ON_FRESH_DATA = "Checking it on fresh data first."
 REVIEW_WINDOW = timedelta(hours=24)
 REVIEW_EXPIRED = "This review expired. Ask us to send it again."
@@ -813,7 +815,24 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
         review["product_id"].display_name,
         "Urgent fix is live. Keep or reject it." if review.temporary_hotfix else "New release to review.",
     )
-    return notify_release_account(intent, partner, partner["user_ids"], body)
+    if notice := notify_release_account(intent, partner, partner["user_ids"], body):
+        return notice
+    # Before the first sign-in there is no inbox, so the release email does the asking. An urgent fix sends none.
+    emailed = not review.temporary_hotfix and not partner["user_ids"] and client_address(partner)
+    return post_notice(intent, partner, body).ids[0] if emailed else None
+
+
+def post_notice(intent: MoveRequest, partner: models.BaseModel, body: Markup, *, private: bool = False) -> models.BaseModel:
+    return intent.env["mail.message"].create(
+        {
+            "model": "launchplane.request",
+            "res_id": intent.id,
+            "message_type": "user_notification" if private else "comment",
+            "subtype_id": intent.env.ref("mail.mt_note" if private else "mail.mt_comment").id,
+            "partner_ids": [fields.Command.link(partner.ids[0])],
+            "body": body,
+        }
+    )
 
 
 def notify_release_account(
@@ -828,16 +847,7 @@ def notify_release_account(
     )
     if not users:
         return None
-    message = intent.env["mail.message"].create(
-        {
-            "model": "launchplane.request",
-            "res_id": intent.id,
-            "message_type": "user_notification" if private else "comment",
-            "subtype_id": intent.env.ref("mail.mt_note" if private else "mail.mt_comment").id,
-            "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": body,
-        }
-    )
+    message = post_notice(intent, partner, body, private=private)
     recipient = users.filtered(lambda user: message.with_user(user).has_access("read"))[:1]
     if not recipient:
         message.unlink()
@@ -1502,6 +1512,14 @@ def project_review_answer(env: api.Environment, number: int, answer: dict[str, J
     return projected
 
 
+# Before their first sign-in a Client hears about a release only from the email.
+def email_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
+    if review.temporary_hotfix or review["client_id"]["user_ids"] or was_emailed(review):
+        return None
+    wait: dict[str, JsonValue] = {"error": NOT_EMAILED, "next_actor": "Control administrator"}
+    return wait
+
+
 def review_status(env: api.Environment, number: int, *, from_request: bool = False) -> Reply:
     try:
         review = request_review(env, number) if from_request else review_for(env, number)
@@ -1512,7 +1530,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
                 status=409,
                 body={"error": "The Client has no readable notification destination.", "next_actor": "Control administrator"},
             )
-        if wait := review_wait(review, env):
+        if wait := review_wait(review, env) or (email_wait(review) if from_request else None):
             return Reply(status=409, body=wait | {"review": review.ids[0]} if from_request else wait)
         if review.temporary_hotfix:
             return Reply(status=200, body={"next_actor": str(review["client_id"].name)})

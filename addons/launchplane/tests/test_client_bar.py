@@ -394,6 +394,30 @@ class TestClientBar(HttpCase):
         refreshed.build = BASELINE
         self.assertNotIn(str(refreshed.id), urlsplit(self._open(self.client, urlsplit(address).path).headers["Location"]).path)
 
+    def test_only_a_client_whose_first_sign_in_would_work_is_emailed_before_it(self) -> None:
+        partners = self.env["res.partner"]
+        newcomer = partners.create({"name": "New Client", "email": "New@Bikes.example"})
+        self.env.company["email"] = "shop@launchplane.example"
+        self.product["client_id"] = self.review["client_id"] = newcomer
+        self.review["notice_id"] = self.env["mail.message"].create({"body": "Release"})
+        twin = partners.create({"name": "Same address", "email": "new@bikes.example"})
+        other = self.product.copy({"name": "bar-second", "client_id": twin.id})
+        removed = self._user("bar-removed")
+        removed.write({"active": False, "partner_id": newcomer.id})
+        with (
+            patch.object(type(self.env["ir.mail_server"]), "send_email") as send,
+            patch.object(client_email, "read_mail_key", return_value="fixture-key"),
+        ):
+            client_email.send_waiting_emails(self.env.registry, Event())
+            send.assert_not_called()
+            removed["partner_id"] = twin
+            client_email.send_waiting_emails(self.env.registry, Event())
+            send.assert_not_called()
+            other["client_id"] = self.other["partner_id"]
+            client_email.send_waiting_emails(self.env.registry, Event())
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0]["To"], "new@bikes.example")
+
     def test_a_rejection_is_confirmed_without_buttons_until_testing_moves_on(self) -> None:
         self.review.write({"decision": "reject", "reason": "Wrong bike"})
         shown = self._shown()

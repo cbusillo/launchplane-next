@@ -9,13 +9,12 @@ from typing import Any, Final, cast
 from odoo import api, fields
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
-from odoo.tools import email_normalize  # pyright: ignore[reportUnknownVariableType]
 
-from .client import is_client
+from .client import client_address
 from .release_reviews import listed_changes, own_origin
 from .release_start import can_still_answer
 from .requests import records
-from .reviews import ReleaseReview, uses_standing_acceptance
+from .reviews import ReleaseReview, uses_standing_acceptance, was_emailed
 
 # This key sends the release email and nothing else. Launchplane has no mail server, so Odoo's other mail stays off.
 MAIL_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/resend-key")
@@ -31,19 +30,6 @@ def read_mail_key() -> str:
     except OSError, UnicodeError:
         _logger.warning("Could not read the key for release emails.")
         return ""
-
-
-def client_address(review: ReleaseReview) -> str:
-    client = review["client_id"]
-    can_sign_in = any(user["active"] and is_client(review.env(user=user.id, su=False)) for user in client["user_ids"])
-    address = cast(object, email_normalize(client["email"]))
-    return address if can_sign_in and isinstance(address, str) else ""
-
-
-# A refresh of Testing opens a new review of the same build. The Client already has the email about it.
-def was_emailed(review: ReleaseReview) -> bool:
-    same = fields.Domain([("product_id", "=", review["product_id"].id), ("client_id", "=", review["client_id"].id)])
-    return bool(review.search_count(same & fields.Domain([("build", "=", review.build), ("emailed_at", "!=", False)]), limit=1))
 
 
 def is_due(review: ReleaseReview) -> bool:
@@ -77,7 +63,7 @@ def send_waiting_emails(registry: Registry, stopped: Event) -> None:
             return
         with registry.cursor() as cursor:
             review = records(api.Environment(cursor, SUPERUSER_ID, {}), ReleaseReview).browse(number)
-            if not is_due(review) or not (address := client_address(review)):
+            if not is_due(review) or not (address := client_address(review["client_id"])):
                 continue
             try:
                 send_release_email(review, address, key)

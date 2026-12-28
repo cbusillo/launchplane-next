@@ -127,6 +127,7 @@ from .. import (
     production_secrets,
     recovery,
     release_reviews,
+    release_start,
     requests,
     rollback,
     self_move,
@@ -3576,6 +3577,27 @@ class TestReleaseReviews(HttpCase):
         original["lane_id"] = False
         rollback_values = rollback.rollback_values(self.store, self.product, original)
         self.assertEqual(ProductDescription.model_validate(rollback_values["accepted_description"]).bot_settings, "next")
+
+    def test_a_release_for_a_client_without_an_account_waits_for_the_email_and_then_for_them(self) -> None:
+        newcomer = self.env["res.partner"].create({"name": "New Client", "email": "new-client@example.test"})
+        self.product["client_id"] = newcomer
+        row = self._testing_request(BUILD)
+        self._finish_testing(row, self.reading)
+        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
+
+        def status() -> tuple[int, object]:
+            with patch.object(release_reviews, "observe", return_value=replace(self.reading, testing=str(row.generation))):
+                reply = release_reviews.review_status(self.env, row.ids[0], from_request=True)
+            body = cast(dict[str, JsonValue], reply.body)
+            return reply.status, body.get("error") or body["next_actor"]
+
+        self.assertEqual(status(), (409, release_reviews.NOT_EMAILED))
+        self.assertTrue(release_start.can_still_answer(review))
+        review["emailed_at"] = datetime.now(UTC).replace(tzinfo=None)
+        self.assertEqual(status(), (200, "New Client"))
+        review["emailed_at"] = False
+        self.client["partner_id"] = newcomer
+        self.assertEqual(status(), (200, "New Client"), "Signing in left it stuck.")
 
     def test_reassigning_the_client_while_testing_requires_a_new_release_request(self) -> None:
         row = self._testing_request(BUILD)

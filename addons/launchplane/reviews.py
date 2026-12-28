@@ -162,6 +162,12 @@ def uses_standing_acceptance(review: ReleaseReview) -> bool:
     return has_standing_acceptance(review) and (not review.temporary_hotfix or review.production_use == PRELAUNCH)
 
 
+# A refresh of Testing opens a new review of the same build. The Client already has the email about it.
+def was_emailed(review: ReleaseReview) -> bool:
+    same = fields.Domain([("product_id", "=", review["product_id"].id), ("client_id", "=", review["client_id"].id)])
+    return bool(review.search_count(same & fields.Domain([("build", "=", review.build), ("emailed_at", "!=", False)]), limit=1))
+
+
 def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> list[ReleaseReview]:
     leaves: list[tuple[str, str, bool | list[int]]] = [("rejection_host_failed_at", "!=", False), ("decision", "=", False)]
     if products is not None:
