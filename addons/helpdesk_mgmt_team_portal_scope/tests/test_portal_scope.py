@@ -67,6 +67,7 @@ class TestTeamPortalScope(HttpCase):
                         "/web/dataset/call_kw", json={"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
                     )
                     self.assertEqual(text in answer.text, readable)
+                    self.assertEqual("odoo.exceptions.AccessError" in answer.text, not readable)
 
     def test_new_from_ticket_list_offers_only_customer_teams_and_retries_one_ticket(self) -> None:
         customer = self._user("scope.filing", "base.group_user,helpdesk_mgmt_team_portal_scope.group_team_customer")
