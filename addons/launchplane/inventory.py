@@ -1,5 +1,4 @@
 import json
-from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -343,7 +342,7 @@ def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[Hos
 
 
 def site_being_read(env: api.Environment, products: set[int] | None) -> int | None:
-    site = cast(Mapping[str, object], env.context).get("site_reading")  # pyright: ignore[reportUnknownMemberType]
+    site = cast(dict[str, object], env.context).get("site_reading")  # pyright: ignore[reportUnknownMemberType]
     return site if isinstance(site, int) and (products is None or site in products) else None
 
 
