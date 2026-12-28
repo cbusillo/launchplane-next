@@ -568,7 +568,13 @@ class TestPublishing(TransactionCase):
             {5},
             set(),
         )
-        git.publication.side_effect = [GitHostError("Expired artifact"), publication]
+
+        def read_build(_head: str, number: int) -> Publication:
+            if number == 6:
+                raise GitHostError("Expired artifact")
+            return publication
+
+        git.publication.side_effect = read_build
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(git_host, "reader", return_value=nullcontext(client)),
