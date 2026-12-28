@@ -7,7 +7,7 @@ from uuid import uuid4
 from lxml.html import document_fromstring
 from odoo import fields, models
 from odoo.exceptions import ValidationError
-from odoo.tests import HttpCase
+from odoo.tests import Form, HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import errorcodes, errors
 from requests import Response
@@ -121,6 +121,30 @@ class TestReports(HttpCase):
                 self.assertIn("error", self._rpc("helpdesk.ticket.team", "write", [team.ids, {name: value}]))
         team.invalidate_recordset()
         self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), original)
+
+    def test_the_director_adds_and_changes_sites_and_finishes_a_clients_ticket(self) -> None:
+        director = self._make_user("reports.site-director", "base.group_system,launchplane.group_director")
+        (client, product), (other, _) = self.accounts
+        self._sign_in(client)
+        ticket = self._file_report(product)
+        sites = self.env["launchplane.product"].with_user(director)
+        with Form(sites, "launchplane.registration_form") as form:
+            form.name = "Added site"
+            form.client_id = client["partner_id"]
+            form.responsible_id = director
+        self.assertEqual(sites.search([("name", "=", "Added site")])["team_id"]["portal_partner_id"], client["partner_id"])
+        with Form(product.with_user(director), "launchplane.registration_form") as form:
+            with TestCase.assertRaises(self, AssertionError):
+                form.name = "Another name"
+            form.label = "Shown name"
+            form.client_id = other["partner_id"]
+            form.responsible_id = director
+        team = product["team_id"]
+        self.assertEqual(
+            (product["label"], team["portal_partner_id"], team["user_id"]), ("Shown name", other["partner_id"], director)
+        )
+        ticket.with_user(director).write({"stage_id": self.env.ref("helpdesk_mgmt.helpdesk_ticket_stage_done").id})
+        self.assertTrue(ticket["closed"])
 
     def test_a_client_cannot_read_another_products_backup_metadata_over_rpc(self) -> None:
         when = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]

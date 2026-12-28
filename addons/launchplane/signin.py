@@ -11,7 +11,7 @@ from odoo.exceptions import AccessDenied
 from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
-from .client import is_client
+from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, client_home, current
 from .people import Configuration, is_seat, production_id
@@ -199,10 +199,8 @@ class Users(models.Model):
         address = email_normalize(email)  # pyright: ignore[reportUnknownVariableType]
         if not isinstance(address, str) or not address:
             raise AccessDenied()
-        products = self.env["launchplane.product"].sudo().with_context({"active_test": False})  # pyright: ignore[reportUnknownMemberType]
-        products = products.search([("client_id.email_normalized", "=", address)])
-        contact = products["client_id"]
-        if len(contact) != 1 or not contact.active or contact.user_ids:
+        contact = first_visitor(self.env, address)
+        if not contact:
             raise AccessDenied()
         return contact
 
