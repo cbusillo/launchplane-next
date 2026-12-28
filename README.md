@@ -300,6 +300,8 @@ If a Client-accepted release fails or is cancelled before sending the switch, re
 
 An unanswered review expires 24 hours after the original invitation. Testing can move on and the release requester can send a fresh review. The Client can undo a rejection during the original review window.
 
+The Client can change **Accept** to **Reject** until the accepted release starts, and after one that ended before the switch. Rejecting cancels the waiting release. Launchplane keeps both answers with their words, times and exact build. Once the release has started, the page says it is too late to reject.
+
 Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and releases it without asking the Client. If a hold stopped the request before standing acceptance was recorded, the request ends and says so. Clear the hold and request the release again.
 
 For a product's first prelaunch release, attach a separate empty production host with its LXC backup binding. Request the release from the tested build. Launchplane checks the empty lane, takes and checks the guest's PBS backup and LXC snapshot, then starts the tested build and checks it before opening the route.
