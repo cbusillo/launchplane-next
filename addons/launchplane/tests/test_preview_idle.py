@@ -160,6 +160,12 @@ class TestPreviewIdle(TransactionCase):
         host.read_log_since.return_value = ""
         self.assertTrue(preview_idle.has_room(self.store, host, proxy, update.ids[0]))
         self.assertFalse(self._asleep(), "Nothing else has to sleep for it.")
+        room = host.room_for_previews.return_value
+        host.room_for_previews.return_value = room._replace(
+            free=-10 * MIB, awake={(str(self.product.name), self.lane): (510 * MIB, self.cutoff)}
+        )
+        self.assertTrue(preview_idle.has_room(self.store, host, proxy, update.ids[0]), "It holds a little more than its successor.")
+        host.room_for_previews.return_value = room
         generation = str(update.generation)
         self.assertTrue(preview_idle.takes_its_place(self.store, host, generation))
         host.room_for_previews.return_value = host.room_for_previews.return_value._replace(free=500 * MIB)

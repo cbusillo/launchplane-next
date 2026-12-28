@@ -197,7 +197,6 @@ def memory_needed(store: RequestStore, row: MoveRequest, room: PreviewRoom) -> i
 # Whether this preview can start now. Where it cannot, the preview used longest ago goes to sleep, and the next try reads again.
 def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: int) -> bool:
     try:
-        room = host.room_for_previews()
         with store.transaction() as env:
             row = records(env, MoveRequest).browse(request)
             key, wakes = (str(row.product), str(row.lane)), row.work == Work.END_MAINTENANCE
@@ -210,7 +209,9 @@ def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: in
             ]
             if row.search_count([*starting, ("work", "in", [Work.MOVE, Work.END_MAINTENANCE])], limit=1):
                 return False
-            need = memory_needed(store, row, room)
+        room = host.room_for_previews()
+        with store.transaction() as env:
+            need = memory_needed(store, records(env, MoveRequest).browse(request), room)
         if wakes and key in room.awake:
             return True
         others = {lane: use for lane, use in room.awake.items() if lane != key}
@@ -222,7 +223,7 @@ def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: in
                 return False
             if need <= room.free:
                 return True
-            if room.free >= 0 and need <= room.free + own:
+            if need <= room.free + own:
                 return not is_looked_at(host, proxy, key)
             sleep_longest_unused(store, host, proxy, room._replace(awake=others))
         else:

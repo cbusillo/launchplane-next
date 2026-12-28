@@ -48,7 +48,14 @@ from launchplane.adoption import (
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, can_reopen_database
 from launchplane.control_release import RELEASES_ITSELF, is_control
-from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
+from launchplane.docker_answers import (
+    NO_REPLY,
+    ContainerHostError,
+    ContainerHostRefused,
+    LoginRemovalRefused,
+    ReplicaDamaged,
+    attempting,
+)
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import (
     REQUEST_TIMEOUT,
@@ -1378,7 +1385,8 @@ class BedLanes(Lanes):
             removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
             if isinstance(error, Cancelled):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
-                self.start_old_copy(target.product, target.lane, witness)
+            if problems := self.start_old_copy(target.product, target.lane, witness):
+                raise CouldNotPutBack(" ".join((str(error), *problems))) from error
             raise
 
     def take(self, action: Action, witness: Witness, *, behind_back_soon: bool = False) -> HostEvent:
@@ -1910,7 +1918,12 @@ class BedLanes(Lanes):
                 ):
                     left.append(problem)
                 return left
-        left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
+        try:
+            left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
+        except LoginRemovalRefused:
+            if PREVIEW.fullmatch(lane):
+                self.start_old_copy(product, lane, by)
+            raise
         if PREVIEW.fullmatch(lane):
             _, refusals = self.discard_preview_restores(product, lane, generation, by)
             left.extend([*refusals, *self.start_old_copy(product, lane, by)])
