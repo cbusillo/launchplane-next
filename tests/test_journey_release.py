@@ -25,6 +25,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
     api.accept.side_effect = accept
     git = Mock(spec=FixtureGit)
     git.publication.return_value = 103
+    git.await_merge.return_value = "updated"
     bed = object.__new__(BedHost)
     bed.name = "fixture"
     bed.settings = {"guest_domain": "example.invalid", "scratch_origin": "https://scratch.example.invalid"}
@@ -47,7 +48,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
     journey.exercise(api, git, bed, product, {"health_path": "/"}, "fixture issue", odoo=odoo)
 
     assert api.method_calls.index(call.approve_change(31, changed, "change")) < api.method_calls.index(
-        call.merge_change(product, 2, "change")
+        call.merge_change(product, 2, "updated")
     )
     assert api.accept.call_args_list == [call(21, baseline), call(22, changed)]
     assert api.method_calls.index(call.first_live(product)) < api.method_calls.index(call.accept(21, baseline))

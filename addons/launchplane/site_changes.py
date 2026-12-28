@@ -48,15 +48,18 @@ from .merges import (
     REVIEW_WAIT,
     MergeReceipt,
     Result,
+    Said,
     admin_session,
     ask_worker,
     change_source,
     check_approval,
     check_readiness,
     client_note,
+    client_says,
     current_review,
     is_current_decline,
     manages_changes,
+    matches_review,
     merges_without_client,
     note_title,
     prepare_client_review,
@@ -80,6 +83,7 @@ NEXT = {
     "CI": "GitHub",
     "Git host": "GitHub",
     "Preview worker": "Launchplane",
+    "Change author or administrator": "An agent",
 }
 STATES = [
     ("in_progress", "In progress"),
@@ -106,8 +110,18 @@ REASONS = {
 }
 # An ask that stopped for one of these goes on with another press.
 ASK_AGAIN = (NEEDS_SERVER, PREVIEW_CANCELLED, NEWER_VERSION, NEW_CLIENT, PRODUCT_CHANGED, QUESTION_CHANGED, ASK_REFUSED.reason)
-# The list reads these afresh, so an ask that stopped for one says nothing more.
-READ_AGAIN = (CHECKS_WAIT, CHECKS_PENDING, CONFLICTS, REVIEW_WAIT, NOT_OPEN, NO_KEY, str(ChangedTarget()))
+# The list reads these afresh, so what the worker kept about one says nothing more.
+READ_AGAIN = (
+    CHECKS_WAIT,
+    CHECKS_PENDING,
+    CONFLICTS,
+    BEHIND,
+    REVIEW_WAIT,
+    HOST_CHECKING,
+    NOT_OPEN,
+    NO_KEY,
+    str(ChangedTarget()),
+)
 UNREAD = "Couldn't read the changes. Trying again."
 
 
@@ -118,6 +132,7 @@ class ListedChange:
     head: str
     wait: str = ""
     next_actor: str = ""
+    same_content: bool = False
 
 
 @dataclass(frozen=True)
@@ -162,6 +177,13 @@ def list_change(opened: OpenChange, wait: Result | None) -> ListedChange:
     return replace(listed, wait=wait.reason, next_actor=wait.next_actor) if wait else listed
 
 
+# An answer covers every version with the same content, such as one that only took in the default branch.
+def is_covered(host: MergeHost, review: MergeReceipt, change: Change) -> bool:
+    if change.state != "open" or client_says(review) not in (Said.APPROVED, Said.DECLINED):
+        return False
+    return review.head == change.head or matches_review(host, review, change, host.merge_base(change))
+
+
 def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | None = None) -> Listing:
     opened = host.open_changes()
     try:
@@ -173,8 +195,10 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         review = current_review(product.env, product, each.number)
-        merging = merges_without_client(product) or (review.head == each.head and is_approved(product, review))
-        listed.append(list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge)))
+        covered = is_covered(host, review, change)
+        merging = merges_without_client(product) or (covered and is_approved(product, review))
+        shown = list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge))
+        listed.append(replace(shown, same_content=covered))
     return Listing(tuple(listed))
 
 
@@ -237,6 +261,7 @@ class SiteChange(models.TransientModel):
     head = fields.Char(readonly=True)
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
+    same_content = fields.Boolean(readonly=True)
     merged = fields.Boolean(readonly=True)
     status = fields.Selection(STATES, compute="_compute_status")  # pyright: ignore[reportArgumentType]
     detail = fields.Text(compute="_compute_status")
@@ -258,7 +283,7 @@ class SiteChange(models.TransientModel):
             product, number = cast(Product, row["product_id"]), int(row.number)
             internal = merges_without_client(product)
             review = current_review(self.env, product, number)
-            answered = is_answered(product, review, str(row.head))
+            answered = is_answered(product, review, str(row.head), same_content=bool(row.same_content))
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
@@ -271,30 +296,43 @@ class SiteChange(models.TransientModel):
 
     def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str, str]:
         client = str(self["product_id"]["client_id"].display_name)
-        same = review.head == self.head
+        same = review.head == self.head or bool(review and self.same_content)
         if same and is_current_decline(review):
             return "declined", "An agent", f"{client} said it isn't right."
         if internal:
             state, who, answer = "ready_to_merge", "You", ""
-        elif approved and (same or not ask):
-            state, who = "approved" if same else "ready_to_show", "You"
-            answer = f"{client} said {'it' if same else 'an earlier version'} looks right."
+        elif approved and same:
+            return self._describe_approval(review, client)
+        elif approved and not ask:
+            state, who, answer = "ready_to_show", "You", f"{client} said an earlier version looks right."
         elif ask:
             state, who, answer = self._describe_ask(ask, client)
-        elif not review or (review.finished and not review["declined_by_id"]):
+        elif not review or (review.finished and client_says(review) != Said.DECLINED):
             state, who = "ready_to_show", "You"
             answer = "Not asked yet." if self.wait or self._has_server() else f"Not asked yet. {REASONS[NEEDS_SERVER]}"
         elif same:
             state, who, answer = "with_client", client, ""
         else:
             state, who = "ready_to_show", "You"
-            answer = f"{client} {'declined' if review['declined_by_id'] else 'was asked about'} an earlier version."
+            answer = f"{client} {'declined' if client_says(review) == Said.DECLINED else 'was asked about'} an earlier version."
         if not self.wait:
             return state, who, answer
         # What stands in the way never hides what the Client was asked or said.
         said = f"{client} was asked." if state == "with_client" else answer
         words, who = REASONS.get(str(self.wait), str(self.wait)), NEXT.get(str(self.next_actor), str(self.next_actor))
         return waiting_state(who), who, words if internal else f"{said} {words}".strip()
+
+    # Launchplane merges it and brings it up to date by itself, so only what stops Launchplane waits for someone else.
+    def _describe_approval(self, review: MergeReceipt, client: str) -> tuple[str, str, str]:
+        reason, actor = str(self.wait or ""), str(self.next_actor or "")
+        if reason in ("", BEHIND):
+            kept = str(review.merge_wait or "")
+            actor = "Launchplane"
+            if kept and kept not in READ_AGAIN:
+                reason, actor = kept, str(review.merge_next_actor or "Launchplane")
+        who = NEXT.get(actor, actor)
+        detail = f"{client} said it looks right. {REASONS.get(reason, reason)}".strip()
+        return "approved" if who == "Launchplane" else waiting_state(who), who, detail
 
     def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str, str]:
         reason = str(ask.reason) if ask.head == self.head else NEWER_VERSION
@@ -338,7 +376,7 @@ class SiteChange(models.TransientModel):
         self.ensure_one()
         product, number = cast(Product, self["product_id"]), int(self.number)
         client, asked = product["client_id"], current_review(self.env, product, number)
-        if is_answered(product, asked, str(self.head)):
+        if is_answered(product, asked, str(self.head), same_content=bool(self.same_content)):
             return notify(str(self.detail))
         ended = ended_start(self.env, product, number)
         result = prepare_client_review(self.env, str(product.name), number)
@@ -422,6 +460,7 @@ class ChangedSite(models.Model):
                 "head": change.head,
                 "wait": change.wait,
                 "next_actor": change.next_actor,
+                "same_content": change.same_content,
             }
             if row := kept.pop(change.number, None):
                 row.write(values)

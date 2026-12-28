@@ -15,7 +15,7 @@ from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
-from .. import client_asks, merges, moves, site_changes
+from .. import approved_merges, client_asks, merges, moves, site_changes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import PRELAUNCH
@@ -54,6 +54,10 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(len(row), 1)
         return row
 
+    def _show_version(self, head: str) -> None:
+        self.host.open_changes.return_value = [replace(OPENED, head=head)]
+        self.host.change.return_value = replace(CHANGE, head=head)
+
     def _shown(self) -> tuple[str, str, bool, bool]:
         row = self._row()
         return row.status, row.who, row.can_ask or row.can_ask_again, row.can_merge
@@ -71,20 +75,45 @@ class TestSiteChanges(MergeFixture):
             self.assertEqual(self._shown(), ("with_client", name, True, False))
             self._decide(client, review, approve=False)
             self.assertEqual(self._shown(), ("declined", "An agent", False, False))
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self._show_version(LANDED)
+            self.assertEqual(self._shown(), ("declined", "An agent", False, False))
+            self.host.same_change.return_value = False
             self.assertEqual(self._shown(), ("ready_to_show", "You", True, False))
             self.assertIn("declined", self._row().detail)
-            self.host.open_changes.return_value = [OPENED]
+            fresh = self._open_review()
+            self._decide(client, fresh, approve=False)
             self.assertEqual(self._row().action_ask()["params"]["message"], f"{name} said it isn't right.")
+            self._show_version(HEAD)
             self._decide(client, self._open_review())
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
+            self._show_version(LANDED)
             self.assertEqual(self._shown(), ("ready_to_show", "You", True, True))
             self.assertIn("an earlier version", self._row().detail)
-            self.host.open_changes.return_value = [OPENED]
-        self.assertEqual(self._shown(), ("approved", "You", False, True))
+            self.host.same_change.return_value = True
+            self.assertEqual(self._shown(), ("approved", "Launchplane", False, True))
+            self._show_version(HEAD)
+        self.assertEqual(self._shown(), ("approved", "Launchplane", False, True))
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        self.assertEqual(self._shown(), ("approved", "Launchplane", False, False))
+        self.assertIn(f"{name} said it looks right.", self._row().detail)
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.CONFLICT)
         self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
         self.assertIn(f"{name} said it looks right.", self._row().detail)
+
+    def test_an_approved_change_names_a_person_only_when_launchplane_cannot_go_on(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self._decide(client, review)
+        for result, shown in (
+            (merges.waiting("Bringing the change up to date.", "Launchplane"), ("approved", "Launchplane")),
+            (merges.unknown("GitHub did not answer."), ("approved", "Launchplane")),
+            (merges.behind(), ("approved", "Launchplane")),
+            (merges.waiting(merges.BUILD_WAIT, "CI"), ("in_progress", "GitHub")),
+            (merges.waiting("GitHub refused the update.", "Change author"), ("in_progress", "An agent")),
+            (merges.waiting("GitHub refused the merge."), ("stuck", "You")),
+        ):
+            approved_merges.keep_waits(self.env.registry, review.ids, result)
+            self.assertEqual(self._shown()[:2], shown, result.reason)
 
     def test_a_note_that_cannot_be_read_does_not_stop_the_question(self) -> None:
         self._assign_client()

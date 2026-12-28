@@ -40,7 +40,7 @@ A hold means: leave this alone until someone ends it. Home and the site page sho
 | Ready to show | You can ask the Client now, or ask again because it changed. |
 | Preparing | Launchplane is getting its preview ready, then asks the Client. |
 | With Client | The Client was asked and hasn't answered. |
-| Approved | The Client said it looks right. |
+| Approved | The Client said it looks right. Launchplane merges it by itself. |
 | Declined | The Client said it isn't right. |
 | Ready to merge | It is finished and needs no Client. |
 

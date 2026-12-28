@@ -466,7 +466,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** the Director declares that the Client uses production for real business by registering a product already in use, by setting **Stage** to **Live**, or by requesting its [first live release](#go-live). In the last case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
 - **Prelaunch:** before real use, only the Director can set **Stage** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
-- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval.
+- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval. Launchplane merges the approved change [by itself](docs/odoo.md#merge-a-change).
 - **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.
 - **Release:** puts a build into production. It requires [acceptance](#what-cannot-be-undone-and-what-guards-it) before the switch unless the Director starts a temporary hotfix.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
@@ -552,7 +552,7 @@ These are requirements even though the finish-line test does not show them.
 The [Journey command](tests/journey.py) runs the following steps without intervention.
 
 - Set up a new website product and a new Odoo product from their descriptions.
-- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey).
+- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey). The default branch moves before the Client approves, so Launchplane has to update the change before it merges it.
 - Check the Odoo product on a private copy of fresh production data before each acceptance request, and keep what was entered on testing.
 - Roll back to the earlier build on current data.
 
