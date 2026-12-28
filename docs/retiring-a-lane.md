@@ -6,7 +6,7 @@ A web address left with no instance is retired by the product and lane it names.
 
 A lane in [maintenance](maintenance.md) is retired the same way: its route to the back soon page is removed, then its stopped parts.
 
-[Prelaunch retirement](../README.md#retire-a-prelaunch-rehearsal) always keeps the data and sets it aside. On other disposable lanes, data sets are kept unless one is named in the body as `{"delete_data_set": "<data set>"}`: see [retiring a lane with data](data-sets.md#retiring-a-lane-with-data).
+[Prelaunch retirement](../README.md#retire-a-prelaunch-rehearsal) always keeps the data and sets it aside. When a pull request closes, retiring its preview [deletes its data](data-sets.md#retiring-a-lane-with-data). On other disposable lanes, data sets are kept unless one is named in the body as `{"delete_data_set": "<data set>"}`: see [retiring a lane with data](data-sets.md#retiring-a-lane-with-data).
 
 ## What it does
 
