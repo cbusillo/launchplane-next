@@ -1,6 +1,8 @@
 from typing import cast
 
 from lxml import etree
+
+# noinspection PyProtectedMember
 from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
 from odoo import api, fields, models
 from odoo.exceptions import UserError

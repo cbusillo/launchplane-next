@@ -56,10 +56,12 @@ class TestContacts(TransactionCase):
             self.env["base.partner.merge.automatic.wizard"]
             .with_user(operator)
             .create(
-                {
-                    "partner_ids": [fields.Command.set((destination | sources).ids)],
-                    "dst_partner_id": destination.id,
-                }
+                [
+                    {
+                        "partner_ids": [fields.Command.set((destination | sources).ids)],
+                        "dst_partner_id": destination.id,
+                    }
+                ]
             )
         )
         # noinspection PyUnresolvedReferences
@@ -68,12 +70,14 @@ class TestContacts(TransactionCase):
     @staticmethod
     def _add_id(contact: models.BaseModel, system: str, identifier: str) -> models.BaseModel:
         return contact.env["external.id"].create(
-            {
-                "res_model": "res.partner",
-                "res_id": contact.id,
-                "system_id": contact.env.ref(f"launchplane.external_system_{system}").id,
-                "external_id": identifier,
-            }
+            [
+                {
+                    "res_model": "res.partner",
+                    "res_id": contact.id,
+                    "system_id": contact.env.ref(f"launchplane.external_system_{system}").id,
+                    "external_id": identifier,
+                }
+            ]
         )
 
     def test_native_contact_merge_keeps_all_private_notes_and_external_ids_on_the_survivor(self) -> None:

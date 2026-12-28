@@ -57,12 +57,12 @@ class TestReports(HttpCase):
     def test_bed_session_keeps_the_environment_banner(self) -> None:
         self._sign_in(self.staff)
         session = self._json("/web/session/get_session_info", {})
-        self.assertIs(session["result"]["show_environment_banner"], True)
+        self.assertTrue(session["result"]["show_environment_banner"])
 
     def test_control_notice_link_finds_the_form_under_the_viewers_product_access(self) -> None:
         products = self.env["launchplane.product"]
         product = products.search([("name", "=", CONTROL_PRODUCT)], limit=1) or products.create(
-            {"name": CONTROL_PRODUCT, "client_id": self.staff["partner_id"].id, "responsible_id": self.staff.id}
+            [{"name": CONTROL_PRODUCT, "client_id": self.staff["partner_id"].id, "responsible_id": self.staff.id}]
         )
         self._sign_in(self.accounts[0][0])
         self.assertEqual(self._open(CONTROL_PRODUCT_PAGE).status_code, 404)
@@ -97,7 +97,7 @@ class TestReports(HttpCase):
         client, product = self.accounts[0]
         teams = self.env["helpdesk.ticket.team"]
         other = teams.create({"name": "Unregistered support", "portal_partner_id": client["partner_id"].id})
-        ticket = self.env["helpdesk.ticket"].create({"name": "Unregistered ticket", "description": "Fixture", "team_id": other.id})
+        ticket = self.env["helpdesk.ticket"].create([{"name": "Unregistered ticket", "description": "Fixture", "team_id": other.id}])
         self.assertFalse(ticket.with_user(client).has_access("read"))
         self.assertEqual(teams.with_user(client).search([]), product["team_id"])
 
@@ -291,9 +291,7 @@ class TestReports(HttpCase):
             before, [{"id": row.id, "asked_by": operator["login"], "cancel_asked_by": operator["login"], "stands": "cancelled"}]
         )
         self._sign_in(operator)
-        director_fields: dict[str, dict[str, object]] = {
-            name: {"fields": {"display_name": {}}} for name in ("asked_by_id", "cancel_asked_by_id")
-        }
+        director_fields: dict[str, Any] = {name: {"fields": {"display_name": {}}} for name in ("asked_by_id", "cancel_asked_by_id")}
         internal = self._rpc("launchplane.request", "web_read", [row.ids, director_fields])["result"][0]
         self.assertEqual(internal["asked_by_id"]["display_name"], operator["name"])
         self.assertEqual(internal["cancel_asked_by_id"]["display_name"], operator["name"])
@@ -305,15 +303,17 @@ class TestReports(HttpCase):
     def test_authentik_client_claim_opens_the_restricted_backend(self) -> None:
         caller = self._make_user("company.watch", "base.group_user")
         provider = self.env["auth.oauth.provider"].create(
-            {
-                "name": "Authentik",
-                "auth_endpoint": "https://id.example.test/authorize",
-                "body": "Test sign-in",
-                "validation_endpoint": "https://id.example.test/userinfo",
-            }
+            [
+                {
+                    "name": "Authentik",
+                    "auth_endpoint": "https://id.example.test/authorize",
+                    "body": "Test sign-in",
+                    "validation_endpoint": "https://id.example.test/userinfo",
+                }
+            ]
         )
         product = self.env["launchplane.product"].create(
-            {"name": "Existing assignment", "client_id": caller["partner_id"].id, "responsible_id": self.staff.id}
+            [{"name": "Existing assignment", "client_id": caller["partner_id"].id, "responsible_id": self.staff.id}]
         )
         caller.write({"oauth_provider_id": provider.id, "oauth_uid": caller["login"]})
         users: Any = self.env["res.users"]
@@ -574,7 +574,7 @@ class TestReports(HttpCase):
             self.assertEqual(self._rpc(model, "read", [record.ids, ["id"]])["result"], [{"id": record.id}])
             actor.write({"group_ids": [fields.Command.link(client_group.ids[0])]})
             self.env["launchplane.product"].create(
-                {"name": f"Product for {actor.id}", "client_id": actor["partner_id"].id, "responsible_id": actor.id}
+                [{"name": f"Product for {actor.id}", "client_id": actor["partner_id"].id, "responsible_id": actor.id}]
             )
             self._sign_in(actor)
             self.assertEqual(self._rpc(model, "read", [record.ids, ["id"]])["result"], [{"id": record.id}])
