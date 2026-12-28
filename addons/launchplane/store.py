@@ -94,7 +94,7 @@ from .description import product_description
 from .hosts import assigned_host
 from .people import can_work_on, is_director, is_seat
 from .provenance import resolve, testing_description
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, product_named, release_hold_revision
 from .reports import Product as ProductRecord
 from .requests import (
     LANE_WORK,
@@ -728,7 +728,7 @@ class RequestStore:
         *,
         actor: int | None = None,
     ) -> ProductRecord:
-        row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
+        row = product_named(env, name)
         if not row:
             raise ProductError("The product has no description in Launchplane.")
         if actor is not None and not can_work_on(env(user=actor, su=False), row.ids[0]):
@@ -1284,7 +1284,7 @@ class RequestStore:
 
     @staticmethod
     def hold_refusal(product: ProductRecord, hold_revision: str = "") -> str | None:
-        if not product["releases_held"]:
+        if not product._stops_releases():  # pyright: ignore[reportPrivateUsage]
             return None
         if not hold_revision:
             return RELEASE_HELD
@@ -2144,7 +2144,7 @@ class RequestStore:
             row.lane != "production"
             or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
-            or not row["product_id"].releases_held
+            or not row["product_id"]._stops_releases()
             or RequestStore.owns_closed_site(row)
         ):
             return False

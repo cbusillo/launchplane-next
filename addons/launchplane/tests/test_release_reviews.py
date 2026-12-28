@@ -818,6 +818,18 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(accepted.status_code, 202, accepted.text)
         return records(self.env, MoveRequest).browse(accepted.json()["request"])
 
+    def test_an_archived_sites_waiting_release_cannot_be_accepted_or_go_live(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.product.active = False
+            self.assertEqual(self._post("accept").status_code, 404)
+            self.product.active = True
+            row = self._accept_scheduled_release()
+        self.product.active = False
+        self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_HELD)
+        self.product.active = True
+        self.assertIsNone(self.store.release_permission(str(row.generation)))
+
     def test_client_can_bring_forward_the_same_accepted_release_with_a_saved_reason(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):

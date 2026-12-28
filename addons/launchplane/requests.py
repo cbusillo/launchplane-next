@@ -15,7 +15,7 @@ from launchplane.down_alert import EASTERN
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
-from launchplane.record import Kept, Request, Stands
+from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
 from .client import is_client
@@ -282,6 +282,14 @@ class MoveRequest(models.Model):
         "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
     )
     _refresh_place = models.UniqueIndex("(product, lane, work) WHERE stands = 'waiting' AND work IN ('refreshing', 'checking')")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        numbers = [vals["product_id"] for vals in vals_list if vals.get("product_id")]
+        if self.env["launchplane.product"].sudo().search_count([("id", "in", numbers), ("active", "=", False)], limit=1):
+            raise Refused(SITE_ARCHIVED)
+        # noinspection PyTypeChecker
+        return super().create(vals_list)
 
     @api.private
     def record_end(self, stands: Stands, vals: dict[str, Any] | None = None, *, at: datetime | None = None) -> None:

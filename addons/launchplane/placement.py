@@ -17,7 +17,7 @@ from .boundary import process_secrets
 from .hosts import Host, HostRecord, default_host_record, host_connection, lane_host
 from .operations import Reply
 from .people import can_work_on, is_seat, visible_products
-from .reports import LIVE, Product
+from .reports import LIVE, Product, product_named
 from .requests import LaneRegistration, MoveRequest, is_routine_lane, records
 from .store import RequestStore, active_lane_request_domain, lock_lane, try_lane_turn, writer_hosts
 
@@ -47,7 +47,7 @@ def placement(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
     if not is_routine_lane(lane):
         return Reply(status=422, body={"error": "Only testing and numbered preview lanes can change hosts."})
 
-    product = records(env, Product).search([("name" if isinstance(subject, str) else "id", "=", subject)], limit=1)
+    product = product_named(env, subject) if isinstance(subject, str) else records(env, Product).browse(subject).exists()
     if not product or not can_work_on(env, product.ids[0]):
         return Reply(status=403, body={"error": "This account cannot assign a host for that product."})
     name = str(product.name)

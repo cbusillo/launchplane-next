@@ -1,6 +1,7 @@
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -14,6 +15,11 @@ from requests import Response
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 from launchplane.public_check import Outcome
+from launchplane.record import Refused
+
+from .. import home
+from .. import models as observed
+from ..reports import product_named
 
 
 class TestReports(HttpCase):
@@ -514,6 +520,58 @@ class TestReports(HttpCase):
                 record.unlink()
                 site.with_user(director).unlink()
                 self.assertFalse(site.exists() or team.exists())
+
+    def test_an_archived_site_takes_no_work_and_comes_back_as_it_was(self) -> None:
+        director = self._make_user("reports.archiving-director", "base.group_system,launchplane.group_director")
+        client, site = self.accounts[0]
+        host = self.env["launchplane.host"].search([], limit=1)
+        site.write({"public_address": "https://archived.example.com"})
+        self.env["launchplane.lane.registration"].create([{"product_id": site.id, "name": "production", "host_id": host.id}])
+        work = {
+            "product_id": site.id,
+            "product": site["name"],
+            "lane": "testing",
+            "work": "moving",
+            "asked_by": "x",
+            "stands": "done",
+        }
+        requests = self.env["launchplane.request"]
+        self.assertIn(site.id, home.production_targets(self.env))
+        self.assertTrue(cast(Any, site).with_user(director).archive_notice())
+
+        site.with_user(director).action_archive()
+        self.assertNotIn(site.id, home.production_targets(self.env))
+        with TestCase.assertRaises(self, Refused):
+            requests.create([work])
+        self.assertEqual(product_named(self.env, site["name"]), site)
+        self._sign_in(client)
+        self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], [])
+        self.assertEqual(self._file_report(site)["launchplane_product_id"], site)
+        address = {"public_address": "https://archived.example.com"}
+        other = self.env["launchplane.product"].create(
+            [{"name": "Takes the address", "client_id": client["partner_id"].id, "responsible_id": self.staff.id} | address]
+        )
+        with TestCase.assertRaises(self, ValidationError), self.env.cr.savepoint():
+            site.with_user(director).action_unarchive()
+
+        other.write({"public_address": False})
+        site.with_user(director).action_unarchive()
+        self.assertIn(site.id, home.production_targets(self.env))
+        self.assertTrue(requests.create([work]))
+
+    def test_archiving_a_site_with_nothing_live_or_running_needs_no_warning(self) -> None:
+        site = cast(Any, self.accounts[0][1])
+        self.assertEqual(site.archive_notice(), "")
+        running = {
+            "product": site.name,
+            "lane": "testing",
+            "container": "x",
+            "build": "x",
+            "state": "running",
+            "product_id": site.id,
+        }
+        with patch.object(observed, "read_inventory", return_value={"instances": [running]}):
+            self.assertTrue(site.archive_notice())
 
     def test_product_removal_cannot_turn_a_private_ticket_into_an_ordinary_ticket(self) -> None:
         (client, product), _ = self.accounts

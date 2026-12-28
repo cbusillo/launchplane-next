@@ -34,7 +34,7 @@ from .boundary import process_secrets
 from .controllers import browser_problem, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
-from .reports import Product
+from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
 
@@ -311,7 +311,7 @@ def preview_part(env: api.Environment, product: int, lane: LaneReading) -> Runni
 
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
-    row = rows.search([("name", "=", product)], limit=1)
+    row = product_named(env, product)
     if not row or not records(env, LaneRegistration).sudo().search_count(
         [("product_id", "=", row.id), ("name", "=", lane)], limit=1
     ):
