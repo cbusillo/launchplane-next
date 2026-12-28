@@ -121,6 +121,21 @@ class TestReports(HttpCase):
         team.invalidate_recordset()
         self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), original)
 
+    def test_the_director_adds_and_changes_sites_and_finishes_a_clients_ticket(self) -> None:
+        director = self._make_user("reports.site-director", "base.group_system,launchplane.group_director")
+        (client, product), (other, _) = self.accounts
+        sites = self.env["launchplane.product"].with_user(director)
+        added = sites.create([{"name": "Added site", "client_id": client["partner_id"].id, "responsible_id": director.id}])
+        self.assertEqual(added["team_id"]["portal_partner_id"], client["partner_id"])
+        product.with_user(director).write(
+            {"name": "Renamed site", "client_id": other["partner_id"].id, "responsible_id": director.id}
+        )
+        team = product["team_id"]
+        self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), ("Renamed site", other["partner_id"], director))
+        ticket = self.env["helpdesk.ticket"].create([{"name": "Client report", "description": "Fixture", "team_id": team.id}])
+        ticket.with_user(director).write({"stage_id": self.env.ref("helpdesk_mgmt.helpdesk_ticket_stage_done").id})
+        self.assertTrue(ticket["closed"])
+
     def test_a_client_cannot_read_another_products_backup_metadata_over_rpc(self) -> None:
         when = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
         backups = self.env["launchplane.backup"].create(
