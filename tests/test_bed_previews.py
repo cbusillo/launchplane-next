@@ -34,10 +34,10 @@ from odoo.addons.launchplane.boundary import process_secrets
 from odoo.addons.launchplane.hosts import lane_host
 host = lane_host(env, {product!r}, "testing").connect(process_secrets)
 server = host.server_use()
-copies = sum(host.copies_on_disk(server).values())
+disk, copies = host.disk_use(server)
 size = server.size_of_preview({product!r}).memory
-free = server.free_for_previews().memory
-print(json.dumps({{"free": free, "preview": size, "disk": host.lane_storage().free_bytes(), "copies": copies}}))
+free, copies = server.free_for_previews().memory, sum(each.refresh for each in copies.values())
+print(json.dumps({{"free": free, "preview": size, "disk": disk, "copies": copies}}))
 """
 
 

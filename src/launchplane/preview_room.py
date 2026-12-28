@@ -37,6 +37,8 @@ class SiteUse:
     web: str
     started: datetime
     capped: bool = False
+    # The releases whose web part runs, so a preview still at work shows whether its own part has started.
+    releases: frozenset[str] = frozenset()
 
     @property
     def one_copy(self) -> Limit:
@@ -47,6 +49,8 @@ class SiteUse:
 class ServerUse:
     room: Limit
     sites: Mapping[Lane, SiteUse]
+    # Sites that are no previews and stand still, such as Testing in maintenance. What they need shows only once they run.
+    stopped: frozenset[Lane] = frozenset()
 
     @property
     def awake(self) -> dict[Lane, SiteUse]:

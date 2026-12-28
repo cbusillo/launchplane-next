@@ -763,7 +763,8 @@ def main(arguments: list[str]) -> None:
         print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
         return
     if command == "room" and len(details) == 1:
-        sizes = {name: bytes_kept(directory / name) for name in json.loads(details[0]) if DATA_SET_NAME.fullmatch(name)}
+        names = [name for name in json.loads(details[0]) if DATA_SET_NAME.fullmatch(name)]
+        sizes = {name: (bytes_kept(directory / name), bytes_kept(directory / name / "plain")) for name in names}
         print(json.dumps((shutil.disk_usage(directory).free, sizes)))  # noqa: T201
         return
     if command in ADOPTION_COMMANDS:

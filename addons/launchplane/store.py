@@ -581,7 +581,7 @@ def is_host_control_request(row: MoveRequest) -> bool:
 
 class RoomWait(NamedTuple):
     reason: str
-    actor: str
+    actor: str = SERVER_ROOM
     retry: timedelta = timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
 
 

@@ -92,15 +92,19 @@ def test_disk_counts_what_a_site_keeps_once_and_says_what_is_free(tmp_path: Path
     kept.mkdir(parents=True)
     (kept / "file").write_bytes(b"x" * MIB)
     (kept / "same-file").hardlink_to(kept / "file")
+    (tmp_path / "site-data" / "preview").mkdir()
+    (tmp_path / "site-data" / "preview" / "file").write_bytes(b"x" * MIB)
     main(["room", str(tmp_path), "source", "record", json.dumps(["site-data", "gone"])])
     free, sizes = json.loads(capsys.readouterr().out)
-    assert free > 0 and sizes["gone"] == 0
-    assert MIB <= sizes["site-data"] < 2 * MIB
+    assert free > 0
+    assert sizes["gone"] == [0, 0]
+    whole, plain = sizes["site-data"]
+    assert MIB <= plain < 2 * MIB <= whole < 3 * MIB
 
 
 def running_container(product: str, lane: str, part: str, usage: int, started: str) -> Mock:
     labels = {"launchplane.product": product, "launchplane.lane": lane, "launchplane.part": part}
-    found = Mock(labels=labels, attrs={"HostConfig": {}, "State": {"StartedAt": started}}, id=f"{lane}-{part}")
+    found = Mock(labels=labels, attrs={"HostConfig": {}, "State": {"StartedAt": started, "Running": True}}, id=f"{lane}-{part}")
     found.name = f"{lane}-{part}"
     found.usage = usage
     return found
@@ -112,14 +116,19 @@ def test_a_server_reports_each_site_from_its_running_containers() -> None:
         running_container("shop", "testing", "database", 200, "2026-12-28T09:00:00Z"),
         running_container("shop", "preview-1", "web", 200, "2026-12-28T11:00:00Z"),
     ]
+    stopped = running_container("other", "testing", "web", 0, "2026-12-28T08:00:00Z")
+    old = running_container("shop", "testing", "web", 0, "2026-12-28T08:00:00Z")
+    for each in (stopped, old):
+        each.attrs["State"]["Running"] = False
     client = Mock()
-    client.containers.list.return_value = running
+    client.containers.list.return_value = [*running, stopped, old]
     usage = {each.id: {"memory_stats": {"usage": each.usage * MIB}} for each in running}
     client.api.stats.side_effect = lambda name, stream, one_shot: usage[name]  # pyright: ignore[reportUnknownLambdaType]
     client.api.info.return_value = {"NCPU": 4, "MemTotal": 8192 * MIB, "MemoryLimit": True}
     host = ContainerHost(client, "fixture")
     server = host.server_use()
     assert set(server.sites) == {TESTING, OPEN}
+    assert server.stopped == {("other", "testing")}
     assert server.sites[TESTING].web == "testing-web"
     assert server.sites[TESTING].started == datetime(2026, 12, 28, 10, 0, 0, 123456, tzinfo=UTC)
     assert server.kept_for_sites == mib(500 + 250)

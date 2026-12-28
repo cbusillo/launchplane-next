@@ -23,7 +23,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
-from launchplane.act import HOST_OPERATOR, SERVER_ROOM
+from launchplane.act import HOST_OPERATOR, SERVER_OPERATOR, SERVER_ROOM
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
@@ -757,7 +757,7 @@ def address_down(check: LaneCheck | None) -> bool:
 
 
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
-    if check and check.paused and not failed and move.waiting_for != SERVER_ROOM:
+    if check and check.paused and not failed and move.waiting_for not in (SERVER_ROOM, SERVER_OPERATOR):
         return Surface("Paused")
     if address_down(check):
         return Surface("Down", SITE_UNREACHABLE)

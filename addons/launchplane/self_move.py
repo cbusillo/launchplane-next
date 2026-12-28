@@ -11,6 +11,7 @@ from pydantic import AwareDatetime, TypeAdapter
 
 from launchplane.act import (
     ROUTES_ONLY,
+    SERVER_ROOM,
     Cancelled,
     CouldNotPutBack,
     Lanes,
@@ -1392,8 +1393,16 @@ class BedLanes(Lanes):
         protected: bool = False,
         public_host: str | None = None,
     ) -> None:
-        if not PREVIEW.fullmatch(lane):
+        from .preview_idle import make_way
+
+        if PREVIEW.fullmatch(lane):
+            return
+        try:
             super().check_deployment_room(product, lane, description, by, build=build, protected=protected, public_host=public_host)
+        except ContainerHostRefused:
+            if not make_way(self.store, self.scratch, self.ingress):
+                raise
+            raise RefreshWaiting("Making room on the server first. An unused preview goes to sleep.", SERVER_ROOM) from None
 
     def discard_preview_restores(
         self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False

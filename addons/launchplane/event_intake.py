@@ -78,13 +78,21 @@ def keep_wake(env: api.Environment, hint: WakeHint) -> bool:
         return False
     lock_wake(env, hint.repository)
     model = records(env, SourceWake)
-    row = model.search([("repository", "=", hint.repository)], limit=1)
+    row = without_seen(model.search([("repository", "=", hint.repository)], limit=1))
     values = {"repository_number": str(hint.repository_id), "version": uuid4().hex, "reason": False}
     if row:
         row.write(values)
     else:
         model.create(values | {"repository": hint.repository})
     return True
+
+
+# A row that only stays for previews to open says nothing about how long the next event has waited.
+def without_seen(row: SourceWake) -> SourceWake:
+    seen = row.filtered(lambda each: each.reason == SLEEPING_PREVIEW)
+    rest = row - seen
+    seen.unlink()
+    return rest
 
 
 def lock_wake(env: api.Environment, repository: str) -> None:
@@ -177,7 +185,11 @@ def revisit_preview_source(request: MoveRequest) -> None:
     lock_wake(request.env, source.repository)
     wake = records(request.env, SourceWake).search([("repository", "=", source.repository)], limit=1)
     if wake:
-        wake.write({"version": uuid4().hex, "reason": False})
+        values = {"repository_number": str(wake.repository_number), "version": uuid4().hex, "reason": False}
+        if kept := without_seen(wake):
+            kept.write(values)
+        else:
+            wake.create([values | {"repository": source.repository}])
 
 
 def admit_event(

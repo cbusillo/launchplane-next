@@ -46,7 +46,7 @@ READS: Final = frozenset(
 )
 INVENTORY_FOLDERS_PER_READ: Final = 64
 FOLDER_READS: Final = TypeAdapter(list[FolderRead])
-DISK_ROOM: Final = TypeAdapter(tuple[int, dict[str, int]])
+DISK_ROOM: Final = TypeAdapter(tuple[int, dict[str, tuple[int, int]]])
 ODOO_COPY_VOLUME_COUNT: Final = 2
 
 
@@ -217,10 +217,7 @@ class Storage:
     def filesystem(self) -> str:
         return self.overlay("filesystem", "source", "record").strip()
 
-    def free_bytes(self) -> int:
-        return self.room([])[0]
-
-    def room(self, data_sets: list[str]) -> tuple[int, dict[str, int]]:
+    def room(self, data_sets: list[str]) -> tuple[int, dict[str, tuple[int, int]]]:
         raw = self.overlay("room", "source", "record", json.dumps(data_sets))
         try:
             return DISK_ROOM.validate_json(raw)
