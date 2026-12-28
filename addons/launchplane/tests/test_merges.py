@@ -751,7 +751,7 @@ class TestMerges(MergeFixture):
             self.assertEqual(self._merge(change.head).reason, merges.CLIENT_DECLINED)
         self.host.change.return_value = UNSEEN
         self.request.session.uid = client
-        self.assertEqual(merges.undo_decline(self.env(user=client, su=False), review.ids[0]).outcome, "review_reopened")
+        self.assertEqual(merges.undo_answer(self.env(user=client, su=False), review.ids[0]).outcome, "review_reopened")
         self.assertEqual(self._merge().next_actor, "Client")
         other = review_client(self.env, "later-client")
         self.product.write({"client_id": other["partner_id"].id})
