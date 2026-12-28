@@ -19,9 +19,13 @@ class LanePlacement extends Component {
         this.state.busy = true;
         this.state.assigned = "";
         try {
+            if (!(await this.props.record.save())) {
+                return;
+            }
             await this.orm.call("launchplane.product", "assign_lane_host", [
                 [this.props.record.resId], this.state.lane.trim(), this.state.host,
             ]);
+            await this.props.record.load();
             this.state.assigned = this.state.lane.trim() + " → " + this.state.host;
         } finally {
             this.state.busy = false;

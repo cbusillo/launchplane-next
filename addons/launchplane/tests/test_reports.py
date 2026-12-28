@@ -140,7 +140,7 @@ class TestReports(HttpCase):
 
     def test_registration_keeps_the_name_of_a_site_in_use_and_still_changes_the_rest(self) -> None:
         director = self._make_user("reports.name-director", "base.group_system,launchplane.group_director")
-        (_, asked), (client, placed) = self.accounts
+        (first, asked), (second, placed) = self.accounts
         self.env["launchplane.request"].create(
             [
                 {
@@ -154,7 +154,7 @@ class TestReports(HttpCase):
             ]
         )
         self.env["launchplane.lane.registration"].create([{"product_id": placed.id, "name": "testing"}])
-        for product in (asked, placed):
+        for product, client in ((asked, second), (placed, first)):
             with self.subTest(site=product["name"]), Form(product.with_user(director), "launchplane.registration_form") as form:
                 with TestCase.assertRaises(self, AssertionError):
                     form.name = "Another name"
