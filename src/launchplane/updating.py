@@ -61,7 +61,7 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
         return Stop(
             f"The copy {copy.data_set} does not have one volume for each volume of {copy.copy_of}, so nothing is started on it."
         )
-    judged = judge(lane, move.product, Work.END_MAINTENANCE)
+    judged = judge(lane, move.product, Work.END_MAINTENANCE, control_roles=move.judged.control_roles)
     if not copy.networks:
         return steps.CreateDataSetNetwork(lane.product, lane.lane, copy.data_set, move.generation)
     use = plan.prepared(judged, copy.data_set, None, move.product, move.done)
@@ -208,8 +208,8 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
 
 def on_original(of: Copying, move: Move) -> Copying:
     product = move.original or of.product
-    judged = judge(move.lane, product, Work.MOVE) if move.original is not None else of.judged
-    if product.has_production_jobs(move.lane.lane):
+    judged = judge(move.lane, product, Work.MOVE, control_roles=of.judged.control_roles) if move.original is not None else of.judged
+    if judged.requires_production_services(product):
         health = {Kind.NO_BACKGROUND_SERVICE, Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
         replaceable = {finding for finding in judged.about_background_services() if finding.kind in health}
         judged = replace(judged, findings=tuple(finding for finding in judged.findings if finding not in replaceable))
@@ -313,7 +313,7 @@ def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> De
     prefix, separator, token = move.fresh.container.rpartition("-")
     plain = f"{prefix}{separator}plain{token}"
     candidate = next((part for part in move.lane.instances if part.generation == move.generation and not part.is_update), None)
-    judged = judge(move.lane, move.product, Work.END_MAINTENANCE)
+    judged = judge(move.lane, move.product, Work.END_MAINTENANCE, control_roles=move.judged.control_roles)
     if candidate and not applying_testing_settings(move):
         return final_candidate(move, judged, candidate, source.data_set, copy.data_set)
     use = plan.prepared(judged, source.data_set, None, move.product, move.done)
@@ -649,9 +649,9 @@ def verify_rollback(move: Move) -> Decided:
 
 def resume_original_jobs(move: Move) -> steps.Action | Stop | None:
     product = move.original or move.product
-    if not product.has_production_jobs(move.lane.lane):
+    if not move.judged.requires_production_services(product):
         return None
-    judged = judge(move.lane, product, Work.END_MAINTENANCE)
+    judged = judge(move.lane, product, Work.END_MAINTENANCE, control_roles=move.judged.control_roles)
     return maintenance.resume_jobs(judged, product, original_events(move))
 
 

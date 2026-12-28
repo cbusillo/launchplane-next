@@ -231,7 +231,7 @@ def bring_back(
             f"the web address still shows the back soon page: {'; '.join(problems)}. {changes_so_far(done)} "
             "Beginning maintenance again stops what was started."
         )
-    deferred_jobs = product.has_production_jobs(lane.lane)
+    deferred_jobs = judged.requires_production_services(product)
     background = None if deferred_jobs else background_service_step(judged, done)
     return (
         background
@@ -263,6 +263,9 @@ def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) ->
         or not product.matches_revision(serving.settings_revision, lane.lane)
     ):
         return Stop("Production must confirm the serving build and settings before it can resume scheduled jobs.")
+    earlier = judged.control_roles.earlier if judged.control_roles is not None else None
+    if earlier is not None and earlier.container == serving.container:
+        return background_service_step(judged, done)
     use = prepared(judged, serving.data_set, None, product, done)
     if not isinstance(use, DataSetUse):
         return use or Stop("Production scheduled jobs need the serving instance's paired data.")
