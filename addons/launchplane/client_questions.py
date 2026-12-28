@@ -98,7 +98,7 @@ class ClientQuestion(models.Model):
     _order = "asked_at desc, id desc"
     _depends: ClassVar = {  # pyright: ignore[reportIncompatibleVariableOverride]
         "launchplane.merge.receipt": ["client_id", "product_id", "tree"],
-        "launchplane.product": ["client_id", "production_use"],
+        "launchplane.product": ["active", "client_id", "production_use"],
         "launchplane.release.review": [
             "client_id",
             "decision",
@@ -109,6 +109,7 @@ class ClientQuestion(models.Model):
         ],
     }
     # Only what the site's own Client was asked. Before a site is live, nobody asks them.
+    # An archived one asks only about an urgent fix, which is live already.
     _table_sql = SQL(  # pyright: ignore[reportAssignmentType, reportIncompatibleMethodOverride]
         """(
         SELECT asked.* FROM (
@@ -121,7 +122,7 @@ class ClientQuestion(models.Model):
               FROM launchplane_release_review
              WHERE production_use <> 'prelaunch' AND (reopened_review_id IS NULL OR decision = 'reject')
         ) asked JOIN launchplane_product site ON (site.id, site.client_id) = (asked.product_id, asked.client_id)
-         WHERE site.production_use <> 'prelaunch'
+         WHERE site.production_use <> 'prelaunch' AND (site.active OR asked.kind = 'urgent')
         )"""
     )
 

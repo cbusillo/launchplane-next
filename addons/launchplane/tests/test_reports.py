@@ -538,6 +538,7 @@ class TestReports(HttpCase):
         self._sign_in(client)
         self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], [])
         self.assertEqual(self._file_report(site)["launchplane_product_id"], site)
+        self.assertEqual(self._open(f"/new/ticket?product={site.id}").status_code, 200)
         address = {"public_address": "https://archived.example.com"}
         other = self.env["launchplane.product"].create(
             [{"name": "Takes the address", "client_id": client["partner_id"].id, "responsible_id": self.staff.id} | address]
