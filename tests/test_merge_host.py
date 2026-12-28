@@ -375,39 +375,46 @@ def answer_checks(
 
 
 @pytest.mark.parametrize(
-    ("decision", "owner_asked", "opinions", "dismissed", "waits"),
+    ("decision", "pending", "events", "approved_by", "waits"),
     (
-        (None, [], [], 0, False),
-        ("APPROVED", [], ["APPROVED"], 0, False),
-        ("REVIEW_REQUIRED", [], [], 0, True),
-        ("CHANGES_REQUESTED", [], ["CHANGES_REQUESTED"], 0, True),
-        (None, [False], [], 0, False),
-        (None, [False, True], [], 0, True),
-        (None, [], ["APPROVED", "CHANGES_REQUESTED"], 0, True),
-        (None, [], [], 1, True),
-        (None, [], ["APPROVED"], 1, False),
+        (None, 0, [], [], False),
+        ("APPROVED", 0, [], ["owner"], False),
+        ("REVIEW_REQUIRED", 0, [], [], True),
+        ("CHANGES_REQUESTED", 0, [], [], True),
+        (None, 1, ["Requested"], [], True),
+        (None, 0, ["Requested"], ["owner"], False),
+        (None, 0, ["Requested"], [], True),
+        (None, 0, ["Requested"], ["someone-else"], True),
+        (None, 0, ["Requested", "RequestRemoved"], [], False),
+        (None, 0, ["Requested", "RequestRemoved", "Requested"], [], True),
     ),
 )
-def test_a_required_review_stops_the_change_even_when_the_git_host_gives_no_decision(
-    decision: str | None, owner_asked: list[bool], opinions: list[str], dismissed: int, waits: bool
+def test_a_change_waits_until_everyone_asked_to_review_it_approves(
+    decision: str | None, pending: int, events: list[str], approved_by: list[str], waits: bool
 ) -> None:
-    pull: dict[str, object] = {
+    pull = {
         "headRefOid": BLOCKED.head,
         "reviewDecision": decision,
-        "reviewRequests": {"nodes": [{"asCodeOwner": owner} for owner in owner_asked]},
-        "latestOpinionatedReviews": {"nodes": [{"state": state} for state in opinions]},
-        "reviews": {"totalCount": dismissed},
+        "reviewRequests": {"totalCount": pending},
+        "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED", "author": {"login": person}} for person in approved_by]},
+        "timelineItems": {
+            "nodes": [{"__typename": f"Review{event}Event", "requestedReviewer": {"login": "owner"}} for event in events]
+        },
     }
 
     def respond(_request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"data": {"repository": {"pullRequest": pull}}})
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
-        host = MergeHost(client, FIXTURE)
-        assert host.waiting_for_review(BLOCKED) is waits
-        pull["headRefOid"] = "d" * 40
-        with pytest.raises(GitHostError):
-            host.waiting_for_review(BLOCKED)
+        assert MergeHost(client, FIXTURE).waiting_for_review(BLOCKED) is waits
+
+
+def test_a_review_read_for_another_head_is_no_answer() -> None:
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": {"repository": {"pullRequest": {"headRefOid": "d" * 40}}}})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(GitHostError):
+        MergeHost(client, FIXTURE).waiting_for_review(BLOCKED)
 
 
 def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories() -> None:

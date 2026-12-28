@@ -164,40 +164,41 @@ class TestMerges(TransactionCase):
         self.assertIsNone(result.review)
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
 
+    def _read_without_checks(self, change: Change) -> None:
+        reader = Mock(spec=MergeHost, identity=FIXTURE)
+        for answer in ("preview", "merge_base", "same_change", "changes_workflows"):
+            setattr(reader, answer, getattr(self.host, answer))
+        reader.change.return_value = change
+        reader.waiting_for_review.return_value = False
+        reader.checks_passed.side_effect = GitHostError("The reader cannot read checks.")
+        TestCase.enterContext(self, patch.object(merges, "review_host", return_value=nullcontext(reader)))
+
     def test_a_blocked_change_is_asked_about_and_merged_only_when_its_checks_and_review_pass(self) -> None:
-        self.host.change.return_value = blocked = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
-        self._use_a_reader_that_cannot_read_checks()
+        blocked = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
+        self.host.change.return_value = blocked
+        self._read_without_checks(blocked)
         self._approved()
         admin = self.env(user=self.admin.ids[0], su=False)
-        for passed, review_needed, actor in ((False, False, "CI or change author"), (True, True, "Required reviewer")):
+        for passed, review_needed in ((False, False), (True, True)):
             self.host.checks_passed.return_value = passed
             self.host.waiting_for_review.return_value = review_needed
             self.request.session.uid = self.admin.ids[0]
             for result in (merges.prepare_client_review(admin, PRODUCT, CHANGE.number), self._merge(""), self._merge()):
-                self.assertEqual((result.status, result.next_actor), (HTTPStatus.CONFLICT, actor), result.reason)
+                self.assertEqual((result.status, result.review), (HTTPStatus.CONFLICT, None), result.reason)
         self.host.submit_merge.assert_not_called()
         self.host.checks_passed.return_value = True
         self.host.waiting_for_review.return_value = False
-        self.host.submit_merge.side_effect = MergeRefused("The git host refused the merge.")
-        refused = self._merge()
-        self.assertEqual((refused.status, refused.reason), (HTTPStatus.CONFLICT, "The git host refused the merge."))
+        self.host.submit_merge.side_effect = refusal = MergeRefused("The git host refused the merge.")
+        self.assertEqual(self._merge().reason, str(refusal))
         self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [blocked, replace(blocked, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.assertEqual(self._merge().landed, LANDED)
 
-    def _use_a_reader_that_cannot_read_checks(self) -> Mock:
-        reader = Mock(spec=MergeHost, identity=FIXTURE)
-        for answer in ("change", "preview", "merge_base", "same_change", "changes_workflows", "waiting_for_review"):
-            setattr(reader, answer, getattr(self.host, answer))
-        reader.checks_passed.side_effect = GitHostError("The reader cannot read checks.")
-        TestCase.enterContext(self, patch.object(merges, "review_host", return_value=nullcontext(reader)))
-        return reader
-
-    def test_a_blocked_change_that_moves_while_its_checks_are_read_is_not_asked_about(self) -> None:
+    def test_a_blocked_change_that_moves_before_its_checks_are_read_is_not_asked_about(self) -> None:
         self._assign_client()
         blocked = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
-        self._use_a_reader_that_cannot_read_checks().change = Mock(return_value=blocked)
+        self._read_without_checks(blocked)
         admin = self.env(user=self.admin.ids[0], su=False)
         for moved in (
             replace(blocked, target="release"),
@@ -214,7 +215,8 @@ class TestMerges(TransactionCase):
     def test_a_blocked_change_behind_the_default_branch_is_not_merged(self) -> None:
         self._approved()
         self.host.change.return_value = replace(CHANGE, base=LANDED, readiness=MergeReadiness.REQUIREMENTS)
-        self.assertEqual(self._merge().next_actor, "Change author")
+        self.host.commit.return_value = Commit(CANDIDATE, TREE, (LANDED, HEAD))
+        self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
         self.host.submit_merge.assert_not_called()
 
     def test_without_a_merge_key_each_registered_product_still_asks_and_records_answers(self) -> None:

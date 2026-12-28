@@ -101,7 +101,7 @@ class Result:
 
 
 RESULT = TypeAdapter(Result)
-CHECKS_WAIT = "Checks on this head are pending, failing, skipped or missing."
+CHECKS_WAIT = "A required check hasn't succeeded on this head, or another check is pending or failing."
 WORKFLOW_FILES = "This change edits GitHub workflow files, and Launchplane isn't allowed to merge those. Move them out of it."
 
 
@@ -392,7 +392,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
         return None if preview else waiting("The change is behind the default branch.", "Change author")
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
-            return waiting("Waiting for required host review.", "Required reviewer")
+            return waiting("Waiting for a requested or required review on the git host.", "Reviewer")
         if not preview and not host.checks_passed(change):
             return waiting(CHECKS_WAIT, "CI or change author")
     if change.readiness == MergeReadiness.CHECKS:
@@ -690,7 +690,9 @@ def read_checks(env: api.Environment, product: str, number: int, head: str) -> R
                 return waiting(CHECKS_WAIT, "CI or change author")
         return Result("passed", "", status=HTTPStatus.OK)
     except NoMergeKey:
-        return waiting("Launchplane has no merge key here, so it can't read this change's checks.")
+        return waiting(
+            "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
+        )
     except (MergeRefused, ProductError) as error:
         return waiting(str(error))
     except GitHostError as error:

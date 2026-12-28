@@ -802,9 +802,15 @@ class MergeHost:
                     pullRequest(number: $number) {
                         headRefOid
                         reviewDecision
-                        reviewRequests(first: 100) { nodes { asCodeOwner } }
-                        latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
-                        reviews(first: 1, states: DISMISSED) { totalCount }
+                        reviewRequests { totalCount }
+                        latestOpinionatedReviews(first: 100) { nodes { state author { login } } }
+                        timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]) {
+                            nodes {
+                                __typename
+                                ... on ReviewRequestedEvent { requestedReviewer { ... on User { login } } }
+                                ... on ReviewRequestRemovedEvent { requestedReviewer { ... on User { login } } }
+                            }
+                        }
                     }
                 }
             }""",
@@ -812,14 +818,17 @@ class MergeHost:
         )["repository"]["pullRequest"]
         if value["headRefOid"] != change.head:
             raise GitHostError("The change moved while its review was read. Check it again.")
-        # GitHub gives no decision when only a code owner has to approve. A new push can dismiss that approval without a new request.
-        opinions = {review["state"] for review in value["latestOpinionatedReviews"]["nodes"]}
-        return (
-            value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
-            or any(request["asCodeOwner"] for request in value["reviewRequests"]["nodes"])
-            or "CHANGES_REQUESTED" in opinions
-            or (value["reviews"]["totalCount"] > 0 and "APPROVED" not in opinions)
-        )
+        if value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED") or value["reviewRequests"]["totalCount"]:
+            return True
+        # GitHub gives no decision when only a code owner has to approve, and a push can dismiss that approval without asking again.
+        asked: dict[str, bool] = {}
+        for event in value["timelineItems"]["nodes"]:
+            reviewer: dict[str, str] = event["requestedReviewer"] or {}
+            if person := reviewer.get("login"):
+                asked[person] = event["__typename"] == "ReviewRequestedEvent"
+        opinions = value["latestOpinionatedReviews"]["nodes"]
+        approved = {review["author"]["login"] for review in opinions if review["author"] and review["state"] == "APPROVED"}
+        return any(wanted and person not in approved for person, wanted in asked.items())
 
     def _pull_request(self, number: int) -> dict[str, Any]:
         value = self.read(f"{self.path}/pulls/{number}")
