@@ -342,13 +342,6 @@ class Site(models.Model):
             "site_read": True,
         }
 
-    def action_update_progress(self) -> dict[str, Any]:
-        cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
-        release = read_release(records(self.env, Product).browse(self.ids))
-        if not release.get("request_id"):
-            raise UserError(describe_update(release))
-        return recovery.open_form("launchplane.request", release["request_id"], "Update")
-
     def action_check_again(self) -> dict[str, Any]:
         cast(recovery.SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
         release = read_release(records(self.env, Product).browse(self.ids))

@@ -219,6 +219,14 @@ class TestReleaseStart(HttpCase):
             self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
 
+    def test_a_press_after_updates_were_paused_asks_nobody(self) -> None:
+        with self._live(self.site):
+            dialog = self._open(self.site)
+            self.site.releases_held = True
+            self.env.flush_all()
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.site))
+
     def test_a_version_published_again_after_the_window_opened_is_not_released(self) -> None:
         with self._live(self.bot):
             dialog = self._open(self.bot)
@@ -320,9 +328,10 @@ class TestReleaseStart(HttpCase):
     def test_testing_work_under_way_keeps_its_progress_one_press_away(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
-            self.assertEqual(self._top_line(self.bot)["site_update_request"], self._releases(self.bot).id)
-            opened = self._call("launchplane.product", "action_update_progress", self.bot.ids[0])["result"]
-            self.assertEqual(opened["res_id"], self._releases(self.bot).id)
+            shown = self._top_line(self.bot)["site_update_request"]
+            self.assertEqual(shown, self._releases(self.bot).id)
+            self._releases(self.bot).record_end(Stands.DONE)
+            self.assertEqual(self._details(self.bot, {"site_release_request": shown})["res_id"], shown)
 
     def test_a_version_is_named_by_its_date_and_by_its_time_only_beside_another_that_day(self) -> None:
         noon = datetime(2026, 12, 21, 17, tzinfo=UTC).replace(tzinfo=None)
@@ -686,8 +695,23 @@ class TestReleaseStart(HttpCase):
         self.assertTrue(failed["site_release_kept"])
         self.assertEqual(failed["site_release_request"], release.id)
         self.assertFalse(failed["site_release_busy"])
-        opened = self._call("launchplane.product", "action_release_details", self.bot.ids[0])["result"]
-        self.assertEqual(opened["res_id"], release.id)
+        self.assertEqual(self._details(self.bot, failed)["res_id"], release.id)
+
+    def _details(self, product: Product, box: dict[str, Any]) -> dict[str, Any]:
+        shown = {"release": box["site_release_request"]}
+        answer = self._call("launchplane.product", "action_release_details", product.ids[0], context=shown)
+        self.assertIn("result", answer, answer)
+        return answer["result"]
+
+    def test_details_opens_the_release_the_page_showed_after_that_step_ended(self) -> None:
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        asked = self._releases(self.site)
+        box = self._box(self.site)
+        self.assertEqual(box["site_release_request"], asked.id)
+        asked.record_end(Stands.DONE, {"answer": {"release_review": {"review": self._review(testing_id=asked.id).id}}})
+        self.env.flush_all()
+        self.assertEqual(self._details(self.site, box)["res_id"], asked.id)
 
     def test_the_box_says_who_decides_and_then_follows_the_release_they_accepted(self) -> None:
         client = self.people["client"]["partner_id"]
