@@ -1791,7 +1791,7 @@ def finished_line(review: ReleaseReview, move: MoveRequest) -> str:
         return f"Went back {since}."
     if review._superseded():  # pyright: ignore[reportPrivateUsage]
         return "We went back to an earlier version."
-    return f"Live since {since}." if is_serving_release(move) else ""
+    return f"Released {since}." if is_serving_release(move) else ""
 
 
 def waits_for_us(move: MoveRequest) -> bool:
@@ -1816,7 +1816,7 @@ def ended_line(review: ReleaseReview, move: MoveRequest) -> str:
     going_back = review.decision == "reject"
     answer: dict[str, JsonValue] = move.sudo()["saved_answer"] or {}
     if answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED:
-        return f"{'Went back' if going_back else 'Live'}, but scheduled jobs are off. Waiting for us."
+        return f"{'Went back' if going_back else 'Released'}, but scheduled jobs are off. Waiting for us."
     running = "The urgent fix is still running." if going_back else "The old version is still running."
     kept = running if kept_the_old_version(review, move) else ""
     offline = closed_since(review, move)

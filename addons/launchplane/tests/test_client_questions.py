@@ -176,6 +176,8 @@ class TestClientQuestions(ClientBarCase):
         self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
         release = 2 * self.review.ids[0] + 1
         self.assertEqual(label(release), "Released")
+        (shown,) = self._call("launchplane.client.question", "read", [release], ["details"])["result"]
+        self.assertNotIn("Live", shown["details"], "Details claimed what no check had seen.")
         self._see(Outcome.HEALTHY, self._ago(seconds=5))
         self.assertEqual(label(release), "Live")
         self._see(Outcome.DOWN, self._ago(seconds=5))
@@ -184,6 +186,31 @@ class TestClientQuestions(ClientBarCase):
         self.assertEqual(label(release), "Taken back")
         self.change.write({"declined_by_id": self.client.id, "finished": True, "withdrawn": True})
         self.assertEqual(label(2 * self.change.ids[0]), "Taken back")
+
+    def test_the_form_keeps_reading_until_a_check_has_seen_the_release(self) -> None:
+        self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(seconds=10))
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+
+        def shown() -> tuple[str, bool]:
+            asked = ["state", "release_unsettled"]
+            (row,) = self._call("launchplane.client.question", "read", [2 * self.review.ids[0] + 1], asked)["result"]
+            return row["state"], row["release_unsettled"]
+
+        self.assertEqual(shown(), ("Going live", True))
+        self._see(Outcome.HEALTHY, self._ago(seconds=1))
+        self.assertEqual(shown(), ("Live", False))
+
+    def test_a_rejected_urgent_fix_keeps_its_own_name_after_going_back(self) -> None:
+        earlier = self._request("production", BASELINE, release_verdict="committed", ended_at=self._ago(days=9))
+        fix = self._accept(Stands.DONE, release_verdict="committed", ended_at=self._ago(days=3))
+        question = self.env["launchplane.client.question"].browse(2 * self.review.ids[0] + 1)
+        self.review.temporary_hotfix = True
+        name = question["headline"]
+        self.review.decision = "reject"
+        back = {"rollback_of_id": fix.id, "rollback_to_id": earlier.id}
+        self._request("production", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=5), **back)
+        question.invalidate_recordset()
+        self.assertEqual(question["headline"], name)
 
     def test_a_version_testing_has_left_offers_no_accept_on_its_own_link(self) -> None:
         self._request("testing", BASELINE, release_verdict="committed", ended_at=self._ago(minutes=1))

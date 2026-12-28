@@ -153,7 +153,9 @@ class ClientQuestion(models.Model):
             asked = question.sudo()
             if release := cast(ReleaseReview, asked["release_id"]):
                 move = decision_request(release)
-                named = move if move.release_verdict == Verdict.COMMITTED else release["testing_id"]
+                # Rejecting an urgent fix starts another move, to the earlier version. This is still the fix.
+                sent = release._request()  # pyright: ignore[reportPrivateUsage]
+                named = sent if sent.release_verdict == Verdict.COMMITTED else release["testing_id"]
                 question.headline = f"{release['product_id'].display_name}, {version_date(named)}"
                 question.changes = "\n".join(f"• {change.text}" for change in listed_changes(release))
                 asks = is_waiting(release)
@@ -217,7 +219,10 @@ class ClientQuestion(models.Model):
             "can_refuse": still.reject,
             "can_release_now": bool(still.sooner_at),
             "can_retry": can_retry_rejection(release, self.env.uid),
-            "release_unsettled": bool(release.decision and move.stands in (Stands.WAITING, Stands.WORKING)),
+            # A finished release still says Going live until the public check has seen it.
+            "release_unsettled": bool(
+                release.decision and (move.stands in (Stands.WAITING, Stands.WORKING) or self.state == "Going live")
+            ),
         }
 
     def action_agree(self) -> dict[str, Any]:
