@@ -198,7 +198,9 @@ def ask_from_seat(env: api.Environment, name: str, change: int, head: str) -> ht
     ask, review = find_ask(env, product, change), current_review(env, product, change)
     pending = ask.head == head and not ask.stopped
     asked = review.head == head and review["client_id"] == product["client_id"] and not review.finished
-    if not pending and not asked and not is_answered(product, review, head):
+    if is_answered(product, review, head):
+        ask.filtered("stopped").unlink()
+    elif not pending and not asked:
         started = waiting(PREVIEW_CHECKING, "Launchplane")
         keep_ask(product, product["client_id"], change, head, ended_start(env, product, change), started)
     return json_response(describe_question(product, change), HTTPStatus.ACCEPTED)

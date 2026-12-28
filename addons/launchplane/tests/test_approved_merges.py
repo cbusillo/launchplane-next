@@ -297,9 +297,11 @@ class TestApprovedMerges(MergeFixture):
         ask.write({"stopped": True})
         shown = client_asks.describe_question(self.product, CHANGE.number)
         self.assertEqual((shown["did"], shown["waiting"], shown["head"]), ("Not asked", wait.reason, UPDATED))
-        ask.write({"head": HEAD})
+        seat = self.env(user=self._seat(self.product.ids).ids[0], su=False)
+        client_asks.ask_from_seat(seat, PRODUCT, CHANGE.number, HEAD)
         self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["did"], "The Client approved it")
-        ask.write({"head": UPDATED})
+        client_asks.keep_ask(self.product, self.product["client_id"], CHANGE.number, UPDATED, 0, wait)
+        records(self.env, client_asks.ClientAsk).search([]).write({"stopped": True})
         self._decide(review["approved_by_id"].id, review, approve=False)
         self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["did"], "The Client said it isn't right")
 
