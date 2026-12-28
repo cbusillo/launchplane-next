@@ -60,3 +60,12 @@ class Users(models.Model):
     launchplane_product_ids = fields.One2many("launchplane.product", "responsible_id", readonly=True)
     launchplane_assigned_ids = fields.One2many("helpdesk.ticket", "user_id", readonly=True)
     launchplane_posted_ids = fields.One2many("mail.message", "create_uid", readonly=True)
+
+
+class Thread(models.AbstractModel):
+    _inherit = "mail.thread"
+
+    # Odoo reads every message here to suggest who to write to, and fails on one the reader can't open.
+    def _sort_suggested_messages(self, messages: models.BaseModel) -> models.BaseModel:
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._sort_suggested_messages(messages._filtered_access("read"))  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]

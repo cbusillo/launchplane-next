@@ -1,9 +1,10 @@
 from typing import Any
 
-from odoo import fields, models
+from odoo import fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.controllers.portal import Filing, Tickets
 from werkzeug.exceptions import BadRequest, NotFound
 
+from .client import is_client
 from .controllers import current
 
 
@@ -59,6 +60,12 @@ class RequestFiling(Filing):
 
 
 class RequestTickets(Tickets):
+    @http.route()
+    def portal_my_ticket(self, ticket_id: int, access_token: str | None = None, **kw: str) -> http.Response:  # pyright: ignore[reportIncompatibleMethodOverride]
+        if is_client(current.env) and current.env["helpdesk.ticket"].search_count([("id", "=", ticket_id)]):
+            return http.request.redirect(f"/odoo/helpdesk.ticket/{ticket_id}")  # pyright: ignore[reportUnknownMemberType]
+        return super().portal_my_ticket(ticket_id, access_token, **kw)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
     def _ticket_get_searchbar_inputs(self) -> dict[str, Any]:
         values: dict[str, Any] = super()._ticket_get_searchbar_inputs()
         return dict(values, request={"input": "request", "label": "Request number", "order": 4})

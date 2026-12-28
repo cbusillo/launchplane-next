@@ -1,0 +1,28 @@
+<odoo>
+    <record id="client_ticket_form" model="ir.ui.view">
+        <field name="name">launchplane.client.ticket.form</field>
+        <field name="model">helpdesk.ticket</field>
+        <field name="priority">40</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0" duplicate="0" delete="0" class="lp_client_ticket">
+                <sheet>
+                    <field name="closed" invisible="1"/>
+                    <div class="text-muted"><field name="number" class="w-auto"/> · <field name="launchplane_product_id" class="w-auto" options="{'no_open': True}"/></div>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <h1 class="mb-0"><field name="name"/></h1>
+                        <field name="stage_id" widget="badge" decoration-success="closed" decoration-info="not closed"/>
+                    </div>
+                    <div class="text-muted">Opened <field name="create_date" class="w-auto"/></div>
+                    <div class="text-muted" invisible="not launchplane_request_id">About <field name="launchplane_request_id" class="w-auto" options="{'no_open': True}"/></div>
+                    <div class="text-break my-3"><field name="description"/></div>
+                    <!-- Not in the header: a phone shows only the first header button. -->
+                    <div class="d-flex flex-wrap gap-2" invisible="closed">
+                        <button name="action_close_ticket" type="object" string="Mark as done" class="btn-secondary" context="{'stage': %(helpdesk_mgmt.helpdesk_ticket_stage_done)d}"/>
+                        <button name="action_close_ticket" type="object" string="Cancel ticket" class="btn-secondary" context="{'stage': %(helpdesk_mgmt.helpdesk_ticket_stage_cancelled)d}"/>
+                    </div>
+                </sheet>
+                <chatter open_attachments="1"/>
+            </form>
+        </field>
+    </record>
+</odoo>

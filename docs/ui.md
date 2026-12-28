@@ -43,7 +43,7 @@ Once answered, the form and **Answers** show one label: Approved, Declined, Chan
 
 The bar on a Client's own Testing site is the one exception. Its buttons open the same form in the same tab, and **Open testing** there leads back to the site.
 
-A Client signs in to their site's page, or to the list of sites when they have more than one. The list says what waits on each. On the page, every change and release that waits comes first, each with one button, **Review**. **Answers** keeps what they answered, with **Undo** beside a change they said isn't right while that still counts. **Tickets** lists the site's tickets and starts a new one. Only a question that still counts waits: a newer version of a change, or a release that expired, takes its place or leaves. The addresses of the two old lists, `/release-reviews` and `/change-reviews`, lead to the same place.
+A Client signs in to their site's page, or to the list of sites when they have more than one. The list says what waits on each. On the page, every change and release that waits comes first, each with one button, **Review**. **Answers** keeps what they answered, with **Undo** beside a change they said isn't right while that still counts. **Tickets** lists the site's tickets, opens each with its conversation, and starts a new one. Only a question that still counts waits: a newer version of a change, or a release that expired, takes its place or leaves. The addresses of the two old lists, `/release-reviews` and `/change-reviews`, lead to the same place.
 
 The Client can see their own updates and the running version when it can be verified. The public check, private settings and administrative controls stay restricted.
 

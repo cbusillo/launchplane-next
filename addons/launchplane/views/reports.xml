@@ -240,15 +240,6 @@
             </field>
         </field>
     </record>
-    <template id="ticket_request_link" inherit_id="helpdesk_mgmt.portal_helpdesk_ticket_page">
-        <xpath expr="//div[@t-if='ticket.description or ticket.attachment_ids']" position="before">
-            <t t-set="reported" t-value="ticket.launchplane_request_id.with_user(request.env.user)"/>
-            <p t-if="reported and reported.has_access('read')">
-                About: <a t-attf-href="/odoo/launchplane-requests/#{reported.id}"><span t-field="reported.display_name"/></a>
-                · <span t-field="reported.lane"/>
-            </p>
-        </xpath>
-    </template>
     <template id="secret_request_fields" name="Production secrets request fields">
         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
         <input type="hidden" name="expected" t-att-value="state['waiting']"/>

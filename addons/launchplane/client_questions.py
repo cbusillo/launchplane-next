@@ -395,6 +395,34 @@ class AskedSite(models.Model):
 class AskedTicket(models.Model):
     _inherit = "helpdesk.ticket"
 
+    @api.model
+    def get_view(self, view_id: int | None = None, view_type: str = "form", **options: object) -> dict[str, Any]:
+        tickets = self.with_context(form_view_ref="launchplane.client_ticket_form") if is_client(self.env) else self  # pyright: ignore[reportUnknownMemberType]
+        # noinspection PyUnresolvedReferences
+        return super(AskedTicket, tickets).get_view(view_id, view_type, **options)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+    # Launchplane has no mail server for tickets. An email to us fails, and marks the Client's message as undelivered.
+    # A Client can't read who follows a ticket, and our reply fails if it goes to their inbox.
+    def _notify_get_recipients(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, Any]]:
+        # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
+        recipients = cast(list[dict[str, Any]], super()._notify_get_recipients(message, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        for recipient in recipients:
+            if recipient.get("uid"):
+                recipient["notif"] = "email" if is_client(self.env(user=recipient["uid"], su=False)) else "inbox"
+        return recipients
+
+    # A Client writes to everyone who follows the ticket. Suggesting people asks the Client for our addresses.
+    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
+        if is_client(self.env):
+            return {number: [] for number in self.ids}
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._message_get_suggested_recipients_batch(*args, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
     def action_open_ticket(self) -> dict[str, Any]:
+        # noinspection PyUnresolvedReferences
+        return self.get_formview_action()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+    def action_close_ticket(self) -> dict[str, Any]:
         self.ensure_one()
-        return {"type": "ir.actions.act_url", "url": f"/my/ticket/{self.id}", "target": "self"}
+        context = cast(dict[str, object], self.env.context)  # pyright: ignore[reportUnknownMemberType]
+        return leave_for(f"/ticket/close?ticket_id={self.id}&stage_id={context['stage']}")
