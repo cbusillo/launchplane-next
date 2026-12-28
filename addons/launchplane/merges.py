@@ -51,6 +51,8 @@ from .store import RequestStore, check_preview_limit, preview_update_failed
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 MERGEABILITY_RECHECK_DELAY = 1.0
+REASON_LIMIT = 2000
+NO_SERVER = "no_server"
 
 
 class MergeReceipt(models.Model):
@@ -164,6 +166,10 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
     return row, source
 
 
+def merges_without_client(product: Product) -> bool:
+    return product.production_use == PRELAUNCH or is_director_client(product["client_id"])
+
+
 @dataclass(frozen=True)
 class RepositoryOwners:
     names: dict[int, str]
@@ -240,7 +246,7 @@ def read_preview(env: api.Environment, product: Product, number: int) -> Preview
     try:
         target = hosts.lane_host(env, *lane)
         if target is None:
-            return PreviewReading(None)
+            return PreviewReading(None, has_server=False)
         snapshot = inventory.read_from_host(env, visible_products(env), target)
     except ContainerHostError, inventory.InventoryUnavailable:
         return PreviewReading(None)
@@ -330,7 +336,8 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         preview = read_preview(env, row, number)
         serving = preview.build
         if serving is None:
-            return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
+            silent = waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
+            return silent if preview.has_server else Result(NO_SERVER, "This change's preview has no server.", "Administrator")
         if serving != publication.build:
             return request_preview(env, row, source, repository, number, paused=preview.paused)
         owners = read_owners(env)
@@ -655,7 +662,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
         return Result("refused", "Only a signed-in administrator can merge a change.", status=HTTPStatus.FORBIDDEN)
     try:
         row = RequestStore.registration(env, product)
-        internal = row.production_use == PRELAUNCH or is_director_client(row["client_id"])
+        internal = merges_without_client(row)
         row, source = change_source(env, product, internal=internal)
         review = merge_receipts(env)
         if internal and head and not reason:
@@ -675,6 +682,14 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
         return unknown("Could not verify the merge receipt in Launchplane's database.")
 
 
+def unread_checks(refusal: MergeRefused) -> Result:
+    if isinstance(refusal, NoMergeKey):
+        return waiting(
+            "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
+        )
+    return waiting(str(refusal))
+
+
 def read_checks(env: api.Environment, product: str, number: int, head: str) -> Result:
     if not manages_changes(env):
         return Result("refused", "Only a signed-in administrator can read a change.", status=HTTPStatus.FORBIDDEN)
@@ -689,11 +704,9 @@ def read_checks(env: api.Environment, product: str, number: int, head: str) -> R
             if not host.checks_passed(change):
                 return waiting(CHECKS_WAIT, "CI or change author")
         return Result("passed", "", status=HTTPStatus.OK)
-    except NoMergeKey:
-        return waiting(
-            "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
-        )
-    except (MergeRefused, ProductError) as error:
+    except MergeRefused as error:
+        return unread_checks(error)
+    except ProductError as error:
         return waiting(str(error))
     except GitHostError as error:
         return unknown(str(error))
@@ -833,10 +846,6 @@ def undo_decline(env: api.Environment, number: int) -> Result:
         return unknown("Could not confirm that the change is still waiting.")
 
 
-def show_change(product: str = "", change: int = 0, result: Result | None = None) -> http.Response:
-    return http.request.render("launchplane.merge_change", {"product": product, "change": change, "result": result})  # pyright: ignore[reportUnknownMemberType]
-
-
 LIST_MARKER = re.compile(r"^\s*[-*•]\s+")
 # A Markdown link to a page on the product's own site.
 SITE_LINK = re.compile(r"\[([^\[\]]+)]\((/(?![/\\])[^\s()\\]*)\)")
@@ -970,30 +979,11 @@ def review_response(number: int, screen: str, result: Result) -> http.Response:
 
 
 class Changes(http.Controller):
-    @http.route("/products/changes", type="http", auth="user", methods=["GET"])
-    def open_change(self, product: str = "", number: str = "", **_other: str) -> http.Response:
-        if not admin_session(current.env):
-            return json_response({"error": "Only a signed-in administrator can open this screen."}, HTTPStatus.FORBIDDEN)
-        if re.fullmatch(r"[a-z][a-z0-9-]{0,62}", product) and re.fullmatch(r"[1-9][0-9]{0,8}", number):
-            return self.detail(product, int(number))
-        return show_change(product)
-
-    @http.route("/products/<product>/changes/<int:change>", type="http", auth="user", methods=["GET"])
-    def detail(self, product: str, change: int) -> http.Response:
-        result = ask_worker(current.env, product, change)
-        if result.status == HTTPStatus.FORBIDDEN:
-            return json_response(asdict(result), result.status)
-        return show_change(product, change, result)
-
     @http.route("/products/<product>/changes/<int:change>/review", type="http", auth="user", methods=["POST"], csrf=True)
-    def ask_client(self, product: str, change: int, screen: str = "", **_other: str) -> http.Response:
+    def ask_client(self, product: str, change: int, **_other: str) -> http.Response:
         if not 0 < change < 10**9:
             return json_response({"error": "Name a change to review."}, HTTPStatus.UNPROCESSABLE_ENTITY)
         result = prepare_client_review(current.env, product, change)
-        if screen and result.outcome == "approved":
-            return self.detail(product, change)
-        if screen and result.status != HTTPStatus.FORBIDDEN:
-            return show_change(product, change, result)
         return json_response(asdict(result), result.status)
 
     @http.route("/change-reviews/<int:number>", type="http", auth="user", methods=["GET"])
@@ -1026,13 +1016,11 @@ class Changes(http.Controller):
         return review_response(number, screen, undo_decline(current.env, number))
 
     @http.route("/products/<product>/changes/<int:change>/merge", type="http", auth="user", methods=["POST"], csrf=True)
-    def merge(self, product: str, change: int, head: str = "", reason: str = "", screen: str = "", **_other: str) -> http.Response:
-        if not re.fullmatch(r"[0-9a-f]{40}", head) or len(reason.strip()) > 2000 or not 0 < change < 10**9:
+    def merge(self, product: str, change: int, head: str = "", reason: str = "", **_other: str) -> http.Response:
+        if not re.fullmatch(r"[0-9a-f]{40}", head) or len(reason.strip()) > REASON_LIMIT or not 0 < change < 10**9:
             return json_response(
                 {"error": "Name a change and its exact head. Keep the reason within 2,000 characters."},
                 HTTPStatus.UNPROCESSABLE_ENTITY,
             )
         result = ask_worker(current.env, product, change, head, reason.strip())
-        if screen and result.status != HTTPStatus.FORBIDDEN:
-            return show_change(product, change, result)
         return json_response(asdict(result), result.status)
