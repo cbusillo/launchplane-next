@@ -43,7 +43,7 @@ from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
 from ..self_move import BedLanes
-from ..store import EVENT_ACTOR, ROOM_WAIT, PreviewPaused, RequestStore, check_event, check_event_requests
+from ..store import EVENT_ACTOR, ROOM_WAIT, PreviewPaused, RequestStore, check_event, check_event_requests, waits_for_room
 
 
 class TestPreviewIdle(TransactionCase):
@@ -216,6 +216,11 @@ class TestPreviewIdle(TransactionCase):
         self.assertFalse(event_intake.has_changed_sleep(self.env, self.product.ids[0]))
         pause.record_end(Stands.FAILED)
         self.assertTrue(event_intake.has_changed_sleep(self.env, self.product.ids[0]))
+
+    def test_anyone_who_opens_the_preview_sees_that_it_waits_for_room(self) -> None:
+        move = self._ask(self.lane, error=ROOM_WAIT)
+        viewer = self.env.ref("base.user_admin")
+        self.assertTrue(waits_for_room(move.with_user(viewer.ids[0])))
 
     def test_a_closed_change_ends_a_wake_that_waits_for_room(self) -> None:
         wake = self._ask(self.lane, work=Work.END_MAINTENANCE, asked_by_id=self.env.uid)

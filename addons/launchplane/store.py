@@ -577,8 +577,9 @@ def is_host_control_request(row: MoveRequest) -> bool:
     return (row.product, row.lane, row.work, row.asked_by) == (CONTROL_PRODUCT, "production", Work.MOVE, CONTROL_ACTOR)
 
 
+# This sentence is Launchplane's own, so a viewer may see it without the check for secrets that other errors need.
 def waits_for_room(row: MoveRequest) -> bool:
-    return row.stands == Stands.WAITING and row.error == ROOM_WAIT
+    return row.stands == Stands.WAITING and row.sudo().error == ROOM_WAIT
 
 
 # Nothing waits for room any longer once its change has closed, whoever asked.
