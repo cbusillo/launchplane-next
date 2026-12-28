@@ -1,11 +1,27 @@
 from typing import Any, cast
 
 from odoo import api, fields, models
+from odoo.tools import email_normalize  # pyright: ignore[reportUnknownVariableType]
 
 
 def is_client(env: api.Environment) -> bool:
     # noinspection PyUnresolvedReferences
     return env.user.has_groups("launchplane.group_client,!launchplane.group_staff,!base.group_system")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue]
+
+
+# The product's Client who gets an account by signing in with this address for the first time.
+def first_visitor(env: api.Environment, address: str) -> models.BaseModel:
+    products = env["launchplane.product"].sudo().with_context({"active_test": False})  # pyright: ignore[reportUnknownMemberType]
+    contact = products.search([("client_id.email_normalized", "=", address)])["client_id"]
+    return contact if len(contact) == 1 and contact.active and not contact.user_ids else contact.browse()
+
+
+def client_address(client: models.BaseModel) -> str:
+    address = cast(object, email_normalize(client["email"]))
+    if not isinstance(address, str) or not address:
+        return ""
+    has_account = any(user["active"] and is_client(client.env(user=user.id, su=False)) for user in client["user_ids"])
+    return address if has_account or first_visitor(client.env, address) == client else ""
 
 
 class Access(models.Model):
