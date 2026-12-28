@@ -289,6 +289,18 @@ class TestApprovedMerges(MergeFixture):
             client_asks.continue_asks(self.env.registry, Event())
         self.assertEqual(merges.client_says(merges.current_review(self.env, self.product, CHANGE.number)), merges.Said.ASKED)
 
+    def test_the_seat_sees_why_a_newer_version_was_not_asked_about_and_not_the_older_approval(self) -> None:
+        review = self._approved()
+        wait = merges.waiting("Waiting for a verified build of this change.", "CI")
+        client_asks.keep_ask(self.product, self.product["client_id"], CHANGE.number, UPDATED, 0, wait)
+        ask = records(self.env, client_asks.ClientAsk).search([]).ensure_one()
+        ask.write({"stopped": True})
+        shown = client_asks.describe_question(self.product, CHANGE.number)
+        self.assertEqual((shown["did"], shown["waiting"], shown["head"]), ("Not asked", wait.reason, UPDATED))
+        for left_over in ({"head": HEAD}, {"head": UPDATED, "reason": merges.CLIENT_DECLINED}):
+            ask.write(left_over)
+            self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["head"], review.head, left_over)
+
     def test_a_comparison_that_cannot_be_made_never_lifts_a_decline(self) -> None:
         client = self._assign_client()
         self._decide(client, self._open_review(), approve=False)

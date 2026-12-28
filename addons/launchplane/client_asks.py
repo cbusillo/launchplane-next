@@ -19,6 +19,7 @@ from launchplane.secret_boundary import JsonValue
 
 from .controllers import bearer_get, bearer_post, current, json_response
 from .merges import (
+    CLIENT_DECLINED,
     PREVIEW_CHECKING,
     PREVIEW_STARTING,
     MergeReceipt,
@@ -160,10 +161,16 @@ def reason_for_seat(reason: str, actor: str) -> str:
     return "An administrator has to look at this." if actor == "Administrator" else reason
 
 
+# An answer about an older version does not hide why the Client was not asked about a newer one.
+def is_settled(ask: ClientAsk, review: MergeReceipt) -> bool:
+    if not ask.stopped or client_says(review) not in (Said.APPROVED, Said.DECLINED):
+        return False
+    return review.head == ask.head or ask.reason == CLIENT_DECLINED or ask["write_date"] < review["create_date"]
+
+
 def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
     review, ask = current_review(product.env, product, change), find_ask(product.env, product, change)
-    answered = client_says(review) in (Said.APPROVED, Said.DECLINED)
-    shows_ask = ask and not review.landed and not (ask.stopped and answered)
+    shows_ask = ask and not review.landed and not is_settled(ask, review)
     if review.landed:
         did, waits, who = "Merged", None, None
     elif shows_ask:
