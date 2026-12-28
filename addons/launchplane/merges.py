@@ -28,13 +28,15 @@ from launchplane.git_host import (
     MergeReadiness,
     MergeRefused,
     NoMergeKey,
+    Publication,
     RepositoryIdentity,
     merge_host,
     repository_numbers,
     review_host,
 )
+from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import Refused
+from launchplane.record import Asked, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.workflow import Publisher
 
@@ -45,8 +47,8 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
-from .requests import LaneRegistration, records
-from .store import RequestStore, check_preview_limit, preview_update_failed
+from .requests import LaneRegistration, MoveRequest, records
+from .store import RequestStore, check_preview_limit, last_lane_request, preview_update_failed
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -87,6 +89,9 @@ ALREADY_APPROVED = "This change has already been approved."
 STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
 PREVIEW_NOT_READY = "Try again when the preview is ready."
 PREVIEW_WAKING = "The preview is starting. Try again in a minute."
+PREVIEW_STARTING = "The preview is starting."
+PREVIEW_CANCELLED = "The preview's start was cancelled."
+PREVIEW_FAILED = "The preview couldn't start."
 CHANGED_PREVIEW = "The preview changed. Prepare the current preview again."
 
 
@@ -101,10 +106,24 @@ class Result:
     status: HTTPStatus = HTTPStatus.CONFLICT
     review: int | None = None
 
+    @property
+    def can_retry(self) -> bool:
+        return self.status == HTTPStatus.SERVICE_UNAVAILABLE
+
+
+# An ask the worker finishes: the version it was pressed for, and the preview's last request at that time.
+@dataclass(frozen=True)
+class Pending:
+    head: str
+    request: int
+
 
 RESULT = TypeAdapter(Result)
 CHECKS_WAIT = "A required check hasn't succeeded on this head, or another check is pending or failing."
 WORKFLOW_FILES = "This change edits GitHub workflow files, and Launchplane isn't allowed to merge those. Move them out of it."
+
+
+ASK_REFUSED = Result("refused", "Only a signed-in administrator can ask for final preview review.", status=HTTPStatus.FORBIDDEN)
 
 
 def waiting(reason: str, actor: str = "Administrator") -> Result:
@@ -247,7 +266,8 @@ def read_preview(env: api.Environment, product: Product, number: int) -> Preview
         target = hosts.lane_host(env, *lane)
         if target is None:
             return PreviewReading(None, has_server=False)
-        snapshot = inventory.read_from_host(env, visible_products(env), target)
+        read = inventory.read_from_host if http.request else inventory.read_inventory
+        snapshot = read(env, visible_products(env), target)
     except ContainerHostError, inventory.InventoryUnavailable:
         return PreviewReading(None)
     return describe_preview(env, product, lane[1], snapshot)
@@ -304,28 +324,62 @@ def keep_client_review(
     )
 
 
-def request_preview(env: api.Environment, row: Product, source: Publisher, repository: int, number: int, *, paused: bool) -> Result:
+def restart_preview(env: api.Environment, product: Product, publication: Publication, cancelled: MoveRequest) -> Result:
+    from .moves import admit_request
+
+    asked = Asked(product=str(product.name), lane=str(cancelled.lane), work=Work.MOVE, run=publication.run)
+    reply = admit_request(env, asked, f"restart-preview:{cancelled.id}")
+    if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
+        return waiting(json.loads(reply.get_data())["error"])  # pyright: ignore[reportUnknownMemberType]
+    return waiting(PREVIEW_STARTING, "Preview worker")
+
+
+def request_preview(
+    env: api.Environment,
+    row: Product,
+    source: Publisher,
+    repository: int,
+    number: int,
+    publication: Publication,
+    pending: Pending | None,
+    *,
+    paused: bool,
+) -> Result:
     lane = f"preview-{number}"
     if pending_idle_pause(env, row.ids[0], lane):
-        return waiting("The preview is finishing its pause. Retry to wake it.", "Preview worker")
+        return waiting("The preview is finishing its pause.", "Preview worker")
     if paused:
         queue_wake(env, row, lane)
+    last = last_lane_request(env, row.ids[0], lane)
+    same_build = last.work == Work.MOVE and (last.run, last.build) == (str(publication.run), publication.build)
+    if pending:
+        if same_build and last.ids[0] > pending.request and last.stands in (Stands.CANCELLED, Stands.FAILED):
+            return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
+        return waiting(PREVIEW_STARTING, "Preview worker")
+    # The worker never repeats a start someone cancelled. This press asks for it again.
+    if same_build and last.stands == Stands.CANCELLED:
+        return restart_preview(env, row, publication, last)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
     check_preview_limit(env, row, lane)
-    return waiting("Waiting for the preview to serve the tested change.", "Preview worker")
+    return waiting(PREVIEW_STARTING, "Preview worker")
 
 
-def prepare_client_review(env: api.Environment, product: str, number: int, head: str = "") -> Result:
-    if not admin_session(env):
-        return Result("refused", "Only a signed-in administrator can ask for final preview review.", status=HTTPStatus.FORBIDDEN)
+def prepare_client_review(env: api.Environment, product: str, number: int) -> Result:
+    return prepare_review(env, product, number) if admin_session(env) else ASK_REFUSED
+
+
+# With `pending`, the worker finishes what an administrator's session asked for.
+def prepare_review(env: api.Environment, product: str, number: int, pending: Pending | None = None) -> Result:
+    if not manages_changes(env):
+        return ASK_REFUSED
     try:
         row, source = change_source(env, product, internal=False)
         with review_host(source.repository) as host:
             repository = host.identity.repository_id
             change = host.change(number)
-            if wait := check_before_asking(env, host, product, change, head):
+            if wait := check_before_asking(env, host, product, change, pending):
                 return wait
             publication = host.preview(source, change)
             if not publication:
@@ -339,7 +393,8 @@ def prepare_client_review(env: api.Environment, product: str, number: int, head:
             silent = waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
             return silent if preview.has_server else Result(NO_SERVER, "This change's preview has no server.", "Administrator")
         if serving != publication.build:
-            return request_preview(env, row, source, repository, number, paused=preview.paused)
+            started = request_preview(env, row, source, repository, number, publication, pending, paused=preview.paused)
+            return replace(started, head=change.head)
         owners = read_owners(env)
         with env.registry.cursor() as guard:
             if not lock_repository(env(cr=guard), repository):
@@ -377,16 +432,21 @@ def client_review(env: api.Environment, number: int | None = None, *, preview: t
     return receipts.search(fields.Domain(scope), order="id desc")
 
 
-def check_before_asking(env: api.Environment, host: MergeHost, product: str, change: Change, head: str) -> Result | None:
-    if head and change.head != head:
-        return waiting("Changed head. Ask again about the current change.")
+def check_before_asking(
+    env: api.Environment, host: MergeHost, product: str, change: Change, pending: Pending | None
+) -> Result | None:
+    if pending and change.head != pending.head:
+        return waiting("The change got a newer version.")
     if wait := check_readiness(host, change, preview=True):
         return wait
     if host.changes_workflows(host.merge_base(change), change.head):
         return waiting(WORKFLOW_FILES, "Change author")
     if change.readiness == MergeReadiness.READY:
         return None
-    checks = ask_worker(env, product, change.number, change.head, checks=True)
+    if http.request:
+        checks = ask_worker(env, product, change.number, change.head, checks=True)
+    else:
+        checks = read_checks(env, product, change.number, change.head)
     return None if checks.outcome == "passed" else checks
 
 

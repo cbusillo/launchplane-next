@@ -1,5 +1,8 @@
 from contextlib import nullcontext
 from dataclasses import replace
+from http import HTTPStatus
+from threading import Event
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -8,14 +11,16 @@ from odoo.exceptions import AccessError
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.git_host import Commit, MergeHost, MergeReadiness, NoMergeKey, OpenChange
+from launchplane.judge import Work
+from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
-from .. import merges, site_changes
+from .. import client_asks, merges, moves, site_changes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import PRELAUNCH
-from ..requests import LaneRegistration, records
-from .test_merges import BASE, BUILD, CHANGE, HEAD, LANDED, PRODUCT, TREE, MergeFixture
+from ..requests import LaneRegistration, MoveRequest, records
+from .test_merges import BASE, BUILD, CHANGE, HEAD, LANDED, PRODUCT, TREE, MergeFixture, review_client
 
 OPENED = OpenChange(CHANGE.number, "Internal fix", "## Client test notes\n\nOrder totals include shipping.", HEAD)
 
@@ -31,6 +36,7 @@ class TestSiteChanges(MergeFixture):
             ("merge_host", Mock(return_value=nullcontext(self.host))),
             ("review_host", Mock(return_value=nullcontext(self.reader))),
             ("call_operation", self._list_in_worker),
+            ("lane_host", Mock()),
         ):
             TestCase.enterContext(self, patch.object(site_changes, target, value))
         self.site: Any = self.product.with_user(self.admin)
@@ -116,42 +122,100 @@ class TestSiteChanges(MergeFixture):
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
 
-    def test_one_press_asks_once_the_preview_serves_but_never_for_a_newer_version(self) -> None:
+    def _work(self) -> None:
+        offline = patch.object(merges, "http", SimpleNamespace(request=None))
+        with offline, patch.object(merges, "call_operation", side_effect=AssertionError("The worker has no session.")):
+            client_asks.continue_asks(self.env.registry, Event())
+
+    def _press_while_the_preview_starts(self) -> Any:  # noqa: ANN401 its computed fields have no static type
+        row = self._row()
+        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+            self.assertIsNone(row.action_ask())
+        return row
+
+    def _end_preview_start(self, stands: Stands) -> MoveRequest:
+        lane = f"preview-{CHANGE.number}"
+        start = {"product": PRODUCT, "product_id": self.product.id, "lane": lane, "work": Work.MOVE, "run": "1", "build": BUILD}
+        return records(self.env, MoveRequest).create(start | {"stands": stands})
+
+    def test_one_press_asks_when_the_preview_is_ready_with_no_page_open(self) -> None:
         self._assign_client()
         name = self.product["client_id"].display_name
-        row = self._row()
-        starting = merges.waiting("Waiting for the preview to serve the tested change.", "Preview worker")
-        with patch.object(site_changes, "prepare_client_review", return_value=starting) as prepare:
-            self.assertIsNone(row.action_ask())
-            status, who, can_ask, _ = self._shown()
-            self.assertEqual((who, can_ask), ("Launchplane", False))
-            self.assertIn(f"then {name} is asked.", status)
-            self.host.open_changes.return_value = [replace(OPENED, head=LANDED)]
-            prepare.reset_mock()
-            self.assertEqual(self._shown(), ("Not asked yet.", "You", True, False))
-            prepare.assert_not_called()
-            self.host.open_changes.return_value = [OPENED]
-            self._row().action_ask()
-        self.host.change.return_value = replace(CHANGE, head=LANDED)
-        self.assertEqual(self._shown()[0], "Changed head. Ask again about the current change.")
+        self._press_while_the_preview_starts()
+        self.assertEqual(self._shown(), (f"The preview is starting. {name} is asked when it's ready.", "Launchplane", False, False))
+        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+            self._work()
         self.assertFalse(self.receipts.search_count([("change", "=", CHANGE.number)]))
-        self.host.change.return_value = CHANGE
-        with patch.object(site_changes, "prepare_client_review", return_value=starting):
-            row.action_ask()
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.REQUIREMENTS)
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
-            self.assertEqual(self._shown(), (f"Waiting for {name}.", name, True, False))
+            self._work()
+        self.host.checks_passed.assert_called()
+        self.assertEqual(self._shown(), (f"Waiting for {name}.", name, True, False))
+        self.assertFalse(records(self.env, client_asks.ClientAsk).search_count([]))
+
+    def test_a_waiting_ask_ends_for_a_newer_version_a_new_client_or_a_person_who_may_no_longer_ask(self) -> None:
+        self._assign_client()
+        asks = records(self.env, client_asks.ClientAsk)
+        ready = patch.object(merges, "read_preview", return_value=PreviewReading(BUILD))
+        self._press_while_the_preview_starts()
+        self.host.change.return_value = replace(CHANGE, head=LANDED)
+        with ready:
+            self._work()
+        self.assertEqual(self._shown()[:3], ("Not asked. The change got a newer version.", "You", True))
+        self.host.change.return_value = CHANGE
+        self._press_while_the_preview_starts()
+        other = review_client(self.env, "second-client")
+        self.product.write({"client_id": other["partner_id"].id})
+        with ready:
+            self._work()
+        self.assertEqual(self._shown()[:3], (f"Not asked. {client_asks.NEW_CLIENT}", "You", True))
+        self._press_while_the_preview_starts()
+        asks.search([]).write({"actor_id": other.ids[0]})
+        with ready:
+            self._work()
+        self.assertTrue(asks.search([]).stopped)
+        self.assertFalse(self.receipts.search_count([("change", "=", CHANGE.number)]))
+
+    def test_a_waiting_ask_never_overrules_an_answer(self) -> None:
+        client = self._assign_client()
+        self._press_while_the_preview_starts()
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self._decide(client, self._open_review(), approve=False)
+            self._work()
+        self.assertIn("said it isn't right.", self._shown()[0])
+
+    def test_a_cancelled_or_failed_start_says_so_and_the_next_press_starts_it_again(self) -> None:
+        self._assign_client()
+        for stands, reason in ((Stands.FAILED, merges.PREVIEW_FAILED), (Stands.CANCELLED, merges.PREVIEW_CANCELLED)):
+            self._press_while_the_preview_starts()
+            ended = self._end_preview_start(stands)
+            with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+                self._work()
+            self.assertEqual(self._shown()[:3], (f"Not asked. {reason}", "You", True))
+        accepted = SimpleNamespace(status_code=HTTPStatus.ACCEPTED)
+        with patch.object(moves, "admit_request", return_value=accepted) as admit:
+            self._press_while_the_preview_starts()
+        (_, asked, key), _ = admit.call_args
+        self.assertEqual((asked.lane, asked.run, key), (ended.lane, 1, f"restart-preview:{ended.id}"))
+        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+            self._work()
+        self.assertIn("The preview is starting.", self._shown()[0])
 
     def test_a_preview_without_a_server_says_so_and_asks_after_one_is_picked(self) -> None:
         self._assign_client()
-        row = self._row()
-        self.assertEqual((row.action_ask() or {})["target"], "new")
+        with patch.object(site_changes, "lane_host", return_value=None):
+            row = self._row()
+            self.assertEqual((row.status, row.can_ask), ("Not asked yet. The preview has no server.", True))
+            self.assertEqual((row.action_ask() or {})["target"], "new")
         self.assertEqual((row.blocked, row.needs_server), ("This change's preview has no server.", True))
         row.host_id = self.env["launchplane.host"].new({"name": "spare"})
-        with patch.object(type(self.product), "assign_lane_host") as assign:
-            row.action_assign_server()
-        assign.assert_called_once_with(f"preview-{CHANGE.number}", row["host_id"].name)
-        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
-            self.assertTrue(self._shown()[0].startswith("Waiting for"))
+        with (
+            patch.object(type(self.product), "assign_lane_host") as assign,
+            patch.object(merges, "read_preview", return_value=PreviewReading("")),
+        ):
+            self.assertIsNone(row.action_assign_server())
+        assign.assert_called_once()
+        self.assertIn("The preview is starting.", self._shown()[0])
 
     def test_a_site_without_the_merge_app_still_lists_its_changes(self) -> None:
         self._assign_client()

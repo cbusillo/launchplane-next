@@ -7,6 +7,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
 from pydantic import TypeAdapter
 
+from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import (
     Change,
     GitHostError,
@@ -20,12 +21,15 @@ from launchplane.git_host import (
 from launchplane.product import ProductError
 from launchplane.secret_boundary import JsonValue
 
+from .client_asks import ClientAsk, find_ask, is_answered, keep_ask
+from .hosts import lane_host
 from .merges import (
     CHECKS_WAIT,
     MERGEABILITY_RECHECK_DELAY,
     NO_SERVER,
     REASON_LIMIT,
     MergeReceipt,
+    Pending,
     Result,
     admin_session,
     ask_worker,
@@ -49,7 +53,7 @@ from .recovery import open_form
 from .release_start import NOTHING_TO_TEST
 from .reports import Product
 from .requests import LaneRegistration, records
-from .store import RequestStore
+from .store import RequestStore, last_lane_request
 
 LANDED = ("merged", "already_merged")
 NEXT = {
@@ -164,7 +168,6 @@ class SiteChange(models.TransientModel):
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
     merged = fields.Boolean(readonly=True)
-    asking = fields.Boolean(readonly=True)
     status = fields.Text(compute="_compute_status")
     who = fields.Char(compute="_compute_status")
     can_ask = fields.Boolean(compute="_compute_status")
@@ -179,46 +182,53 @@ class SiteChange(models.TransientModel):
     reason = fields.Text()
     _one_row = models.UniqueIndex("(create_uid, product_id, number)")
 
-    def _review(self) -> MergeReceipt:
-        product = cast(Product, self["product_id"])
-        review = current_review(self.env, product, int(self.number))
-        return review.filtered(lambda each: each["client_id"] == product["client_id"])
-
-    def _is_answered(self) -> bool:
-        review = self._review()
-        return review.head == self.head and (is_approved(cast(Product, self["product_id"]), review) or is_current_decline(review))
-
     def _compute_status(self) -> None:
         for row in self:
-            product = cast(Product, row["product_id"])
+            product, number = cast(Product, row["product_id"]), int(row.number)
             internal = merges_without_client(product)
-            review = row._review()
+            review = current_review(self.env, product, number)
+            review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
-            row.status, row.who = row._describe(review, internal=internal, approved=approved)
+            ask = find_ask(self.env, product, number)
+            row.status, row.who = row._describe(review, ask, internal=internal, approved=approved)
             row.can_merge = not row.wait and (internal or approved)
-            can_ask = not (row.wait or internal or row._is_answered())
+            asking = ask.head == row.head and not ask.stopped
+            can_ask = not (row.wait or internal or asking or is_answered(product, number, str(row.head)))
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
-    def _describe(self, review: MergeReceipt, *, internal: bool, approved: bool) -> tuple[str, str]:
+    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
         client = str(self["product_id"]["client_id"].display_name)
         same = review.head == self.head
         if same and is_current_decline(review):
             return f"{client} said it isn't right.", "An agent"
-        if self.asking:
-            return f"{self.wait} Keep this page open, then {client} is asked.", NEXT.get(str(self.next_actor), "Launchplane")
         if internal:
             answer, who = "Ready to merge.", "You"
         elif approved:
             answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
+        elif ask:
+            answer, who = self._describe_ask(ask, client)
         elif not review or (review.finished and not review["declined_by_id"]):
-            answer, who = "Not asked yet.", "You"
+            answer, who = "Not asked yet." if self._has_server() else "Not asked yet. The preview has no server.", "You"
         else:
             answer, who = (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
         if not self.wait:
             return answer, who
         # What stands in the way never hides what the Client was asked or said.
-        waits = f"{answer} {self.wait}" if review and not internal else str(self.wait)
+        waits = f"{answer} {self.wait}" if (review or ask) and not internal else str(self.wait)
         return waits, NEXT.get(str(self.next_actor), str(self.next_actor))
+
+    def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str]:
+        if ask.head != self.head:
+            return "Not asked. The change got a newer version.", "You"
+        if ask.stopped:
+            return f"Not asked. {ask.reason}", "You"
+        return f"{ask.reason} {client} is asked when it's ready.", NEXT.get(str(ask.next_actor), "Launchplane")
+
+    def _has_server(self) -> bool:
+        try:
+            return lane_host(self.env, str(self["product_id"].name), f"preview-{self.number}") is not None
+        except ContainerHostError:
+            return True
 
     def _compute_preview(self) -> None:
         for row in self:
@@ -244,35 +254,30 @@ class SiteChange(models.TransientModel):
 
     def action_ask(self) -> dict[str, Any] | None:
         self.ensure_one()
-        if self._is_answered():
+        product, number = cast(Product, self["product_id"]), int(self.number)
+        if is_answered(product, number, str(self.head)):
             return None
-        result = self._ask()
-        return None if result.review or self.asking else self._open_window("Not asked", result)
+        before = next(iter(last_lane_request(self.env, product.ids[0], f"preview-{number}").ids), 0)
+        result = prepare_client_review(self.env, str(product.name), number)
+        self.head = result.head or self.head
+        if result.review:
+            find_ask(self.env, product, number).unlink()
+            return None
+        # Raising from here on would undo the preview's wake-up.
+        if result.next_actor in AUTOMATIC:
+            keep_ask(self.env, product, number, Pending(str(self.head), before), result)
+            return None
+        return self._open_window("Not asked", result)
 
-    # Raising after this would undo the preview's wake-up.
-    def _ask(self, head: str = "") -> Result:
-        result = prepare_client_review(self.env, str(self["product_id"].name), int(self.number), head)
-        self.asking = not result.review and result.next_actor in AUTOMATIC
-        # A press that stops says why in its window. The list says why a later attempt stopped.
-        if self.asking or head or result.review:
-            self.write({"wait": not result.review and result.reason, "next_actor": not result.review and result.next_actor})
-        return result
-
-    def _keep_asking(self) -> None:
-        for row in self.filtered("asking"):
-            # The next ask calls GitHub, so it must not hold what the last one locked. Another tab may have changed the row since.
-            self.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
-            row.invalidate_recordset()
-            if row.exists() and row.asking and not row._is_answered():
-                row._ask(str(row.head))
-
-    # The next reading of the list asks, because this transaction can't see the new server yet.
-    def action_assign_server(self) -> None:
+    def action_assign_server(self) -> dict[str, Any] | None:
         self.ensure_one()
         if not self["host_id"]:
             raise UserError(self.env._("Choose a server."))  # pyright: ignore[reportUnknownMemberType]
         self["product_id"].assign_lane_host(f"preview-{self.number}", self["host_id"].name)
-        self.write({"asking": True, "wait": "The preview has a server now.", "next_actor": "Launchplane"})
+        # Another process recorded the server, so this one has to look again before it can ask.
+        self.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()  # pyright: ignore[reportUnknownMemberType]
+        return self.action_ask()
 
     def action_merge(self) -> dict[str, Any]:
         self.ensure_one()
@@ -340,11 +345,7 @@ class ChangedSite(models.Model):
                 "next_actor": change.next_actor,
             }
             if row := kept.pop(change.number, None):
-                same = row.head == change.head
                 row.write(values)
-                row.asking = row.asking and same and not row._is_answered()  # pyright: ignore[reportPrivateUsage]
             else:
                 rows.create([{"product_id": self.id, "number": change.number, **values}])
-        closed = rows.filtered(lambda row: row.number in kept)
-        (rows - closed)._keep_asking()  # pyright: ignore[reportPrivateUsage]
-        closed.unlink()
+        rows.filtered(lambda row: row.number in kept).unlink()

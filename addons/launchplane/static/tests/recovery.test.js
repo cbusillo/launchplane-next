@@ -22,7 +22,6 @@ class Site extends models.Model {
     site_updates = fields.Many2many({ relation: "launchplane.product" });
     site_changes = fields.Many2many({ relation: "launchplane.product" });
     site_changes_note = fields.Char();
-    asking = fields.Boolean();
     site_release = fields.Char();
     site_release_line = fields.Char();
     site_release_kept = fields.Boolean();
@@ -323,28 +322,4 @@ test("open changes arrive after the page, outlast its refreshes and give way to 
     expect(asked).toBe(2);
     expect(".o_field_widget[name=site_changes_note]").toHaveText("GitHub did not answer.");
     expect(".o_field_widget[name=site_changes]").toHaveCount(0);
-});
-
-test("a change waiting for its preview is read again at every refresh, so one press is enough", async () => {
-    let asked = 0;
-    answerReads({
-        check: () => "Up · Checked 3:00 PM ET",
-        update: () => ({ site_update: "Up to date", site_update_seen: false, site_update_request: 0 }),
-    });
-    onRpc("launchplane.product", "read_changes", () => {
-        asked++;
-        return "";
-    });
-    Site._records = [{ ...Site._records[0], site_changes: [2] }, { id: 2, asking: true }];
-    await mountView({
-        type: "form", resModel: "launchplane.product", resId: 1,
-        arch: `<form js_class="launchplane_work" edit="0"><field name="site_check"/><field name="site_changes_note"/>
-            <field name="site_changes"><list><field name="asking"/></list></field></form>`,
-    });
-    await advanceTime(5_000);
-    await advanceTime(5_000);
-    expect(asked).toBe(1);
-    await advanceTime(31_000);
-    await animationFrame();
-    expect(asked).toBe(2);
 });

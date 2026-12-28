@@ -194,10 +194,9 @@ class WorkForm extends FormController {
         const lookForChanges = async (id) => {
             const same = changes.id === id;
             const { site_changes } = this.model.root.data;
-            const every = site_changes?.records.some(({ data }) => data["asking"]) ? REFRESH_EVERY / 2 : READ_CHANGES_EVERY;
             // A reading drops a merged change, so it waits while a window or a button is still working on one.
             const working = this.buttonWorking || document.querySelector(".o_dialog");
-            if (!site_changes || working || (same && (changes.reading || Date.now() - changes.at < every))) {
+            if (!site_changes || working || (same && (changes.reading || Date.now() - changes.at < READ_CHANGES_EVERY))) {
                 return;
             }
             const asked = { id, at: Date.now(), note: same ? changes.note : null, reading: true };

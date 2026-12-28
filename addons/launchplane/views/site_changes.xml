@@ -48,7 +48,6 @@
                             <field name="can_ask" column_invisible="1"/>
                             <field name="can_ask_again" column_invisible="1"/>
                             <field name="can_merge" column_invisible="1"/>
-                            <field name="asking" column_invisible="1"/>
                             <button name="action_ask" type="object" string="Ask Client" class="btn-secondary" invisible="not can_ask"
                                     confirm-title="Ask the Client?" confirm="They try the preview and say whether it looks right."
                                     confirm-label="Ask Client" cancel-label="Cancel"/>
@@ -62,7 +61,6 @@
                                 <field name="can_ask" invisible="1"/>
                                 <field name="can_ask_again" invisible="1"/>
                                 <field name="can_merge" invisible="1"/>
-                                <field name="asking" invisible="1"/>
                                 <field name="title" class="fw-bold"/>
                                 <field name="status" class="text-muted"/>
                                 <div>Next: <field name="who"/></div>
