@@ -299,17 +299,10 @@ class Worker:
             return self.worked(request)
         except Interrupted, RecordError:
             raise
-        except Exception:  # noqa: BLE001
-            self.log_unknown_failure(request)
+        except Exception as error:  # noqa: BLE001
+            where = "".join(traceback.format_tb(error.__traceback__))
+            log.error("Request %s was passed over: %s\n%s", request.id, type(error).__name__, where)
             return False
-
-    def log_unknown_failure(self, request: Request) -> None:
-        secrets = self.secrets.secrets_seen()
-        log.error(
-            "%s failed in a way Launchplane does not know\n%s",
-            cleaned(request.attempted(), secrets),
-            cleaned(traceback.format_exc(), secrets),
-        )
 
     def claimed(self, lane: Lane) -> bool:
         with self.choosing:
@@ -515,7 +508,12 @@ class Worker:
         except Interrupted, RecordError:
             raise
         except Exception as error:  # noqa: BLE001
-            self.log_unknown_failure(request)
+            secrets = self.secrets.secrets_seen()
+            log.error(
+                "%s failed in a way Launchplane does not know\n%s",
+                cleaned(request.attempted(), secrets),
+                cleaned(traceback.format_exc(), secrets),
+            )
             why = f"{request.attempted()} failed unexpectedly: {error!r}"
             return Ending(Stands.FAILED, error=why, unexpected=True)
         if isinstance(answer, RetireResult):
