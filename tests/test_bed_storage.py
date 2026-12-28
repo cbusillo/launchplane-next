@@ -7,8 +7,8 @@ import pytest
 from tests.bed import (
     ask_and_wait,
     describe_bed_product,
+    forget_site,
     needs_test_bed,
-    odoo_shell,
     on_scratch,
     read_running,
 )
@@ -55,4 +55,4 @@ def test_a_move_keeps_the_unique_write_on_a_standalone_copy() -> None:
         assert all(pair["data_set"] != clone for pair in read_running()["data_sets"])
     finally:
         remove_fixture_lane(product, "testing")
-        odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+        forget_site(product)

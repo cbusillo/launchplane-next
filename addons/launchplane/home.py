@@ -86,7 +86,7 @@ class PublicCheck(models.Model):
     _name = "launchplane.public.check"
     _description = "Public production check"
 
-    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     address = fields.Char(required=True)
     health_path = fields.Char(required=True)
     outcome = fields.Selection([(value.value, value.value) for value in Outcome], required=True)  # pyright: ignore[reportArgumentType]

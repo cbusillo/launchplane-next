@@ -72,6 +72,8 @@ def remove(env: api.Environment, prefix: str) -> None:
     requests.search([("product", "in", names)]).unlink()
     products = env["launchplane.product"].search([("name", "in", names)])
     env["helpdesk.ticket"].search([("launchplane_product_id", "in", products.ids)]).unlink()
+    for model in ("launchplane.lane.registration", "launchplane.public.check"):
+        env[model].search([("product_id", "in", products.ids)]).unlink()
     products.unlink()
     users = env["res.users"].search([("login", "in", names)])
     partners = users["partner_id"]
