@@ -161,7 +161,8 @@ def merge_approved_changes(registry: Registry, repository: str, repository_id: i
             match = publisher_for(env, repository)
             reviews = approved_reviews(env, match[0], repository_id).ids if match else []
         # A new version checks its worker before it serves, and must not touch a repository then.
-        if not match or not reviews or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1":
+        idle = stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
+        if not match or not reviews or idle:
             return bool(reviews)
         return merge_what_is_open(registry, reviews, match[1], stopped)
     except (IntegrityError, OperationalError, ProductError, ValueError) as error:
