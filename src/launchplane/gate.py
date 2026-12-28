@@ -35,7 +35,10 @@ folder=$1 base=$1/$2.$3 operation=$4 route=${{8-}}
 if [ ! -d "$folder" ]; then
     beside=$(ls -a "${{folder%/*}}") || exit {UNREADABLE}
     ! printf '%s\\n' "$beside" | grep -qxF "${{folder##*/}}" || exit {UNREADABLE}
-    [ "$operation" != verdict ] || {{ echo none; exit 0; }}
+    case "$operation" in
+        verdict) echo none; exit 0 ;;
+        recovery-attempt) echo 0; exit 0 ;;
+    esac
     mkdir "$folder"
 fi
 
@@ -100,6 +103,15 @@ now=$(verdict)
 # A rename onto anything but a file would put the staged file somewhere else and replace no route.
 [ ! -e "$route" ] || [ -f "$route" ] || {{ echo "$route is not a file" >&2; exit {NOT_A_FILE}; }}
 case $operation in
+recovery-attempt)
+    through=0
+    ! has "$base.fenced" || through=$(cat "$base.fenced")
+    armed
+    case "$through" in ""|*[!0-9]*) exit {UNREADABLE} ;; esac
+    case "${{armed_attempt:-0}}" in *[!0-9]*) exit {UNREADABLE} ;; esac
+    if [ "${{armed_attempt:-0}}" -gt "$through" ]; then through=$armed_attempt; fi
+    echo "$through"
+    exit ;;
 switch)
     attempt=$5 candidate=$6 text=$7
     armed
@@ -226,6 +238,15 @@ class Gate:
     @observing()
     def verdict(self, web_address: str, generation: str) -> Answer:
         return self.ask(answer_from, web_address, generation, "verdict")
+
+    @observing()
+    def recovery_attempt(self, web_address: str, generation: str) -> int:
+        return self.ask(
+            lambda value: int(value) if value.strip().isascii() and value.strip().isdecimal() else None,
+            web_address,
+            generation,
+            "recovery-attempt",
+        )
 
     # Renames the routes file to the candidate's, once for a generation and only for a candidate no later attempt, no
     # discard, no fence and no cancel has taken the permission from. Asked again, it stages nothing.
