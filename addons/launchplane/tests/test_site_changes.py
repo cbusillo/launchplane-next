@@ -114,6 +114,10 @@ class TestSiteChanges(MergeFixture):
         ):
             approved_merges.keep_waits(self.env.registry, review.ids, result)
             self.assertEqual(self._shown()[:2], shown, result.reason)
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        self.assertEqual(self._shown()[:2], ("approved", "Launchplane"))
+        approved_merges.keep_waits(self.env.registry, review.ids, merges.waiting("GitHub refused the update.", "Change author"))
+        self.assertEqual(self._shown()[:2], ("in_progress", "An agent"))
 
     def test_a_note_that_cannot_be_read_does_not_stop_the_question(self) -> None:
         self._assign_client()

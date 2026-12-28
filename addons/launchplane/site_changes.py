@@ -326,10 +326,11 @@ class SiteChange(models.TransientModel):
     def _describe_approval(self, review: MergeReceipt, client: str) -> tuple[str, str, str]:
         reason, actor = str(self.wait or ""), str(self.next_actor or "")
         if reason in ("", BEHIND):
-            kept = str(review.merge_wait or "")
+            kept, keeper = str(review.merge_wait or ""), str(review.merge_next_actor or "Launchplane")
             actor = "Launchplane"
-            if kept and kept not in READ_AGAIN:
-                reason, actor = kept, str(review.merge_next_actor or "Launchplane")
+            # Updating a change that is behind comes before anything an administrator was needed for.
+            if kept and kept not in READ_AGAIN and not (reason == BEHIND and keeper == "Administrator"):
+                reason, actor = kept, keeper
         who = NEXT.get(actor, actor)
         detail = f"{client} said it looks right. {REASONS.get(reason, reason)}".strip()
         return "approved" if who == "Launchplane" else waiting_state(who), who, detail
