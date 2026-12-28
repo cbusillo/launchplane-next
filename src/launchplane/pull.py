@@ -2,11 +2,19 @@ import json
 import signal
 import sys
 from collections.abc import Iterable
+from typing import Final
 
 from docker import APIClient
-from docker.errors import DockerException
+from docker.errors import APIError, DockerException
 from docker.tls import TLSConfig
 from requests import RequestException
+
+NOT_OFFERED: Final = 3
+
+
+# Docker answers 404 for an image its registry does not have. Its containerd store reports a registry's denial as 500.
+def is_registry_refusal(failure: APIError) -> bool:
+    return failure.is_client_error() or "error from registry: denied" in str(failure)
 
 
 def pull() -> None:
@@ -26,5 +34,8 @@ def check_pull(events: Iterable[dict[str, str]]) -> None:
 if __name__ == "__main__":
     try:
         pull()
+    except APIError as failure:
+        sys.stderr.write(str(failure))
+        sys.exit(NOT_OFFERED if is_registry_refusal(failure) else 1)
     except (DockerException, RequestException, OSError, ValueError) as failure:
         sys.exit(str(failure))

@@ -93,7 +93,7 @@ from launchplane.docker_answers import (
 )
 from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
-from launchplane.host_images import HostImages
+from launchplane.host_images import HostImages, ImageUnreachable
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
@@ -941,7 +941,10 @@ class ContainerHost:
         return replace(stamped, environment=dict(run.environment))
 
     def prepare_build(self, target: LaneBuild) -> None:
-        self.images.ensure(target.build, published=target.published)
+        try:
+            self.images.ensure(target.build, published=target.published)
+        except ImageUnreachable as error:
+            raise ContainerHostError(str(error)) from None
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
