@@ -89,7 +89,7 @@ ALREADY_APPROVED = "This change has already been approved."
 STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
 PREVIEW_NOT_READY = "Try again when the preview is ready."
 PREVIEW_WAKING = "The preview is starting. Try again in a minute."
-PREVIEW_STARTING = "The preview is starting."
+PREVIEW_STARTING = "Getting the preview ready."
 PREVIEW_CANCELLED = "The preview's start was cancelled."
 PREVIEW_FAILED = "The preview couldn't start."
 CHANGED_PREVIEW = "The preview changed. Prepare the current preview again."
@@ -120,7 +120,7 @@ class Pending:
 
 
 RESULT = TypeAdapter(Result)
-CHECKS_WAIT = "A required check hasn't succeeded on this head, or another check is pending or failing."
+CHECKS_WAIT = "A required check hasn't passed, or another check is pending or failing."
 WORKFLOW_FILES = "This change edits GitHub workflow files, and Launchplane isn't allowed to merge those. Move them out of it."
 
 
@@ -352,7 +352,7 @@ def request_preview(
         return waiting("The preview is finishing its pause.", "Preview worker")
     last = last_lane_request(env, row.ids[0], lane)
     if pending and pending.started:
-        return follow_start(env, source, publication, pending, last)
+        return follow_start(env, source, publication, pending, last, lane)
     if paused:
         queue_wake(env, row, lane)
     # A source event never repeats a start someone cancelled. A press does.
@@ -370,13 +370,19 @@ def starts_build(request: MoveRequest, publication: Publication) -> bool:
     return request.work == Work.MOVE and (request.run, request.build) == (str(publication.run), publication.build)
 
 
-def follow_start(env: api.Environment, source: Publisher, publication: Publication, pending: Pending, last: MoveRequest) -> Result:
+def follow_start(
+    env: api.Environment, source: Publisher, publication: Publication, pending: Pending, last: MoveRequest, lane: str
+) -> Result:
     ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
             return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
         return waiting(PREVIEW_STARTING, "Preview worker")
-    return waiting(wake_reason(env, source.repository) or PREVIEW_STARTING, "Preview worker")
+    held = wake_reason(env, source.repository)
+    if held == f"Waiting for a readable host for {lane}.":
+        return waiting("The preview's server isn't answering.", "Preview worker")
+    # The other waits are Launchplane's own steps, and may be about another preview.
+    return waiting(PREVIEW_STARTING if held.startswith("Waiting") else held or PREVIEW_STARTING, "Preview worker")
 
 
 def prepare_client_review(env: api.Environment, product: str, number: int) -> Result:
@@ -479,7 +485,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
         if not preview and not host.checks_passed(change):
             return waiting(CHECKS_WAIT, "CI or change author")
     if change.readiness == MergeReadiness.CHECKS:
-        return waiting("Checks are pending or failing on this head.", "CI or change author")
+        return waiting("Checks are pending or failing.", "CI or change author")
     if change.readiness not in (MergeReadiness.READY, MergeReadiness.REQUIREMENTS) or (not preview and not change.candidate):
         return waiting("The git host is still checking mergeability.", "Git host")
     return None

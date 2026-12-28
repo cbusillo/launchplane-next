@@ -19,7 +19,7 @@ from .. import client_asks, merges, moves, site_changes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import PRELAUNCH
-from ..requests import LaneRegistration, MoveRequest, records
+from ..requests import MoveRequest, records
 from .test_merges import BASE, BUILD, CHANGE, HEAD, LANDED, PRODUCT, TREE, MergeFixture, review_client
 
 OPENED = OpenChange(CHANGE.number, "Internal fix", "## Client test notes\n\nOrder totals include shipping.", HEAD)
@@ -133,16 +133,17 @@ class TestSiteChanges(MergeFixture):
             self.assertIsNone(row.action_ask())
         return row
 
-    def _end_preview_start(self, stands: Stands) -> MoveRequest:
+    def _end_preview_start(self, stands: Stands, work: Work = Work.MOVE) -> MoveRequest:
         lane = f"preview-{CHANGE.number}"
-        start = {"product": PRODUCT, "product_id": self.product.id, "lane": lane, "work": Work.MOVE, "run": "1", "build": BUILD}
+        start = {"product": PRODUCT, "product_id": self.product.id, "lane": lane, "work": work, "run": "1", "build": BUILD}
         return records(self.env, MoveRequest).create(start | {"stands": stands})
 
     def test_one_press_asks_when_the_preview_is_ready_with_no_page_open(self) -> None:
         self._assign_client()
         name = self.product["client_id"].display_name
         self._press_while_the_preview_starts()
-        self.assertEqual(self._shown(), (f"The preview is starting. {name} is asked when it's ready.", "Launchplane", False, False))
+        waits = f"{merges.PREVIEW_STARTING} {name} is asked when it's ready."
+        self.assertEqual(self._shown(), (waits, "Launchplane", False, False))
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
         self.assertFalse(self.receipts.search_count([("change", "=", CHANGE.number)]))
@@ -200,7 +201,7 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual((asked.lane, asked.run, key), (ended.lane, 1, f"restart-preview:{ended.id}"))
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
-        self.assertIn("The preview is starting.", self._shown()[0])
+        self.assertIn("Getting the preview ready.", self._shown()[0])
 
     def test_a_start_already_under_way_at_the_press_still_ends_the_ask_when_it_is_cancelled(self) -> None:
         self._assign_client()
@@ -226,10 +227,16 @@ class TestSiteChanges(MergeFixture):
         wake.assert_called_once()
         with (
             patch.object(merges, "read_preview", return_value=PreviewReading("")),
-            patch.object(merges, "wake_reason", return_value="Waiting for a readable host for preview-42."),
+            patch.object(
+                merges,
+                "wake_reason",
+                side_effect=["Waiting for a readable host for preview-42.", "Waiting to confirm the open previews."],
+            ),
         ):
             self._work()
-        self.assertIn("Waiting for a readable host", self._shown()[0])
+            self.assertIn("server isn't answering", self._shown()[0])
+            self._work()
+        self.assertIn(merges.PREVIEW_STARTING, self._shown()[0])
 
     def test_a_decline_given_while_the_ask_is_prepared_stands(self) -> None:
         client = self._assign_client()
@@ -259,7 +266,7 @@ class TestSiteChanges(MergeFixture):
         ):
             self.assertIsNone(row.action_assign_server())
         assign.assert_called_once()
-        self.assertIn("The preview is starting.", self._shown()[0])
+        self.assertIn("Getting the preview ready.", self._shown()[0])
 
     def test_a_site_without_the_merge_app_still_lists_its_changes(self) -> None:
         self._assign_client()
@@ -283,10 +290,13 @@ class TestSiteChanges(MergeFixture):
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
 
-    def test_only_a_registered_preview_gets_a_link(self) -> None:
+    def test_only_a_preview_that_can_open_gets_a_link(self) -> None:
+        self._end_preview_start(Stands.FAILED)
         self.assertFalse(self._row().preview)
-        records(self.env(su=True), LaneRegistration).create([{"product_id": self.product.id, "name": f"preview-{CHANGE.number}"}])
+        self._end_preview_start(Stands.DONE)
         self.assertEqual(self._row().preview, preview_link(PRODUCT, CHANGE.number))
+        self._end_preview_start(Stands.DONE, Work.RETIRE)
+        self.assertFalse(self._row().preview)
 
     def test_one_administrators_window_never_reaches_another_and_a_client_reads_nothing(self) -> None:
         row = self._row()

@@ -18,6 +18,7 @@ from launchplane.git_host import (
     merge_host,
     review_host,
 )
+from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.secret_boundary import JsonValue
 
@@ -47,11 +48,11 @@ from .merges import (
 )
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import AUTOMATIC
-from .preview_idle import preview_link
+from .preview_idle import latest_preview_move, preview_link
 from .recovery import open_form
 from .release_start import NOTHING_TO_TEST
 from .reports import Product
-from .requests import LaneRegistration, records
+from .requests import records
 from .store import RequestStore
 
 LANDED = ("merged", "already_merged")
@@ -237,11 +238,9 @@ class SiteChange(models.TransientModel):
 
     def _compute_preview(self) -> None:
         for row in self:
-            lane = fields.Domain(
-                [("product_id", "=", row["product_id"].id), ("name", "=", f"preview-{row.number}"), ("placement_only", "=", False)]
-            )
-            served = records(self.env, LaneRegistration).search_count(lane, limit=1)
-            row.preview = preview_link(str(row["product_id"].name), int(row.number)) if served else False
+            site, number = row["product_id"], int(row.number)
+            opened = latest_preview_move(self.env, site.id, f"preview-{number}")
+            row.preview = preview_link(str(site.name), number) if opened and opened.work != Work.RETIRE else False
 
     def _open_window(self, title: str, result: Result) -> dict[str, Any]:
         ready = result.outcome == "ready"
