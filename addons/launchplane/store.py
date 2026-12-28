@@ -2072,10 +2072,12 @@ class RequestStore:
     # One start is considered at a time, and the next one sees this one at work. The server is read before any record is locked.
     @contextmanager
     def room_to_start(self, request: int) -> Generator[bool]:
-        from .preview_idle import starts_preview, wait_for_room
+        from .preview_idle import preview_start, wait_for_room
 
         with self.transaction() as env:
-            starting = starts_preview(records(env, MoveRequest).browse(request))
+            row = records(env, MoveRequest).browse(request)
+            # Work that is taken up again has its room.
+            starting = preview_start(row) if row.stands == Stands.WAITING else None
         if self.server is None or starting is None:
             yield True
             return

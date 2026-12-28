@@ -186,6 +186,9 @@ class TestPreviewIdle(TransactionCase):
             self.assertEqual((second.stands, second.waiting_for, second.overdue), (Stands.WAITING, SERVER_ROOM, False))
             self.assertIn("preview 20", second.error or "")
             self.assertFalse(second["attempt_ids"])
+            host.server_use.side_effect = ContainerHostError("Fixture")
+            self.assertTrue(self.store.take_up(first.ids[0]), "Interrupted work continues in the room it has.")
+            host.server_use.side_effect = None
             first.record_end(Stands.DONE)
             second.retry_at = False
             self.assertTrue(self.store.take_up(second.ids[0]))

@@ -182,8 +182,8 @@ class PreviewStart(NamedTuple):
     background: bool
 
 
-# What a request brings to its server once it starts. Every other kind of work brings nothing, or is not a preview's.
-def starts_preview(row: MoveRequest) -> PreviewStart | None:
+# What a preview's request brings to its server, or nothing for work that brings no more than it finds there.
+def preview_start(row: MoveRequest) -> PreviewStart | None:
     if not PREVIEW.fullmatch(str(row.lane)) or row.work not in (Work.MOVE, Work.END_MAINTENANCE):
         return None
     try:
@@ -198,7 +198,7 @@ def starts_preview(row: MoveRequest) -> PreviewStart | None:
 def previews_at_work(store: RequestStore) -> list[PreviewStart]:
     with store.transaction() as env:
         rows = records(env, MoveRequest).search([*store.on_host(), ("stands", "=", Stands.WORKING), ("lane", "=like", "preview-%")])
-        return [start for row in rows if (start := starts_preview(row))]
+        return [start for row in rows if (start := preview_start(row))]
 
 
 def size_of(host: ContainerHost, server: ServerUse, start: PreviewStart) -> Limit:
