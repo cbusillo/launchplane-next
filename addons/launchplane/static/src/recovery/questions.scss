@@ -15,3 +15,5 @@
     }
 }
 .lp_changes { white-space: pre-line; }
+// On a phone Odoo folds a status bar to its current step, and grays it when nobody can change it.
+.lp_steps .dropdown-toggle { color: var(--lp-brand) !important; }
