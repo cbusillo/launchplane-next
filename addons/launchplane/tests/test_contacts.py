@@ -56,10 +56,12 @@ class TestContacts(TransactionCase):
             self.env["base.partner.merge.automatic.wizard"]
             .with_user(operator)
             .create(
-                {
-                    "partner_ids": [fields.Command.set((destination | sources).ids)],
-                    "dst_partner_id": destination.id,
-                }
+                [
+                    {
+                        "partner_ids": [fields.Command.set((destination | sources).ids)],
+                        "dst_partner_id": destination.id,
+                    }
+                ]
             )
         )
         # noinspection PyUnresolvedReferences
@@ -68,12 +70,14 @@ class TestContacts(TransactionCase):
     @staticmethod
     def _add_id(contact: models.BaseModel, system: str, identifier: str) -> models.BaseModel:
         return contact.env["external.id"].create(
-            {
-                "res_model": "res.partner",
-                "res_id": contact.id,
-                "system_id": contact.env.ref(f"launchplane.external_system_{system}").id,
-                "external_id": identifier,
-            }
+            [
+                {
+                    "res_model": "res.partner",
+                    "res_id": contact.id,
+                    "system_id": contact.env.ref(f"launchplane.external_system_{system}").id,
+                    "external_id": identifier,
+                }
+            ]
         )
 
     def test_native_contact_merge_keeps_all_private_notes_and_external_ids_on_the_survivor(self) -> None:
@@ -139,7 +143,7 @@ class TestContacts(TransactionCase):
         agent = self._user("notes.agent", "launchplane.group_agent")
         admin = self._user("notes.admin", "base.group_system")
         contact = portal["partner_id"].with_user(director)
-        contact.write({NOTES: "Private fixture", "comment": "Shared fixture"})
+        contact.write({NOTES: "Private fixture", "function": "Shared fixture"})
         self.assertIn(f'name="{NOTES}"', self._form(director))
         self.assertEqual(contact.read([NOTES])[0][NOTES], "Private fixture")
         self.assertNotIn('name="external_ids"', self._form(portal))
@@ -148,7 +152,7 @@ class TestContacts(TransactionCase):
                 visible = contact.with_user(user)
                 self.assertNotIn(NOTES, self._form(user))
                 self.assertNotIn(NOTES, visible.fields_get([NOTES]))
-                self.assertIn("Shared fixture", visible.read(["comment"])[0]["comment"])
+                self.assertEqual("Shared fixture", visible.read(["function"])[0]["function"])
                 with cast(TestCase, self).assertRaises(AccessError):
                     visible.read([NOTES])
                 with cast(TestCase, self).assertRaises(AccessError):

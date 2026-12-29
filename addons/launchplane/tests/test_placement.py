@@ -323,6 +323,19 @@ class TestPlacement(HttpCase):
         self.assertEqual(request["applied_settings"], {SIZE_SETTING: size.model_dump()})
         self.assertEqual(description.with_testing_settings(store.move_settings(request)).testing_settings, {})
 
+    def test_a_closed_change_is_followed_to_each_server_unless_work_on_it_has_not_ended(self) -> None:
+        from ..event_intake import follow_preview
+
+        product, source, target = self.product.ids[0], self.source.ids[0], self.target.ids[0]
+        for server in (source, target):
+            follow_preview(self.env, product, "preview-41", server)
+            lane = self.registrations.search([("product_id", "=", product), ("name", "=", "preview-41")])
+            self.assertEqual(lane["host_id"].id, server)
+        work = {"product": self.product.name, "product_id": product, "lane": "preview-41", "work": Work.MOVE}
+        records(self.env, MoveRequest).create(work)
+        follow_preview(self.env, product, "preview-41", source)
+        self.assertEqual(lane["host_id"], self.target)
+
     def test_placing_empty_previews_does_not_enqueue_close_checks(self) -> None:
         for number in range(1, 7):
             self.assertEqual(self.assign(f"preview-{number}").status_code, 200)

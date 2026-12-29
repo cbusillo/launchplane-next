@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -6,6 +7,8 @@ from http import HTTPStatus
 from itertools import count
 from pathlib import Path
 from threading import Event
+from types import MappingProxyType
+from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -30,9 +33,10 @@ from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
 from .controllers import current, json_response
-from .hosts import lane_host
+from .hosts import lane_host, waiting_hosts
+from .preview_idle import pending_preview_move
 from .reports import Product
-from .requests import PREVIEW, MoveRequest, records
+from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import (
     EventAdmission,
     EventUnchanged,
@@ -231,6 +235,35 @@ def open_preview_publication(
         return None
 
 
+# A preview can outlive its record, so every server is asked which changes it holds a preview of.
+def previews_on_servers(registry: Registry, product: str) -> dict[int, list[int]]:
+    holders: dict[int, list[int]] = {}
+    with registry.cursor() as cr:
+        targets = waiting_hosts(api.Environment(cr, SUPERUSER_ID, {}), set(), set())
+    for target in targets:
+        try:
+            host = target.connect(process_secrets, reading=True)
+            with closing(host.client):
+                for number in host.previews_of(product):
+                    holders.setdefault(number, []).append(cast(int, target.id))
+        except ContainerHostError as error:
+            _logger.warning("Could not look for forgotten previews of %s on %s: %s", product, target.name, error)
+    return holders
+
+
+# A lane is retired on the server its record names, so the record visits each server that holds the preview in turn.
+# While work there has not ended it stays, and the retirement is asked for where it is.
+def follow_preview(env: api.Environment, product: int, lane: str, server: int | None) -> None:
+    if server is None:
+        return
+    lanes = records(env, LaneRegistration)
+    known = lanes.search([("product_id", "=", product), ("name", "=", lane)])
+    if not known:
+        lanes.create([{"product_id": product, "name": lane, "host_id": server}])
+    elif known["host_id"].id != server and not pending_preview_move(env, product, lane):
+        known.write({"host_id": server})
+
+
 def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -241,9 +274,10 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         product, product_id = str(record.name), record.ids[0]
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
         bot = RequestStore.is_bot(record)
+    holders = {} if bot else previews_on_servers(registry, product)
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
+        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot, holders=holders)
 
 
 def listed_previews(git: EventSource, registered: set[int], waiting: list[str]) -> PreviewChanges:
@@ -263,9 +297,10 @@ def reconcile_publications(
     stopped: Event,
     *,
     previews: bool = True,
+    holders: Mapping[int, list[int]] = MappingProxyType({}),
 ) -> str:
     waiting: list[str] = []
-    changes = listed_previews(git, registered, waiting) if previews else PreviewChanges([], set(), set())
+    changes = listed_previews(git, registered.union(holders), waiting) if previews else PreviewChanges([], set(), set())
     waiting.extend(f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed))
     sleeping = False
 
@@ -283,7 +318,10 @@ def reconcile_publications(
             waiting.append(str(error) if isinstance(error, Refused) else f"Waiting for a readable host for {lane}.")
 
     for number in sorted(changes.closed):
-        deliver(f"preview-{number}", None)
+        for server in holders.get(number, [None]):
+            with registry.cursor() as cr:
+                follow_preview(api.Environment(cr, SUPERUSER_ID, {}), product_id, f"preview-{number}", server)
+            deliver(f"preview-{number}", None)
     for change in (row for row in changes.opened if row.same_repository):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)

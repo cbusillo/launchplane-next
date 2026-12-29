@@ -610,12 +610,16 @@ def check_event(
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
     domain = lane_request_domain(product.ids[0], asked.lane)
-    last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
+        here = fields.Domain("host_id", "=", assigned_host(product, asked.lane).id)
+        last = requests.search(domain & here, order="id desc", limit=1)
         vacant = not active and not observed.route.names and not observed.instances and not observed.background_services
-        if vacant and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
+        retired = last.work == Work.RETIRE and last.stands == Stands.DONE
+        # What an automatic retirement left on this server, it kept on purpose.
+        if vacant and ((retired and automatic_request(last)) or ((retired or not last) and not observed.data_sets)):
             raise EventUnchanged()
         return
+    last = requests.search(domain, order="id desc", limit=1)
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
@@ -752,12 +756,13 @@ class RequestStore:
             row = records(env, MoveRequest).search([("generation", "=", generation), ("work", "=", Work.RETIRE)], limit=1)
             return bool(row and PREVIEW.fullmatch(str(row.lane)) and automatic_request(row))
 
-    def owns_lane(self, generation: str, reading: Reading) -> bool:
+    # A closed preview's data goes even where no record says who made it, but never what another product is known to own.
+    def may_delete_lane(self, generation: str, reading: Reading) -> bool:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            resolved = resolve(env, reading, None)
-            owners = lane_owners(resolved.reading, resolved.owners)
-            return bool(row["product_id"] and owners.get((str(row.product), str(row.lane))) == row["product_id"].id)
+            owners = resolve(env, reading, None).owners
+            here = {owner for (product, lane, _), owner in owners.items() if (product, lane) == (row.product, row.lane)}
+            return bool(row["product_id"]) and here <= {row["product_id"].id}
 
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed

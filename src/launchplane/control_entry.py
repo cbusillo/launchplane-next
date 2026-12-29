@@ -145,7 +145,7 @@ def prepare(control: InstalledControl, publication: Publication | None, serving_
         reason = "The working control build changed after qualification."
         raise Stopped(reason)
     original_facts: dict[str, JsonValue] = original.model_dump(mode="json")
-    original_facts.update(settings_revision=original.settings_revision, size_mark=original.size_mark, events=original.events)
+    original_facts.update(size_mark=original.size_mark, events=original.events)
     payload: dict[str, JsonValue] = {
         "original": original_facts,
         "working_image": image.id,

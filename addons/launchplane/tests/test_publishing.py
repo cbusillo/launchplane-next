@@ -1,15 +1,17 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
 from unittest.mock import create_autospec, patch
 
+from odoo import fields
 from odoo.exceptions import ValidationError
 from odoo.tests import TransactionCase
 
 import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
+from launchplane.instance import DataSet, InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Refused, Stands
@@ -19,7 +21,7 @@ from launchplane.workflow import Publisher
 from .. import requests as request_model
 from .. import store
 from ..reports import Product as ProductRecord
-from ..requests import applied_to_lane, records
+from ..requests import LaneRegistration, applied_to_lane, records
 from .test_release_reviews import ODOO_DESCRIPTION
 
 
@@ -482,6 +484,57 @@ class TestPublishing(TransactionCase):
             reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
         self.assertFalse(reason)
         self.assertCountEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
+
+    def test_a_preview_nobody_remembers_is_found_on_its_server_and_removed_once_its_change_closed(self) -> None:
+        from threading import Event
+        from unittest.mock import MagicMock
+
+        from launchplane.docker_answers import ContainerHostError
+
+        from .. import event_intake
+        from ..hosts import default_host_record
+
+        self.event_move("preview-5")
+        server = default_host_record(self.env).id
+        holds, silent = MagicMock(id=server), MagicMock(id=0)
+        holds.connect.return_value.previews_of.return_value = {5, 41, 42}
+        silent.connect.side_effect = ContainerHostError("Fixture")
+        git = MagicMock()
+        git.source = Publisher(**self.source)
+        wake = event_intake.Wake(self.source["repository"], 1, "wake")
+        lanes = fields.Domain([("product_id", "=", self.site.id), ("name", "=like", "preview-4_")])
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "reader", return_value=nullcontext(MagicMock())),
+            patch.object(event_intake, "EventSource", return_value=git),
+            patch.object(event_intake, "waiting_hosts", return_value=[silent, holds]),
+            patch.object(event_intake, "admit_event") as admit,
+        ):
+            git.previews.side_effect = GitHostError("GitHub does not answer.")
+            self.assertTrue(event_intake.reconcile(self.env.registry, wake, Event()))
+            self.assertFalse(records(self.env, LaneRegistration).search(lanes))
+            admit.assert_not_called()
+            git.previews.side_effect = None
+            git.previews.return_value = git_host.PreviewChanges([], {41}, {42})
+            event_intake.reconcile(self.env.registry, wake, Event())
+        git.previews.assert_called_with({5, 41, 42})
+        self.assertEqual([call.args[-2:] for call in admit.call_args_list], [("preview-41", None)])
+        found = records(self.env, LaneRegistration).search(lanes)
+        self.assertEqual((found.name, found["host_id"].id), ("preview-41", server))
+
+    def test_data_left_without_its_preview_is_asked_to_go_once(self) -> None:
+        asked = Asked(product="site", lane="preview-41", work=Work.RETIRE)
+        nothing = LaneReading("site", asked.lane, LaneRoute(None, None))
+        requests = records(self.env, store.MoveRequest)
+        with self.raises(store.EventUnchanged):
+            store.check_event(self.env, self.site, asked, None, nothing, requests.browse())
+        left = DataSet(product="site", lane=asked.lane, data_set="d1", networks=(), volumes=("d1",), databases=())
+        holding = replace(nothing, data_sets=(left,))
+        store.check_event(self.env, self.site, asked, None, holding, requests.browse())
+        place = {"product_id": self.site.id, "product": "site", "lane": asked.lane, "work": Work.RETIRE, "stands": Stands.DONE}
+        requests.create(place | {"host_id": self.site["host_id"].id, "asked_by": store.EVENT_ACTOR})
+        with self.raises(store.EventUnchanged):
+            store.check_event(self.env, self.site, asked, None, holding, requests.browse())
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event
