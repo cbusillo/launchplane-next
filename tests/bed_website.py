@@ -5,7 +5,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -424,6 +424,13 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
         client.swarm.leave(force=True)
 
 
+def staged_site(site: Website) -> tuple[str, Site]:
+    facts = {"docker_id": site.host.client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80}
+    behind = {"ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/", "events": False}
+    old = Site.model_validate(facts | behind | {"product": site.product})
+    return f"{old.rule_name}.yml", old
+
+
 def publish(site: Website) -> None:
     client = site.host.client
     client.containers.run(REGISTRY_IMAGE, name="old-registry", ports={"5000/tcp": ("127.0.0.1", 5000)}, detach=True)
@@ -534,11 +541,7 @@ def exercise_takeover(base: str) -> None:
             sleep(1)
         site.check_forms("one", "operator")
 
-        facts = {"docker_id": client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80, "events": False}
-        old = Site.model_validate(
-            facts | {"product": site.product, "ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/"}
-        )
-        override = f"{old.rule_name}.yml"
+        override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
             staged = io.StringIO()
@@ -703,13 +706,12 @@ def start_swarm_pair(site: Website, postgres: str) -> Pair:
     mounts = [Mount(CLUSTER, VOLUME)]
     client.services.create(postgres, name=DB, networks=[INGRESS], env=settings, mounts=mounts, endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
     pair = Pair(client)
-    for _ in range(60):
-        with suppress(AssertionError, IndexError, TypeError):
-            [task] = pair.tasks(DB)
-            ask_database(str(task.id), LOGIN, "unused", "CREATE DATABASE shop;")
-            ask_database(str(task.id), LOGIN, "shop", SEED)
-            break
-        sleep(1)
+    # While the image sets a new cluster up, its server answers on the socket only and then restarts.
+    while not (tasks := pair.tasks(DB)) or tasks[0].exec_run(["pg_isready", "-h", "127.0.0.1", "-U", LOGIN]).exit_code:
+        sleep(0.5)
+    task = str(tasks[0].id)
+    ask_database(task, LOGIN, "unused", "CREATE DATABASE shop;")
+    ask_database(task, LOGIN, "shop", SEED)
     client.services.create(site.images["one"], name=OLD, networks=[INGRESS], env=[address], endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
     return pair
 
@@ -844,14 +846,11 @@ def exercise_database(base: str, postgres: str) -> None:
             assert ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS) == before
             pair.swap()
 
-            facts = {"docker_id": client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80, "events": False}
-            old = Site.model_validate(
-                facts | {"product": site.product, "ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/"}
-            )
+            override, old = staged_site(site)
             staged = io.StringIO()
             with redirect_stdout(staged):
                 prepare(host, old, None)
-            tool.write(f"{old.rule_name}.yml", staged.getvalue())
+            tool.write(override, staged.getvalue())
             prepare(host, old, "https://127.0.0.1")
 
             pauses["practice"] = forms.pause_during(lambda: rehearse(site, postgres))

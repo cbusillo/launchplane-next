@@ -46,7 +46,7 @@ def test_a_site_without_files_is_copied_and_loaded_from_its_database_alone() -> 
     host, started = host_whose_loaders_end(0, 0, 0, 0, 0)
     copy = copy_serving_pair(host, replace(SOURCE, filestore_path=None), SERVING_DATABASE, WORK)
     load_stopped_pair(host, copy, DECLARED, WORK)
-    assert len(started) == 5
+    assert [image for image, _ in started] == [OLD_IMAGE, OLD_IMAGE, OLD_IMAGE, DECLARED, OVERLAY_IMAGE]
     assert str(SOURCE.filestore_path) not in {source for _, mounted in started for source in mounted}
 
 

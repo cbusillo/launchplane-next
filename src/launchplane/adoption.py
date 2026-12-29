@@ -103,7 +103,7 @@ def serving_container(host: ContainerHost, name: str) -> Container:
 
 
 def writable_paths(mounts: list[dict[str, object]]) -> str:
-    return ", ".join(str(mount["Destination"]) for mount in mounts if mount["RW"])
+    return ", ".join(f"{mount['Destination']}" for mount in mounts if mount["RW"])
 
 
 def refuse_kept_files(rows: list[dict[str, object]]) -> None:

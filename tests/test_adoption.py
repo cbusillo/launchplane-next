@@ -157,9 +157,10 @@ def test_a_website_that_names_no_database_never_moves_the_clusters_default_one(
 
 def test_files_a_websites_web_or_job_keeps_are_never_left_behind() -> None:
     web: dict[str, object] = {"Mounts": [{"Destination": "/etc/site", "RW": False}]}
+    job: dict[str, object] = {"Mounts": [{"Destination": "/app/exports", "RW": True}]}
     refuse_kept_files([web])
     with pytest.raises(ContainerHostRefused, match="/app/exports"):
-        refuse_kept_files([web, {"Mounts": [{"Destination": "/app/exports", "RW": True}]}])
+        refuse_kept_files([web, job])
 
 
 def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:
