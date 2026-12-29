@@ -13,7 +13,7 @@ from launchplane.telling import TO_PUT_BACK
 
 from ..recovery import eastern
 from ..release_actions import RecordedRelease
-from ..release_history import tell_steps
+from ..site_history import tell_steps
 
 # The order one ordinary release of an Odoo site recorded, and the second of each.
 ORDINARY = (
@@ -57,7 +57,7 @@ class TestReleaseActions(TransactionCase):
                 }
             ]
         )
-        self.began = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(days=3)
+        self.began = datetime(2026, 12, 3, 17)  # noqa: DTZ001
 
     def release(self, **values: object) -> Any:  # noqa: ANN401
         common = {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production"}
@@ -219,7 +219,8 @@ class TestReleaseActions(TransactionCase):
         self.assertEqual(self.seconds_told(job), {"backup": [2, 7], "update": [7, 17, 38, 47, 62, 76, 78], "checks": [90, 92]})
         self.assertEqual([length for length, _ in tell_steps(job).values()], ["5 s", "1 min 11 s", "22 s"])
         self.assertEqual(len(job.recorded_ids), len(ORDINARY))
-        self.assertFalse(job.page_changes)
+        texts = "\n".join(lines for _, lines in tell_steps(job).values())
+        self.assertRegex(texts, "(?s)closed.*copied.*updated.*passed.*in place.*passed.*opened.*jobs.*removed")
 
     def test_a_release_that_ended_early_stops_at_the_step_it_reached(self) -> None:
         failed = (*ORDINARY[:9], (48, ("start", "old")), (55, ("route", "old")))
@@ -244,6 +245,19 @@ class TestReleaseActions(TransactionCase):
         self.assertEqual(told["update"], [7, 17, 40, 207, 217, 238, 247, 262, 276, 278])
         self.assertEqual([length for length, _ in tell_steps(job).values()], ["5 s", "", "22 s"])
 
+    def test_a_new_try_after_going_back_starts_again_at_its_backup(self) -> None:
+        job = self.release()
+        for second, did in (*ORDINARY[:5], (30, ("start", "old")), (40, ("route", "old"))):
+            self.record(job, second, did)
+        job.write({"attempt_ids": [fields.Command.create({})]})
+        again = int((self.began + timedelta(seconds=60)).replace(tzinfo=UTC).timestamp())
+        job.write({"release_backup_task": f"UPID:node:0001:0002:{again:X}:vzdump:200:user:"})
+        self.assertEqual(self.seconds_told(job), {"backup": [7, 60], "update": [7, 17, 40]})
+        under_way = tell_steps(job)["backup"][0]
+        job.stands = "failed"
+        self.assertNotIn(tell_steps(job)["backup"][0], ("", under_way))
+        self.assertFalse(tell_steps(job)["update"][0])
+
     def test_what_the_records_do_not_say_is_left_out(self) -> None:
         job = self.finished("done")
         job.release_backup_task = False
@@ -251,6 +265,8 @@ class TestReleaseActions(TransactionCase):
         self.assertFalse(tell_steps(job)["backup"][0])
         job.release_pause_observed_at = self.began
         self.assertEqual(self.seconds_told(job)["update"], [7, 17, 38, 47, 62, 76, 90, 92], "Nobody saw it open.")
+        self.assertFalse(tell_steps(job)["update"][0])
+        self.assertIn("offline", job.page_outcome)
         job.release_pause_observed_at = False
         stopped = self.finished("failed", ORDINARY[:1])
         stopped.release_backup_task = False
@@ -272,22 +288,13 @@ class TestReleaseActions(TransactionCase):
         form = self.env.ref("launchplane.request_form").id
 
         def shown(user: models.BaseModel) -> set[str]:
-            seen = job.with_user(user)
-            page = etree.fromstring(seen.get_views([(form, "form")])["views"]["form"]["arch"])
-            return {str(field.get("name")) for field in page.xpath("//field")} | set(seen.fields_get())
+            page = etree.fromstring(job.with_user(user).get_views([(form, "form")])["views"]["form"]["arch"])
+            return {str(field.get("name")) for field in page.xpath("//field")}
 
-        only_admin = {
-            "page_name",
-            "page_changes",
-            "page_who",
-            "page_outcome",
-            "backup_lines",
-            "update_lines",
-            "checks_lines",
-            "recorded_ids",
-        }
+        lengths = {f"{step}_{part}" for step in ("backup", "update", "checks") for part in ("length", "lines")}
+        only_admin = lengths | {"page_name", "page_changes", "page_who", "page_outcome", "recorded_ids"}
         self.assertLessEqual(only_admin, shown(self.env.ref("base.user_admin")))
-        self.assertFalse(only_admin & shown(client))
+        self.assertFalse(only_admin & (shown(client) | set(job.with_user(client).fields_get())))
 
     def person(self, name: str) -> Any:  # noqa: ANN401
         return self.env["res.users"].create({"name": name, "login": name})
@@ -308,6 +315,7 @@ class TestReleaseActions(TransactionCase):
         self.assertRegex(failed.page_who, "^Started by Bob")
         failed["release_review_id"].asked_by_id = False
         failed.write({"asked_by_id": False, "asked_by": "Bob"})
+        failed.invalidate_recordset()
         self.assertEqual(failed.page_who.count("Bob"), 1, "A saved name alone may be the same person.")
         waiting = self.accepted(self.release(stands="waiting", attempt_ids=[]), ann, bob)
         self.assertNotRegex(waiting.page_who, "Started|Released")
@@ -317,6 +325,18 @@ class TestReleaseActions(TransactionCase):
         self.assertRegex(hotfix.page_who, "^Released by Ann")
         self.assertNotIn("Bob", hotfix.page_who)
         self.assertNotIn("outage", hotfix.page_changes or "")
+        reopened = self.finished("failed", release_verdict="committed", saved_answer={"outcome": Outcome.PUBLIC_CHECK_FAILED})
+        self.assertNotIn("Released", self.accepted(reopened, ann, bob).page_who)
+
+    def test_a_failed_release_says_it_was_tried_again_only_once_that_began(self) -> None:
+        job, later = self.finished("failed"), self.release(stands="waiting", attempt_ids=[])
+        alone = job.page_outcome
+        job.replaced_by_id = later
+        job.invalidate_recordset()
+        self.assertEqual(job.page_outcome, alone)
+        later.attempt_ids = [fields.Command.create({})]
+        job.invalidate_recordset()
+        self.assertNotEqual(job.page_outcome, alone)
 
     def test_a_past_release_never_claims_to_be_live(self) -> None:
         self.assertFalse(self.finished("done", release_verdict="committed").page_outcome)
@@ -325,8 +345,8 @@ class TestReleaseActions(TransactionCase):
         replaced = self.release(stands="replaced", attempt_ids=[])
         self.assertTrue(replaced.page_outcome)
 
-    def test_the_notes_go_through_the_same_masking_as_everywhere_else(self) -> None:
-        job = self.finished("done", saved_release_changes="Client change: Bins sorted by shelf")
+    def test_all_the_accepted_notes_show_but_only_through_the_masking(self) -> None:
+        job = self.accepted(self.finished("done"), self.person("Ann"), self.person("Bob"), changes="- Bins sorted\n- Faster search")
         admin = job.with_user(self.env.ref("base.user_admin"))
 
         def withhold(_row: object, body: dict[str, object], _checks: object) -> dict[str, object]:
@@ -335,7 +355,7 @@ class TestReleaseActions(TransactionCase):
         def keep(_row: object, body: dict[str, object], _checks: object) -> dict[str, object]:
             return body
 
-        for mask, shown in ((withhold, False), (keep, True)):
+        for mask, shown in ((withhold, 0), (keep, 2)):
             admin.invalidate_recordset()
-            with patch("odoo.addons.launchplane.boundary.mask_history", side_effect=mask):
-                self.assertEqual("Bins" in (admin.page_changes or ""), shown)
+            with patch("odoo.addons.launchplane.site_history.mask_history", side_effect=mask):
+                self.assertEqual(len((admin.page_changes or "").splitlines()), shown)

@@ -51,9 +51,11 @@ class RecordedRelease:
         for attempt in attempts:
             # Whatever the last attempt was doing, it does no longer.
             self.now = ""
+            # The old version came back, so this attempt starts over with a new backup.
+            if self.returned:
+                self.step = "backup"
             for event in attempt["event_ids"]:
                 self.read(event)
-                self.tell(event)
 
     def read(self, event: EventRecord) -> None:
         did, sent = str(event["saved_did"]), cast(dict[str, Any], event["saved_action"] or {})
@@ -68,11 +70,10 @@ class RecordedRelease:
             self.read_command(str(sent["verb"]), str(sent.get("container")))
         else:
             self.read_line(did)
+        self.tell(event, did, sent, at)
 
     # Only what is over has a line of its own.
-    def tell(self, event: EventRecord) -> None:
-        did, sent = str(event["saved_did"]), cast(dict[str, Any], event["saved_action"] or {})
-        at = confirmed_at(event)
+    def tell(self, event: EventRecord, did: str, sent: dict[str, Any], at: datetime | None) -> None:
         if "web_address" in sent and at:
             self.tell_route(sent.get("to"), at)
         elif "verb" in sent and at:
@@ -90,10 +91,12 @@ class RecordedRelease:
                 self.add(at, "Backup finished")
                 self.step = "update"
             self.add(at, "Site closed")
+        # Written, but not yet seen online.
+        elif self.offline or not to:
+            pass
         elif to == self.original:
             self.add(at, f"{self.leaving.capitalize()} back")
-        # Written, but not yet seen online.
-        elif to and not self.offline:
+        else:
             self.add(at, "Site opened")
             self.step = "checks"
         self.switches += 1

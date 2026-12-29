@@ -5,10 +5,11 @@ from typing import Any, cast
 from odoo import api, fields, models
 
 from launchplane.guest_backup import task_began
-from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.record import Stands
+from launchplane.steps import Outcome
 
+from .boundary import mask_history
 from .description import site_or_bot
 from .merges import without_form_words
 from .recovery import ACTIVE, day_and_time, eastern, planned, work_line
@@ -17,6 +18,8 @@ from .release_box import followed_state, records_steps, what_waits
 from .release_reviews import bullets
 from .release_state import Stage, minutes_and_seconds, recorded_time, tell_offline, tell_release
 from .requests import EventRecord, MoveRequest
+
+CLOSED_AND_OPENED = 2
 
 
 def is_release(row: MoveRequest) -> bool:
@@ -38,15 +41,23 @@ def brings_no_new_version(row: MoveRequest) -> bool:
     return bool(row["rollback_to_id"] or row.sudo()["settings_source_id"])
 
 
-# A hotfix saves why it was urgent. The list's own note says what its version changes.
+# An accepted release keeps its notes on the review. A hotfix keeps why it was urgent there, so the list's note tells its changes.
 def tell_changes(row: MoveRequest) -> str:
-    listed = brings_no_new_version(row) or is_hotfix(row) or row.work == Work.RESTART
-    changes = "" if listed else bullets(without_form_words(str(row.release_changes or "")))
-    return changes or str(row["site_note"] or "")
+    listed = str(row["site_note"] or "")
+    if row.work == Work.RESTART or row.sudo()["settings_source_id"]:
+        return listed
+    notes = row["release_review_id"].sudo().changes or row.sudo()["saved_release_changes"] or ""
+    told = listed if brings_no_new_version(row) or is_hotfix(row) else bullets(without_form_words(str(notes)))
+    return str(told if row.env.su else mask_history(row, {"release_changes": told}, {}).get("release_changes") or "")
+
+
+def went_out(row: MoveRequest) -> bool:
+    answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
+    return row.stands == Stands.DONE or answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED
 
 
 def tell_verb(row: MoveRequest) -> str:
-    if row.release_verdict != Verdict.COMMITTED or row["rollback_to_id"]:
+    if row["rollback_to_id"] or not went_out(row):
         return "Started"
     return "Applied" if row.sudo()["settings_source_id"] else "Released"
 
@@ -60,11 +71,11 @@ def tell_who(row: MoveRequest) -> str:
     asked = str(asker.name or row.asked_by or "")
     if not row["attempt_ids"] or not (accepted or is_own_start):
         return f"Asked for by {asked}." if asked else ""
-    ended = recorded_time(row.ended_at)
-    when = f" {eastern(ended, show_date=True)}" if ended and row.release_verdict == Verdict.COMMITTED else ""
+    verb, ended = tell_verb(row), recorded_time(row.ended_at)
+    when = f" {eastern(ended, show_date=True)}" if ended and verb != "Started" else ""
     who = str(accepted.name) if accepted else asked
     also = f" {asked} asked for it." if accepted and asker and accepted != asker else ""
-    return f"{tell_verb(row)} by {who}{when}.{also}" if who else ""
+    return f"{verb} by {who}{when}.{also}" if who else ""
 
 
 # Only a fresh check can say what is live now, so a past release tells what it did.
@@ -77,15 +88,15 @@ def tell_outcome(row: MoveRequest) -> str:
     lines = {
         Stage.LIVE: "",
         Stage.ENDED: "",
-        Stage.WENT_BACK: "",
         Stage.JOBS_OFF: "Scheduled jobs didn't start.",
         Stage.REPLACED: str(row.client_progress or ""),
     }
     line = lines.get(state.stage, tell_release(state, thing, what_waits(row, state)))
     parts = [line, "" if offline in line else offline]
-    if state.offline_since and row.stands in ACTIVE:
-        parts.append(f"Offline since {eastern(state.offline_since)}.")
-    if row.stands == Stands.FAILED and row["replaced_by_id"]:
+    if state.offline_since:
+        since = f"Offline since {eastern(state.offline_since)}."
+        parts.append(since if row.stands in ACTIVE else f"It ended with the {thing} offline.")
+    if row.stands == Stands.FAILED and row["replaced_by_id"]["attempt_ids"]:
         parts.append("Tried again in the next update.")
     return " ".join(filter(None, parts))
 
@@ -96,16 +107,18 @@ def tell_lines(lines: list[tuple[datetime, str]], *, days: bool) -> str:
     return "\n".join(f"{clock}  {line}" for clock, (_, line) in zip(shown, lines, strict=True))
 
 
-# A release that went back or opened twice has no single length to tell for its update.
-def tell_length(job: MoveRequest, reading: RecordedRelease, step: str) -> str:
+# A length needs one start and one end. A release that went back or opened twice has none for its update.
+def tell_length(job: MoveRequest, reading: RecordedRelease, step: str, began: datetime | None) -> str:
     if step == reading.step and job.stands != Stands.DONE:
         return "Stopped here" if job.stands not in ACTIVE else "Under way" if planned(job) else "Waiting"
     ended = recorded_time(job.ended_at)
-    backup = [at for at, _ in reading.lines["backup"]]
+    backups = [at for at, _ in reading.lines["backup"]]
+    once = reading.switches == CLOSED_AND_OPENED
+    opened = None if reading.offline else reading.opened
     spans = {
-        "backup": (backup[0], backup[-1]) if len(backup) > 1 else (None, None),
-        "update": (reading.closed if reading.switches == 2 else None, reading.opened),
-        "checks": (reading.opened, ended.replace(tzinfo=UTC) if ended else None),
+        "backup": (began, backups[0] if len(backups) == 1 else None),
+        "update": (reading.closed if once else None, opened),
+        "checks": (opened, ended.replace(tzinfo=UTC) if ended else None),
     }
     start, end = spans[step]
     return minutes_and_seconds(ceil((end - start).total_seconds())) if start and end and start <= end else ""
@@ -116,17 +129,15 @@ def tell_steps(job: MoveRequest) -> dict[str, tuple[str, str]]:
         return {}
     reading = RecordedRelease(job)
     began = task_began(str(job.release_backup_task or ""))
-    # A second backup replaces the first one's record, so its start says nothing about the first.
-    backup = reading.lines["backup"]
-    if began and (not backup or began <= backup[0][0]):
-        backup.insert(0, (began, "Backup started"))
-    if not backup:
+    if not began and not reading.lines["backup"]:
         return {}
-    names = list(reading.lines)
-    days = len({day_and_time(at)[0] for lines in reading.lines.values() for at, _ in lines}) > 1
+    # A second backup replaces the first one's record, so only the last one's start is known.
+    lines = reading.lines | {"backup": sorted([*reading.lines["backup"], *([(began, "Backup started")] if began else [])])}
+    days = len({day_and_time(at)[0] for step in lines.values() for at, _ in step}) > 1
     return {
-        step: (tell_length(job, reading, step), tell_lines(reading.lines[step], days=days))
-        for step in names[: names.index(reading.step) + 1]
+        step: (tell_length(job, reading, step, began), tell_lines(told, days=days))
+        for step, told in lines.items()
+        if told or step == reading.step
     }
 
 
