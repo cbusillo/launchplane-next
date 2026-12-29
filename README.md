@@ -403,13 +403,21 @@ A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-test
 
 ## Client issue reports
 
-Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
+Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. A Client's ticket opens as an Odoo form at `/odoo/helpdesk.ticket/<id>`, and links to the older page lead there. They read replies there, write with **Send message**, and close the ticket with **Mark as done** or **Cancel ticket**.
 
 From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Reports** opens Helpdesk filtered to that request. A Client finds **Report a problem** on a release's own form, under **Answers**, once that release is on its way. Rows under **Activity** open the request only for staff and administrators.
 
-Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
+Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. What a Client writes reaches the inbox of the staff who follow the ticket, whatever their email preference. A Client gets no notice of a reply. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
 
 The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo backend groups. Client model permissions must be explicitly assigned to `launchplane.group_client`. On production, the sign-in links accounts that already exist. Only someone in the `Launchplane Clients` group whose verified email is a product's Client gets a new one, on the first visit. Someone who is also in another Launchplane group doesn't get in this way. A Client signs in again each day, so taking them out of the group shuts them out within a day. To do it at once, archive their user in Launchplane too. Clients see their own products and reports and the people on them. Staff and administrators who are also Clients keep their staff access. On first company sign-in as a Client, including when the company assigns the Client group after an earlier sign-in, Authentik must supply a verified email matching exactly one existing contact named on a product. The same account uses that contact. Later sign-ins keep the established link. A fallback contact created by Launchplane is removed after relinking only if it has no other references. If the match is missing or ambiguous, sign-in stops without creating a user or contact and staff resolve the link.
+
+## Archive or delete a site
+
+Both are in the menu on a site's registration. **Delete** is for a site added by mistake. Odoo refuses once the site has a lane, a request, a check, a ticket or any other history.
+
+**Archive** is for a site that is finished. The site itself is not touched. Launchplane stops checking it, stops alerting, stops updating Testing and refuses new work, and the confirmation says so when the site is live or still running. Work already running finishes. A release that has not started waits until the site is back, and its Client can't accept it before then. The Client can still answer a hotfix that is already live. The site's Client no longer sees it, but can still read and send reports about it.
+
+An archived site keeps its name and gives up its addresses. To bring it back, filter registration by **Archived**, open the site and choose **Unarchive**. Checks start again by themselves. If another site has taken an address, Odoo says so and the site stays archived.
 
 ## Questions and decisions
 
@@ -466,7 +474,7 @@ Launchplane uses Gitleaks to check every question, every message on a question, 
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** the Director declares that the Client uses production for real business by registering a product already in use, by setting **Stage** to **Live**, or by requesting its [first live release](#go-live). In the last case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
 - **Prelaunch:** before real use, only the Director can set **Stage** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
-- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval.
+- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change). A decline never counts as approval. Launchplane merges the approved change [by itself](docs/odoo.md#merge-a-change).
 - **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.
 - **Release:** puts a build into production. It requires [acceptance](#what-cannot-be-undone-and-what-guards-it) before the switch unless the Director starts a temporary hotfix.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
@@ -552,7 +560,7 @@ These are requirements even though the finish-line test does not show them.
 The [Journey command](tests/journey.py) runs the following steps without intervention.
 
 - Set up a new website product and a new Odoo product from their descriptions.
-- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey).
+- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey). The default branch moves before the Client approves, so Launchplane has to update the change before it merges it.
 - Check the Odoo product on a private copy of fresh production data before each acceptance request, and keep what was entered on testing.
 - Roll back to the earlier build on current data.
 

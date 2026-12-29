@@ -47,6 +47,7 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
+from .reports import product_named
 from .requests import (
     LANE_WORK,
     MoveRequest,
@@ -715,7 +716,7 @@ class Moves(http.Controller):
             return error_response(message, HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(product) or is_control(product, "testing"):
             return error_response("Name a product testing lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        product_row = records(current.env, ProductRecord).search([("name", "=", product)], limit=1)
+        product_row = product_named(current.env, product)
         if not product_row:
             return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
         try:
