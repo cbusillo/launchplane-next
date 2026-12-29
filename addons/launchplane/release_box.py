@@ -170,8 +170,8 @@ def release_steps(job: MoveRequest) -> tuple[str, str, str]:
 
 # Only a site with a database closes its running version's address first. Without that, the records can't say which step it is.
 def records_steps(job: MoveRequest) -> bool:
-    description = product_description(job["product_id"].sudo()["description"])
-    return bool(planned(job) and job.release_original and description.database and not description.single_instance)
+    description = product_description(job["accepted_description"] or job["product_id"].sudo()["description"])
+    return bool(job.release_original and description.database and not description.single_instance)
 
 
 def newest_started(product: Product) -> MoveRequest:
@@ -215,7 +215,7 @@ class ReleasedProduct(models.Model):
                 if director and site.ids
                 else records(self.env, MoveRequest)
             )
-            steps = release_steps(job.sudo()) if records_steps(job) else (False, False, False)
+            steps = release_steps(job.sudo()) if planned(job) and records_steps(job) else (False, False, False)
             site.site_step, site.site_step_now, site.site_step_times = steps
             site.site_offline_since = closed_since(job["release_review_id"], job.sudo()) if job else False
             site.site_step_request = job.id if site.site_step or site.site_offline_since else False

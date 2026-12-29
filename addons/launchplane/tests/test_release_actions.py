@@ -2,14 +2,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import call, patch
 
-from odoo import fields
+from lxml import etree
+from odoo import fields, models
 from odoo.tests import TransactionCase
 
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
+from launchplane.steps import Outcome
 from launchplane.telling import TO_PUT_BACK
 
+from ..recovery import eastern
 from ..release_actions import RecordedRelease
+from ..site_history import tell_steps
 
 # The order one ordinary release of an Odoo site recorded, and the second of each.
 ORDINARY = (
@@ -53,7 +57,7 @@ class TestReleaseActions(TransactionCase):
                 }
             ]
         )
-        self.began = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(days=3)
+        self.began = datetime(2026, 12, 3, 17)  # noqa: DTZ001
 
     def release(self, **values: object) -> Any:  # noqa: ANN401
         common = {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production"}
@@ -193,3 +197,165 @@ class TestReleaseActions(TransactionCase):
             self.assertGreater(len(set(filter(None, said))), 5)
             self.assertFalse([line for line in said if "new version" in line or "old version" in line])
             job.stands = "done"
+
+    def seconds_told(self, job: Any) -> dict[str, list[int]]:  # noqa: ANN401
+        def second(line: str) -> int:
+            clock = datetime.strptime(line.split("  ")[0], "%I:%M:%S %p")  # noqa: DTZ007
+            began = datetime.strptime(eastern(self.began, show_seconds=True).rpartition(" at ")[2], "%I:%M:%S %p ET")  # noqa: DTZ007
+            return int((clock - began).total_seconds()) % 86_400
+
+        return {step: [second(line) for line in lines.splitlines()] for step, (_, lines) in tell_steps(job).items()}
+
+    def finished(self, stands: str, recorded: tuple[tuple[int, Did], ...] = ORDINARY, **values: object) -> Any:  # noqa: ANN401
+        began = int((self.began + timedelta(seconds=2)).replace(tzinfo=UTC).timestamp())
+        job = self.release(release_backup_task=f"UPID:node:0001:0002:{began:X}:vzdump:200:user:", **values)
+        for second, did in recorded:
+            self.record(job, second, did)
+        job.write({"stands": stands, "ended_at": self.began + timedelta(seconds=100)})
+        return job
+
+    def test_an_ordinary_release_tells_about_ten_moments_under_the_step_they_belong_to(self) -> None:
+        job = self.finished("done")
+        self.assertEqual(self.seconds_told(job), {"backup": [2, 7], "update": [7, 17, 38, 47, 62, 76, 78], "checks": [90, 92]})
+        self.assertEqual([length for length, _ in tell_steps(job).values()], ["5 s", "1 min 11 s", "22 s"])
+        self.assertEqual(len(job.recorded_ids), len(ORDINARY))
+        texts = "\n".join(lines for _, lines in tell_steps(job).values())
+        self.assertRegex(texts, "(?s)closed.*copied.*updated.*passed.*in place.*passed.*opened.*jobs.*removed")
+
+    def test_a_release_that_ended_early_stops_at_the_step_it_reached(self) -> None:
+        failed = (*ORDINARY[:9], (48, ("start", "old")), (55, ("route", "old")))
+        reached = {
+            "backup": self.finished("cancelled", ORDINARY[:1]),
+            "update": self.finished("failed", failed),
+            "checks": self.finished("failed", ORDINARY[:18]),
+        }
+        stopped = {tell_steps(job)[step][0] for step, job in reached.items()}
+        self.assertEqual(len(stopped), 1)
+        self.assertEqual(
+            [list(tell_steps(job)) for job in reached.values()], [["backup"], ["backup", "update"], ["backup", "update", "checks"]]
+        )
+        self.assertEqual(self.seconds_told(reached["update"])["update"][-1], 55)
+        self.assertNotIn(tell_steps(reached["backup"])["backup"][0], tell_steps(self.finished("done"))["backup"][0])
+
+    def test_a_release_that_closed_the_site_twice_keeps_every_moment_and_guesses_no_length(self) -> None:
+        again = tuple((second + 200, did) for second, did in ORDINARY)
+        job = self.finished("done", (*ORDINARY[:5], (30, ("start", "old")), (40, ("route", "old")), *again))
+        job.ended_at = self.began + timedelta(seconds=300)
+        told = self.seconds_told(job)
+        self.assertEqual(told["update"], [7, 17, 40, 207, 217, 238, 247, 262, 276, 278])
+        self.assertEqual([length for length, _ in tell_steps(job).values()], ["5 s", "", "22 s"])
+
+    def test_a_new_try_after_going_back_starts_again_at_its_backup(self) -> None:
+        job = self.release()
+        for second, did in (*ORDINARY[:5], (30, ("start", "old")), (40, ("route", "old"))):
+            self.record(job, second, did)
+        job.write({"attempt_ids": [fields.Command.create({})]})
+        again = int((self.began + timedelta(seconds=60)).replace(tzinfo=UTC).timestamp())
+        job.write({"release_backup_task": f"UPID:node:0001:0002:{again:X}:vzdump:200:user:"})
+        self.assertEqual(self.seconds_told(job), {"backup": [7, 60], "update": [7, 17, 40]})
+        under_way = tell_steps(job)["backup"][0]
+        job.stands = "failed"
+        self.assertNotIn(tell_steps(job)["backup"][0], ("", under_way))
+        self.assertFalse(tell_steps(job)["update"][0])
+
+    def test_what_the_records_do_not_say_is_left_out(self) -> None:
+        job = self.finished("done")
+        job.release_backup_task = False
+        self.assertEqual(self.seconds_told(job)["backup"], [7])
+        self.assertFalse(tell_steps(job)["backup"][0])
+        job.release_pause_observed_at = self.began
+        self.assertEqual(self.seconds_told(job)["update"], [7, 17, 38, 47, 62, 76, 90, 92], "Nobody saw it open.")
+        self.assertFalse(tell_steps(job)["update"][0])
+        self.assertIn("offline", job.page_outcome)
+        job.release_pause_observed_at = False
+        stopped = self.finished("failed", ORDINARY[:1])
+        stopped.release_backup_task = False
+        self.assertFalse(tell_steps(stopped), "Nothing says a backup began.")
+        job.release_original = False
+        self.assertFalse(tell_steps(job))
+        self.assertTrue(job.page_name)
+        self.assertEqual(len(job.recorded_ids), len(ORDINARY))
+        job.write({"release_original": "old", "lane": "testing"})
+        self.assertFalse(tell_steps(job))
+
+    def test_a_client_gets_none_of_the_steps_or_the_recorded_actions(self) -> None:
+        group = self.env.ref("launchplane.group_client")
+        client = self.env["res.users"].create(
+            {"name": "Client", "login": "steps-client", "group_ids": [fields.Command.set(group.ids)]}
+        )
+        self.site.client_id = client["partner_id"].id
+        job = self.finished("done")
+        form = self.env.ref("launchplane.request_form").id
+
+        def shown(user: models.BaseModel) -> set[str]:
+            page = etree.fromstring(job.with_user(user).get_views([(form, "form")])["views"]["form"]["arch"])
+            return {str(field.get("name")) for field in page.xpath("//field")}
+
+        lengths = {f"{step}_{part}" for step in ("backup", "update", "checks") for part in ("length", "lines")}
+        only_admin = lengths | {"page_name", "page_changes", "page_who", "page_outcome", "recorded_ids"}
+        self.assertLessEqual(only_admin, shown(self.env.ref("base.user_admin")))
+        self.assertFalse(only_admin & (shown(client) | set(job.with_user(client).fields_get())))
+
+    def person(self, name: str) -> Any:  # noqa: ANN401
+        return self.env["res.users"].create({"name": name, "login": name})
+
+    def accepted(self, job: Any, asker: Any, accepter: Any, **values: object) -> Any:  # noqa: ANN401
+        review = {"product_id": self.site.id, "client_id": accepter.partner_id.id, "testing_id": job.id, "build": "new"}
+        decision = {"decision": "accept", "decided_by_id": accepter.id, "asked_by_id": asker.id}
+        common = review | decision | {"changes": "Fixes an outage.", "invited_at": self.began} | values
+        job.write({"release_review_id": self.env["launchplane.release.review"].create([common]).id, "asked_by_id": accepter.id})
+        job.write({"asked_by": accepter.name})
+        return job
+
+    def test_each_release_names_who_really_released_it(self) -> None:
+        ann, bob = self.person("Ann"), self.person("Bob")
+        done = self.accepted(self.finished("done", release_verdict="committed"), ann, bob)
+        self.assertRegex(done.page_who, r"^Released by Bob .*\. Ann asked for it\.$")
+        failed = self.accepted(self.finished("failed"), ann, bob)
+        self.assertRegex(failed.page_who, "^Started by Bob")
+        failed["release_review_id"].asked_by_id = False
+        failed.write({"asked_by_id": False, "asked_by": "Bob"})
+        failed.invalidate_recordset()
+        self.assertEqual(failed.page_who.count("Bob"), 1, "A saved name alone may be the same person.")
+        waiting = self.accepted(self.release(stands="waiting", attempt_ids=[]), ann, bob)
+        self.assertNotRegex(waiting.page_who, "Started|Released")
+        waiting.stands = "cancelled"
+        hotfix = self.accepted(self.finished("done", release_verdict="committed", asked_by="Ann"), ann, bob, temporary_hotfix=True)
+        hotfix.write({"asked_by_id": ann.id, "asked_by": "Ann"})
+        self.assertRegex(hotfix.page_who, "^Released by Ann")
+        self.assertNotIn("Bob", hotfix.page_who)
+        self.assertNotIn("outage", hotfix.page_changes or "")
+        reopened = self.finished("failed", release_verdict="committed", saved_answer={"outcome": Outcome.PUBLIC_CHECK_FAILED})
+        self.assertNotIn("Released", self.accepted(reopened, ann, bob).page_who)
+
+    def test_a_failed_release_says_it_was_tried_again_only_once_that_began(self) -> None:
+        job, later = self.finished("failed"), self.release(stands="waiting", attempt_ids=[])
+        alone = job.page_outcome
+        job.replaced_by_id = later
+        job.invalidate_recordset()
+        self.assertEqual(job.page_outcome, alone)
+        later.attempt_ids = [fields.Command.create({})]
+        job.invalidate_recordset()
+        self.assertNotEqual(job.page_outcome, alone)
+
+    def test_a_past_release_never_claims_to_be_live(self) -> None:
+        self.assertFalse(self.finished("done", release_verdict="committed").page_outcome)
+        jobs_off = self.finished("failed", release_verdict="committed", saved_answer={"outcome": Outcome.BACKGROUND_SERVICE_FAILED})
+        self.assertNotRegex(jobs_off.page_outcome, "(?i)live")
+        replaced = self.release(stands="replaced", attempt_ids=[])
+        self.assertTrue(replaced.page_outcome)
+
+    def test_all_the_accepted_notes_show_but_only_through_the_masking(self) -> None:
+        job = self.accepted(self.finished("done"), self.person("Ann"), self.person("Bob"), changes="- Bins sorted\n- Faster search")
+        admin = job.with_user(self.env.ref("base.user_admin"))
+
+        def withhold(_row: object, body: dict[str, object], _checks: object) -> dict[str, object]:
+            return dict.fromkeys(body, False)
+
+        def keep(_row: object, body: dict[str, object], _checks: object) -> dict[str, object]:
+            return body
+
+        for mask, shown in ((withhold, 0), (keep, 2)):
+            admin.invalidate_recordset()
+            with patch("odoo.addons.launchplane.site_history.mask_history", side_effect=mask):
+                self.assertEqual(len((admin.page_changes or "").splitlines()), shown)

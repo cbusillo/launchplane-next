@@ -116,7 +116,7 @@
                                         confirm-title="Pause updates?" confirm="No one, including your agents, can release, go back or apply keys until you resume. Hotfixes still work." confirm-label="Pause updates" cancel-label="Cancel"/>
                             </div>
                             <p invisible="site_read">Checking…</p>
-                            <field name="site_updates" mode="list,kanban" invisible="not site_read">
+                            <field name="site_updates" string="Version" mode="list,kanban" write="0" invisible="not site_read">
                                 <list create="0" edit="0" delete="0">
                                     <field name="site_title" string="Version" width="170px"/>
                                     <field name="site_note" string="Changes"/>
