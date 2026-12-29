@@ -462,14 +462,14 @@ def testing_switch(product: ProductRecord) -> MoveRequest:
     return last if last.work == Work.MOVE else requests
 
 
-# Only an Odoo product with an earlier release has live data to check a version on.
+# Only a product that cleans its copies and has an earlier release has live data to check a version on.
 def version_to_check(product: ProductRecord, description: Product) -> tuple[str, datetime] | None:
     from .release_reviews import last_switch
 
     tested = testing_switch(product)
     released = tested.browse(last_switch(product) or ())
     unreleased = tested.build != released.build or product.production_use == FIRST_LIVE_RELEASE
-    if description.odoo is None or not tested or released.work != Work.MOVE or not unreleased:
+    if not description.cleans_copies or not tested or released.work != Work.MOVE or not unreleased:
         return None
     switches = [row.ended_at for row in (tested, released) if isinstance(row.ended_at, datetime)]
     return (str(tested.build), max(switches)) if switches else None
@@ -829,9 +829,9 @@ class RequestStore:
             backup_id = row.id
         description = self.with_production_release_settings(env, proof.registration, description, serving=serving)
         if isinstance(proof, AdoptionInvitation) and (
-            not description.odoo or not description.database or proof.adoption.settings != description.settings_revision
+            not description.database or proof.adoption.settings != description.settings_revision
         ):
-            raise Refused("The Odoo production settings changed after the adoption rehearsal.")
+            raise Refused("The production settings changed after the adoption rehearsal.")
         return {
             "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
@@ -1223,12 +1223,11 @@ class RequestStore:
                 or row.accepted_testing_settings
                 or review.temporary_hotfix
                 or review.production_use != LIVE
-                or description.odoo is None
                 or description.database is None
                 or (proof.registration, proof.product, proof.build, proof.settings)
                 != (registration, product, build, description.settings_revision)
             ):
-                raise Refused("The accepted adoption does not match this live Odoo release.")
+                raise Refused("The accepted adoption does not match this live release.")
             return AdoptionInvitation(registration, product, build, invited, proof)
         if not review["baseline_id"]:
             if (

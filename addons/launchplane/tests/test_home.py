@@ -783,6 +783,41 @@ class TestHome(TransactionCase):
                 self.assertEqual(sweep(401), Outcome.HEALTHY)
                 self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.HEALTHY])
 
+    def test_a_lost_server_sends_one_notice_while_its_public_page_still_answers(self) -> None:
+        product = self._product("lost-server")
+        product.public_address = "https://example.com"
+        number, host = product.ids[0], self._external_host()
+        records(self.env, LaneRegistration).create([{"product_id": number, "name": "production", "host_id": host.id}])
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+
+        async def page_answers(_targets: object) -> dict[int, Result]:
+            return {number: Result(Outcome.HEALTHY)}
+
+        def sweep() -> home.PublicCheck:
+            home.sweep_public_checks(registry, Event())
+            return home.latest_public_checks(self.env, [number])[number]
+
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+            patch.object(home, "host_connection"),
+            patch.object(home, "check_products", side_effect=page_answers),
+        ):
+            with patch.object(inventory, "read_inventory", side_effect=InventoryUnavailable("unreachable")):
+                first = sweep()
+                self.assertEqual(home.check_surface(first).label, home.UNKNOWN)
+                post.assert_not_called()
+                first["previous_observed"] -= home.UNREAD_NOTICE_AFTER
+                sweep()
+                sweep()
+                post.assert_called_once()
+            back = home.ManagedCheck(Outcome.HEALTHY, at=datetime.now(UTC))
+            with patch.object(home, "read_managed_checks", return_value={number: back}):
+                sweep()
+        self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.STUCK, Outcome.HEALTHY])
+
     def test_a_waiting_release_behind_back_soon_keeps_the_directors_next_action(self) -> None:
         now = datetime.now(UTC)
         lane = MagicMock(a_move_is_at_work=True, in_maintenance=True)
@@ -971,6 +1006,30 @@ class TestHome(TransactionCase):
             self.assertIn("again", call.kwargs["message"])
             self.assertIn("again", call.kwargs["message"])
             self.assertNotIn("is back", call.kwargs["message"])
+
+    def test_one_unread_server_check_after_a_long_pause_or_release_sends_nothing(self) -> None:
+        started = datetime.now(UTC).replace(microsecond=0)
+        host = self._external_host()
+        for name, quiet in (("paused", home.PAUSED_CHECK), ("releasing", "")):
+            with self.subTest(name):
+                product = self._product(name)
+                number = product.ids[0]
+                records(self.env, LaneRegistration).create([{"product_id": number, "name": "production", "host_id": host.id}])
+                targets = home.production_targets(self.env)
+                at = started
+                home.save_public_checks(self.env, targets, {number: home.ManagedCheck(Outcome.HEALTHY, at=at)})
+                while at - started <= home.CHECK_GAP_GRACE:
+                    at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                    home.save_public_checks(self.env, targets, {number: home.ManagedCheck(Outcome.STUCK, quiet, at=at)})
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at=at)
+                home.save_public_checks(self.env, targets, {number: unread})
+                with (
+                    patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+                    patch.object(home, "post_notice", return_value=True) as post,
+                ):
+                    self._checking_tick(at)
+                post.assert_not_called()
 
     def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
         old = datetime.now(UTC).replace(microsecond=0)

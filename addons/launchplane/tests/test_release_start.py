@@ -31,7 +31,7 @@ from launchplane.record import Gate, Stands
 from launchplane.running import LaneAnswer, running_answer
 from launchplane.steps import Outcome
 
-from .. import boundary, home, inventory, moves, release_start, requests, sites, store
+from .. import boundary, home, inventory, moves, release_reviews, release_start, requests, sites, store
 from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
@@ -41,7 +41,7 @@ from ..release_reviews import CHECKING_REVIEW
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
-from ..store import EVENT_ACTOR, RequestStore
+from ..store import EVENT_ACTOR, RequestStore, build_due_for_check
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
 BOT_DESCRIPTION = {
@@ -623,6 +623,44 @@ class TestReleaseStart(HttpCase):
             passed.record_end(Stands.DONE)
             self.env.flush_all()
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
+
+    def test_a_website_that_cleans_its_copies_is_offered_a_version_only_once_it_passed_on_fresh_live_data(self) -> None:
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        self.site.sudo().description = {"database": cleaned, "publisher": BOT_DESCRIPTION["publisher"]}
+        with self._live(self.site, checked=False):
+            self._not_ready(self.site)
+            self._passed(self.site)
+            self.env.flush_all()
+            self.assertFalse(self._open(self.site)["blocked"])
+
+    def test_a_website_that_cannot_clean_its_copies_says_so_instead_of_offering_a_release_or_a_check(self) -> None:
+        self.site.sudo().description = {"database": {"image": "postgres:18"}, "publisher": BOT_DESCRIPTION["publisher"]}
+        with self._live(self.site):
+            line = self._not_ready(self.site)
+            self.assertEqual((line["site_update"], line["site_update_check"]), (release_start.CANNOT_TEST, False))
+
+    def test_each_new_version_of_a_website_that_cleans_its_copies_is_due_a_check_and_no_other_website_is(self) -> None:
+        cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
+        for description, due in (({}, False), ({"database": {"image": "postgres:18"}}, False), (cleaned, True)):
+            self.site.sudo().description = description
+            with cast(TestCase, self).subTest(description=description):
+                for released, tested in ((BASELINE, BUILD), (BUILD, f"fixture@sha256:{'c' * 64}")):
+                    ended = datetime.now(UTC).replace(tzinfo=None)
+                    self._request(self.site, "production", build=released, release_verdict="committed", ended_at=ended)
+                    self._request(self.site, "testing", build=tested, release_verdict="committed", ended_at=ended)
+                    asked = build_due_for_check(self.site, RequestStore.description(self.site))
+                    self.assertEqual(asked, tested if due else None)
+
+    def test_a_live_website_is_taken_over_first_and_its_versions_are_checked_on_fresh_data_only_after_that(self) -> None:
+        cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
+        self.site.sudo().write({"description": cleaned, "production_use": "live"})
+        description, ended = RequestStore.description(self.site), datetime.now(UTC).replace(tzinfo=None)
+        self._request(self.site, "testing", build=BUILD, release_verdict="committed", ended_at=ended)
+        rules = [release_reviews.awaits_adoption(self.site, description), build_due_for_check(self.site, description)]
+        self.assertEqual(rules, [True, None])
+        self._request(self.site, "production", build=BASELINE, release_verdict="committed", ended_at=ended)
+        rules = [release_reviews.awaits_adoption(self.site, description), build_due_for_check(self.site, description)]
+        self.assertEqual(rules, [False, BUILD])
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()
