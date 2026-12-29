@@ -209,8 +209,12 @@ def is_late(row: MoveRequest, now: datetime) -> bool:
         return False
     if row.stands == Stands.WAITING:
         return has_changed_nothing(row)
-    stopped = row.sudo()["attempt_ids"][-1:]["saved_ended"] == "unfinished"
-    return stopped and waits_for_other_backup(row) and has_changed_nothing(row)
+    if row.stands != Stands.WORKING or row.cancel_asked_at:
+        return False
+    between_tries = row.sudo()["attempt_ids"][-1:]["saved_ended"] == "unfinished"
+    # Its own backup is its own work, unless someone else's is what it waits for.
+    begun = row.release_backup_task and not waits_for_other_backup(row)
+    return between_tries and not begun and has_changed_nothing(row)
 
 
 # Accepted but not started, so nothing on the site has changed for it. A hotfix and going back start right away.

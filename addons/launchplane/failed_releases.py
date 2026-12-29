@@ -20,7 +20,7 @@ from launchplane.updating import NOT_FINISHED
 from .controllers import product_form_path
 from .home import PublicCheck, fresh_observation, latest_public_checks, notified_outcomes, read_alert_webhook
 from .release_state import kept_the_old_version
-from .requests import LATE, MoveRequest, records, was_set_aside
+from .requests import LATE, MoveRequest, records, was_set_aside, why_not_started
 
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
 CHECK_GRACE = timedelta(minutes=3)
@@ -88,7 +88,7 @@ def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
 
 def what_happened(row: MoveRequest) -> str:
     if was_set_aside(row):
-        return f"'s release didn't start.{str(row['saved_error']).removeprefix(LATE)}"
+        return f"'s release didn't start.{why_not_started(row).removeprefix(LATE)}"
     return " couldn't go back." if row["rollback_to_id"] else "'s release failed."
 
 

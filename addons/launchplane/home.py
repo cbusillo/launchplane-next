@@ -64,6 +64,7 @@ from .requests import (
     records,
     waits_for_other_backup,
     was_set_aside,
+    why_not_started,
 )
 from .reviews import open_rejection_incidents
 from .signin import HOME
@@ -769,7 +770,7 @@ def request_problem(
 
 def waits_on_a_person(move: MoveRequest) -> Surface | None:
     if was_set_aside(move):
-        return Surface("Waiting", move.error or "", move.ids[0], str(move.next_actor))
+        return Surface("Waiting", why_not_started(move), move.ids[0], str(move.next_actor))
     if move.waiting_for == HOST_OPERATOR and executor_running():
         return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
     return Surface("Waiting", "Updates are paused.", move.ids[0], "Director") if move.error == RELEASE_HELD else None

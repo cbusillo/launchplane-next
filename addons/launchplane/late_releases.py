@@ -9,7 +9,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from launchplane.record import Stands
 
 from .requests import LATE, MoveRequest, records, waits_for_other_backup, was_set_aside
-from .store import CLEAR_RELEASE_WINDOW, LATE_LIMIT, RequestStore, is_late, lock_requests
+from .store import CLEAR_RELEASE_WINDOW, LATE_LIMIT, RequestStore, another_production_request_goes_first, is_late, lock_requests
 
 
 def why_late(row: MoveRequest) -> str:
@@ -17,7 +17,7 @@ def why_late(row: MoveRequest) -> str:
         return "Updates were paused."
     if waits_for_other_backup(row):
         return "Another backup was still running."
-    return "Other work on the site was still running." if row["blocked_by_id"] else ""
+    return "Other work on the site was still running." if another_production_request_goes_first(row) else ""
 
 
 # A try leaves a backup and a generation behind. The new time starts from a fresh request.

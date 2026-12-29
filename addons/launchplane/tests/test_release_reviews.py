@@ -3701,6 +3701,24 @@ class TestReleaseReviews(HttpCase):
         row.release_at = on_time
         self.assertIsNotNone(self.store.take_up(row.ids[0]))
 
+    def test_a_pause_after_the_first_try_does_not_let_a_late_release_start(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release.")
+        self.store.leave_open(taken.attempt, RELEASE_HELD, waiting_for="Control administrator")
+        row.write({"release_at": datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61), "retry_at": False})
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self._set_aside_late()
+        self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
+
+    def test_a_late_release_names_the_work_that_was_ahead_of_it(self) -> None:
+        row = self._planned_release(late=timedelta(hours=2))
+        ahead = {"product": row.product, "product_id": self.product.id, "lane": "production", "lane_id": row["lane_id"].id}
+        records(self.env, MoveRequest).create(ahead | {"work": Work.RESTART, "stands": "working"})
+        self._set_aside_late()
+        self.assertEqual(row.error, f"{requests.LATE} Other work on the site was still running.")
+
     def test_now_starts_however_long_it_waited(self) -> None:
         row = self._planned_release(late=timedelta(hours=9))
         row.release_at = False
@@ -3740,7 +3758,10 @@ class TestReleaseReviews(HttpCase):
         row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=90)
         self._set_aside_late()
         self.assertEqual(row.stands, "working", "It isn't stopped in the middle of a try.")
-        self.store.leave_open(taken.attempt, OTHER_BACKUP, waiting_for="Launchplane")
+        self.store.leave_open(taken.attempt, BACKING_UP, waiting_for="Launchplane")
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "Its own backup is its own work.")
+        row.write({"error": OTHER_BACKUP})
         begun = records(self.env, EventRecord).create(
             {"attempt_id": taken.attempt, "saved_did": "Prepared the new version", "saved_action": {"kind": "fixture"}}
         )

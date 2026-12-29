@@ -10,7 +10,7 @@ from launchplane.record import Stands
 from .controllers import has_browser_session
 from .recovery import open_form
 from .release_time import ReleaseTime, time_ahead, time_choice
-from .requests import MoveRequest, records, was_set_aside
+from .requests import MoveRequest, records, was_set_aside, why_not_started
 from .reviews import has_standing_acceptance, review_lock
 from .rollback import signed_in_director
 from .store import CLEAR_RELEASE_WINDOW, RequestStore, is_planned, lock_requests
@@ -27,7 +27,7 @@ def has_open_time(row: MoveRequest) -> bool:
 
 def late_line(row: MoveRequest) -> str:
     picks = "Pick a new time." if can_change_time(row) else f"{row['release_client_id'].display_name} can pick a new time."
-    return f"{row.error} {picks}"
+    return f"{why_not_started(row)} {picks}"
 
 
 def accepted_by_reader(row: MoveRequest) -> bool:

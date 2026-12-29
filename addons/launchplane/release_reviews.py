@@ -85,6 +85,7 @@ from .requests import (
     wait_fingerprint,
     waits_for_other_backup,
     was_set_aside,
+    why_not_started,
 )
 from .reviews import (
     COUNTED,
@@ -1771,7 +1772,7 @@ def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
     from .release_state import waits_for_resume
 
     if was_set_aside(move):
-        return f"{move.error} Pick a new time."
+        return f"{why_not_started(move)} The old version is still running. Pick a new time."
     if waits_for_resume(move):
         return "Waiting for us."
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):

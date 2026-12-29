@@ -322,7 +322,7 @@ class MoveRequest(models.Model):
     def _client_progress(self) -> str:
         phase = self.stands or ""
         if was_set_aside(self):
-            return f"{self.error} Pick a new time."
+            return f"{why_not_started(self)} Pick a new time."
         contact = self["release_client_id"] or self.env.user["partner_id"]
         if phase == Stands.DONE and self.lane == "production" and self.release_verdict == "committed":
             event = "Went back to the earlier version" if self["rollback_of_id"] else "This release went live"
@@ -409,7 +409,7 @@ class MoveRequest(models.Model):
                         deadline = row.retry_at
                     elif reason in EXPECTED_BACKUPS:
                         deadline = since + max(window, EXPECTED_BACKUPS[reason])
-                    elif actor in ("Client", "Director", "Launchplane") and not row.retry_at:
+                    elif was_set_aside(row) or (actor in ("Director", "Launchplane") and not row.retry_at):
                         deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False
@@ -424,7 +424,7 @@ class MoveRequest(models.Model):
         from .reviews import has_standing_acceptance
 
         if was_set_aside(self):
-            return self.error or "", "Director" if has_standing_acceptance(self["product_id"]) else "Client"
+            return why_not_started(self), "Director" if has_standing_acceptance(self["product_id"]) else "Client"
         # The check keeps its own reason, for whoever can read it.
         if who_acts(actor := release_check(self).next_actor):
             return self.error or "", str(actor)
@@ -615,6 +615,11 @@ def was_set_aside(row: MoveRequest) -> bool:
     asked = row.sudo()
     waits = asked.lane == "production" and asked.stands == Stands.WAITING and asked.waiting_for == "Release window"
     return bool(waits and str(asked["saved_error"] or "").startswith(LATE))
+
+
+# Launchplane's own words, so they need no masking and show while the servers can't be read.
+def why_not_started(row: MoveRequest) -> str:
+    return str(row.sudo()["saved_error"])
 
 
 # Only while nobody has to act and nothing on the site has changed yet.

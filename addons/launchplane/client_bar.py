@@ -45,7 +45,7 @@ ENDED: Final[tuple[str, None]] = ("ended", None)
 SAYS: Final = {
     "ready": "New version ready",
     "scheduled": "Goes live",
-    "late": "It didn't start. Pick a new time.",
+    "late": "It didn't start. The old version is still running.",
     "waiting": "Waiting for our team",
     "backup": "Waiting for another backup to finish",
     "going": "Going live now",
