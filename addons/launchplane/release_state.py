@@ -43,6 +43,7 @@ class ReleaseState:
     offline_since: datetime | None = None
     kept_old: bool = False
     going_back: bool = False
+    offline_seconds: int = 0
 
 
 def recorded_time(value: object) -> datetime | None:
@@ -122,23 +123,30 @@ def release_state(review: ReleaseReview, move: MoveRequest) -> ReleaseState:
         closed_since(review, move),
         kept_the_old_version(review, move),
         bool(move["rollback_to_id"]),
+        move.release_pause_seconds,
     )
+
+
+def minutes_and_seconds(seconds: int) -> str:
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
 
 
 def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
     since = eastern(state.at) if state.at else ""
-    offline = f"The {thing} has been offline since {eastern(state.offline_since)}." if state.offline_since else ""
+    reopened = state.offline_seconds and not state.offline_since
+    offline = f"The {thing} was offline for {minutes_and_seconds(state.offline_seconds)}." if reopened else ""
     line = {
         Stage.ASKING: waiting,
         Stage.REJECTED: waiting,
         Stage.UNANSWERED: waiting,
         Stage.SCHEDULED: f"Goes live {eastern(state.at, show_date=True)}." if state.at else "",
         Stage.QUEUED: "Waiting its turn.",
-        Stage.WAITING: f"{waiting} {offline}",
-        Stage.GOING: f"{'Going back now' if state.going_back else 'Going live now'}. {offline}",
-        Stage.LIVE: f"Live since {since}.",
-        Stage.WENT_BACK: f"Went back {since}.",
-        Stage.JOBS_OFF: f"{'Went back' if state.going_back else 'Live'}, but scheduled jobs are off.",
+        Stage.WAITING: waiting,
+        Stage.GOING: "Going back now." if state.going_back else "Going live now.",
+        Stage.LIVE: f"Live since {since}. {offline}",
+        Stage.WENT_BACK: f"Went back {since}. {offline}",
+        Stage.JOBS_OFF: f"{'Went back' if state.going_back else 'Live'}, but scheduled jobs are off. {offline}",
         Stage.FAILED: f"{waiting or 'It failed.'} {offline}",
         Stage.CANCELLED: f"Cancelled. {offline}",
         Stage.UNDONE: "We went back to an earlier version.",

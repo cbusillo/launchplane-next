@@ -28,9 +28,11 @@ from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD
 from launchplane.secret_boundary import cleaned
 from launchplane.steps import MoveResult, Outcome
+from launchplane.storage import DATA
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import NOT_A_SUCCESS
 
+DOCKER_SOCKET: Final = "unix:///var/run/docker.sock"
 DEPLOYMENT: Final = Path("/control")
 LANE: Final = (PRODUCT, "production")
 ADDRESS: Final = web_address_of(*LANE)
@@ -328,6 +330,11 @@ def journal_reason(error: Exception, action: str) -> str:
     return reason
 
 
+def control_guest() -> ContainerHost:
+    client = docker.DockerClient(base_url=DOCKER_SOCKET, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
+    return ContainerHost(client, DOCKER_SOCKET, storage_root=str(DATA))
+
+
 def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:
     proxy = host.find_container(PROXY_NAME)
     if proxy is None:
@@ -359,11 +366,7 @@ def main() -> None:
         return
     host: ContainerHost | None = None
     try:
-        connected = ContainerHost(
-            docker.DockerClient(base_url="unix:///var/run/docker.sock", version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS),
-            "/var/run/docker.sock",
-            storage_root="/srv/launchplane/data",
-        )
+        connected = control_guest()
         host = connected
         run_entry(connected, args)
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
@@ -376,7 +379,8 @@ def main() -> None:
 
 
 def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
-    host.control_roles = ControlRoles.model_validate_json(sys.stdin.read())
+    new, installed = sys.stdin.read().splitlines()
+    host.control_roles, host.earlier_control_roles = (ControlRoles.model_validate_json(roles) for roles in (new, installed))
     control = installed_control(host, resuming=args.action == "resume")
     if args.action == "resume":
         raise SystemExit(resume(control))

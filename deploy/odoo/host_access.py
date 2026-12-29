@@ -307,7 +307,19 @@ def wait_until(why: str, check: Callable[[], bool], *, seconds: int = HANDOFF_SE
     raise RenewalFailed(why)
 
 
+def adopted_web() -> str | None:
+    labels = ("launchplane.product=launchplane", "launchplane.lane=production", "launchplane.part=web")
+    filters = [word for label in labels for word in ("--filter", f"label={label}")]
+    found = checked(*DOCKER, "ps", "--format", "{{.Names}}", *filters, why="Could not look for the adopted Odoo web.").split()
+    if len(found) > 1 or (found and (CONTROL / "private/release-status/closed").exists()):
+        reason = "A control release is running. The renewal will be tried again."
+        raise RenewalFailed(reason)
+    return found[0].decode() if found else None
+
+
 def roles() -> list[str]:
+    if web := adopted_web():
+        return [web, f"{web}-background-service"]
     names: list[str] = []
     for service, role in (("odoo", "web"), ("worker", "executor")):
         rows = checked(*DOCKER, "compose", "ps", "-q", service, why=f"Could not identify the running Odoo {role}.").splitlines()
@@ -596,21 +608,18 @@ def refresh_server_ca(address: str, root: Path) -> None:
         stage_file(address, root / "current", SERVER_CONFIRMATION, hashlib.sha256(bundle).digest())
 
 
-def attached() -> list[tuple[str, str]]:
+def hosts_command() -> tuple[str, ...]:
+    if web := adopted_web():
+        label = '{{index .Config.Labels "launchplane.data-set"}}'
+        data_set = checked(*DOCKER, "inspect", "--format", label, web, why="Could not identify the adopted control data.")
+        database = f"launchplane-production-database-{data_set.decode().strip()}"
+        return "exec", database, "psql", "-qAt", "-F", "|", "-U", "postgres", "-d", "app", "-c", HOSTS_QUERY
     command = 'PGPASSWORD=$(cat "$POSTGRES_PASSWORD_FILE") exec psql -qAt -F "|" -U postgres -d launchplane_odoo -c "$1"'
-    rows = checked(
-        *DOCKER,
-        "compose",
-        "exec",
-        "-T",
-        "db",
-        "sh",
-        "-ec",
-        command,
-        "query",
-        HOSTS_QUERY,
-        why="Could not read attached hosts from control PostgreSQL.",
-    )
+    return "compose", "exec", "-T", "db", "sh", "-ec", command, "query", HOSTS_QUERY
+
+
+def attached() -> list[tuple[str, str]]:
+    rows = checked(*DOCKER, *hosts_command(), why="Could not read attached hosts from control PostgreSQL.")
     hosts: list[tuple[str, str]] = []
     for line in rows.splitlines():
         name, address = line.decode().split("|", 1)
@@ -929,6 +938,8 @@ print(host.id)
 env.cr.commit()
 """
     shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
+    if adopted_web():
+        shell = "exec /odoo/odoo-bin shell -d app --no-http --log-level=error"
     answer = checked(
         *DOCKER,
         "exec",
