@@ -190,11 +190,27 @@ def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
         raise Refused(f"{reason} Next actor: {actor}.")
 
 
+LATE_LIMIT = timedelta(hours=1)
 CLEAR_RELEASE_WINDOW = {"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False}
 
 
 def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
+
+
+# At most it took a backup that nothing uses.
+def has_changed_nothing(row: MoveRequest) -> bool:
+    return not row.release_switch_sent and not row.sudo()["attempt_ids"]["event_ids"].filtered("saved_action")
+
+
+# Only a release that has done no work of its own. One that has begun finishes, however late it is.
+def is_late(row: MoveRequest, now: datetime) -> bool:
+    if row.lane != "production" or not row.release_at or now - row.release_at <= LATE_LIMIT:
+        return False
+    if row.stands == Stands.WAITING:
+        return has_changed_nothing(row)
+    stopped = row.sudo()["attempt_ids"][-1:]["saved_ended"] == "unfinished"
+    return stopped and waits_for_other_backup(row) and has_changed_nothing(row)
 
 
 # Accepted but not started, so nothing on the site has changed for it. A hotfix and going back start right away.
@@ -2036,7 +2052,7 @@ class RequestStore:
 
     @staticmethod
     def ready_for_turn(row: MoveRequest, now: datetime) -> bool:
-        if is_unopened_release(row):
+        if is_unopened_release(row) or is_late(row, now):
             return False
         if row.needs_operator and (row.work == Work.RESTART or row.error == PREVIOUS_RESTART_EXHAUSTED or release_can_retry(row)):
             return False

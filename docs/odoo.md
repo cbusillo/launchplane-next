@@ -420,6 +420,7 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | --- | --- | --- |
 | `ready` | New version ready | |
 | `scheduled` | Goes live | when it starts |
+| `late` | It didn't start. Pick a new time. | |
 | `waiting` | Waiting for our team | |
 | `backup` | Waiting for another backup to finish | |
 | `going` | Going live now | |

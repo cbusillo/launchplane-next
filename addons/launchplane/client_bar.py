@@ -28,7 +28,7 @@ from .release_reviews import (
     waits_for_us,
 )
 from .release_start import is_unchanged
-from .requests import MoveRequest, records, waits_for_other_backup
+from .requests import MoveRequest, records, waits_for_other_backup, was_set_aside
 from .reviews import ReleaseReview, current_review
 from .store import RequestStore, waits_for_release_window, was_review_testing_replaced
 
@@ -45,6 +45,7 @@ ENDED: Final[tuple[str, None]] = ("ended", None)
 SAYS: Final = {
     "ready": "New version ready",
     "scheduled": "Goes live",
+    "late": "It didn't start. Pick a new time.",
     "waiting": "Waiting for our team",
     "backup": "Waiting for another backup to finish",
     "going": "Going live now",
@@ -96,6 +97,8 @@ def accepted_stage(review: ReleaseReview) -> tuple[str, datetime | None]:
         return finished_stage(row)
     if row.stands not in (Stands.WAITING, Stands.WORKING):
         return ENDED if row else ("waiting", None)
+    if was_set_aside(row):
+        return "late", None
     if waits_for_release_window(row) and isinstance(row.retry_at, datetime):
         on_time = row.retry_at.replace(tzinfo=UTC) > datetime.now(UTC) and not row["product_id"]["releases_held"]
         return ("scheduled", row.retry_at) if on_time else ("waiting", None)

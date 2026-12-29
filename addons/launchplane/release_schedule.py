@@ -10,7 +10,7 @@ from launchplane.record import Stands
 from .controllers import has_browser_session
 from .recovery import open_form
 from .release_time import ReleaseTime, time_ahead, time_choice
-from .requests import MoveRequest, records
+from .requests import MoveRequest, records, was_set_aside
 from .reviews import has_standing_acceptance, review_lock
 from .rollback import signed_in_director
 from .store import CLEAR_RELEASE_WINDOW, RequestStore, is_planned, lock_requests
@@ -19,6 +19,15 @@ from .store import CLEAR_RELEASE_WINDOW, RequestStore, is_planned, lock_requests
 def waits_until(row: MoveRequest) -> datetime | None:
     waits = row.stands == Stands.WAITING and row.lane == "production" and not row["attempt_ids"]
     return time_ahead(row) if waits else None
+
+
+def has_open_time(row: MoveRequest) -> bool:
+    return bool(row and (is_planned(row) or waits_until(row) or was_set_aside(row)))
+
+
+def late_line(row: MoveRequest) -> str:
+    picks = "Pick a new time." if can_change_time(row) else f"{row['release_client_id'].display_name} can pick a new time."
+    return f"{row.error} {picks}"
 
 
 def accepted_by_reader(row: MoveRequest) -> bool:
@@ -33,7 +42,7 @@ def accepted_by_reader(row: MoveRequest) -> bool:
 
 def can_change_time(row: MoveRequest) -> bool:
     asked = row.sudo()
-    return bool(asked and (is_planned(asked) or waits_until(asked))) and accepted_by_reader(asked)
+    return has_open_time(asked) and accepted_by_reader(asked)
 
 
 def open_schedule(row: MoveRequest) -> dict[str, Any]:
@@ -66,8 +75,9 @@ class ReleaseSchedule(models.TransientModel):
         asked = row.sudo()
         if asked.release_at != self["seen_at"]:
             raise UserError(self.env._("The time changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
+        if was_set_aside(asked) or is_planned(asked):
+            asked.write(CLEAR_RELEASE_WINDOW | {"retry_at": False, "failure_notified": False})
         asked.release_at = at
         if is_planned(asked):
-            asked.write(CLEAR_RELEASE_WINDOW | {"retry_at": False})
             RequestStore.wait_for_release_time(asked, datetime.now(UTC).replace(tzinfo=None))
         return {"type": "ir.actions.act_window_close"}

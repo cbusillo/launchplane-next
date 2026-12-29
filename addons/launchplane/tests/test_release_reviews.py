@@ -130,6 +130,7 @@ from .. import (
     control_request,
     event_intake,
     hotfix,
+    late_releases,
     moves,
     operations,
     preview_idle,
@@ -3677,6 +3678,84 @@ class TestReleaseReviews(HttpCase):
         self.store.end_other_backup(taken.attempt)
         row.invalidate_recordset()
         self.assertNotIn(OTHER_BACKUP, self._record()["details"], "The backup ended, so nothing says it is in the way.")
+
+    def _planned_release(self, *, late: timedelta) -> MoveRequest:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.release_at = row.retry_at = datetime.now(UTC).replace(tzinfo=None) - late
+        return row
+
+    def _set_aside_late(self) -> None:
+        self.env.invalidate_all()
+        late_releases.set_aside_late_releases(Mock(cursor=lambda: nullcontext(self.env.cr)), datetime.now(UTC))
+        self.env.invalidate_all()
+
+    def test_a_planned_release_starts_up_to_an_hour_late_and_not_after(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=59))
+        on_time = row.release_at
+        self._set_aside_late()
+        self.assertFalse(requests.was_set_aside(row))
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61)
+        self.assertIsNone(self.store.take_up(row.ids[0]), "The worker refuses it even before housekeeping has looked.")
+        row.release_at = on_time
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    def test_now_starts_however_long_it_waited(self) -> None:
+        row = self._planned_release(late=timedelta(hours=9))
+        row.release_at = False
+        self._set_aside_late()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    @patch.object(requests, "executor_running", new=Mock(return_value=True))
+    def test_a_late_release_says_why_and_starts_once_a_new_time_is_picked(self) -> None:
+        row = self._planned_release(late=timedelta(hours=2))
+        review = row["release_review_id"]
+        for held, why in ((True, "Updates were paused."), (False, "")):
+            with self.subTest(why=why):
+                row.write({"error": False, "waiting_for": False})
+                self.product.releases_held = held
+                self._set_aside_late()
+                self.assertEqual(row.error, f"{requests.LATE} {why}".strip())
+        self.assertEqual((row.next_actor, row.overdue), ("Client", False))
+        self.assertEqual(client_bar.accepted_stage(review), ("late", None))
+        self.assertEqual(self._record()["state"], "Didn't start")
+        self.assertIn("Pick a new time.", release_reviews.under_way_line(review, row))
+        self.assertFalse(row["attempt_ids"])
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        row.failure_notified = True
+        seen = {"request_id": row.id, "product_id": self.product.id, "seen_at": row.release_at, "start": "now"}
+        with patch.object(release_schedule, "accepted_by_reader", return_value=True):
+            cast(release_schedule.ReleaseSchedule, self.env["launchplane.release.schedule"].create(seen)).action_save()
+        self.assertFalse(row.failure_notified, "If it's late again, that is news again.")
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    @patch.object(requests, "executor_running", new=Mock(return_value=True))
+    def test_a_late_release_behind_another_backup_stops_only_before_its_own_work(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release.")
+        row.release_backup_task = "UPID:own-backup"
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=90)
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "It isn't stopped in the middle of a try.")
+        self.store.leave_open(taken.attempt, OTHER_BACKUP, waiting_for="Launchplane")
+        begun = records(self.env, EventRecord).create(
+            {"attempt_id": taken.attempt, "saved_did": "Prepared the new version", "saved_action": {"kind": "fixture"}}
+        )
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "It has begun, so it finishes.")
+        begun.saved_action = False
+        self._set_aside_late()
+        waiting = row["replaced_by_id"]
+        self.assertEqual((row.stands, waiting.stands), ("replaced", "waiting"))
+        self.assertEqual(waiting.error, f"{requests.LATE} Another backup was still running.")
+        self.assertFalse(waiting.release_backup_task, "A backup from before the new time must not count for it.")
+        self.assertTrue(release_schedule.has_open_time(waiting))
+        self.assertIsNone(self.store.take_up(waiting.id))
+        waiting.release_at = False
+        self.assertIsNotNone(self.store.take_up(waiting.id))
 
     def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
         active = self.production_source.model_copy(update={"data_set": None})

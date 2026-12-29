@@ -66,6 +66,7 @@ from .store import (
     PreviewMoveNeedsWake,
     RequestStore,
     agreed_replacement,
+    has_changed_nothing,
     is_host_control_request,
     lock_lane,
     lock_requests,
@@ -318,10 +319,9 @@ def can_park_held_release(row: MoveRequest) -> bool:
         and row["release_review_id"]
         and not row["release_review_id"].temporary_hotfix
         and not row.cancel_asked_at
-        and not row.release_switch_sent
+        and has_changed_nothing(row)
         and not row["release_backup_task"]
         and (row.stands == Stands.WAITING or parked_attempt)
-        and not row["attempt_ids"]["event_ids"].filtered("saved_action")
     )
 
 

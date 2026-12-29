@@ -10,7 +10,7 @@ from launchplane.steps import Outcome
 from .backup_work import failed_to_reopen, never_switched
 from .people import who_acts
 from .recovery import eastern
-from .requests import MoveRequest, is_unopened_release, waits_for_other_backup
+from .requests import MoveRequest, is_unopened_release, waits_for_other_backup, was_set_aside
 from .reviews import ReleaseReview
 from .store import waits_for_release_window
 
@@ -19,6 +19,7 @@ class Stage(StrEnum):
     ASKING = "asking"
     SCHEDULED = "scheduled"
     QUEUED = "queued"
+    LATE = "late"
     WAITING = "waiting"
     GOING = "going"
     LIVE = "live"
@@ -33,7 +34,7 @@ class Stage(StrEnum):
     ENDED = "ended"
 
 
-UNDER_WAY = frozenset({Stage.ASKING, Stage.SCHEDULED, Stage.QUEUED, Stage.WAITING, Stage.GOING})
+UNDER_WAY = frozenset({Stage.ASKING, Stage.SCHEDULED, Stage.QUEUED, Stage.LATE, Stage.WAITING, Stage.GOING})
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,8 @@ def is_held_up(move: MoveRequest) -> bool:
 
 
 def under_way_stage(move: MoveRequest) -> Stage:
+    if was_set_aside(move):
+        return Stage.LATE
     if is_held_up(move) or waits_for_other_backup(move):
         return Stage.WAITING
     if is_scheduled(move):
@@ -134,6 +137,7 @@ def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
         Stage.UNANSWERED: waiting,
         Stage.SCHEDULED: f"Goes live {eastern(state.at, show_date=True)}." if state.at else "",
         Stage.QUEUED: "Waiting its turn.",
+        Stage.LATE: waiting,
         Stage.WAITING: f"{waiting} {offline}",
         Stage.GOING: f"{'Going back now' if state.going_back else 'Going live now'}. {offline}",
         Stage.LIVE: f"Live since {since}.",
