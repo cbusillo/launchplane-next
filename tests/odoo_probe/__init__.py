@@ -2,12 +2,13 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import partial, wraps
 from importlib import import_module
 from time import monotonic
-from typing import Any
+from typing import Any, override
 
 from githubkit import GitHub
 
@@ -30,6 +31,13 @@ working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
 # The worker is its container's first process, and Linux ignores a kill that process sends itself.
 CRASHED = 137
+
+
+# A look reads storage in a thread of its own, and a hold must still know which lane that thread works for.
+class LaneThreads(ThreadPoolExecutor):
+    @override
+    def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
+        return super().submit(copy_context().run, partial(fn, *args, **kwargs))
 
 
 def track_lane(admit: Callable[..., Any], scope: ContextVar[str]) -> Callable[..., Any]:
@@ -183,7 +191,9 @@ def install() -> None:
     store.admit = track_lane(store.admit, admitting)
     store.transaction = hold_transaction(store.transaction)
     proxy.switch = hold_switch(proxy.switch)
-    host = import_module("launchplane.container_host").ContainerHost
+    container_host = import_module("launchplane.container_host")
+    container_host.ThreadPoolExecutor = LaneThreads  # pyright: ignore[reportAttributeAccessIssue]
+    host = container_host.ContainerHost
     host.run_in = delay_delivery(host.run_in)
     api = import_module("docker").APIClient
     api._get_raw_response_socket = record_switch_port(api._get_raw_response_socket)
