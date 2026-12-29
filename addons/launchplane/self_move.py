@@ -37,11 +37,11 @@ from launchplane.adoption import (
     OBJECT,
     Adoption,
     RestartPolicy,
+    accepted_layout,
     check_destination,
     check_serving_route,
     digest,
     read_old_site,
-    source_layout,
     source_parts,
     stopped_pair,
 )
@@ -755,7 +755,7 @@ class BedLanes(Lanes):
     ) -> None:
         parts = source_parts(source, proof, paused=paused)
         try:
-            guest = self.bind_legacy_storage(source, source_layout(parts[proof.database.container], parts[proof.web.container]))
+            guest = self.bind_legacy_storage(source, accepted_layout(parts, proof))
             guest.snapshot_volumes()
             if not paused and guest.storage_busy():
                 raise RefreshWaiting("The release is waiting for storage jobs. The legacy site still serves.", "Launchplane")
@@ -845,7 +845,7 @@ class BedLanes(Lanes):
         guest = source.open_guest_backup()
         if guest is None:
             raise Stopped("Production needs the existing checked backup binding.")
-        for folder in (legacy.database_path, legacy.filestore_path):
+        for folder in legacy.folders:
             guest.bind_folder(str(folder))
         return guest
 
@@ -853,7 +853,7 @@ class BedLanes(Lanes):
     def place_live_pair(source: ContainerHost, product: Product, proof: Adoption, data_set: str, witness: Witness) -> None:
         storage = source.lane_storage()
         if product.database is None:
-            raise Stopped("The accepted Odoo adoption has no database image.")
+            raise Stopped("The accepted adoption has no database image.")
         parts = source_parts(source, proof, paused=True)
         legacy = stopped_pair(parts, proof)
         BedLanes.bind_legacy_storage(source, legacy)
@@ -875,9 +875,10 @@ class BedLanes(Lanes):
             ):
                 raise Stopped("A legacy writer changed during the final load. Nothing was switched.")
             witness.hold()
-            storage.overlay("adoption-finish", data_set, "record", owner, receipt)
+            storage.overlay("adoption-finish", data_set, "record", owner, receipt, "files" if proof.keeps_files else "database")
         source.create_data_set_volume(proof.product, "production", data_set, generation=witness.generation)
-        source.create_data_set_volume(proof.product, "production", data_set, files=True, generation=witness.generation)
+        if proof.keeps_files:
+            source.create_data_set_volume(proof.product, "production", data_set, files=True, generation=witness.generation)
 
     def reopen_legacy(self, production: Lanes, proof: Adoption, witness: Witness) -> None:
         if not isinstance(production.host, ContainerHost) or not isinstance(production.proxy, TraefikProxy):
@@ -907,7 +908,7 @@ class BedLanes(Lanes):
             parts = source_parts(source, proof, paused=True, returning=witness.commanded("start"))
             self.stop_adoption_candidate(production, lane, witness)
             source.start_part(proof.database.container, witness)
-            legacy = source_layout(parts[proof.database.container], parts[proof.web.container])
+            legacy = accepted_layout(parts, proof)
             self.await_legacy_database(source, proof.database.container, legacy.login, legacy.database)
             witness.hold()
             source.start_part(proof.web.container, witness)
