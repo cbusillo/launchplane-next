@@ -22,15 +22,18 @@ SETTINGS = (
 LANE = "--filter label=launchplane.product=launchplane --filter label=launchplane.lane=production"
 # One point after each step that changes something, in the order the tool takes them.
 CUTS = (
+    "^systemctl stop ",
     "^docker run .*PROXMOX",
+    "^sync -f private/release-status$",
     "^docker compose up",
     "^docker stop ",
     "^docker restart ",
     "^docker exec .* psql ",
     "^docker rename ",
-    "^curl .*name=launchplane-production-[^-]*-?[^-]*$",
+    "^curl .*containers/create.name=launchplane-production-[a-z0-9]*$",
     "^docker exec .* shell ",
     "^curl .*-host-reader$",
+    "^docker exec .* flock ",
     "^docker rm launchplane-production-",
     "^curl .*/running$",
 )

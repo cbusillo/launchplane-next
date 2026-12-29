@@ -10,7 +10,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, NoReturn
 
@@ -19,6 +20,7 @@ type Facts = dict[str, Any]
 CLOSED: Final = Path("private/release-status/closed")
 SAVED: Final = Path("private/control-release.json")
 SET_ASIDE: Final = Path("private/control-release.set-aside.json")
+RECEIPTS: Final = Path("private/control-release-source.git")
 DATA: Final = Path("/srv/launchplane/data")
 DRIVER: Final = "launchplane-control-move"
 SERVICE: Final = f"{DRIVER}.service"
@@ -110,15 +112,14 @@ def passed_build(revision: str) -> tuple[str, dict[str, str]]:
     repository = os.environ.get("LAUNCHPLANE_RELEASE_REPOSITORY", "cbusillo/launchplane-next")
     origin = os.environ.get("LAUNCHPLANE_RELEASE_GIT", f"https://github.com/{repository}.git")
     registry = os.environ.get("LAUNCHPLANE_RELEASE_IMAGE", f"ghcr.io/{repository}")
-    source = Path("private/control-release-source.git")
-    if not source.is_dir():
-        run("git", "init", "--bare", "-q", str(source))
+    if not RECEIPTS.is_dir():
+        run("git", "init", "--bare", "-q", str(RECEIPTS))
     marker = "refs/heads/bed-suite-passed"
     try:
-        run("git", "-C", str(source), "fetch", "--no-tags", origin, f"+{marker}:{marker}")
+        run("git", "-C", str(RECEIPTS), "fetch", "--no-tags", origin, f"+{marker}:{marker}")
     except EmergencyError as error:
         sys.stderr.write(f"Using the suite results already on this server. {error}\n")
-    said = run(sys.executable, "production/bed_pass.py", "--passed-build", str(source), registry, revision)
+    said = run(sys.executable, "production/bed_pass.py", "--passed-build", str(RECEIPTS), registry, revision)
     run_number, attempt, image = said.split()
     labels = {
         "org.opencontainers.image.revision": revision,
@@ -179,36 +180,41 @@ def site_to_restore(webs: list[Facts], route: str, copies: list[str]) -> Facts:
 def may_be_half_merged(copy: Path) -> bool:
     if not (copy / "sealed").exists():
         return False
-    try:
+    with suppress(OSError, ValueError, KeyError):
         return not all(json.loads((copy / part / "merge.json").read_text())["finished"] for part in ("database", "files"))
-    except (OSError, ValueError, KeyError):
-        return True
+    return True
 
 
 # Stopping what is under way
 
 
-def stop_driver() -> None:
-    # Until this is enabled again, control-move refuses and a reboot does not start the release.
-    run("systemctl", "disable", "--now", SERVICE)
+def remove_driver() -> None:
     for driver in containers(f"name=^/{DRIVER}$"):
         docker("rm", "--force", driver["Id"])
-    # Each step on the storage is its own container, and outlives the driver that started it.
-    for helper in containers("label=launchplane.storage-paths"):
-        docker("wait", helper["Id"])
-        docker("rm", "--force", helper["Id"])
 
 
+# control-move holds the same lock while it prepares or resumes a release. It frees itself if this command is killed.
 @contextmanager
-def stuck_release_stopped() -> Generator[None]:
+def releases_held_off() -> Generator[None]:
     try:
-        stop_driver()
-        yield
+        run("systemctl", "stop", SERVICE)
+        # Left behind by a control-move that was killed, it would still hold the lock.
+        remove_driver()
+        with Path("private/control-move.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            remove_driver()
+            yield
     finally:
-        run("systemctl", "enable", SERVICE)
         if SAVED.exists():
             run("systemctl", "start", "--no-block", SERVICE)
             sys.stderr.write(f"The unfinished release was started again. Follow it with journalctl -u {SERVICE}.\n")
+
+
+# Each step on the storage is its own container, and outlives the driver that started it.
+def wait_for_storage() -> None:
+    for helper in containers("label=launchplane.storage-paths"):
+        docker("wait", helper["Id"])
+        docker("rm", "--force", helper["Id"])
 
 
 def refuse_half_merged_data() -> None:
@@ -216,11 +222,12 @@ def refuse_half_merged_data() -> None:
         refuse(HALF_MERGED)
 
 
-def back_up(image: str, image_id: str, serving: str) -> None:
+def back_up(revision: str, image: str, image_id: str, serving: str) -> None:
     device = run("findmnt", "-n", "-o", "SOURCE", "--target", str(DATA))
     settings = run("sha256sum", "private/production-sign-in.json").split()[0]
     generation, task = secrets.token_hex(12), ""
-    script = Path("production/control-backup.py").read_text()
+    # It runs inside the build's image, so it comes from the build's own commit.
+    script = run("git", "-C", str(RECEIPTS), "show", f"{revision}:deploy/odoo/production/control-backup.py")
     deploy = Path.cwd()
     command = ["docker", "run", "--rm", "--interactive", "--pull", "never", "--entrypoint", "/venv/bin/python"]
     for needed in ("proxmox.token", "control"):
@@ -349,7 +356,7 @@ def start_web(site: Facts, image: str) -> Facts:
     start(name, body)
     try:
         health = f"http://127.0.0.1:{PORT}/web/health"
-        wait_for("the build to answer", lambda: bool(docker("exec", name, "curl", "-fsS", health)))
+        wait_for("the build to answer", lambda: bool(docker("exec", name, "curl", "-fsS", "--max-time", "10", health)))
         in_odoo(name, CHECK)
     except EmergencyError as error:
         docker("stop", name)
@@ -362,27 +369,20 @@ def start_web(site: Facts, image: str) -> Facts:
     )
 
 
-def start_roles(name: str, web: Facts) -> None:
-    installed = installed_services()
+def start_roles(name: str, web: Facts, installed: Facts) -> None:
     for role, (ending, _, _) in ROLES.items():
         start(name + ending, role_body(web, name, role, installed))
-    wait_for_roles(name, installed)
+    for role in ROLES:
+        wait_for(f"the {role}", partial(role_works, name, role, installed))
 
 
-def wait_for_roles(name: str, installed: Facts) -> None:
-    for role, (ending, service, _) in ROLES.items():
-        # The jobs only have to run. The installed services say how to ask the other two.
-        kind, *test = ["CMD", "true"] if role == "jobs" else installed["services"][service]["healthcheck"]["test"]
-        check = ["sh", "-ec", *test] if kind == "CMD-SHELL" else test
-        wait_for(f"the {role}", healthy(name + ending, check))
-
-
-def healthy(container: str, check: list[str]) -> Callable[[], bool]:
-    def answers() -> bool:
-        docker("exec", container, *check)
-        return True
-
-    return answers
+# The jobs only have to run. The installed services say how to ask the other two.
+def role_works(name: str, role: str, installed: Facts) -> bool:
+    ending, service, _ = ROLES[role]
+    kind, *test = ["CMD", "true"] if role == "jobs" else installed["services"][service]["healthcheck"]["test"]
+    check = ["sh", "-ec", *test] if kind == "CMD-SHELL" else test
+    docker("exec", name + ending, "timeout", "10", *check)
+    return True
 
 
 # Opening the site
@@ -405,20 +405,20 @@ def route_for(name: str, first_line: str, hostname: str) -> str:
 
 
 # noinspection HttpUrlsUsage
-def send_visitors_to(name: str, route: str, hostname: str, revision: str) -> None:
-    if f"http://{name}:{PORT}" not in route:
-        put = f"cat > {ROUTES}/gate/emergency && sync && mv {ROUTES}/gate/emergency {ROUTE} && sync"
-        text = route_for(name, route.partition("\n")[0], hostname)
-        docker("exec", "--interactive", PROXY, "flock", ROUTES, "sh", "-ec", put, given=text)
+def send_visitors_to(name: str, route: str, hostname: str) -> None:
+    if f"http://{name}:{PORT}" in route:
+        return
+    put = f"cat > {ROUTES}/gate/emergency && sync && mv {ROUTES}/gate/emergency {ROUTE} && sync"
+    text = route_for(name, route.partition("\n")[0], hostname)
+    docker("exec", "--interactive", PROXY, "flock", ROUTES, "sh", "-ec", put, given=text)
+
+
+def route_reaches(name: str, hostname: str, revision: str) -> bool:
     port = docker("inspect", "--format", '{{(index (index .HostConfig.PortBindings "443/tcp") 0).HostPort}}', PROXY)
     address = f"https://{hostname}:{port}/launchplane/release-status?revision=1"
-    ask = ["curl", "-fsS", "--insecure", "--resolve", f"{hostname}:{port}:127.0.0.1", "-i", address]
-
-    def answers() -> bool:
-        reply = run(*ask)
-        return f"x-launchplane-instance: {name}\n" in reply.lower().replace("\r", "") and reply.endswith(revision)
-
-    wait_for("the private route to reach this build", answers)
+    here = f"{hostname}:{port}:127.0.0.1"
+    reply = run("curl", "-fsS", "--max-time", "10", "--insecure", "--resolve", here, "--include", address)
+    return f"x-launchplane-instance: {name}\n" in reply.lower().replace("\r", "") and reply.endswith(revision)
 
 
 def status_of(origin: str, path: str, *options: str) -> str:
@@ -429,57 +429,70 @@ def status_of(origin: str, path: str, *options: str) -> str:
         return "no answer"
 
 
-def open_door(origin: str) -> None:
-    CLOSED.unlink()
+def check_door(origin: str) -> None:
     empty = ("-H", "Content-Type: application/json", "-d", "{}")
     signed_out = {"/web/dataset/call_kw": empty, "/json/2/res.users/create": empty, "/running": ()}
-    answers = {path: status_of(origin, path, *options) for path, options in signed_out.items()}
-    if let_in := [path for path, status in answers.items() if status[0] in "23"]:
-        write(CLOSED, "emergency\n", 0o644)
-        refuse(f"Someone who is not signed in could use {let_in[0]}, so the door was closed again.")
-    answers["/web"] = status_of(origin, "/web", "-H", "Accept: text/html")
-    wanted = dict.fromkeys(signed_out, "401") | {"/web": f"303 {origin}/authentik/login?redirect=/web"}
-    if wrong := [f"{path} gave {answers[path]}" for path in wanted if answers[path].strip() != wanted[path]]:
+    wrong: list[str] = []
+    for path, options in signed_out.items():
+        status = status_of(origin, path, *options)
+        if status[0] in "23":
+            write(CLOSED, "emergency\n", 0o644)
+            refuse(f"Someone who is not signed in could use {path}, so the door was closed again.")
+        if status != "401":
+            wrong.append(f"{path} gave {status}")
+    front = status_of(origin, "/web", "-H", "Accept: text/html")
+    if front != f"303 {origin}/authentik/login?redirect=/web":
+        wrong.append(f"/web gave {front}")
+    if wrong:
         refuse(f"The door is open, but sign-in could not be checked at {origin}: {', '.join(wrong)}. Check the site now.")
 
 
-def is_open_on(image: str) -> bool:
+# A run that was cut off while it opened the door is not finished until the door has been checked.
+def is_finished(image: str, origin: str, revision: str) -> bool:
     webs = lane("web")
-    if CLOSED.exists() or SAVED.exists() or [label(web, "build") for web in webs] != [image]:
+    if CLOSED.exists() or SAVED.exists() or SET_ASIDE.exists() or [label(web, "build") for web in webs] != [image]:
         return False
+    name, installed = name_of(webs[0]), installed_services()
     try:
-        wait_for_roles(name_of(webs[0]), installed_services())
+        works = route_reaches(name, origin.removeprefix("https://"), revision)
+        works = works and all(role_works(name, role, installed) for role in ROLES)
+        check_door(origin)
     except EmergencyError:
         return False
-    return True
+    return works
 
 
 def restore(revision: str) -> None:
     image, labels = passed_build(revision)
     supplied = fetch(image, labels)
-    if is_open_on(image):
-        sys.stdout.write("This build is already open with all its parts running. Nothing was changed.\n")
-        return
     origin = json.loads(Path("private/production-sign-in.json").read_text())["web_base_url"]
-    with stuck_release_stopped():
+    hostname = origin.removeprefix("https://")
+    if is_finished(image, origin, revision):
+        sys.stdout.write("This build is already open, and all its parts work. Nothing was changed.\n")
+        return
+    with releases_held_off():
+        wait_for_storage()
         refuse_half_merged_data()
         docker("start", PROXY)
         route = docker("exec", PROXY, "cat", ROUTE)
         copies = docker("volume", "ls", "--quiet", "--filter", "label=launchplane.copy-of").split()
-        site = site_to_restore(lane("web"), route, copies)
-        back_up(image, supplied["Id"], site["Image"])
+        webs = lane("web")
+        site = site_to_restore(webs, route, copies)
+        serving = next((web for web in webs if f"http://{name_of(web)}:" in route), site)
+        back_up(revision, image, supplied["Id"], serving["Image"])
         close_door()
         stop_everything()
         open_database(site)
         web = start_web(site, image)
         name = name_of(site).removesuffix(TEMPLATE)
         in_odoo(name, END_STUCK_RELEASE)
-        start_roles(name, web)
-        send_visitors_to(name, route, origin.removeprefix("https://"), revision)
+        start_roles(name, web, installed_services())
+        send_visitors_to(name, route, hostname)
+        wait_for("the private route to reach this build", partial(route_reaches, name, hostname, revision))
         docker("rm", name + TEMPLATE)
+        CLOSED.unlink()
+        check_door(origin)
         SET_ASIDE.unlink(missing_ok=True)
-        CLOSED.with_name("needs-person").unlink(missing_ok=True)
-    open_door(origin)
     sys.stdout.write(f"Launchplane is open again on {revision}, with today's data. Its next release starts with control-move.\n")
 
 
@@ -496,7 +509,7 @@ def main(arguments: list[str]) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             restore(*arguments)
-        except EmergencyError as error:
+        except (EmergencyError, OSError) as error:
             sys.exit(str(error))
 
 

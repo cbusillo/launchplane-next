@@ -31,7 +31,7 @@ def main() -> None:
     deadline = time.monotonic() + 900
     while not is_at(sys.argv[1]):
         if time.monotonic() > deadline:
-            raise SystemExit("The release never got there.")
+            sys.exit("The release never got there.")
         time.sleep(0.05)
     subprocess.run(["/usr/bin/docker", "kill", DRIVER], check=False)  # noqa: S603
     subprocess.run(["/usr/bin/systemctl", "stop", f"{DRIVER}.service"], check=True)  # noqa: S603

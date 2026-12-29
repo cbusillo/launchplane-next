@@ -65,4 +65,4 @@ printf '{"origin":"https://%s:8006","node":"drill","storage":"pbs","vmid":104,"h
 cp "$backups/ca.pem" "$deploy/executor-tls/control/proxmox-ca.pem"
 printf 'drill@pve!drill=not-a-secret\n' > "$deploy/executor-tls/proxmox.token"
 chown -R 1000:1000 "$deploy/executor-tls"
-for tool in docker curl; do install -D -m 0755 tests/emergency_cut "$fixture/cut-bin/$tool"; done
+for tool in docker curl sync systemctl; do install -D -m 0755 tests/emergency_cut "$fixture/cut-bin/$tool"; done

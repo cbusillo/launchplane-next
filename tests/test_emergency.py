@@ -104,25 +104,24 @@ SAFE = {"/web": f"303 {ORIGIN}/authentik/login?redirect=/web"}
     ("answers", "opens", "closed"),
     [
         ({}, True, False),
-        ({"/web/dataset/call_kw": "200 "}, False, True),
-        ({"/web/dataset/call_kw": "no answer", "/json/2/res.users/create": "200 "}, False, True),
-        ({"/running": "502 "}, False, False),
-        ({"/web": "500 "}, False, False),
+        ({"/web/dataset/call_kw": "200"}, False, True),
+        ({"/web/dataset/call_kw": "no answer", "/json/2/res.users/create": "200"}, False, True),
+        ({"/running": "502"}, False, False),
+        ({"/web": "500"}, False, False),
     ],
 )
 def test_the_door_closes_again_when_a_signed_out_person_gets_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], *, opens: bool, closed: bool
 ) -> None:
     def status_of(_origin: str, path: str, *_options: str) -> str:
-        return (SAFE | answers).get(path, "401 ")
+        return (SAFE | answers).get(path, "401")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(emergency, "run", Mock(return_value=""))
     monkeypatch.setattr(emergency, "status_of", status_of)
     emergency.CLOSED.parent.mkdir(parents=True)
-    emergency.CLOSED.touch()
 
     with nullcontext() if opens else pytest.raises(emergency.EmergencyError):
-        emergency.open_door(ORIGIN)
+        emergency.check_door(ORIGIN)
 
     assert emergency.CLOSED.exists() == closed
