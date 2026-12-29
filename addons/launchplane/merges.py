@@ -134,6 +134,19 @@ class Pending:
 
 RESULT = TypeAdapter(Result)
 CHECKS_WAIT = "A required check hasn't passed, or another check is pending or failing."
+CHECKS_PENDING = "Checks are pending or failing."
+CONFLICTS = "The change has conflicts."
+BEHIND = "The change is behind the default branch."
+REVIEW_WAIT = "Waiting for a requested or required review on the git host."
+HOST_CHECKING = "The git host is still checking mergeability."
+BUILD_WAIT = "Waiting for a verified build of this change."
+NEEDS_SERVER = "This change's preview has no server."
+NEWER_VERSION = "The change got a newer version."
+PRODUCT_CHANGED = "The product or its Client changed. Prepare the preview again."
+QUESTION_CHANGED = "The review changed. Refresh the change before asking again."
+NOT_OPEN = "The change must be open, ready and sourced from this repository."
+NO_KEY = "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
+NEWER_HEAD = "Changed head. Open the current change before merging."
 
 
 ASK_REFUSED = Result(
@@ -145,7 +158,7 @@ def waiting(reason: str, actor: str = "Administrator") -> Result:
     return Result("waiting", reason, actor)
 
 
-def behind(reason: str = "The change is behind the default branch.") -> Result:
+def behind(reason: str = BEHIND) -> Result:
     return Result("behind", reason, "Change author")
 
 
@@ -346,10 +359,10 @@ def record_client_review(
         return wait
     row, current_source = change_source(env, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
-        return waiting("The product or its Client changed. Prepare the preview again.")
+        return waiting(PRODUCT_CHANGED)
     review = current_review(env, row, change.number, repository)
     if review != existing or (review.finished and was_open):
-        return waiting("The review changed. Refresh the change before asking again.")
+        return waiting(QUESTION_CHANGED)
     if unchanged:
         if client_says(review) == Said.APPROVED:
             return approved(review)
@@ -433,7 +446,7 @@ def follow_start(
     ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
-            return waiting(PREVIEW_CANCELLED if last.stands == Stands.CANCELLED else PREVIEW_FAILED)
+            return waiting(PREVIEW_CANCELLED) if last.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
         return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":
@@ -459,7 +472,7 @@ def prepare_review(env: api.Environment, product: str, number: int, pending: Pen
                 return wait
             publication = host.preview(source, change)
             if not publication:
-                return waiting("Waiting for a verified build of this change.", "CI")
+                return waiting(BUILD_WAIT, "CI")
             base = host.merge_base(change)
             existing = current_review(env, row, number, repository)
             was_open = bool(existing and not existing.finished)
@@ -469,7 +482,7 @@ def prepare_review(env: api.Environment, product: str, number: int, pending: Pen
         serving = preview.build
         if serving is None:
             silent = waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
-            return silent if preview.has_server else Result(NO_SERVER, "This change's preview has no server.", "Administrator")
+            return silent if preview.has_server else Result(NO_SERVER, NEEDS_SERVER, "Administrator")
         if serving != publication.build:
             started = request_preview(env, row, source, repository, number, publication, pending, paused=preview.paused)
             return replace(started, head=change.head)
@@ -526,7 +539,7 @@ def check_before_asking(
     env: api.Environment, host: MergeHost, product: str, change: Change, pending: Pending | None
 ) -> Result | None:
     if pending and change.head != pending.head:
-        return waiting("The change got a newer version.")
+        return waiting(NEWER_VERSION)
     if wait := check_readiness(host, change, preview=True):
         return wait
     if change.readiness == MergeReadiness.READY:
@@ -542,20 +555,20 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     if change.target != change.default_branch or (not preview and change.target != host.target):
         return waiting(str(ChangedTarget()), "Change author")
     if change.state != "open":
-        return waiting("The change must be open, ready and sourced from this repository.", "Change author")
+        return waiting(NOT_OPEN, "Change author")
     if change.readiness == MergeReadiness.CONFLICT:
-        return waiting("The change has conflicts.", "Change author")
+        return waiting(CONFLICTS, "Change author")
     if change.readiness == MergeReadiness.BEHIND:
         return None if preview else behind()
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
-            return waiting("Waiting for a requested or required review on the git host.", "Reviewer")
+            return waiting(REVIEW_WAIT, "Reviewer")
         if not preview and not host.checks_passed(change):
             return waiting(CHECKS_WAIT, "CI or change author")
     if change.readiness == MergeReadiness.CHECKS:
-        return waiting("Checks are pending or failing.", "CI or change author")
+        return waiting(CHECKS_PENDING, "CI or change author")
     if change.readiness not in (MergeReadiness.READY, MergeReadiness.REQUIREMENTS) or (not preview and not change.candidate):
-        return waiting("The git host is still checking mergeability.", "Git host")
+        return waiting(HOST_CHECKING, "Git host")
     return None
 
 
@@ -572,7 +585,7 @@ def ready_change(host: MergeHost, source: Publisher, change: Change) -> CheckedC
     if host.commit(change.head).tree != candidate.tree:
         return waiting("Merging would change this change's files. Update it from the default branch.", "Change author")
     publication = host.preview(source, change)
-    return CheckedChange(candidate, publication) if publication else waiting("Waiting for a verified build of this change.", "CI")
+    return CheckedChange(candidate, publication) if publication else waiting(BUILD_WAIT, "CI")
 
 
 def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeReceipt | None = None) -> Commit | Result:
@@ -754,7 +767,7 @@ def evaluate_attempt(
     review: MergeReceipt,
 ) -> Result:
     if head and head != change.head:
-        return waiting("Changed head. Open the current change before merging.", "Change author")
+        return waiting(NEWER_HEAD, "Change author")
     checked = ready_change(host, source, change)
     if isinstance(checked, Result):
         return checked
@@ -844,9 +857,7 @@ def merge_change(env: api.Environment, product: str, number: int, head: str = ""
 
 def unread_checks(refusal: MergeRefused) -> Result:
     if isinstance(refusal, NoMergeKey):
-        return waiting(
-            "Launchplane has no merge key here, so it can't read this change's checks. If it is only behind, update it instead."
-        )
+        return waiting(NO_KEY)
     return waiting(str(refusal))
 
 
