@@ -1007,6 +1007,37 @@ class TestHome(TransactionCase):
             self.assertIn("again", call.kwargs["message"])
             self.assertNotIn("is back", call.kwargs["message"])
 
+    def test_checks_have_stopped_when_a_live_site_goes_unchecked_and_none_is_finished(self) -> None:
+        records(self.env, Product).search([]).write({"production_use": "prelaunch"})
+        now = datetime.now(UTC).replace(microsecond=0)
+        self._product("not-installed-yet")
+        self.assertFalse(home.checks_have_stopped(self.env, now))
+        first, second = self._product("first-site"), self._product("second-site")
+        first.public_address = "https://first-site.example.com"
+        records(self.env, LaneRegistration).create([{"product_id": second.id, "name": "production"}])
+        self.assertTrue(home.checks_have_stopped(self.env, now), "A worker that never finished its first check is noticed.")
+
+        healthy, unchecked = Result(Outcome.HEALTHY, at=now), Result(Outcome.STUCK, "No public check", at=now)
+        paused, jobs_off = (Result(Outcome.STUCK, reason, at=now) for reason in (home.PAUSED_CHECK, home.JOBS_OFF))
+        updating = Result(Outcome.STUCK, home.WORK_UNDER_WAY, at=now)
+        for one, other, stopped in (
+            (healthy, unchecked, False),
+            (Result(Outcome.DOWN, "No answer", at=now), unchecked, False),
+            (jobs_off, unchecked, False),
+            (unchecked, unchecked, True),
+            (unchecked, Result(Outcome.STUCK, home.HOST_UNREAD, at=now), True),
+            (paused, unchecked, True),
+            (paused, Result(Outcome.STUCK, home.LANE_UNVERIFIED, at=now), True),
+            (paused, paused, False),
+            (paused, updating, False),
+        ):
+            with self.subTest(one=one.reason or one.outcome, other=other.reason):
+                records(self.env, home.PublicCheck).search([]).unlink()
+                results = {first.ids[0]: one, second.ids[0]: other}
+                home.save_public_checks(self.env, home.production_targets(self.env), results)
+                self.assertEqual(home.checks_have_stopped(self.env, now), stopped)
+                self.assertTrue(home.checks_have_stopped(self.env, now + home.CHECK_FRESHNESS), "Old results count as unchecked.")
+
     def test_a_server_lost_after_a_long_pause_or_release_alerts_only_when_it_stays_lost(self) -> None:
         started = datetime.now(UTC).replace(microsecond=0)
         host = self._external_host()

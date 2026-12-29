@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
@@ -10,8 +11,12 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from launchplane.down_alert import (
+    CHECKS_GRACE,
+    CHECKS_HEADER,
+    CHECKS_STOPPED,
     CONTROL_PRODUCT_PAGE,
     RELEASE_GRACE,
+    STOPPED_NOTICE,
     Door,
     Outcome,
     Watch,
@@ -70,7 +75,7 @@ def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) 
         status.status = 503
         status.read.return_value = b"<!doctype html><h1>Release needs a person</h1>"
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE, message="")
         assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status", headers={})) == 2
 
 
@@ -101,7 +106,7 @@ def test_unreadable_release_status_cannot_recover_a_down_notice(tmp_path: Path, 
         assert json.loads(state.read_text())["failed"]
         status.status = 503
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE, message="")
         status.status = 200
         status.read.return_value = b"No release needs attention."
         assert watch_once(ADDRESS, state, WEBHOOK)
@@ -138,7 +143,55 @@ def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_pat
         door.return_value = Door.ANSWERING
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE, message="")
+
+
+def test_stopped_checks_alert_once_while_the_address_answers_and_once_when_they_return(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    state.write_text('{"confirmed": "Healthy", "notified": "Healthy", "failed": false, "release_since": null}')
+    headers = {"Location": "/authentik/login?redirect=/odoo", CHECKS_HEADER: CHECKS_STOPPED}
+    answer = Mock(spec=HTTPResponse)
+    answer.read.return_value = b"No release needs attention."
+    answer.getheader.side_effect = headers.get
+
+    def visit(_method: str, path: str, **_headers: object) -> None:
+        answer.status = 303 if path == "/" else 200
+
+    with (
+        patch("launchplane.down_alert.HTTPSConnection") as connection,
+        patch("launchplane.down_alert.post_notice", return_value=True) as post,
+        patch("launchplane.down_alert.time") as clock,
+    ):
+        connection.return_value.getresponse.return_value = answer
+        connection.return_value.request.side_effect = visit
+        for elapsed in range(0, 2 * CHECKS_GRACE, 30):
+            clock.return_value = 1000 + elapsed
+            assert watch_once(ADDRESS, state, WEBHOOK)
+            assert post.call_count == (elapsed >= CHECKS_GRACE)
+        assert post.call_args.args[-1] is Outcome.DOWN
+        assert post.call_args.kwargs["message"] == STOPPED_NOTICE
+        del headers[CHECKS_HEADER]
+        for _ in range(2):
+            assert watch_once(ADDRESS, state, WEBHOOK)
+        assert [notice.args[-1] for notice in post.call_args_list] == [Outcome.DOWN, Outcome.HEALTHY]
+
+
+@pytest.mark.parametrize("before", [[Door.RELEASE], [Door.ANSWERING], [Door.FAILED, Door.FAILED]])
+def test_a_worker_still_starting_after_an_update_or_outage_stays_quiet(before: list[Door]) -> None:
+    watch, _ = Watch().observe(Door.CHECKS_STOPPED, 1)
+    for door in before:
+        watch, _ = watch.observe(door, CHECKS_GRACE - 30)
+    watch = replace(watch, confirmed=Outcome.HEALTHY)
+    for now in (CHECKS_GRACE, 2 * CHECKS_GRACE - 31):
+        watch, _ = watch.observe(Door.CHECKS_STOPPED, now)
+        assert watch.confirmed is Outcome.HEALTHY
+
+
+def test_one_missed_look_does_not_delay_the_stopped_checks_notice() -> None:
+    watch, _ = Watch().observe(Door.CHECKS_STOPPED, 1)
+    watch, _ = watch.observe(Door.FAILED, CHECKS_GRACE - 30)
+    watch, _ = watch.observe(Door.CHECKS_STOPPED, 1 + CHECKS_GRACE)
+    assert watch.confirmed is Outcome.DOWN
 
 
 @pytest.mark.parametrize(
