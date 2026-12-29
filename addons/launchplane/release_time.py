@@ -67,7 +67,7 @@ class ReleaseTime(models.AbstractModel):
     @api.depends("start", "night_at", "pick_at", "product_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_starts(self) -> None:
         for window in self:
-            client, picked = window["product_id"].sudo()["client_id"], window._picked()
+            client, picked = window["product_id"]["client_id"], window._picked()
             at = datetime.now(UTC) if window.start == "now" else picked.replace(tzinfo=UTC) if picked else None
             window.hours = window.starts = False
             if not client or at is None:

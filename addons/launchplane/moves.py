@@ -171,7 +171,8 @@ def names_build(build: str | None, run: int | None) -> bool:
 # Nobody picked a time through the API, so a busy site's release waits for the night.
 def unpicked_time(env: api.Environment, name: str) -> datetime | None:
     product = product_named(env(su=True), name)
-    return suggested_time(product, datetime.now(UTC)) if product else None
+    at = suggested_time(product, datetime.now(UTC)) if product else None
+    return at.replace(tzinfo=UTC) if at else None
 
 
 def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Response | None:

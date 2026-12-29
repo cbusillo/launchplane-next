@@ -945,6 +945,12 @@ def is_request_open(intent: MoveRequest) -> bool:
     return review._is_current() and not review.decision and not review_expired(review)  # pyright: ignore[reportPrivateUsage]
 
 
+# The Client picked it. Asking again doesn't move it.
+def still_ahead(previous: MoveRequest) -> datetime | None:
+    at = previous.release_at
+    return at if isinstance(at, datetime) and at > datetime.now(UTC).replace(tzinfo=None) else None
+
+
 def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:
     previous = decision_request(review)
     if review.temporary_hotfix or not can_retry_before_switch(previous) or not is_new_release_intent(intent, previous):
@@ -954,7 +960,7 @@ def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: M
     if blocker := review_work(review, lock=True)[:1]:
         raise lane_work_wait(blocker, review.env)
     row = store.replace_release(previous)
-    row.release_at = intent.release_at
+    row.release_at = still_ahead(previous) or intent.release_at
     store.wait_for_release_time(row, datetime.now(UTC).replace(tzinfo=None))
 
 

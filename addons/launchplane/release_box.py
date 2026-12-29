@@ -34,7 +34,7 @@ from .reports import Product
 from .requests import MoveRequest, is_unopened_release, records
 from .reviews import ReleaseReview
 from .rollback import signed_in_director
-from .store import waits_for_release_window
+from .store import is_planned
 
 RESULT_KEPT = timedelta(days=1)
 UNSOLVED = (Stage.FAILED, Stage.JOBS_OFF)
@@ -91,7 +91,7 @@ def why_it_failed(row: MoveRequest) -> str:
 
 
 def can_cancel_release(row: MoveRequest) -> bool:
-    return row.stands == Stands.WAITING and (waits_for_release_window(row) or is_unopened_release(row))
+    return row.stands == Stands.WAITING and (is_planned(row.sudo()) or is_unopened_release(row))
 
 
 # The time counts from the press, before the acceptance is recorded.
@@ -145,7 +145,7 @@ def follow_release(product: Product) -> ReleaseBox | None:
         return None
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     details = row.browse() if question else row
-    can_cancel = can_cancel_release(row) and bool(waits_for_release_window(row) or waits_until(row))
+    can_cancel = can_cancel_release(row) and bool(is_planned(row.sudo()) or waits_until(row))
     return ReleaseBox(state.stage, line, kept_old, can_cancel, can_change_time(row), bullets(without_form_words(changes)), details)
 
 
