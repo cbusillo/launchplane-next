@@ -42,10 +42,11 @@ def confirm_outcome(confirmed: Outcome, sample: Outcome, failed_before: bool, *,
     return sample
 
 
-def eastern_time(at: datetime, now: datetime, *, show_date: bool = False) -> str:
+def eastern_time(at: datetime, now: datetime, *, show_date: bool = False, show_seconds: bool = False) -> str:
     zone = ZoneInfo(EASTERN)
     local, today = at.astimezone(zone), now.astimezone(zone)
-    clock = f"{local.hour % 12 or 12}:{local.minute:02d} {'PM' if local.hour >= 12 else 'AM'} ET"
+    seconds = f":{local.second:02d}" if show_seconds else ""
+    clock = f"{local.hour % 12 or 12}:{local.minute:02d}{seconds} {'PM' if local.hour >= 12 else 'AM'} ET"
     if local.date() == today.date() and not show_date:
         return clock
     day = f"{local:%b} {local.day}"

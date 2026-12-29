@@ -59,8 +59,9 @@ def offline_line(product: models.BaseModel) -> str:
     return f"{product.display_name} will be offline for a moment." if goes_offline(product) else ""
 
 
-def eastern(value: datetime, *, show_date: bool = False) -> str:
-    return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
+def eastern(value: datetime, *, show_date: bool = False, show_seconds: bool = False) -> str:
+    at = value.replace(tzinfo=value.tzinfo or UTC)
+    return eastern_time(at, datetime.now(UTC), show_date=show_date, show_seconds=show_seconds)
 
 
 def first_release(row: MoveRequest) -> MoveRequest:

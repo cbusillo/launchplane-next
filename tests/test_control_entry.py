@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from io import StringIO
 from os import EX_TEMPFAIL
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -116,7 +117,7 @@ def test_control_unit_retries_without_logging_host_error_details(
     with (
         patch.object(control_entry, "STATE", state),
         patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
-        patch.object(control_entry.sys, "stdin", Mock()),
+        patch.object(control_entry.sys, "stdin", StringIO("{}\n{}\n")),
         patch.object(control_entry, "ControlRoles"),
         patch.object(control_entry.docker, "DockerClient"),
         patch.object(control_entry, "ContainerHost"),
