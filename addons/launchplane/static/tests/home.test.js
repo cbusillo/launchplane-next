@@ -4,10 +4,22 @@ import { Component, proxy, xml } from "@odoo/owl";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
+import "@launchplane/recovery/recovery";
+
+class Site extends models.Model {
+    _name = "launchplane.product";
+    site_hold = fields.Char();
+    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2, site_hold: "" }];
+    _views = {
+        "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/>
+            <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
+    };
+}
 
 defineMailModels();
+defineModels([Site]);
 
 test("an open Home tab stops trusting the backup report when the host reading expires", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
@@ -485,4 +497,76 @@ test("Home says who is waiting for the House Assistant and that no seat is liste
     expect(".lp_home_wait a").toHaveText("Pat Example wrote to the House Assistant");
     expect(".lp_home_wait a").toHaveAttribute("href", person.url);
     expect(".lp_home_wait span").toHaveText("PR #12 · 8 min ago · No seat is listening");
+});
+
+function openHome(change = () => {}) {
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = { ...twoServers("2026-12-04T18:00:00Z"), hosts: [] };
+        change(data);
+        return data;
+    });
+    return mountWithCleanup(registry.category("actions").get("launchplane.home"));
+}
+
+async function settle() {
+    for (let round = 0; round < 3; round++) {
+        await advanceFrame(3);
+        await advanceTime(1000);
+    }
+    await advanceFrame(3);
+}
+
+const siteRow = (name) => `.lp_home_product[data-product="${name}"]`;
+
+test("rows open side by side, a button there updates Home at once, and a closed row asks its server nothing", async () => {
+    const asked = [];
+    let held = true;
+    onRpc("launchplane.product", "web_read", ({ args, kwargs }) => {
+        if (kwargs.context["site_reading"]) {
+            asked.push(args[0][0]);
+        }
+    });
+    onRpc("launchplane.product", "action_resume", () => {
+        held = false;
+        return false;
+    });
+    await openHome((data) => { data.rows[0].holds = held ? { production: "On hold · Pat" } : {}; });
+    await settle();
+    expect(asked).toEqual([]);
+
+    await click(`${siteRow("Quick")} .lp_home_open`);
+    await click(`${siteRow("Slow")} .lp_home_cell`);
+    await settle();
+    expect(asked.toSorted()).toEqual([1, 2]);
+    expect(".lp_home_look .o_form_view").toHaveCount(2);
+    expect(`${siteRow("Quick")} .lp_home_hold:visible`).toHaveCount(0);
+
+    await click(`${siteRow("Quick")} button[name=action_resume]`);
+    await settle();
+    expect(".lp_home_held").toHaveCount(0);
+
+    await click(`${siteRow("Quick")} .lp_home_open`);
+    await click(`${siteRow("Slow")} .lp_home_open`);
+    await settle();
+    asked.length = 0;
+    await advanceTime(60_000);
+    expect(".lp_home_look").toHaveCount(0);
+    expect(asked).toEqual([]);
+});
+
+test("a row that cannot be read says so and leaves the rest of Home working", async () => {
+    onRpc("launchplane.product", "web_read", ({ args }) => {
+        if (args[0][0] === 1) {
+            throw new Error("No answer");
+        }
+    });
+    await openHome();
+    await settle();
+    await click(`${siteRow("Quick")} .lp_home_open`);
+    await click(`${siteRow("Slow")} .lp_home_open`);
+    await settle();
+    expect(`${siteRow("Quick")} .lp_home_look [role=status]`).toHaveCount(1);
+    expect(`${siteRow("Slow")} .lp_home_look .o_form_view`).toHaveCount(1);
 });

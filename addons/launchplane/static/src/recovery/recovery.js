@@ -156,6 +156,7 @@ class WorkForm extends FormController {
         this.buttonWorking = false;
         await super.afterExecuteActionButton(clickParams);
         this.reloadSite();
+        this.env.siteChanged?.();
     }
 
     setup() {

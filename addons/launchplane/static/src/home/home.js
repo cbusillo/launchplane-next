@@ -1,8 +1,11 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
-import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener, usePlugin } from "@odoo/owl";
+import { Component, onError, onMounted, onPatched, onWillDestroy, proxy, t, useListener, usePlugin, useProps } from "@odoo/owl";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
+import { useSubEnv } from "@web/owl2/utils";
+import { useSetupAction } from "@web/search/action_hook";
+import { getDefaultConfig, View } from "@web/views/view";
 
 const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
@@ -47,8 +50,33 @@ function humanAge(ms) {
     return `${amount} ${unit}${amount === 1 ? "" : "s"} ago`;
 }
 
+// The site page's own form without its title and tabs.
+class QuickLook extends Component {
+    static template = "launchplane.QuickLook";
+    static components = { View };
+    props = useProps({ id: t.number(), onChanged: t.function() });
+
+    setup() {
+        // The form names its page after its record. Its own config keeps that off Home's title.
+        useSubEnv({ config: getDefaultConfig(), siteChanged: this.props.onChanged });
+        this.form = {
+            type: "form",
+            resModel: "launchplane.product",
+            resId: this.props.id,
+            context: { form_view_ref: "launchplane.product_quick_look" },
+            display: { controlPanel: false },
+        };
+        // Home would wait for a form it draws itself, and stop with it if the read fails.
+        this.state = proxy({ mounted: false, failed: false });
+        onMounted(() => { this.state.mounted = true; });
+        onError(() => { this.state.failed = true; });
+    }
+}
+
 class Home extends Component {
     static template = "launchplane.Home";
+    static components = { QuickLook };
+    props = useProps();
 
     setup() {
         this.orm = useService("orm");
@@ -58,7 +86,11 @@ class Home extends Component {
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
             questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
+            open: { ...this.props.state?.open },
         });
+        useSetupAction({ getLocalState: () => ({ open: { ...this.state.open } }) });
+        // The next tick refreshes, so a burst of progress costs one read.
+        this.refreshSoon = () => { this.lastAttempt = -Infinity; };
         this.reading = new Map();
         this.changes = new Map();
         this.refreshes = 0;
@@ -75,8 +107,7 @@ class Home extends Component {
             }
         });
         const timer = window.setInterval(() => this.update(), 1000);
-        // The next tick refreshes, so a burst of progress costs one read.
-        const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; });
+        const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", this.refreshSoon);
         onWillDestroy(() => {
             window.clearInterval(timer);
             unsubscribe();
@@ -428,10 +459,14 @@ class Home extends Component {
             cancelLabel: "Cancel",
             confirm: async () => {
                 await this.orm.call("launchplane.product", method, [[id]]);
-                this.lastAttempt = -Infinity;
+                this.refreshSoon();
             },
             cancel: () => {},
         });
+    }
+
+    toggle(id) {
+        this.state.open[id] = !this.state.watch && !this.state.open[id];
     }
 
     openSite(id) {

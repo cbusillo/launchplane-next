@@ -162,7 +162,7 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         page = sign_in(context_for(browser, origin, "desktop"), origin, password)
         page.goto(f"{origin}/odoo/{HOME}?product={fixture['product']}")
         row = page.get_by_role("article").filter(has_text=PRODUCT)
-        expect(row.locator("button.lp_home_toggle")).to_be_in_viewport()
+        expect(row.locator(".lp_home_toggle")).to_be_in_viewport()
         reason = row.get_by_role("link", name=REASON)
         expect(row.get_by_text("Update failed", exact=True)).to_be_visible()
         expect(row.get_by_text(str(fixture["serving"]))).to_be_visible()
