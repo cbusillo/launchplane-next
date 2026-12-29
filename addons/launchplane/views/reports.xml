@@ -52,6 +52,7 @@
                     <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_release_busy and site_details == site_release_request)"><field name="site_progress"/></p>
                     <div groups="base.group_system" class="mb-3" role="status" invisible="not site_step_request or site_step_request == site_release_request">
                         <field name="site_step" widget="statusbar" class="lp_steps" invisible="not site_step"/>
+                        <div invisible="not site_step_now or site_step_now == site_progress"><field name="site_step_now"/></div>
                         <div class="text-muted" invisible="not site_step_times"><field name="site_step_times"/></div>
                         <div invisible="not site_offline_since or site_live">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
                     </div>
@@ -71,6 +72,7 @@
                                 <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <div class="my-2" invisible="not site_step or site_step_request != site_release_request">
                                     <field name="site_step" widget="statusbar" class="lp_steps"/>
+                                    <div invisible="not site_step_now"><field name="site_step_now"/></div>
                                     <div class="text-muted" invisible="not site_step_times"><field name="site_step_times"/></div>
                                 </div>
                                 <div invisible="not site_offline_since or site_live or site_step_request != site_release_request">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
