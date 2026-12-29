@@ -10,39 +10,45 @@ render_control_door() {
     python3 production/settings.py --render-control-door "$1/private/production-sign-in.json" "$port"
 }
 
-# The door reads both files, so a change in either one needs a new container.
-door_digest() {
-    local digest
-    digest=$(cat "$1" production/session-headers.conf | sha256sum) && printf '%s\n' "${digest%% *}"
-}
-
+# Compose makes a new door when its own settings or this digest of the two files it reads change.
 use_door() {
     local digest
     docker compose run --rm --no-deps -v "$PWD/$1:/etc/nginx/conf.d/default.conf:ro" --entrypoint nginx door -t -q &&
-        digest=$(door_digest "$1") &&
+        digest=$(cat "$1" production/session-headers.conf | sha256sum) &&
         cp "$1" "$door.new" && mv "$door.new" "$door" &&
-        set_variable LAUNCHPLANE_DOOR_CONFIG "$digest" &&
-        docker compose up -d --no-deps --force-recreate --wait door
+        set_variable LAUNCHPLANE_DOOR_CONFIG "${digest%% *}" &&
+        docker compose up -d --no-deps --wait door
+}
+
+public_hostname() {
+    python3 -c 'import json; print(json.load(open("private/production-sign-in.json"))["web_base_url"].removeprefix("https://"))'
+}
+
+revision_from() { curl -fsS --retry 30 --retry-all-errors --retry-delay 1 "${@:2}" "$1/launchplane/release-status?revision=1"; }
+
+routed_revision() {
+    local hostname
+    hostname=$(public_hostname) && revision_from "https://$hostname:$port" --insecure --resolve "$hostname:$port:127.0.0.1"
 }
 
 door_answers_for() {
     local hostname answer
-    hostname=$(python3 -c 'import json; print(json.load(open("private/production-sign-in.json"))["web_base_url"].removeprefix("https://"))') &&
-        answer=$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 -H "Host: $hostname" \
-            'http://127.0.0.1:8780/launchplane/release-status?revision=1') &&
-        [[ $answer == "$1" ]]
+    hostname=$(public_hostname) && answer=$(revision_from http://127.0.0.1:8780 -H "Host: $hostname") && [[ $answer == "$1" ]]
 }
 
-# A door that doesn't answer for the serving build is worse than an old one, so the earlier door comes back.
+# The earlier door is kept until the new one has answered, also over an interruption.
 refresh_door() {
-    local wanted running container
-    render_control_door "$PWD" > private/door.next && wanted=$(door_digest private/door.next) &&
-        container=$(docker compose ps -q door) || return
-    running=$(docker inspect --format '{{index .Config.Labels "launchplane.door.config"}}' "$container") || return
-    if [[ $running == "$wanted" ]]; then return; fi
-    cp "$door" private/door.before || return
-    if use_door private/door.next && door_answers_for "$1"; then return; fi
-    echo 'The new sign-in door did not answer for the serving build. The earlier door is back.' >&2
-    use_door private/door.before
+    if [[ ! -e private/door.before ]]; then
+        cp "$door" private/door.before.new && mv private/door.before.new private/door.before || return
+    fi
+    if render_control_door "$PWD" > private/door.next && use_door private/door.next && door_answers_for "$1"; then
+        rm private/door.before
+        return
+    fi
+    if use_door private/door.before && door_answers_for "$1"; then
+        echo 'The new sign-in door did not answer for the serving build. The earlier door is back.' >&2
+    else
+        echo 'Neither the new sign-in door nor the earlier one answers for the serving build. The control administrator must repair it.' >&2
+    fi
     return 1
 }

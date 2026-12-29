@@ -12,12 +12,12 @@ PRODUCTION = Path(__file__).resolve().parents[1] / "deploy/odoo/production"
 OLD, NEW = "1" * 40, "2" * 40
 HANDOFF = '{"working_image": "sha256:' + "3" * 64 + '"}'
 DOCKER = """echo "$*" >> "$CALLS"
+if [[ $1 == run ]]; then cat > /dev/null; fi
 case "$*" in
-    "ps -q"*) printf '%b' "$WEBS" ;;
-    "compose ps -q door") echo door ;;
-    *door.config*) cat "$DOOR" ;;
-    "inspect"*) echo image ;;
+    "ps -q"*) echo web ;;
+    "inspect"*) echo "sha256:$(printf '3%.0s' {1..64})" ;;
     "image inspect"*) cat "$SERVING" ;;
+    "run "*" recover "*) ;;
     "run "*) [[ -z ${STUCK:-} ]] || exit 1; echo "$AFTER" > "$SERVING"; rm "$STATE"; exit "$RESULT" ;;
     *" up -d "*) grep -o 'DOOR_CONFIG=.*' .env | cut -d= -f2 > "$DOOR" ;;
 esac"""
@@ -43,9 +43,10 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools = tmp_path / "tools"
     tools.mkdir()
     executable(tools / "docker", DOCKER)
-    executable(tools / "curl", 'echo "$DOOR_ANSWER"')
+    executable(tools / "curl", 'if [[ $* == *8780* ]]; then echo "$DOOR_ANSWER"; else [[ -z ${SILENT:-} ]] && cat "$SERVING"; fi')
     executable(tools / "flock", '[[ ! -e "$STATE.busy" ]]')
-    for name in ("sync", "systemctl", "install", "mv"):
+    executable(tools / "systemctl", 'case "$*" in *timer) echo inactive ;; *move.service) echo enabled ;; *) echo inactive ;; esac')
+    for name in ("sync", "install", "mv"):
         code = 'case "$*" in */etc/systemd/*) ;; *) exec /bin/mv "$@" ;; esac' if name == "mv" else "exit 0"
         executable(tools / name, code)
     serving, door = tmp_path / "serving", tmp_path / "door"
@@ -58,7 +59,6 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "DOOR": str(door),
         "DOOR_ANSWER": NEW,
         "STATE": str(deploy / "private/control-release.json"),
-        "WEBS": "web\\n",
         "AFTER": NEW,
         "RESULT": "0",
     }
@@ -67,8 +67,18 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return deploy
 
 
+def control_move(server: Path, asked: str) -> int:
+    return subprocess.run([server / "production/control-move", asked], check=False).returncode  # noqa: S603
+
+
 def resume(server: Path) -> int:
-    return subprocess.run([server / "production/control-move", "--resume"], check=False).returncode  # noqa: S603
+    return control_move(server, "--resume")
+
+
+def settings_read(calls: Path) -> list[str]:
+    """Which installation each settings file handed to the driver came from."""
+    made = [line for line in calls.read_text().splitlines() if "config --format json" in line]
+    return ["new" if "control-release-files/files/compose.yaml" in line else "installed" for line in made]
 
 
 def saved(server: Path) -> Path:
@@ -87,12 +97,11 @@ def test_the_servers_files_and_door_become_the_new_builds_once_it_serves(server:
     assert installed(server) == ("new", "new door\n")
     assert (server / ".env").read_text().startswith("KEPT=1\n")
     assert not (server / "private/control-release-files").exists()
-    [made] = [line for line in Path(os.environ["CALLS"]).read_text().splitlines() if "config --format json" in line]
-    assert "control-release-files/files/compose.yaml" in made
+    assert settings_read(Path(os.environ["CALLS"])) == ["new", "installed"]
 
 
 @pytest.mark.parametrize(
-    "why", ["went back", "needs a person", "door still closed", "two builds run", "emergency repair", "never saved"]
+    "why", ["went back", "needs a person", "door still closed", "no build answers", "emergency repair", "never saved"]
 )
 def test_the_servers_files_stay_as_they_were_until_the_new_build_serves(
     server: Path, monkeypatch: pytest.MonkeyPatch, why: str
@@ -107,8 +116,8 @@ def test_the_servers_files_stay_as_they_were_until_the_new_build_serves(
         case "door still closed":
             (server / "private/release-status").mkdir()
             (server / "private/release-status/closed").touch()
-        case "two builds run":
-            monkeypatch.setenv("WEBS", "one\\ntwo\\n")
+        case "no build answers":
+            monkeypatch.setenv("SILENT", "1")
         case "emergency repair":
             Path(f"{state}.busy").touch()
         case _:
@@ -141,3 +150,29 @@ def test_a_saved_release_never_runs_an_image_it_does_not_pin(server: Path) -> No
     assert resume(server) == 1
     calls = Path(os.environ["CALLS"])
     assert not calls.exists() or "run --rm" not in calls.read_text()
+
+
+def test_a_refused_build_never_stands_in_the_way_of_the_next_release(server: Path) -> None:
+    assert control_move(server, OLD) == 0
+    assert settings_read(Path(os.environ["CALLS"])) == ["installed", "installed"]
+
+
+def test_asking_again_for_the_serving_build_reports_files_that_are_still_not_in_place(
+    server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Path(os.environ["SERVING"]).write_text(NEW)
+    monkeypatch.setenv("DOOR_ANSWER", OLD)
+    assert control_move(server, NEW) == 1
+    monkeypatch.setenv("DOOR_ANSWER", NEW)
+    assert control_move(server, NEW) == 0
+    assert installed(server) == ("new", "new door\n")
+    assert not (server / "private/door.before").exists()
+
+
+def test_a_new_door_is_asked_again_after_an_interruption(server: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    Path(os.environ["SERVING"]).write_text(NEW)
+    (server / "private/door.before").write_text("old door\n")
+    (server / "private/production-door.conf").write_text("new door\n")
+    monkeypatch.setenv("DOOR_ANSWER", OLD)
+    assert resume(server) == 1
+    assert installed(server)[1] == "old door\n"
