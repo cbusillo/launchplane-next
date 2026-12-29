@@ -85,12 +85,14 @@ class TestReleaseActions(TransactionCase):
 
     def test_the_line_changes_only_when_the_release_starts_something_else(self) -> None:
         job, line = self.release(), ""
+        agreed = {7: "Copying the data.", 28: "Updating the copy.", 39: "Testing the new version.", 76: "Opening the site."}
         changed: list[int] = []
         for second, did in ORDINARY:
             self.record(job, second, did)
             if (now := self.now(job)) != line:
                 changed.append(second)
                 line = now
+            self.assertEqual(now, agreed.get(second, now))
         self.assertEqual(changed, [7, 17, 28, 39, 47, 65, 76, 78, 80, 91])
 
     def test_each_action_and_its_answer_reach_the_pages_of_administrators_for_a_release_only(self) -> None:
@@ -118,6 +120,7 @@ class TestReleaseActions(TransactionCase):
         endings: tuple[tuple[Did, str | bool], ...] = (
             ("check new at /web/login", "It did not answer."),
             (("start", "new-plain"), "Docker refused."),
+            (("route", "new"), "The gate refused."),
             ("give the copy up: It did not answer.", False),
         )
         for did, error in endings:
@@ -126,7 +129,7 @@ class TestReleaseActions(TransactionCase):
                 for second, before in ORDINARY[:10]:
                     self.record(job, second, before)
                 self.assertTrue(self.now(job))
-                self.record(job, 47, did, error=error)
+                self.record(job, 47, did, confirmed=False, error=error)
                 self.assertFalse(self.now(job))
                 job.stands = "failed"
         job = self.release()
@@ -151,6 +154,33 @@ class TestReleaseActions(TransactionCase):
             job.stands = "failed"
         self.assertEqual((len(returning), len(jobs)), (1, 1))
         self.assertFalse(returning & jobs)
+
+    def test_a_route_change_is_still_under_way_until_the_site_is_seen_online(self) -> None:
+        job = self.release()
+        for to in ("old", "new"):
+            job.release_pause_observed_at = False
+            self.record(job, 1, ("route", BACK_SOON))
+            self.record(job, 9, ("route", to), confirmed=False)
+            sent = self.now(job)
+            self.record(job, 10, ("route", to))
+            self.assertNotEqual(self.now(job), sent)
+            job.release_pause_observed_at = self.began
+            self.assertEqual(self.now(job), sent)
+
+    def test_a_second_try_after_the_old_version_came_back_reads_like_the_first(self) -> None:
+        tried = (*ORDINARY[:10], (48, ("start", "old")), (55, ("route", "old")))
+        job, said = self.release(), list[str]()
+        for second, did in tried * 2:
+            self.record(job, second, did)
+            said.append(self.now(job))
+        self.assertEqual(said[1 : len(tried)], said[len(tried) + 1 :])
+
+    def test_a_product_named_after_a_destination_is_still_tested(self) -> None:
+        job = self.release()
+        self.record(job, 1, ("start", "shop-destination-service-production-1a2b3c"))
+        tested = self.now(job)
+        self.record(job, 2, ("start", "shop-production-1a2b3c-destination-2"))
+        self.assertNotIn(self.now(job), ("", tested))
 
     def test_a_key_change_and_going_back_never_speak_of_a_new_version(self) -> None:
         live = self.release(stands="done")

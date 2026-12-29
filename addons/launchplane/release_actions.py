@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from string import digits
 from typing import Any, Literal, Self, cast
 
 from odoo import api, models
@@ -38,6 +39,7 @@ class ReleaseReading:
         self.original = str(job.release_original)
         self.coming, self.leaving = version_names(job)
         self.started: set[str] = set()
+        self.offline = bool(job.release_pause_observed_at)
         self.merged = self.returned = False
         self.closed: datetime | None = None
         self.opened: datetime | None = None
@@ -51,10 +53,11 @@ class ReleaseReading:
 
     def read(self, event: EventRecord) -> None:
         did, sent = str(event["saved_did"]), cast(dict[str, Any], event["saved_action"] or {})
-        if "web_address" in sent:
-            self.read_route(sent.get("to"), confirmed_at(event))
-        elif event["saved_error"] or did.startswith(GIVE_UP_LINE):
+        at = confirmed_at(event)
+        if (event["saved_error"] and not at) or did.startswith(GIVE_UP_LINE):
             self.now = ""
+        elif "web_address" in sent:
+            self.read_route(sent.get("to"), at)
         elif did.endswith(TO_PUT_BACK):
             self.now = f"Putting the {self.leaving} back."
         elif "verb" in sent:
@@ -67,14 +70,15 @@ class ReleaseReading:
             if at:
                 self.now = "" if self.opened else "Copying the data."
                 self.closed, self.opened = self.closed or at, None
+                self.returned = self.merged = False
         # The old version is back, so nothing has finished.
         elif to == self.original:
-            self.now = f"The {self.leaving} is back." if at else f"Putting the {self.leaving} back."
+            self.now = f"The {self.leaving} is back." if at and not self.offline else f"Putting the {self.leaving} back."
             if at:
                 self.closed = self.opened = None
-                self.returned, self.merged = True, False
+                self.returned = True
         elif to:
-            self.now = "" if at else "Opening the site."
+            self.now = "" if at and not self.offline else "Opening the site."
             self.opened = at or self.opened
 
     def read_command(self, verb: str, container: str) -> None:
@@ -90,7 +94,7 @@ class ReleaseReading:
             return "Turning scheduled jobs back on."
         if container.endswith(MODULE_UPDATE_SUFFIX):
             return "Updating the copy."
-        if DESTINATION_CHECK in container:
+        if container.rstrip(digits).endswith(DESTINATION_CHECK):
             return "Checking where the keys lead."
         self.started.add(container)
         return "Testing it once more." if self.merged else f"Testing the {self.coming}."
