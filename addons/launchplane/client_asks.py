@@ -162,10 +162,17 @@ def reason_for_seat(reason: str, actor: str) -> str:
     return "An administrator has to look at this." if actor == "Administrator" else reason
 
 
+# A "Not right" always shows. An older version's approval does not hide why the Client was not asked about a newer one.
+def is_settled(ask: ClientAsk, review: MergeReceipt) -> bool:
+    said = client_says(review)
+    if not ask.stopped or said not in (Said.APPROVED, Said.DECLINED):
+        return False
+    return said == Said.DECLINED or review.head == ask.head or ask["write_date"] < review["create_date"]
+
+
 def describe_question(product: Product, change: int) -> dict[str, JsonValue]:
     review, ask = current_review(product.env, product, change), find_ask(product.env, product, change)
-    answered = client_says(review) in (Said.APPROVED, Said.DECLINED)
-    shows_ask = ask and not review.landed and not (ask.stopped and answered)
+    shows_ask = ask and not review.landed and not is_settled(ask, review)
     if review.landed:
         did, waits, who = "Merged", None, None
     elif shows_ask:
@@ -193,7 +200,9 @@ def ask_from_seat(env: api.Environment, name: str, change: int, head: str) -> ht
     ask, review = find_ask(env, product, change), current_review(env, product, change)
     pending = ask.head == head and not ask.stopped
     asked = review.head == head and review["client_id"] == product["client_id"] and not review.finished
-    if not pending and not asked and not is_answered(product, review, head):
+    if is_answered(product, review, head):
+        ask.filtered("stopped").unlink()
+    elif not pending and not asked:
         started = waiting(PREVIEW_CHECKING, "Launchplane")
         keep_ask(product, product["client_id"], change, head, ended_start(env, product, change), started)
     return json_response(describe_question(product, change), HTTPStatus.ACCEPTED)

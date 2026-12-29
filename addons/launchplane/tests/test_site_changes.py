@@ -20,7 +20,7 @@ from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import PRELAUNCH
 from ..requests import MoveRequest, records
-from .test_merges import BASE, BUILD, CHANGE, HEAD, LANDED, PRODUCT, TREE, MergeFixture, review_client
+from .test_merges import BASE, BUILD, CHANGE, HEAD, LANDED, NOTHING, PRODUCT, TREE, UNSEEN, MergeFixture, review_client
 
 OPENED = OpenChange(CHANGE.number, "Internal fix", "## Client test notes\n\nOrder totals include shipping.", HEAD)
 
@@ -166,6 +166,26 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(self.receipts.search([("landed", "=", LANDED)]).reason, "Only agents use this page.")
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
+
+    def test_a_change_with_nothing_to_test_says_why_nobody_is_asked_and_merges_without_a_reason(self) -> None:
+        client = self._assign_client()
+        name = self.product["client_id"].display_name
+        self.host.change.return_value = self.host.confirm_change.return_value = UNSEEN
+        self.host.open_changes.return_value = [replace(OPENED, body=NOTHING)]
+        told = f"{name} isn't asked. The notes say there's nothing to test."
+        self.assertEqual((*self._shown(), self._row().detail), ("ready_to_merge", "You", True, True, told))
+        self.host.change.return_value = replace(UNSEEN, readiness=MergeReadiness.BEHIND)
+        waits = f"{told} It has to be updated first."
+        self.assertEqual((*self._shown(), self._row().detail), ("in_progress", "An agent", False, False, waits))
+        self.host.change.return_value = UNSEEN
+        row = self._row()
+        row.action_merge()
+        self.assertEqual((row.blocked, row.asks_reason, row.ready_head), (False, False, HEAD))
+        self._decide(client, self._open_review(), approve=False)
+        self.assertEqual(self._shown(), ("declined", "An agent", False, False))
+        # The next Client was never asked, but this change was not one to merge without asking.
+        self.product["client_id"] = review_client(self.env, "later-client")["partner_id"]
+        self.assertEqual(self._shown(), ("ready_to_show", "You", True, False))
 
     def _work(self) -> None:
         offline = patch.object(merges, "http", SimpleNamespace(request=None))
