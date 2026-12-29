@@ -101,20 +101,20 @@ SAFE = {"/web": f"303 {ORIGIN}/authentik/login?redirect=/web"}
 
 
 @pytest.mark.parametrize(
-    ("answers", "opens", "closed"),
+    ("answers", "closed"),
     [
-        ({}, True, False),
-        ({"/web/dataset/call_kw": "200"}, False, True),
-        ({"/web/dataset/call_kw": "no answer", "/json/2/res.users/create": "200"}, False, True),
-        ({"/running": "303 https://elsewhere.example.com"}, False, True),
-        ({"/web": "200"}, False, True),
-        ({"/running": "502"}, False, False),
-        ({"/web": "500"}, False, False),
+        ({}, False),
+        ({"/web/dataset/call_kw": "200"}, True),
+        ({"/web/dataset/call_kw": "no answer", "/json/2/res.users/create": "200"}, True),
+        ({"/running": "303 https://elsewhere.example.com"}, True),
+        ({"/web": "200"}, True),
+        ({"/running": "502"}, False),
+        ({"/web": "500"}, False),
     ],
 )
 @pytest.mark.parametrize("obeys", [True, False])
 def test_the_door_closes_again_when_a_signed_out_person_gets_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], *, opens: bool, closed: bool, obeys: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], *, closed: bool, obeys: bool
 ) -> None:
     def status_of(_origin: str, path: str, *_options: str) -> str:
         return "503" if obeys and emergency.CLOSED.exists() else (SAFE | answers).get(path, "401")
@@ -126,7 +126,7 @@ def test_the_door_closes_again_when_a_signed_out_person_gets_in(
     monkeypatch.setattr(emergency, "status_of", status_of)
     emergency.CLOSED.parent.mkdir(parents=True)
 
-    with nullcontext() if opens else pytest.raises(emergency.EmergencyError):
+    with nullcontext() if not answers else pytest.raises(emergency.EmergencyError):
         emergency.check_door(ORIGIN)
 
     assert emergency.CLOSED.exists() == closed

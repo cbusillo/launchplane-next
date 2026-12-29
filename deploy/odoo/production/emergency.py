@@ -176,9 +176,10 @@ def site_to_restore(webs: list[Facts], route: str, copies: list[str]) -> Facts:
 def may_be_half_merged(copy: Path) -> bool:
     if not (copy / "sealed").exists():
         return False
+    finished = False
     with suppress(OSError, ValueError, KeyError):
-        return not all(json.loads((copy / part / "merge.json").read_text())["finished"] for part in ("database", "files"))
-    return True
+        finished = all(json.loads((copy / part / "merge.json").read_text())["finished"] for part in ("database", "files"))
+    return not finished
 
 
 # Stopping what is under way
@@ -494,7 +495,7 @@ def restore(revision: str) -> None:
         copies = docker("volume", "ls", "--quiet", "--filter", "label=launchplane.copy-of").split()
         webs = lane("web")
         site = site_to_restore(webs, route, copies)
-        serving = next((web for web in webs if f"http://{name_of(web)}:" in route), site)
+        serving = next((web for web in webs if f"//{name_of(web)}:" in route), site)
         back_up(revision, image, supplied["Id"], serving["Image"])
         close_door()
         stop_everything()
