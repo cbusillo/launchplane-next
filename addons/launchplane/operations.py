@@ -42,9 +42,12 @@ type Operation = Literal[
     "site_backups",
     "site_power",
     "site_slow",
+    "house_assistant",
+    "change",
+    "open_changes",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
-WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups")
+WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups", "change", "open_changes")
 PRIVATE_SETTINGS_SOCKET = SOCKET.with_name("private-settings.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -104,7 +107,7 @@ def call_operation(env: api.Environment, operation: Operation, arguments: dict[s
     connection = SocketConnection(seconds, PRIVATE_SETTINGS_SOCKET) if operation in WORKER_OPERATIONS else SocketConnection(seconds)
     try:
         with closing(connection):
-            connection.request("POST", "/", call.model_dump_json(), {"Content-Type": "application/json"})
+            connection.request("POST", "/", call.model_dump_json().encode(), {"Content-Type": "application/json"})
             with connection.getresponse() as answer:
                 if answer.status != HTTPStatus.OK:
                     raise OperationsUnavailable("The control host reader refused the operation.")
@@ -186,16 +189,31 @@ def director_operation(env: api.Environment, call: Call) -> Reply:
 
 
 def gate_operation(env: api.Environment, call: Call) -> Reply:
-    from .moves import give_up_operation
+    if call.operation == "house_assistant":
+        from .assistant_answers import house_assistant
 
+        return house_assistant(env, call.arguments)
     if call.operation == "release_decision":
         from .release_reviews import decide_from_session
 
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
+    if call.operation in ("change", "open_changes"):
+        from .merges import change_operation
+        from .site_changes import read_open_changes
+
+        if call.bearer:
+            return Reply(status=403, body={"error": "A signed-in administrator session is required."})
+        return (change_operation if call.operation == "change" else read_open_changes)(env, call.arguments)
     if call.operation in ("hotfix", "rollback", "site_power", "site_slow", *WORKER_OPERATIONS):
         return director_operation(env, call)
+    return request_operation(env, call)
+
+
+def request_operation(env: api.Environment, call: Call) -> Reply:
+    from .moves import give_up_operation
+
     number = call.arguments["number"]
     if type(number) is not int:
         raise ValueError("The operation needs a request number.")
@@ -223,7 +241,8 @@ def cancel_operation(env: api.Environment, number: int, call: Call) -> http.Resp
         return retry_rollback(env, number, director_session=director_session)
     if call.arguments.get("retry_adoption") is True:
         return retry_committed_release(env, number, director_session=director_session)
-    return cancel_request(env, number, director_session=director_session)
+    unless_started = call.arguments.get("unless_started") is True
+    return cancel_request(env, number, director_session=director_session, unless_started=unless_started)
 
 
 def perform(registry: Registry, call: Call) -> Reply:

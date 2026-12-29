@@ -18,13 +18,14 @@ from typing import Any
 
 from deploy.odoo.production.bed_pass import bed_modules, unique_fields
 from tests.backup_fixture import Bed, allocated_control_url
-from tests.bed_booking import BookingLost, book_beds, run_while_booked
+from tests.bed_booking import BookingLost, hold_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
-from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
+from tests.bed_host import ACTIVE_PAIRS, Guest
 from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
 from tests.release_evidence import recorded_results
 
 PAIR_READY_SECONDS = 30
+SHARED_PAIRS = 3
 BACKUP_MODULE = "tests/test_bed_backup.py"
 
 
@@ -78,10 +79,12 @@ class Booking:
 
 
 @contextmanager
-def booking(host: str) -> Generator[subprocess.Popen[str]]:
-    remote = Path(__file__).with_name("bed_host.py").read_text()
-    with book_beds("ssh", host, ["python3", "-u", "-c", remote]) as lock:
+def booking(pool: Path, identity: Path) -> Generator[subprocess.Popen[str]]:
+    command = [sys.executable, "-m", "tests.bed_host", str(pool), str(identity)]
+    with hold_beds(command, f"Could not book the test servers described in {pool}.", release=300) as lock:
         yield lock
+    if lock.returncode != 0:
+        raise RuntimeError("The throwaway bed booking did not finish cleanly.")
 
 
 def exchange(lock: subprocess.Popen[str], command: str) -> Any:  # noqa: ANN401 the remote reply depends on the action
@@ -330,15 +333,14 @@ def run_queue(lease: Booking, identity: Path, output: Path, groups: list[Group],
     return all(outcomes)
 
 
-def run_groups(host: str, identity: Path, output: Path, groups: list[Group], *, full: bool = False) -> bool:
+def run_groups(pool: Path, identity: Path, output: Path, groups: list[Group], *, workers: int = 1) -> bool:
     output.mkdir(mode=0o700)
     start = time.monotonic()
-    with booking(host) as lock:
+    with booking(pool, identity) as lock:
         lease = Booking(lock)
-        if full:
-            make_template(lease, identity, output)
-            sys.stderr.write(f"Image template ready after {time.monotonic() - start:.1f} seconds.\n")
-        passed = run_queue(lease, identity, output, groups, ACTIVE_PAIRS if full else 1)
+        make_template(lease, identity, output)
+        sys.stderr.write(f"Image template ready after {time.monotonic() - start:.1f} seconds.\n")
+        passed = run_queue(lease, identity, output, groups, workers)
     sys.stderr.write(f"Bed setup, tests and verified retirement took {time.monotonic() - start:.1f} seconds.\n")
     return passed
 
@@ -365,7 +367,7 @@ def longest_first(groups: Iterable[Group], durations: dict[str, float]) -> list[
 def qualification_groups(groups: list[Group], durations: dict[str, float]) -> list[Group]:
     isolated: list[Group] = []
     assignment: dict[str, int] = {}
-    loads = [0.0, 0.0]
+    loads = [0.0] * SHARED_PAIRS
     for group in longest_first(groups, durations):
         if "::" in group.name:
             isolated.append(group)
@@ -415,7 +417,7 @@ def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str,
         Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in github])
     ]
     planned = qualification_groups(server, historical_durations(args.durations))
-    if not run_groups(args.host, args.identity, args.output, planned, full=True):
+    if not run_groups(args.pool, args.identity, args.output, planned, workers=ACTIVE_PAIRS):
         return False
     write_receipt(args.output, collection, revision, run, len(planned), github)
     return True
@@ -425,24 +427,15 @@ def interrupted(number: int, _frame: FrameType | None) -> None:
     raise SystemExit(128 + number)
 
 
-def recover(host: str, pair: Pair, *, template: bool) -> None:
-    verb = "retire-seed" if template else "retire"
-    with booking(host) as lock:
-        if exchange(lock, f"{verb} {pair.control} {pair.label}") != "retired":
-            raise BookingLost("Could not verify retirement.")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run each test group on its own throwaway pair under one host booking.")
-    parser.add_argument("host")
-    parser.add_argument("identity", type=Path, nargs="?")
-    parser.add_argument("collection", type=Path, nargs="?")
-    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("pool", type=Path, help="Settings of the Proxmox pool that holds the throwaway pairs.")
+    parser.add_argument("identity", type=Path)
+    parser.add_argument("collection", type=Path)
+    parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--group", action="append", help="Run a named group without producing a qualification receipt.")
     mode.add_argument("--qualify", nargs=2, metavar=("REVISION", "RUN"))
-    mode.add_argument("--retire", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
-    mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
     parser.add_argument("--github-results", type=Path, help="Use the verified GitHub results for this commit.")
@@ -451,13 +444,6 @@ def main() -> int:
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        recovery = args.retire or args.retire_template
-        if recovery:
-            number, label = recovery
-            recover(args.host, Pair(int(number), label), template=bool(args.retire_template))
-            return 0
-        if not (args.identity and args.collection and args.output):
-            parser.error("Provide the identity path, collected cases and output directory.")
         collection: dict[str, list[str]] = json.loads(args.collection.read_text(), object_pairs_hook=unique_fields)
         planned = read_group_plan(collection, args.collection)
         names = args.group or list(planned)
@@ -468,7 +454,7 @@ def main() -> int:
             return 0 if qualify(args, groups, collection) else 1
         if args.reverse:
             groups.reverse()
-        return 0 if run_groups(args.host, args.identity, args.output, groups) else 1
+        return 0 if run_groups(args.pool, args.identity, args.output, groups) else 1
     except (RuntimeError, ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")
 

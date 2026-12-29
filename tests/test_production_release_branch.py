@@ -2,9 +2,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+from deploy.odoo.production.bed_pass import BedPass
 
 RELEASE = Path(__file__).resolve().parents[1] / "deploy/odoo/production/release"
 PASSED = "refs/heads/bed-suite-passed"
@@ -20,9 +23,13 @@ def commit(folder: Path, message: str) -> str:
     return git(folder, "rev-parse", "HEAD")
 
 
-def receipt(folder: Path, revision: str, record: str) -> str:
+def receipt(folder: Path, revision: str, record: str, publication: str = "") -> str:
     blob = git(folder, "hash-object", "-w", "--stdin", stdin=record + "\n")
-    tree = git(folder, "mktree", stdin=f"100644 blob {blob}\tbed-suite-pass\n")
+    contents = f"100644 blob {blob}\tbed-suite-pass\n"
+    if publication:
+        image = git(folder, "hash-object", "-w", "--stdin", stdin=publication + "\n")
+        contents += f"100644 blob {image}\tbed-suite-image\n"
+    tree = git(folder, "mktree", stdin=contents)
     return git(folder, "commit-tree", tree, "-p", revision, "-m", "Suite receipt")
 
 
@@ -37,12 +44,108 @@ def test_reader_refuses_a_count_only_one_case_receipt(tmp_path: Path) -> None:
     assert not result.stdout
 
 
+def qualify(folder: Path, revision: str, publication: str) -> str:
+    test = "tests/test_bed_example.py::test_the_site_works"
+    details: BedPass = {
+        "revision": revision,
+        "run": "nightly-run-fixture1",
+        "collection": {test: []},
+        "passed": [test],
+        "skipped": {},
+    }
+    marker = receipt(folder, revision, json.dumps(details), publication)
+    git(folder, "update-ref", PASSED, marker)
+    return marker
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, "different_request", "missing_digest", "marker_on_main", "rewritten_main", "newer_serving", "same_build"]
+)
+def test_a_host_request_selects_the_published_image_of_the_exact_passed_build(tmp_path: Path, invalid: str | None) -> None:
+    git(tmp_path, "init", "-b", "main")
+    serving = commit(tmp_path, "Serving build")
+    test = tmp_path / "tests" / "test_bed_example.py"
+    test.parent.mkdir()
+    test.touch()
+    git(tmp_path, "add", test.relative_to(tmp_path).as_posix())
+    tested = commit(tmp_path, "Tested build")
+    newer = commit(tmp_path, "A newer build")
+    registry = "ghcr.io/example/control"
+    image = f"{registry}@sha256:{'a' * 64}"
+    run_number, attempt_number = 304, 2
+    marker = qualify(tmp_path, tested, "" if invalid == "missing_digest" else f"{run_number} {attempt_number} {image}")
+    if invalid == "marker_on_main":
+        git(tmp_path, "update-ref", "refs/heads/main", marker)
+    if invalid == "rewritten_main":
+        git(tmp_path, "update-ref", "refs/heads/main", serving)
+    requested = newer if invalid == "different_request" else tested
+    original = {"newer_serving": newer, "same_build": tested}.get(invalid or "", serving)
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, RELEASE.with_name("bed_pass.py"), "--requested-build", tmp_path, registry, requested, original],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if invalid is None:
+        assert result.returncode == 0
+        assert result.stdout.split() == [tested, str(run_number), str(attempt_number), image]
+    else:
+        assert result.returncode == 1
+        assert not result.stdout
+
+
 def executable(path: Path, code: str) -> None:
     path.write_text("#!/bin/bash\nset -euo pipefail\n" + code)
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize("main_after_pull", ["unchanged", "advanced", "rewritten"])
+@pytest.mark.parametrize("unit_state, saved", [("disabled", False), ("", False), ("enabled", True)])
+def test_control_release_requires_boot_recovery_and_resumes_saved_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_state: str, *, saved: bool
+) -> None:
+    deployment = tmp_path / "odoo"
+    production = deployment / "production"
+    production.mkdir(parents=True)
+    private = deployment / "private"
+    private.mkdir()
+    if saved:
+        (private / "control-release.json").touch()
+    command = production / "control-move"
+    shutil.copy2(RELEASE.with_name("control-move"), command)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    docker_called = tmp_path / "docker-called"
+    started = tmp_path / "started"
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setenv("DOCKER_CALLED", str(docker_called))
+    monkeypatch.setenv("SYSTEMCTL_STARTED", str(started))
+    monkeypatch.setenv("BOOT_UNIT_STATE", unit_state)
+    executable(tools / "docker", 'touch "$DOCKER_CALLED"; exit 1')
+    executable(
+        tools / "systemctl",
+        r"""case "$*" in
+    start\ *) printf '%s\n' "${@: -1}" > "$SYSTEMCTL_STARTED" ;;
+    *ActiveState*) echo inactive ;;
+    *UnitFileState*production-release.timer) echo disabled ;;
+    *UnitFileState*) printf '%s\n' "$BOOT_UNIT_STATE" ;;
+    *) exit 1 ;;
+esac""",
+    )
+
+    result = subprocess.run([command, "1" * 40], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert not docker_called.exists()
+    if saved:
+        assert result.returncode == 0
+        service = RELEASE.with_name("launchplane-control-move.service")
+        assert started.read_text().strip() == service.name
+    else:
+        assert result.returncode != 0
+        assert not started.exists()
+
+
+@pytest.mark.parametrize("main_after_pull", ["unchanged", "advanced", "rewritten", "publishing_rerun"])
 def test_only_the_passed_main_commit_reaches_the_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, main_after_pull: str
 ) -> None:
@@ -115,6 +218,7 @@ case "$1:$*" in
         printf '42 3 %s@%s\n' "$LAUNCHPLANE_RELEASE_IMAGE" "$IMAGE"
         ;;
     --config:*)
+        [[ ${@: -1} == "$LAUNCHPLANE_RELEASE_IMAGE@$IMAGE" ]]
         if [[ -n ${MOVE_MARKER_AFTER_PULL:-} ]]; then
             git -C "$LAUNCHPLANE_RELEASE_GIT" update-ref refs/heads/bed-suite-passed "$MOVE_MARKER_AFTER_PULL"
         fi
@@ -182,6 +286,8 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
         receipt(remote, passed, json.dumps(record | {"revision": tip})),
         receipt(remote, passed, json.dumps(record | {"skipped": {}})),
         receipt(remote, passed, json.dumps(record | {"skipped": {optional: "not a declared fixture"}})),
+        receipt(remote, passed, json.dumps(record), f"42 0 ghcr.io/cbusillo/launchplane-next@{image}"),
+        receipt(remote, passed, json.dumps(record), f"42 3 ghcr.io/cbusillo/other-image@{image}"),
     ):
         git(remote, "update-ref", PASSED, marker)
         result = subprocess.run([release], capture_output=True, text=True, check=True)  # noqa: S603
@@ -273,10 +379,15 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     executable(scripts / "df", "echo Header; echo disk 0 0 999999999")
     executable(production.parent / "upgrade-offline", 'touch "$SELECTED.new"')
     (runner.parent / "public-lookup").unlink()
-    future = {"unchanged": tip, "advanced": ahead, "rewritten": outside}[main_after_pull]
+    pinned = main_after_pull == "publishing_rerun"
+    if pinned:
+        publication = f"42 3 ghcr.io/cbusillo/launchplane-next@{image}"
+        git(remote, "update-ref", PASSED, receipt(remote, passed, json.dumps(record), publication))
+        monkeypatch.setenv("LOOKUP_ERROR", "1")
+    future = {"advanced": ahead, "rewritten": outside}.get(main_after_pull, tip)
     monkeypatch.setenv("MAIN_AFTER_PULL", future)
     subprocess.run([release], check=True)  # noqa: S603
-    assert visits.read_text().splitlines() == [passed] * 8
+    assert visits.read_text().splitlines() == [passed] * (7 if pinned else 8)
     assert git(remote, "rev-parse", "main") == future
     if main_after_pull == "rewritten":
         assert not selected.exists()

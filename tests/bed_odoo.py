@@ -136,6 +136,8 @@ deadline = monotonic() + 5
 while monotonic() < deadline:
     try:
         create_connection(("127.0.0.1", {PORT}), timeout=.2).close()
+    except ConnectionResetError:
+        pass
     except ConnectionRefusedError:
         break
     sleep(.1)

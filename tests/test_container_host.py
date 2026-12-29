@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import NoReturn, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError, NotFound
@@ -35,6 +35,7 @@ from launchplane.docker_answers import (
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
 from launchplane.instance import (
     LANE_NETWORK,
+    LAUNCHPLANE_ORIGIN_VARIABLE,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -93,7 +94,10 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     ("lane", "says"),
     [("production", "prod"), ("testing", "testing"), ("preview-7", "preview"), ("prod", "preview"), ("PRODUCTION", "preview")],
 )
-def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_says_it_is_live(lane: str, says: str) -> None:
+def test_every_part_of_a_site_says_its_own_lane_and_only_test_sites_learn_where_launchplane_is(
+    lane: str, says: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_NOTICE_ORIGIN", "https://launchplane.example")
     docker = RecordingDocker()
     host = database_made(docker)
     host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
@@ -108,6 +112,8 @@ def test_every_part_of_a_site_says_its_own_lane_and_only_the_production_lane_say
     parts = (WEB, f"{WEB}-background-service", update)
     assert {given_to(docker, part)[SITE_LANE_VARIABLE] for part in parts} == {says}
     assert host.site_lane_said_by(WEB) == says
+    told = {given_to(docker, part).get(LAUNCHPLANE_ORIGIN_VARIABLE) for part in parts}
+    assert told == {"https://launchplane.example" if lane in ("testing", "preview-7") else None}
 
 
 def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -805,7 +811,10 @@ def test_a_server_whose_logins_cannot_be_read_is_read_with_why_and_never_as_havi
     assert 'database "app" does not exist' in server.unheld_logins.why
 
 
-def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("restored", ["refresh-fixture", "preview-fixture"])
+def test_slow_storage_round_trips_leave_time_to_read_the_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restored: str
+) -> None:
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "test", storage_root=str(storage.DATA), restricted=True)
     start = time.monotonic()
@@ -842,7 +851,7 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
                 "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / view / "database")},
             }
         )
-    source = tmp_path / "refresh-fixture"
+    source = tmp_path / restored
     (source / "plain").mkdir(parents=True)
     facts = BackupFacts(
         product="shop",
@@ -875,6 +884,43 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
     assert copy_read.storage_ready and copy_read.overlay_state == "mounted" and copy_read.testing_copy
     assert serving_read.databases[0].accepts_connections
     assert serving_read.databases[0].unheld_logins == ()
+
+
+def test_rechecking_a_move_reads_the_copy_with_its_source_and_sees_an_owner_change(tmp_path: Path) -> None:
+    def run_overlay(_task: str, action: str, _root: str, *details: str) -> str:
+        captured = StringIO()
+        with redirect_stdout(captured):
+            overlay_copy.main([action, str(tmp_path), *details])
+        return captured.getvalue().strip()
+
+    source = DataSet(product="shop", lane="testing", data_set="source", volumes=("source",), networks=(), databases=())
+    copy = source.model_copy(update={"data_set": "copy", "volumes": ("copy",), "copy_of": source.data_set, "release_copy": True})
+    (tmp_path / "copy").mkdir()
+    (tmp_path / "copy" / "parts").write_text("database")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    trips = Mock(side_effect=run_overlay)
+    reader = storage.Storage.for_location(str(storage.DATA), trips)
+    host.storage = reader
+    original_options = reader.volume_options("shop", "testing", "source", "database", fresh=True)
+    copy_options = reader.overlay_options("source", "copy", "database")
+    volumes = {
+        "Volumes": [
+            {"Name": "source", "Driver": "local", "Labels": {}, "Options": original_options},
+            {"Name": "copy", "Driver": "local", "Labels": {}, "Options": copy_options},
+        ]
+    }
+    trips.reset_mock()
+    [original] = host.read_storage([source], volumes)
+    assert original.storage_ready
+    single = trips.call_count
+    trips.reset_mock()
+    (tmp_path / "source" / "owner").write_text("another/testing")
+    changed, candidate = host.read_storage([source, copy], volumes)
+    assert not changed.storage_ready
+    assert changed.storage_error is None
+    assert candidate.storage_ready
+    assert candidate.overlay_state == "mounted"
+    assert trips.call_count == single
 
 
 @pytest.mark.parametrize("failure", ["invalid receipt", "unread folder", "invalid merge receipt"])
@@ -925,9 +971,8 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
     assert healthy.storage_ready and healthy.storage_error is None
 
 
-@pytest.mark.parametrize("batched", [True, False])
 def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batched: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
     items = [
@@ -938,9 +983,7 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
     for item in items:
         device = storage.DATA / item.data_set / "plain" / "database"
         options[item.data_set] = {"type": "none", "o": "bind", "device": str(device)}
-    owner = "shop/testing"
-    seen = overlay_copy.FolderRead(owner, None, "") if batched else None
-    monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
+    seen = overlay_copy.FolderRead("shop/testing", None, "")
     monkeypatch.setattr(holds, "HOLDS", tmp_path)
     monkeypatch.setattr(odoo_probe, "pause", holds.consume)
     target = "testing.shop.test"
@@ -957,6 +1000,24 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
 
     assert (tmp_path / "reread-inventory.reached").exists()
     assert restored.storage_ready and restored.storage_error is None
+
+
+def test_a_bed_storage_loss_reaches_the_storage_read_of_a_whole_look(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    clone = DataSet(product="shop", lane="testing", data_set="clone", volumes=("clone",), networks=(), databases=())
+    folders = Mock(return_value=[overlay_copy.FolderRead("shop/testing", None, "")])
+    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [clone])))
+    monkeypatch.setattr(container_host, "ThreadPoolExecutor", odoo_probe.LaneThreads)
+    monkeypatch.setattr(storage.Storage, "inventory_folders", folders)
+    monkeypatch.setattr(ContainerHost, "read_folder_data", odoo_probe.lose_inventory(ContainerHost.read_folder_data))
+    monkeypatch.setattr(holds, "HOLDS", tmp_path)
+    (tmp_path / "lose-inventory").write_text("testing.shop.test/clone")
+
+    with odoo_probe.working.set("testing.shop.test"):
+        [lost] = host.read().data_sets
+        [reread] = host.read().data_sets
+
+    assert lost.storage_error and reread.storage_error is None
 
 
 @pytest.mark.parametrize("failure_before_read", [True, False])
@@ -1059,6 +1120,22 @@ def test_a_secret_is_noted_before_the_reading_fails_over_the_container_that_hold
     docker.containers.create("shop:a", name="odd", labels=labels, environment=LOGIN, volumes={}, restart_policy={"Name": ""})
     host = ContainerHost(docker.as_client(), "test")
     with pytest.raises(ContainerHostError, match="part cache"):
+        host.read()
+    assert host.secrets_seen() == {LOGIN["PGPASSWORD"]}
+
+
+def test_one_container_docker_will_not_describe_leaves_the_others_secrets_known() -> None:
+    docker = RecordingDocker()
+    docker.containers.create("shop:a", name="gone", labels=DATA_SET_LABELS, environment={})
+    holding_a_login(docker, WEB)
+    host = ContainerHost(docker.as_client(), "test")
+
+    def describe(name: str) -> object:
+        if name == "gone":
+            raise APIError("No such container")
+        return docker.api.inspect_container(name)
+
+    with patch.object(host, "describe", side_effect=describe), pytest.raises(ContainerHostError, match="refused to describe"):
         host.read()
     assert host.secrets_seen() == {LOGIN["PGPASSWORD"]}
 

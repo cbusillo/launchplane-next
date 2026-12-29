@@ -88,11 +88,20 @@ Every path and every method answers `503` with `Retry-After: 60`, `Cache-Control
 
 Every web part, background service and database server is made with Docker's restart policy `unless-stopped`. Docker starts one again when it crashes or when Docker or the host restarts, unless it was stopped through Docker. So a lane in maintenance stays in maintenance across a restart of Docker or of the host. The proxy and the back soon page have the policy `always`.
 
-## Idle previews
+## Sleeping previews
 
-Launchplane can pause a numbered preview after 15 minutes without a visit or a completed lane move. It uses the visit time from the host proxy and skips a preview when it cannot confirm that time. Health probes are excluded. An open review follows the same idle rule. The review stays available while its preview sleeps. An idle pause uses the same stop path and keeps the preview's data and reservation.
+A preview stays awake until its server needs the room. When one has to start or wake and there isn't enough, the preview used longest ago goes to sleep first, one at a time, until there is. Sleep keeps the preview's data. An open review follows the same rule.
 
-Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript. A preview needs the visit logging configured by the current proxy before it can pause automatically.
+- **Room** is what a deployment would find on that server, with the same reserve. Every production and Testing site there counts twice, because its next version starts beside the one that serves. While one of them is stopped, no preview starts.
+- **What a preview needs** is its size, or what its product's Testing site uses there now. Where neither is known, it counts as the largest site on the server, or as 4 GB on an empty one.
+- **Use** is a visit or a start. A preview visited in the last 3 minutes, or with an Odoo page open, stays awake. Launchplane's own checks don't count.
+- **Disk:** no new preview starts with less than 15% of the server's disk free. Sleeping frees no disk, and nothing is deleted until a change closes.
+
+One preview starts at a time on a server. The others say **Waiting for room on the server** and start by themselves. The worker's log says when a preview needs more than its server can give. A new version starts beside the old one. Where both don't fit, the old one stops just before the new one starts, once nobody is looking at the preview. If the new version doesn't pass its checks, the old one starts again.
+
+If a production or Testing site grows into its room, an unused preview goes to sleep within about half a minute. Someone who reads a page that isn't Odoo for more than 3 minutes can find it asleep on the next click.
+
+Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript.
 
 Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
 

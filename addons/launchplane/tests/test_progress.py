@@ -9,6 +9,9 @@ from odoo.tests import TransactionCase
 
 from launchplane.record import RELEASE_HELD
 
+from ..home import move_surface
+from ..requests import BACKING_UP
+
 
 class TestReleaseProgress(TransactionCase):
     def setUp(self) -> None:
@@ -112,6 +115,20 @@ class TestReleaseProgress(TransactionCase):
         self.assertIn(self.wait, self.job.work_progress)
         self.assertFalse(self.recovery.planned(self.job))
         self.assertTrue(self.job.needs_operator)
+
+    def test_a_backup_for_testing_reads_as_stuck_only_once_it_hangs(self) -> None:
+        waits = {"stands": "waiting", "retry_at": self.started, "waiting_since": self.started, "waiting_for": "Lane worker"}
+        refresh: Any = self.job.create(
+            {"product": "example", "product_id": self.job.product_id.id, "lane": "testing", "work": "refreshing", **waits}
+        )
+        refresh.error = BACKING_UP
+        self.assertIsNone(move_surface(refresh))
+        self.assertEqual(refresh.work_progress, BACKING_UP)
+        refresh.waiting_since = self.started - timedelta(minutes=15)
+        self.assertTrue(refresh.overdue)
+        refresh.waiting_since = self.started
+        refresh.error = "The server did not answer."
+        self.assertTrue(refresh.overdue)
 
     def test_an_agents_error_stays_in_details_but_still_says_who_is_needed(self) -> None:
         self.job.attempt_ids[-1].ended_at = self.started

@@ -23,6 +23,7 @@ DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
 PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
 SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
+LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 
 def site_lane(lane: str) -> str:
@@ -100,7 +101,7 @@ class RunningInstance(BaseModel, frozen=True):
     generation: Stamp | None = None
     # The image it runs, where its build names a digest and the host has another image for that digest, or none.
     other_image: str | None = None
-    settings_revision: str | None = Field(default=None, exclude=True)
+    settings_revision: str | None = None
     # The build run once to update a copy of the lane's data. It is no web part: it answers nobody and is sent nobody.
     is_update: bool = False
     size_mark: str | None = Field(default=None, exclude=True)
@@ -171,6 +172,7 @@ class DataSet(BaseModel, frozen=True):
     initializer: str | None = None
     first_start_generation: str | None = None
     set_aside: str | None = None
+    unfinished: bool = Field(default=False, exclude=True)
     copy_of: str | None = None
     release_copy: bool = Field(default=False, exclude=True)
     storage_ready: bool = False
@@ -393,6 +395,10 @@ class ProxySeen:
 
     def sends_visitors_to(self) -> dict[str, str]:
         return {name: route.container for name, route in self.enabled_routes()}
+
+    def lanes_by_public_host(self) -> dict[str, tuple[str, str]]:
+        named = ((self.route_of(address).public_host, lane_at_address(address)) for address in self.written)
+        return {host: lane for host, lane in named if host and lane}
 
 
 def web_address_of(product: str, lane: str) -> str:

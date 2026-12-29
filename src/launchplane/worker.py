@@ -109,7 +109,7 @@ def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness
                 raise Stopped("The request names no build to move to. Nothing was changed.")
             target = LaneBuild(product=product, lane=lane, build=request.build, published=request.run is not None)
             return lanes.move(target, request.generation, attempt, witness)
-        case Work.REFRESH:
+        case Work.REFRESH | Work.CHECK:
             return lanes.refresh(request, attempt, witness)
         case Work.RETIRE:
             return lanes.retire(product, lane, request.delete_data_set, witness)
@@ -196,14 +196,30 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
 
 
 def previous_commands(kept: Kept | None) -> tuple[tuple[Command, bool], ...]:
-    if kept is None:
-        return ()
+    return prior_move_commands(kept.events if kept is not None else ())
+
+
+def prior_move_commands(events: Collection[Event]) -> tuple[tuple[Command, bool], ...]:
     commands: list[tuple[Command, bool]] = []
-    for event in kept.events:
+    for event in events:
         command = event.command
         if command is not None and command.verb in ("start", "stop") and (event.is_own or event.has_no_answer):
             commands.append((command, event.is_own))
     return tuple(commands)
+
+
+def with_move_history(witness: Witness, events: Collection[Event]) -> Witness:
+    return replace(
+        witness,
+        previous_commands=prior_move_commands(events),
+        earlier_checks={
+            event.did.removeprefix(EARLIER_CHECK): event.error for event in events if event.did.startswith(EARLIER_CHECK)
+        },
+        earlier_problems={
+            event.did.removeprefix(EARLIER_PROBLEM): event.error for event in events if event.did.startswith(EARLIER_PROBLEM)
+        },
+        capacity_checks=frozenset(event.did for event in events if not event.error and event.did.startswith(CAPACITY_CHECK)),
+    )
 
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
@@ -275,7 +291,18 @@ class Worker:
         return False
 
     def work_next(self) -> bool:
-        return any(self.worked(request) for request in self.record.next_up())
+        return any(self.worked_or_passed_over(request) for request in self.record.next_up())
+
+    def worked_or_passed_over(self, request: Request) -> bool:
+        # noinspection PyBroadException
+        try:
+            return self.worked(request)
+        except Interrupted, RecordError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            where = "".join(traceback.format_tb(error.__traceback__))
+            log.error("Request %s was passed over: %s\n%s", request.id, type(error).__name__, where)
+            return False
 
     def claimed(self, lane: Lane) -> bool:
         with self.choosing:
@@ -371,21 +398,9 @@ class Worker:
         if kept is None:
             return witness
         return replace(
-            witness,
+            with_move_history(witness, kept.events),
             look=self.reading_back(kept, witness.attempt),
-            previous_commands=previous_commands(kept),
             failed_bot_restarts=failed_bot_restarts(kept),
-            earlier_checks={
-                event.did.removeprefix(EARLIER_CHECK): event.error for event in kept.events if event.did.startswith(EARLIER_CHECK)
-            },
-            earlier_problems={
-                event.did.removeprefix(EARLIER_PROBLEM): event.error
-                for event in kept.events
-                if event.did.startswith(EARLIER_PROBLEM)
-            },
-            capacity_checks=frozenset(
-                event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK)
-            ),
         )
 
     def fenced_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:

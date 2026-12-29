@@ -1,5 +1,6 @@
 import time
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
@@ -10,14 +11,21 @@ from typing import Any, Final, Literal, Protocol
 from pydantic import TypeAdapter
 
 from launchplane import copying, maintenance, plan, steps, updating
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_roles import ControlScopes
 from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
-from launchplane.guest_backup import GuestBackupUnavailable
+from launchplane.guest_backup import (
+    GuestBackup,
+    GuestBackupTaskFailed,
+    GuestBackupUnavailable,
+    GuestSnapshotPending,
+)
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -29,6 +37,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     LaneReading,
+    LaneRoute,
     LoadedRoute,
     OldSite,
     OnHost,
@@ -150,6 +159,8 @@ class InstanceHost(Protocol):
     def start_part(self, container: str, by: Witness) -> None: ...
     def stop_part(self, container: str, by: Witness) -> None: ...
     def stop_database(self, container: str) -> None: ...
+    def open_guest_backup(self) -> GuestBackup | None: ...
+
     def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None: ...
     def retire_instance(self, container: str, by: Witness) -> None: ...
     def remove_unheld_logins(self, database: str, by: Witness, *, release_copy_of: str | None = None) -> Unread | None: ...
@@ -227,8 +238,8 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
+        events: bool = False,
     ) -> None: ...
-    def check_websocket(self, container: str, port: int) -> None: ...
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None: ...
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None: ...
     def why_web_address_fails(
@@ -577,6 +588,120 @@ def settle[Answer](
         done.append(taken_and_told(step, take, witness, back=back))
 
 
+def check_guest_release_backup(
+    guest: GuestBackup,
+    facts: BackupFacts,
+    read_task: Callable[[], str | None],
+    record_task: Callable[[str], None],
+    site_state: str,
+) -> Snapshot:
+    task = read_task()
+    result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
+    if isinstance(result, str):
+        record_task(result)
+    if not isinstance(result, Snapshot):
+        reason = f"The release is waiting for its PBS backup. {site_state}"
+        raise RefreshWaiting(reason, "Launchplane")
+    return result
+
+
+def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+    if facts.data_set and not in_maintenance and guest.storage_busy():
+        reason = f"The release is waiting for storage jobs. {site_state}"
+        raise RefreshWaiting(reason, "Launchplane")
+    if not facts.data_set:
+        name = facts.snapshot_name
+        try:
+            guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+        except GuestSnapshotPending as error:
+            raise RefreshWaiting(str(error), "Launchplane") from error
+
+
+def release_backup_check(check: Callable[[], None], record_wait: Callable[[BackupRefusal], None]) -> Callable[..., None]:
+    checked = False
+
+    def check_once(*, before_close: bool = False) -> None:
+        nonlocal checked
+        if checked:
+            return
+        try:
+            check()
+        except (GuestBackupTaskFailed, RefreshWaiting) as error:
+            if before_close:
+                if isinstance(error, GuestBackupTaskFailed):
+                    raise Stopped(str(error)) from error
+                raise
+            defer = HostBackupWaiting(BackupRefusal.UNREAD)
+            record_wait(defer.refusal)
+            raise defer from error
+        checked = True
+
+    return check_once
+
+
+def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
+    return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
+
+
+def release_can_start(route: LaneRoute, verdict: Verdict, witness: Witness) -> bool:
+    return verdict is Verdict.NONE and not owns_maintenance(route, witness) and not witness.cancel_asked()
+
+
+@dataclass(frozen=True)
+class ReleaseBackupRecovery:
+    refusal: BackupRefusal | None
+    reopened: bool
+    save_wait: Callable[..., None]
+
+    def pending(self, route: LaneRoute, verdict: Verdict, witness: Witness, check: Callable[[], None]) -> BackupRefusal | None:
+        if self.refusal is not None and not self.reopened:
+            return self.refusal
+        if verdict is Verdict.NONE and owns_maintenance(route, witness) and not witness.cancel_asked():
+            try:
+                check()
+            except HostBackupWaiting as error:
+                return error.refusal
+        return None
+
+    def reopening(self, refusal: BackupRefusal) -> None:
+        self.save_wait(refusal, discard_capture=True)
+
+    def resume(self) -> None:
+        self.save_wait(self.refusal, resuming=True)
+
+    def verified(self, *, switching: bool) -> None:
+        if self.reopened and not switching:
+            self.save_wait(None)
+
+
+@contextmanager
+def recover_deferred_backup(
+    lanes: Lanes, target: LaneBuild, original: str, witness: Witness, recovery: ReleaseBackupRecovery
+) -> Generator[None]:
+    try:
+        yield
+    except HostBackupWaiting as error:
+        if error.recovered:
+            lane = lanes.read(Scope(lane=(target.product, target.lane))).lane(target.product, target.lane)
+            witness.hold()
+            clear_unpublished_copy(lanes.host, lane, original, witness.generation)
+            recovery.save_wait(error.refusal, reopened=True)
+        raise
+
+
+def clear_unpublished_copy(host: InstanceHost, lane: LaneReading, original: str, generation: str) -> None:
+    serving = lane.active
+    if not is_loaded_as_written(lane.route) or serving is None or serving.container != original or not serving.data_set:
+        reason = "Confirm the original production instance is serving before clearing the unused release copy."
+        raise NeedsOperator(reason)
+    copies = [pair for pair in lane.data_sets if pair.generation == generation]
+    if any(not pair.release_copy or pair.copy_of != serving.data_set or pair.data_set == serving.data_set for pair in copies):
+        reason = "Could not identify the unused release copy on production."
+        raise NeedsOperator(reason)
+    for pair in copies:
+        host.delete_data_set(pair, automatic=True)
+
+
 # During a verified return this release restarts the earlier build's background service.
 def writer_generations(barrier: ControlWriteBarrier | None, witness: Witness, earlier: RunningInstance | None) -> set[str]:
     try:
@@ -618,7 +743,7 @@ class Lanes:
         control_door: ControlDoor | None = None,
     ) -> None:
         self.host = host
-        self.release_start: Callable[[str], str | None] = lambda _generation: None
+        self.release_start: Callable[[str], str | None] | None = None
         self.control_door = control_door
         self.proxy = proxy
         self.read_product = read_product
@@ -628,7 +753,6 @@ class Lanes:
         self.read_cancels = read_cancels
         self.read_working = read_working
 
-    # The containers are read before the proxy, so what is secret on the host is known before anything can be said of it.
     @observing()
     def read(
         self,
@@ -643,11 +767,14 @@ class Lanes:
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
         read_at = datetime.now(UTC)
-        if scope.lane and not scope.storage:
-            on_host = self.host.read_for_move(scope.lane)
-        else:
-            on_host = self.host.read(scope.lane) if scope.parts else None
-        reading = Reading(read_at, self.proxy.read(), on_host)
+        with ThreadPoolExecutor(max_workers=1) as beside:
+            # Leaving the block waits for the containers, so what is secret is known before a proxy error is told.
+            routes = beside.submit(self.proxy.read) if scope.parts and scope.lane is None else None
+            if scope.lane and not scope.storage:
+                on_host = self.host.read_for_move(scope.lane)
+            else:
+                on_host = self.host.read(scope.lane) if scope.parts else None
+        reading = Reading(read_at, routes.result() if routes else self.proxy.read(), on_host)
         if select is not None:
             reading = select(reading)
         if not scope.web_addresses:
@@ -759,7 +886,8 @@ class Lanes:
 
         def observed_lane(product: str, lane: str) -> Judgement:
             description = describe_lane(product, lane).product if describe_lane else by_name(product)
-            return judge(reading.lane(product, lane), description, at_work.get((product, lane)))
+            roles = self.control_roles_for(product, lane)
+            return judge(reading.lane(product, lane), description, at_work.get((product, lane)), control_roles=roles)
 
         judgements = [observed_lane(product, lane) for product, lane in observed]
         return Status(reading, judgements, web_addresses_judged(reading), requests, cancels)
@@ -804,6 +932,7 @@ class Lanes:
         replacing_unhealthy: bool = False,
         closed_generation: str = "",
         source_stays_closed: bool = False,
+        control_permission: Callable[[str], str | None] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         product = (
@@ -920,8 +1049,16 @@ class Lanes:
         def take_step(action: Action, by: Witness) -> Event:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
-                return self.take_release_close(take, action, by, check_host_backup, resume_backup)
-            self.invalidate_backup_before_reopening(action, deferred, release_reopening)
+                return self.take_release_close(
+                    take,
+                    action,
+                    by,
+                    check_host_backup,
+                    resume_backup,
+                    control=write_barrier is not None,
+                    control_permission=control_permission,
+                )
+            self.invalidate_backup_before_reopening(action, deferred, release_reopening, by)
             event = self.try_release_step(
                 take, action, by, check_copy_room, record_start_refusal=requested_rollback and product.guest_backup_only
             )
@@ -941,7 +1078,7 @@ class Lanes:
                 earlier=original,
                 write_barrier=write_barrier,
                 previous_release=(original_instance, original)
-                if (replacing_unhealthy or requested_rollback) and original_instance and original
+                if (write_barrier is not None or replacing_unhealthy or requested_rollback) and original_instance and original
                 else None,
                 requested_rollback=requested_rollback,
                 judged_work=Work.END_MAINTENANCE if placed_data else None,
@@ -1000,9 +1137,10 @@ class Lanes:
             return None, bool(writes and writes.verified)
         receipt = barrier.receipt()
         if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
-            raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
+            return cls.interrupted_control_switch(move, receipt, earlier), False
         if receipt is not None and receipt.phase == "arming" and move.gate.verdict is not Verdict.COMMITTED:
-            return steps.DisarmControlBarrier(cls.plain_control_database(move)), False
+            data = cls.control_base_data(move, earlier)
+            return steps.DisarmControlBarrier(data.databases[0].container), False
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
         if receipt is None and move.gate.verdict is Verdict.COMMITTED:
@@ -1013,13 +1151,39 @@ class Lanes:
             return cls.check_open_control_database(move), False
         return checked, receipt is not None and receipt.phase == "returning"
 
-    @staticmethod
-    def plain_control_database(move: plan.Move) -> str:
-        plain = [part.data_set for part in move.lane.instances if part.generation == move.generation and not part.is_update]
-        data = move.lane.data_set(plain[0]) if len(plain) == 1 else None
+    @classmethod
+    def interrupted_control_switch(
+        cls, move: plan.Move, receipt: BarrierReceipt, earlier: RunningInstance | None
+    ) -> steps.DisarmControlBarrier:
+        route = move.lane.route
+        if (
+            move.gate.verdict is not Verdict.NONE
+            or receipt.attempt is None
+            or not 0 < receipt.attempt < move.attempt
+            or not route.in_maintenance
+            or route.installed_by.partition(" ")[0] != move.generation
+            or not is_loaded_as_written(route)
+        ):
+            reason = "The database is fenced and the control switch was not confirmed."
+            raise BarrierUnproven(reason)
+        data = cls.control_base_data(move, earlier)
+        candidates = [
+            part.container
+            for part in move.lane.instances
+            if part.generation == move.generation and not part.is_update and part.data_set == data.data_set
+        ]
+        if len(candidates) > 1:
+            reason = "The interrupted control switch named more than one candidate on current data."
+            raise BarrierUnproven(reason)
+        return steps.DisarmControlBarrier(data.databases[0].container, receipt.attempt, next(iter(candidates), None))
+
+    @classmethod
+    def control_base_data(cls, move: plan.Move, earlier: RunningInstance | None) -> DataSet:
+        cls.require_control_predecessor(move, earlier)
+        data = move.lane.data_set(earlier.data_set) if earlier is not None else None
         if data is None or len(data.databases) != 1:
             raise BarrierUnproven("The database under the unfinished write barrier could not be identified.")
-        return data.databases[0].container
+        return data
 
     @staticmethod
     def check_open_control_database(move: plan.Move) -> steps.Check | None:
@@ -1090,13 +1254,23 @@ class Lanes:
 
     @staticmethod
     def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
-        if barrier is None or result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
+        if barrier is None:
+            return
+        if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED and barrier.receipt() is not None:
+            problem = result.error or "The control worker failed to start."
+            raise RefreshWaiting(f"The control site is still in maintenance. {problem}", "Control administrator")
+        if result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
             return
         returned = result.outcome is steps.Outcome.PUBLIC_CHECK_FAILED
         if returned and (
             earlier is None or (result.container_receiving_visitors, result.data_set) != (earlier.container, earlier.data_set)
         ):
             raise BarrierUnproven("The release did not put the earlier control build back on current data.")
+        if result.container_receiving_visitors is not None:
+            try:
+                barrier.host.prove_control_roles(result.container_receiving_visitors, earlier=earlier)
+            except ContainerHostError as error:
+                raise RefreshWaiting(str(error), "Control administrator") from error
         barrier.open_door(returned=returned)
 
     @contextmanager
@@ -1304,7 +1478,7 @@ class Lanes:
 
     def pause_writer(self, current: RunningInstance | None, previous: RunningInstance | None, action: Action, by: Witness) -> None:
         if isinstance(action, steps.StartInstance) and not self.resuming_bot(current or previous, by):
-            self.require_release_close(self.release_start(by.generation))
+            self.check_release_close(by.generation, self.release_start)
         if current is None or current.lane is None:
             return
         by.hold()
@@ -1409,11 +1583,17 @@ class Lanes:
             check_copy_room(by)
         return event
 
-    @staticmethod
     def invalidate_backup_before_reopening(
-        action: Action, deferred: steps.BackupDeferred | None, reopening: Callable[[BackupRefusal], None]
+        self,
+        action: Action,
+        deferred: steps.BackupDeferred | None,
+        reopening: Callable[[BackupRefusal], None],
+        witness: Witness,
     ) -> None:
-        if deferred is not None and isinstance(action, steps.EditRoute) and action.to not in (None, BACK_SOON):
+        if deferred is None or not isinstance(action, steps.EditRoute) or action.to in (None, BACK_SOON):
+            return
+        verdict = self.gate(witness).verdict(action.web_address, witness.generation).verdict
+        if verdict is Verdict.NONE:
             reopening(deferred.refusal)
 
     def take_release_close(
@@ -1423,14 +1603,29 @@ class Lanes:
         by: Witness,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
+        *,
+        control: bool,
+        control_permission: Callable[[str], str | None] | None,
     ) -> Event:
-        self.require_release_close(self.release_start(by.generation))
+        permission = self.require_control_permission(control_permission) if control else self.release_start
+        self.check_release_close(by.generation, permission)
         if check_host_backup is not None:
             check_host_backup()
         if resume_backup is not None:
             resume_backup()
-        self.require_release_close(self.release_start(by.generation))
+        self.check_release_close(by.generation, permission)
         return take(action, by)
+
+    @staticmethod
+    def require_control_permission(check: Callable[[str], str | None] | None) -> Callable[[str], str | None]:
+        if check is None:
+            reason = "The control release needs Launchplane's hold check before it can start."
+            raise Stopped(reason)
+        return check
+
+    def check_release_close(self, generation: str, check: Callable[[str], str | None] | None) -> None:
+        if check is not None:
+            self.require_release_close(check(generation))
 
     @staticmethod
     def require_release_close(refusal: str | None) -> None:
@@ -1529,13 +1724,32 @@ class Lanes:
         if isinstance(action, steps.OpenControlDatabase | steps.VerifyRollback):
             return self.verify_release_writes(action, writes, write_barrier)
         if isinstance(action, steps.DisarmControlBarrier) and write_barrier is not None:
-            write_barrier.disarm(action.database)
+            self.disarm_control_barrier(action, write_barrier, target, witness)
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
         if placed_data:
             return self.take_placed_release(action, witness, forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def disarm_control_barrier(
+        self, action: steps.DisarmControlBarrier, barrier: ControlWriteBarrier, target: LaneBuild, witness: Witness
+    ) -> None:
+        if action.fenced_attempt is not None:
+            address = web_address_of(target.product, target.lane)
+            answer = self.fence(target.product, target.lane, witness.generation, witness.attempt - 1, witness)
+            if answer.verdict is Verdict.COMMITTED:
+                reason = "The control switch settled while recovery was checking it. Retrying from the gate's result."
+                raise Waiting(reason)
+            if answer.verdict is not Verdict.NONE:
+                reason = "The database is fenced and the control switch was not confirmed."
+                raise BarrierUnproven(reason)
+            if action.candidate is not None:
+                result = self.discard(steps.Discard(address, action.candidate, witness.generation, witness.attempt), witness)
+                if not isinstance(result, steps.Discarded) or result.kept:
+                    reason = "The unswitched control candidate could not be retired."
+                    raise BarrierUnproven(reason)
+        barrier.disarm(action.database, fenced_attempt=action.fenced_attempt)
 
     def take_placed_release(self, action: Action, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
         if isinstance(action, steps.EditRoute) and action.was == BACK_SOON and action.to not in (None, BACK_SOON):
@@ -1597,7 +1811,7 @@ class Lanes:
         if action.write_database is None or not action.after_merge:
             raise BarrierUnproven("The switch could not identify the checked control database on plain data.")
         self.require_release_close(forward() if forward else None)
-        barrier.arm(action.write_database)
+        barrier.arm(action.write_database, witness.attempt)
         return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def seal_overlay(self, action: steps.OverlayStep, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
@@ -1746,7 +1960,15 @@ class Lanes:
         answer = self.gate().abandon(web_address, generation)
         return plan.too_late_to_cancel(web_address) if answer.verdict is Verdict.COMMITTED else None
 
-    def retire(self, product: str, lane: str, delete_data_set: str | None = None, witness: Witness = NOBODY) -> RetireResult:
+    def retire(
+        self,
+        product: str,
+        lane: str,
+        delete_data_set: str | None = None,
+        witness: Witness = NOBODY,
+        *,
+        delete_all_data: bool = False,
+    ) -> RetireResult:
         def take(action: Action, by: Witness) -> Event:
             if isinstance(action, steps.DeleteDataSet):
                 by.tell(observed_for_deletion(action.found.data_set), None)
@@ -1755,7 +1977,7 @@ class Lanes:
 
         return settle(
             *self.judging(product, lane, self.description_of(product, witness.generation), Work.RETIRE),
-            lambda judged, done, cancel: plan.decide_retire(judged, delete_data_set, done, cancel),
+            lambda judged, done, cancel: plan.decide_retire(judged, delete_data_set, done, cancel, delete_all_data=delete_all_data),
             take,
             witness,
         )
@@ -1838,7 +2060,18 @@ class Lanes:
             return found
 
         normal = judged_work or work
-        return read_lane, lambda read, back: judge(read, description, (turned_back or normal) if back else normal)
+        roles = self.control_roles_for(product, lane, previous[0] if previous is not None else None)
+
+        return (
+            read_lane,
+            lambda read, back: judge(read, description, (turned_back or normal) if back else normal, control_roles=roles),
+        )
+
+    def control_roles_for(self, product: str, lane: str, earlier: RunningInstance | None = None) -> ControlScopes | None:
+        if (product, lane) == (CONTROL_PRODUCT, "production") and isinstance(self.host, ContainerHost):
+            roles = self.host.control_roles
+            return roles.scopes(earlier) if roles is not None else None
+        return None
 
     @staticmethod
     def observe_release_pause(lane: LaneReading, witness: Witness) -> None:
@@ -2042,10 +2275,13 @@ class Lanes:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
                 self.proxy.check_instance(
-                    check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
+                    check.container,
+                    check.health_path,
+                    check.command,
+                    check.port,
+                    updated_copy=check.first_process,
+                    events=check.events,
                 )
-            if check.events:
-                self.proxy.check_websocket(check.container, check.port)
             if check.website_url:
                 self.proxy.check_canonical(check.container, check.port, check.website_url, match_origin=check.match_origin)
             if check.first_process and (restarts := self.host.restarts(check.container)):

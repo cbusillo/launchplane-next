@@ -1,0 +1,154 @@
+<odoo>
+    <record id="client_question_form" model="ir.ui.view">
+        <field name="name">launchplane.client.question.form</field>
+        <field name="model">launchplane.client.question</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0" duplicate="0" delete="0" js_class="launchplane_work" disable_autofocus="1">
+                <sheet>
+                    <field name="can_agree" invisible="1"/>
+                    <field name="can_refuse" invisible="1"/>
+                    <field name="can_release_now" invisible="1"/>
+                    <field name="can_retry" invisible="1"/>
+                    <field name="can_report" invisible="1"/>
+                    <field name="can_undo" invisible="1"/>
+                    <field name="release_unsettled" invisible="1"/>
+                    <!-- A release is named after its site. -->
+                    <div class="text-muted">
+                        <field name="kind" class="w-auto"/><span invisible="kind != 'change'"> · <field name="product_id" class="w-auto" options="{'no_open': True}"/></span>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <h1 class="mb-0"><field name="headline"/></h1>
+                        <field name="state" widget="badge" decoration-success="state in ('Approved', 'Added', 'Live', 'Kept')" decoration-info="state in ('Adding', 'Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'" invisible="state == 'Asked'"/>
+                    </div>
+                    <div class="lp_changes text-break my-2" invisible="not said"><field name="said"/></div>
+                    <!-- Not in the header: a phone shows only the first header button. -->
+                    <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_release_now or can_retry or can_undo or can_report)">
+                        <button name="action_agree" type="object" string="Looks right" class="btn-primary" invisible="not can_agree or kind != 'change'"/>
+                        <button name="action_agree" type="object" string="Accept" class="btn-primary" invisible="not can_agree or kind != 'release'"/>
+                        <button name="action_agree" type="object" string="Keep" class="btn-primary" invisible="not can_agree or kind != 'urgent'"/>
+                        <button name="action_refuse" type="object" string="Not right" class="btn-secondary" invisible="not can_refuse or kind != 'change'"/>
+                        <button name="action_release_now" type="object" string="Release now" class="btn-secondary" invisible="not can_release_now"/>
+                        <button name="action_refuse" type="object" string="Reject" class="btn-secondary" invisible="not can_refuse or kind == 'change'"/>
+                        <button name="action_retry" type="object" string="Try again" class="btn-primary" invisible="not can_retry"/>
+                        <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
+                        <button name="action_report" type="object" string="Report a problem" class="btn-secondary" invisible="not can_report"/>
+                    </div>
+                    <p invisible="not look or kind != 'change'"><field name="look" widget="url" text="Open preview"/></p>
+                    <p invisible="not look or kind == 'change'"><field name="look" widget="url" text="Open testing"/></p>
+                    <notebook>
+                        <page string="Changes" name="changes" invisible="not told"><div class="lp_changes text-break"><field name="told"/></div></page>
+                        <page string="Details" name="details">
+                            <div class="lp_changes text-break"><field name="details"/></div>
+                            <p invisible="not source_link"><field name="source_link" widget="url" text="Original request"/></p>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="client_answer_form" model="ir.ui.view">
+        <field name="name">launchplane.client.answer.form</field>
+        <field name="model">launchplane.client.answer</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="kind" invisible="1"/>
+                <field name="decision" invisible="1"/>
+                <field name="possible" invisible="1"/>
+                <field name="can_release_now" invisible="1"/>
+                <div class="lp_changes mb-3" invisible="not means"><field name="means"/></div>
+                <div invisible="decision == 'accept'">
+                    <field name="reason"/>
+                </div>
+                <footer>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Looks right" class="btn-primary" invisible="decision != 'accept' or kind != 'change'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Accept" class="btn-primary" invisible="decision != 'accept' or kind != 'release' or not possible"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Keep" class="btn-primary" invisible="decision != 'accept' or kind != 'urgent'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Not right" class="btn-primary" invisible="decision != 'reject' or kind != 'change'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Reject" class="btn-primary" invisible="decision != 'reject' or kind == 'change'"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Release now" class="btn-primary" invisible="decision != 'release_now'"/>
+                    <button special="cancel" string="Cancel" class="btn-secondary"/>
+                    <button name="action_release_now" type="object" string="Release now" class="btn-secondary" invisible="decision != 'accept' or not can_release_now"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+    <record id="action_client_questions" model="ir.actions.act_window">
+        <field name="name">Question</field>
+        <field name="res_model">launchplane.client.question</field>
+        <field name="view_mode">form</field>
+        <field name="path">launchplane-answers</field>
+    </record>
+    <record id="product_client_form" model="ir.ui.view">
+        <field name="name">launchplane.product.client.form</field>
+        <field name="model">launchplane.product</field>
+        <field name="inherit_id" ref="product_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='site_live']/ancestor::p" position="before">
+                <field name="site_waiting" mode="kanban" class="lp_waiting mb-3" groups="launchplane.group_client" invisible="not site_waiting">
+                    <kanban create="0" edit="0" delete="0" can_open="0">
+                        <templates><t t-name="card">
+                            <small class="text-muted"><field name="kind"/></small>
+                            <strong><field name="headline"/></strong>
+                            <div class="lp_changes text-break mb-2"><field name="changes"/></div>
+                            <div><button name="action_open" type="object" string="Review" class="btn-primary"/></div>
+                        </t></templates>
+                    </kanban>
+                </field>
+            </xpath>
+            <page name="activity" position="after">
+                <page class="px-1 px-md-3 text-wrap" string="Answers" name="answers" groups="launchplane.group_client" invisible="not site_answers">
+                    <field name="site_answers" mode="list,kanban">
+                        <list create="0" edit="0" delete="0" no_open="1" limit="20">
+                            <field name="asked_at" string="Asked" width="140px"/>
+                            <field name="headline" string="Title"/>
+                            <field name="state" string="Status" widget="badge" decoration-success="state in ('Approved', 'Added', 'Live', 'Kept')" decoration-info="state in ('Adding', 'Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/>
+                            <field name="can_undo" column_invisible="1"/>
+                            <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
+                            <button name="action_open" type="object" string="Open" class="btn-link"/>
+                        </list>
+                        <kanban create="0" edit="0" delete="0" can_open="0" limit="20">
+                            <templates><t t-name="card">
+                                <field name="can_undo" invisible="1"/>
+                                <field name="headline" class="fw-bold"/>
+                                <div><field name="state" widget="badge" decoration-success="state in ('Approved', 'Added', 'Live', 'Kept')" decoration-info="state in ('Adding', 'Scheduled', 'Going live', 'Going back')" decoration-warning="state in ('Declined', 'Rejected', 'Waiting')" decoration-danger="state == 'Failed'"/></div>
+                                <div class="text-muted">Asked <field name="asked_at"/></div>
+                                <div class="d-flex gap-2 mt-2">
+                                    <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
+                                    <button name="action_open" type="object" string="Open" class="btn-secondary"/>
+                                </div>
+                            </t></templates>
+                        </kanban>
+                    </field>
+                </page>
+                <page class="px-1 px-md-3 text-wrap" string="Tickets" name="tickets" groups="launchplane.group_client">
+                    <button name="action_new_ticket" type="object" string="New ticket" class="btn-secondary mb-2"/>
+                    <field name="site_tickets" mode="list,kanban" invisible="not site_tickets">
+                        <list create="0" edit="0" delete="0" no_open="1" default_order="id desc" limit="20">
+                            <field name="number" width="110px"/>
+                            <field name="name"/>
+                            <field name="stage_id" string="Status" options="{'no_open': True}"/>
+                            <button name="action_open_ticket" type="object" string="Open" class="btn-link"/>
+                        </list>
+                        <kanban create="0" edit="0" delete="0" can_open="0" default_order="id desc" limit="20">
+                            <templates><t t-name="card">
+                                <field name="name" class="fw-bold"/>
+                                <div><field name="number"/> · <field name="stage_id"/></div>
+                                <div class="mt-2"><button name="action_open_ticket" type="object" string="Open" class="btn-secondary"/></div>
+                            </t></templates>
+                        </kanban>
+                    </field>
+                </page>
+            </page>
+        </field>
+    </record>
+    <record id="product_client_list" model="ir.ui.view">
+        <field name="name">launchplane.product.client.list</field>
+        <field name="model">launchplane.product</field>
+        <field name="inherit_id" ref="product_list"/>
+        <field name="arch" type="xml">
+            <field name="display_name" position="after">
+                <field name="site_waits" groups="launchplane.group_client"/>
+            </field>
+        </field>
+    </record>
+</odoo>

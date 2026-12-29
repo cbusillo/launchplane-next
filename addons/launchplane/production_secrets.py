@@ -269,7 +269,13 @@ def operator_baseline(product: Product, names: frozenset[str]) -> Version:
     return Version(files)
 
 
-def dates(product: Product, version: Version, names: frozenset[str]) -> list[JsonValue]:
+def key_state(name: str, version: Version, used: frozenset[str]) -> str:
+    if name not in version.values:
+        return "Not set"
+    return "Set" if name in used else "Next release"
+
+
+def dates(product: Product, version: Version, names: frozenset[str], used: frozenset[str]) -> list[JsonValue]:
     result: list[JsonValue] = []
     today = fields.Date.context_today(product)
     for name in sorted(names):
@@ -278,7 +284,7 @@ def dates(product: Product, version: Version, names: frozenset[str]) -> list[Jso
         result.append(
             {
                 "name": name,
-                "set": name in version.values,
+                "state": key_state(name, version, used),
                 "date": format_date(product.env, edit.saved, date_format="MMM d, yyyy") if edit else None,
                 "actor": actor["name"] if actor else None,
                 "end_date": edit.end_date.isoformat() if edit and edit.end_date else None,
@@ -318,13 +324,15 @@ class Settings:
     waiting: Waiting | None
     recent: MoveRequest
     prior: str | None
+    # The keys the live version takes. A key it never asked for reaches it with the next release.
+    used: frozenset[str]
 
     @classmethod
     def read(cls, product: Product, root: Path, names: frozenset[str], waiting: Waiting | None) -> Settings:
         history = release_rows(product)
         model = records(product.env, MoveRequest)
         if not history:
-            return cls(product, root, names, model.browse(), Version(), waiting, model.browse(), None)
+            return cls(product, root, names, model.browse(), Version(), waiting, model.browse(), None, frozenset())
         reading = read_production(product.env, product)
         description = RequestStore.released_description(product.env, reading.active, product.ids[0])
         source = model.search([("generation", "=", reading.active.generation)], limit=1)
@@ -348,6 +356,7 @@ class Settings:
             waiting,
             recent,
             prior,
+            description.private_names,
         )
 
     def pending_version(self) -> Version:
@@ -370,9 +379,9 @@ class Settings:
         older = different(self.live, earlier, self.names) if self.can_use(earlier) else frozenset[str]()
         busy = bool(self.recent and self.recent.stands in IN_PROGRESS)
         return {
-            "rows": dates(self.product, self.live, self.names),
-            "changes": dates(self.product, selected, changed),
-            "previous": dates(self.product, earlier, older),
+            "rows": dates(self.product, self.live, self.names, self.used),
+            "changes": dates(self.product, selected, changed, self.used),
+            "previous": dates(self.product, earlier, older, self.used),
             "can_apply": bool(changed and self.can_use(selected) and self.waiting and self.waiting.baseline == self.source.id),
             "applicable": bool(self.source),
             "busy": busy,

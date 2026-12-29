@@ -2,28 +2,46 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
-from odoo import fields, models
+from lxml.etree import fromstring
+from odoo import api, fields, http, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
+from launchplane.act import Status
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
-from launchplane.judge import Work
+from launchplane.instance import (
+    InstanceState,
+    LoadedRoute,
+    OnHost,
+    ProxySeen,
+    Reading,
+    RouteStatus,
+    RunningInstance,
+    WrittenRoute,
+    web_address_of,
+)
+from launchplane.judge import Condition, Work, web_addresses_judged
 from launchplane.record import Gate, Stands
+from launchplane.running import LaneAnswer, running_answer
+from launchplane.steps import Outcome
 
-from .. import boundary, moves, release_start, sites
+from .. import boundary, home, inventory, moves, release_start, requests, sites, store
+from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
-from ..recovery import version
+from ..recovery import eastern, version
+from ..release_reviews import CHECKING_REVIEW
 from ..reports import Product
 from ..requests import MoveRequest, records
-from ..reviews import RELEASE_REJECTED
-from ..store import RequestStore
+from ..reviews import ReleaseReview
+from ..store import EVENT_ACTOR, RequestStore
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
 BOT_DESCRIPTION = {
@@ -102,23 +120,107 @@ class TestReleaseStart(HttpCase):
         )
 
     @contextmanager
-    def _live(self, product: Product, update: Update | None = UPDATE) -> Generator[Mock]:
-        live = self._request(product, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+    def _live(
+        self,
+        product: Product,
+        update: Update | None = UPDATE,
+        *,
+        tested: str = BUILD,
+        unfit: str = "",
+        serving: MoveRequest | None = None,
+        checked: bool = True,
+    ) -> Generator[Mock]:
+        switched = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=2)
+        ended = {"release_verdict": "committed", "ended_at": switched}
+        live = serving or self._request(product, "production", **ended)
         self._request(product, "testing", run="77")
-        active = SimpleNamespace(
-            product=product.name, lane="production", is_update=False, generation=live.generation, build=live.build
-        )
-        observed = Observed(checks=cast(Any, {(product.ids[0], "production"): SimpleNamespace(active=active)}))
+        if checked and product == self.site:
+            self._passed(product, build=tested)
+        testing = self._request(product, "testing", build=tested, release_verdict="committed", ended_at=switched)
+        seen = self._host_answer(product, live, testing, unfit=unfit)
         with (
             patch.object(release_start, "lane_host", return_value=Mock()),
-            patch.object(release_start, "read_from_host"),
-            patch.object(release_start, "observe", return_value=observed),
+            patch.object(release_start, "read_from_host", return_value=seen),
             patch.object(release_start, "newest_update", return_value=update) as newest,
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
             patch.object(git_host, "published_build", return_value=BUILD),
         ):
             yield newest
+
+    # What the page is given: the instances a host reports, after the same trip as a real answer.
+    @staticmethod
+    def _host_answer(product: Product, *serving: MoveRequest, unfit: str = "") -> inventory.Snapshot:
+        name, owner = str(product.name), product.ids[0]
+        instances: list[RunningInstance] = []
+        sends: dict[str, str] = {}
+        lanes: list[LaneAnswer] = []
+        owners: dict[tuple[str, str, str], int] = {}
+        builds: dict[tuple[str, str], str] = {}
+        for row in serving:
+            lane, build, generation = str(row.lane), str(row.build), str(row.generation)
+            container = f"{name}-{lane}"
+            owners[name, lane, generation] = owner
+            builds[name, lane] = build
+            instances.append(
+                RunningInstance(
+                    product=name,
+                    lane=lane,
+                    build=build,
+                    container=container,
+                    state=InstanceState.RUNNING,
+                    networks=(),
+                    data_set=lane,
+                    generation=generation,
+                    settings_revision="live",
+                )
+            )
+            sends[web_address_of(name, lane)] = container
+            lanes.append(
+                LaneAnswer(
+                    product=name,
+                    lane=lane,
+                    condition=Condition.GOOD,
+                    work=None,
+                    a_move_is_at_work=False,
+                    in_maintenance=False,
+                    in_maintenance_since=None,
+                    findings=[],
+                    problems=[],
+                    release_under_way=[],
+                    left_unfinished=[],
+                    unfit=[unfit] if unfit else [],
+                    parts={},
+                )
+            )
+        now = datetime.now(UTC)
+        loaded = {address: LoadedRoute(container, RouteStatus.ENABLED) for address, container in sends.items()}
+        written = {address: WrittenRoute(container, now) for address, container in sends.items()}
+        proxy = ProxySeen(runs=True, back_soon_runs=True, written=written, loaded=loaded)
+        reading = Reading(now, proxy, OnHost(instances, [], []), dict.fromkeys(sends))
+        answer = running_answer(Status(reading, [], web_addresses_judged(reading)))
+        answer.lanes = lanes
+        return inventory.Snapshot(answer.model_dump_json().encode(), owners, dict.fromkeys(builds, owner), builds, {}, {})
+
+    def _passed(self, product: Product, *, build: str = BUILD, hours_ago: int = 0) -> MoveRequest:
+        facts = BackupFacts(
+            product=str(product.name),
+            lane="production",
+            data_set="production",
+            generation="check",
+            build=BASELINE,
+            settings_revision="live",
+            files=True,
+            registration=product.ids[0],
+        )
+        taken = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=hours_ago)
+        backup = records(self.env, Backup).search([("product_id", "=", product.id)], limit=1) or records(self.env, Backup).create(
+            receipt(product.ids[0], Snapshot("production@check", "check", taken, facts, received=True))
+        )
+        backup["captured_at"] = taken.replace(tzinfo=None)
+        settings = RequestStore.description(product).settings_revision_for("testing")
+        passed = {"passed_backup_id": backup.id, "passed_settings": settings}
+        return self._request(product, "testing", work=Work.CHECK, build=build, **passed)
 
     def _call(self, model: str, method: str, number: int, **keywords: object) -> dict[str, Any]:
         params: dict[str, Any] = {"model": model, "method": method, "args": [[number]], "kwargs": keywords}
@@ -140,7 +242,7 @@ class TestReleaseStart(HttpCase):
         return records(self.env, MoveRequest).search([("product_id", "=", product.id), ("run", "=", str(RUN))])
 
     def test_every_press_on_one_offer_lands_on_the_same_release(self) -> None:
-        for product in (self.bot, self.site):
+        for product, lane in ((self.bot, "production"), (self.site, "testing")):
             with self.subTest(product=product.name), self._live(product) as newest:
                 dialog, other_tab = self._open(product), self._open(product)
                 newest.assert_called_with(RequestStore.description(product).publishing_source, 77)
@@ -148,10 +250,8 @@ class TestReleaseStart(HttpCase):
                 self.assertFalse(dialog["blocked"])
                 pressed = [self._press(each)["result"] for each in (dialog, dialog, other_tab)]
                 release = self._releases(product).ensure_one()
-                self.assertEqual(
-                    {(action["res_model"], action["res_id"]) for action in pressed}, {("launchplane.request", release.id)}
-                )
-                self.assertEqual((release.lane, release.work, release.build), ("testing", Work.MOVE, BUILD))
+                self.assertEqual({action["type"] for action in pressed}, {"ir.actions.act_window_close"})
+                self.assertEqual((release.lane, release.work, release.build), (lane, Work.MOVE, BUILD))
                 self.assertEqual(str(release.saved_release_changes).splitlines(), [WHAT_CHANGED, "Faster search"])
                 self.assertEqual(release["asked_by_id"], self.people["admin"])
                 self.assertEqual(release["release_client_id"], product["client_id"])
@@ -159,6 +259,28 @@ class TestReleaseStart(HttpCase):
                 self.assertTrue(again["blocked"])
                 self.assertEqual(self._top_line(product)["site_update_request"], release.id)
                 self.assertIn("error", self._press(again))
+
+    def test_a_press_after_testing_moved_on_starts_nothing(self) -> None:
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+        with self._live(self.bot, tested="fixture@sha256:" + "d" * 64):
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
+
+    def test_a_press_after_updates_were_paused_asks_nobody(self) -> None:
+        with self._live(self.site):
+            dialog = self._open(self.site)
+            self.site.releases_held = True
+            self.env.flush_all()
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.site))
+
+    def test_a_version_published_again_after_the_window_opened_is_not_released(self) -> None:
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+            with patch.object(git_host, "published_build", return_value="fixture@sha256:" + "d" * 64):
+                self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
 
     def test_a_failed_release_can_be_started_again(self) -> None:
         with self._live(self.bot):
@@ -178,6 +300,19 @@ class TestReleaseStart(HttpCase):
                     self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
 
+    def test_the_release_screen_lists_changes_past_the_request_note_limit(self) -> None:
+        detail = "Show a clearer message when the request completes and keep the new result available in the activity log."
+        titles = [f"{number}. {detail}" for number in range(1, 61)]
+        update = replace(UPDATE, changes=tuple(MergedChange(title, "") for title in titles))
+        with self._live(self.site, update):
+            offer = self._top_line(self.site)
+            shown = str(offer["site_update"])
+            self.assertTrue(all(title in shown for title in titles))
+            dialog = self._open(self.site, offer["site_update_seen"])
+            answer = self._press(dialog)
+            self.assertIn("result", answer, answer)
+            self.assertEqual(str(self._releases(self.site).saved_release_changes).splitlines(), titles)
+
     def test_only_a_client_must_know_what_changed_before_a_release_starts(self) -> None:
         with self._live(self.bot, replace(UPDATE, changes=())):
             self.assertTrue(self._top_line(self.bot)["site_update"])
@@ -190,7 +325,17 @@ class TestReleaseStart(HttpCase):
         params: dict[str, Any] = {
             "model": "launchplane.product",
             "method": "read",
-            "args": [product.ids, ["site_update", "site_update_seen", "site_update_request"]],
+            "args": [
+                product.ids,
+                [
+                    "site_update",
+                    "site_update_seen",
+                    "site_update_again",
+                    "site_update_left",
+                    "site_update_request",
+                    "site_update_check",
+                ],
+            ],
             "kwargs": {"context": {"site_update_reading": product.ids[0]}},
         }
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -231,15 +376,10 @@ class TestReleaseStart(HttpCase):
     def test_testing_work_under_way_keeps_its_progress_one_press_away(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
-            self.assertEqual(self._top_line(self.bot)["site_update_request"], self._releases(self.bot).id)
-            opened = self._call("launchplane.product", "action_update_progress", self.bot.ids[0])["result"]
-            self.assertEqual(opened["res_id"], self._releases(self.bot).id)
-
-    def test_the_longest_generated_summary_can_still_be_sent(self) -> None:
-        many = tuple(MergedChange("Longer opening hours " * 5, "") for _ in range(60))
-        with self._live(self.bot, replace(UPDATE, changes=many)):
-            self._press(self._open(self.bot))
-            self.assertTrue(self._releases(self.bot))
+            shown = self._top_line(self.bot)["site_update_request"]
+            self.assertEqual(shown, self._releases(self.bot).id)
+            self._releases(self.bot).record_end(Stands.DONE)
+            self.assertEqual(self._details(self.bot, {"site_release_request": shown})["res_id"], shown)
 
     def test_a_version_is_named_by_its_date_and_by_its_time_only_beside_another_that_day(self) -> None:
         noon = datetime(2026, 12, 21, 17, tzinfo=UTC).replace(tzinfo=None)
@@ -268,9 +408,61 @@ class TestReleaseStart(HttpCase):
     def test_the_dialog_names_a_client_who_decides_and_nobody_under_standing_acceptance(self) -> None:
         client = self.people["client"]["partner_id"].display_name
         with self._live(self.site):
-            self.assertIn(client, self._open(self.site)["next_step"])
+            asking = self._open(self.site)
+            self.assertIn(client, asking["next_step"])
+            self.assertNotIn("offline", asking["next_step"])
+            self.assertTrue(asking["asks_client"])
             self.site.sudo().production_use = "prelaunch"
-            self.assertNotIn(client, self._open(self.site)["next_step"])
+            pressing = self._open(self.site)
+            self.assertNotIn(client, pressing["next_step"])
+            self.assertFalse(pressing["asks_client"])
+
+    def test_a_press_starts_nothing_once_the_window_is_no_longer_true(self) -> None:
+        contact = self.people["admin"]["partner_id"]
+        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+            with patch.object(ReleaseReview, "_release_at", return_value=opens):
+                self.assertIn("error", self._press(dialog))
+            contact.launchplane_release_any_time = True
+            self.assertIn("error", self._press(dialog))
+            self.bot["client_id"] = self.people["client"]["partner_id"]
+            self.assertIn("error", self._press(dialog))
+        self.assertFalse(self._releases(self.bot))
+
+    def test_the_window_says_when_no_release_hours_are_set_and_never_blocks(self) -> None:
+        contact = self.people["admin"]["partner_id"]
+        calendar = self.env["resource.calendar"].create([{"name": "Fixture hours"}])
+        with self._live(self.bot):
+            missing = self._open(self.bot)
+            self.assertTrue(missing["lacks_hours"])
+            self.assertFalse(missing["blocked"])
+            opened = self._call("launchplane.release.start", "action_hours", missing.ids[0])["result"]
+            self.assertEqual((opened["res_model"], opened["res_id"]), ("res.partner", contact.id))
+            contact.launchplane_release_any_time = True
+            self.assertFalse(self._open(self.bot)["lacks_hours"])
+            contact.write({"launchplane_release_any_time": False, "launchplane_release_calendar_id": calendar.id})
+            self.assertFalse(self._open(self.bot)["lacks_hours"])
+            contact.launchplane_release_calendar_id = False
+            self.bot.sudo().production_use = "prelaunch"
+            self.assertFalse(self._open(self.bot)["lacks_hours"])
+
+    def test_two_versions_of_one_day_are_told_apart_even_when_one_failed_or_waits(self) -> None:
+        noon = (
+            datetime.now(ZoneInfo("America/New_York"))
+            .replace(hour=12, minute=0, second=0, microsecond=0)
+            .astimezone(UTC)
+            .replace(tzinfo=None)
+        )
+        first = self._request(self.bot, "production", stands="failed", ended_at=noon)
+        alone = version(first)
+        for other in ({"stands": "failed", "ended_at": noon + timedelta(hours=1)}, {"stands": "waiting", "create_date": noon}):
+            row = self._request(self.bot, "production", **other)
+            with self.subTest(other=other["stands"]):
+                self.assertNotEqual(version(first), version(row))
+                self.assertNotEqual(version(first), alone)
+            row.unlink()
+        self.assertEqual(version(first), alone)
 
     def test_the_window_says_offline_only_for_a_site_that_goes_offline(self) -> None:
         self.site.sudo().production_use = "prelaunch"
@@ -309,7 +501,7 @@ class TestReleaseStart(HttpCase):
         review = {
             "product_id": self.site.id,
             "client_id": self.site["client_id"].id,
-            "testing_id": self._request(self.site, "testing", build=BUILD).id,
+            "testing_id": values.get("testing_id") or self._request(self.site, "testing", build=BUILD).id,
             "build": BUILD,
             "changes": "Shipping totals",
             "invited_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
@@ -326,8 +518,8 @@ class TestReleaseStart(HttpCase):
             review = self._review()
             self._refuses_to_start(self.site)
             self.assertEqual(self._top_line(self.site)["site_update_request"], asked.id)
-            review["decision"] = "reject"
-            self.assertEqual(self._refuses_to_start(self.site)["blocked"], RELEASE_REJECTED)
+            review.write({"decision": "reject", "reason": "The prices are wrong."})
+            self.assertIn("The prices are wrong.", self._refuses_to_start(self.site)["blocked"])
 
     def test_a_review_the_client_can_no_longer_accept_can_be_sent_again(self) -> None:
         with self._live(self.site):
@@ -337,18 +529,110 @@ class TestReleaseStart(HttpCase):
             review["notice_id"] = False
             self.assertFalse(self._open(self.site)["blocked"])
             review["notice_id"] = message
-            self._request(self.site, "production", release_verdict="committed", ended_at=fields.Datetime.now())  # pyright: ignore[reportUnknownMemberType]
+            changed = datetime.now(UTC).replace(tzinfo=None)
+            self._request(self.site, "production", release_verdict="committed", ended_at=changed - timedelta(days=1))
+            self.assertFalse(self._open(self.site)["blocked"])
+            self._request(self.site, "production", release_verdict="committed", ended_at=changed + timedelta(minutes=1))
+            self.assertTrue(
+                self._open(self.site, seen="any")["blocked"], "The version passed on data from before production changed."
+            )
+
+    def test_no_offer_while_any_work_waits_for_testing(self) -> None:
+        with self._live(self.site):
+            for work, build in ((Work.MOVE, BASELINE), (Work.REFRESH, False)):
+                with self.subTest(work=work):
+                    waiting = self._request(self.site, "testing", work=work, build=build, stands="waiting", agent_move=True)
+                    self.assertEqual(self._not_ready(self.site)["site_update_request"], waiting.id)
+                    waiting.stands = "done"
+                    self.env.flush_all()
             self.assertFalse(self._open(self.site)["blocked"])
 
-    def test_a_parked_automatic_testing_move_gives_way_to_a_person(self) -> None:
+    def test_a_version_is_ready_only_when_testing_runs_that_build_and_passed(self) -> None:
+        earlier = "fixture@sha256:" + "e" * 64
+        with self._live(self.site, tested=earlier):
+            stopped = self._request(self.site, "testing", build=BUILD, stands="cancelled")
+            shown = {"not on Testing": self._not_ready(self.site)}
+            stopped.stands = "replaced"
+            review = self._review(build=earlier, testing_id=self._request(self.site, "testing", build=earlier).id)
+            shown["reviewing the last one"] = self._not_ready(self.site)
+            review["notice_id"] = False
+            shown["not there yet"] = self._not_ready(self.site)
+            self.site.sudo().testing_refused = "GitHub did not answer."
+            shown["refused"] = self._not_ready(self.site)
+            self.assertIn("GitHub did not answer.", shown["refused"]["site_update"])
+            store.set_testing_hold(self.env, self.site, True)
+            shown["on hold"] = self._not_ready(self.site)
+            store.set_testing_hold(self.env, self.site, False)
+            automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
+            move = self._request(self.site, "testing", stands="waiting", **automatic)
+            with patch.object(requests, "executor_running", return_value=True):
+                waiting = self._not_ready(self.site)
+            move.stands = "working"
+            shown["worker stopped"] = self._not_ready(self.site)
+            with patch.object(requests, "executor_running", return_value=True):
+                shown["being tested"] = self._not_ready(self.site)
+            self.assertEqual(shown["being tested"], waiting)
+            self.assertEqual(waiting["site_update_request"], move.id)
+            move.record_end(Stands.FAILED)
+            shown["failed"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed"]["site_update_request"], move.id)
         with self._live(self.site):
-            parked = self._request(self.site, "testing", stands="waiting", agent_move=True)
+            serving = records(self.env, MoveRequest).search(
+                [("product_id", "=", self.site.id), ("lane", "=", "testing")], order="id desc", limit=1
+            )
+            serving.write({"work": Work.REFRESH, "stands": "failed"})
+            move.stands = "replaced"
+            shown["failed refresh"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed refresh"]["site_update_request"], serving.id)
+        self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
+        with self._live(self.site):
+            self.assertTrue(self._top_line(self.site)["site_update_seen"])
+
+    def test_a_version_is_not_ready_while_a_part_of_testing_is_wrong(self) -> None:
+        with self._live(self.site, unfit="The background service is stopped"):
+            self._not_ready(self.site)
+
+    def test_a_version_is_offered_only_once_it_passed_on_fresh_live_data(self) -> None:
+        with self._live(self.site, checked=False):
+            shown = {"not checked yet": self._not_ready(self.site)}
+            self.assertFalse(shown["not checked yet"]["site_update_check"])
+            check = self._request(self.site, "testing", work=Work.CHECK, build=BUILD)
+            check.record_end(Stands.FAILED)
+            shown["failed"] = self._not_ready(self.site)
+            self.assertEqual(shown["failed"]["site_update_request"], check.id)
+            check.record_end(Stands.CANCELLED, {"cancel_asked_by_id": self.env.uid})
+            shown["stopped"] = self._not_ready(self.site)
+            passed = self._passed(self.site, hours_ago=25)
+            shown["too old"] = self._not_ready(self.site)
+            self.assertEqual(len({each["site_update"] for each in shown.values()}), len(shown))
+            for name in ("failed", "stopped", "too old"):
+                self.assertTrue(shown[name]["site_update_check"], name)
+
+            answer = self._call("launchplane.product", "action_check_again", self.site.ids[0])
+            self.env.invalidate_all()
+            again = records(self.env, MoveRequest).browse(answer["result"]["res_id"])
+            self.assertEqual((again.work, again.build, again.lane), (Work.CHECK, BUILD, "testing"))
+            self.assertEqual(self._not_ready(self.site)["site_update_request"], again.id)
+            again.stands = "failed"
+            self.env.flush_all()
+            passed["passed_backup_id"]["captured_at"] = datetime.now(UTC).replace(tzinfo=None)
             self.assertFalse(self._open(self.site)["blocked"])
-            parked.saved_release_changes = "A seat asked for this one"
-            self.assertEqual(self._top_line(self.site)["site_update_request"], parked.id)
+            for ended in (Stands.CANCELLED, Stands.FAILED):
+                passed.record_end(ended)
+                self._not_ready(self.site)
+            passed.record_end(Stands.DONE)
+            self.env.flush_all()
+            self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
+
+    def _not_ready(self, product: Product) -> dict[str, Any]:
+        self.env.invalidate_all()
+        line = self._top_line(product)
+        self.assertFalse(line["site_update_seen"])
+        self._refuses_to_start(product)
+        return line
 
     def test_the_first_live_release_can_send_the_build_prelaunch_already_serves(self) -> None:
-        with self._live(self.site, Update(RUN, BASELINE, newer=False)):
+        with self._live(self.site, Update(RUN, BASELINE, newer=False), tested=BASELINE):
             self.site.sudo().production_use = "first_live_release"
             self.assertFalse(self._open(self.site)["blocked"])
 
@@ -370,9 +654,9 @@ class TestReleaseStart(HttpCase):
             testing.invalidate_recordset()
             self.assertTrue(testing.with_user(self.people["admin"])["release_unsettled"])
         testing.invalidate_recordset()
-        review["decision"] = "reject"
+        review.write({"decision": "reject", "reason": "The prices are wrong."})
         testing.invalidate_recordset()
-        self.assertIn(RELEASE_REJECTED, testing["work_progress"])
+        self.assertIn("The prices are wrong.", testing["work_progress"])
         self.assertFalse(testing["release_unsettled"])
         reopened = self._review(decision="accept")
         review["reopened_review_id"] = reopened.id
@@ -410,3 +694,432 @@ class TestReleaseStart(HttpCase):
         self.assertNotEqual(testing["work_progress"], alone["work_progress"])
         self.assertFalse(alone["release_next_id"])
         self.assertFalse(released["release_next_id"])
+
+    def _box(self, product: Product) -> dict[str, Any]:
+        self.env.flush_all()
+        self.env.invalidate_all()
+        names = [
+            "site_release",
+            "site_release_line",
+            "site_release_kept",
+            "site_release_changes",
+            "site_release_request",
+            "site_release_cancel",
+            "site_release_state",
+            "site_release_busy",
+        ]
+        params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
+        with patch.object(requests, "executor_running", return_value=True):
+            answer = self.url_open("/web/dataset/call_kw/launchplane.product/read", json=payload).json()  # pyright: ignore[reportUnknownMemberType]
+        self.assertIn("result", answer, answer)
+        return answer["result"][0]
+
+    def test_a_pressed_release_is_followed_until_it_is_live(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        going = self._box(self.bot)
+        self.assertEqual((going["site_release_request"], going["site_release_busy"]), (release.id, True))
+        self.assertIn(WHAT_CHANGED, going["site_release_changes"])
+        self.assertFalse(going["site_release_kept"])
+        release.stands = Stands.WORKING
+        self.assertEqual(self._box(self.bot), going)
+        ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
+        release.record_end(Stands.DONE, {"release_verdict": "committed"}, at=ended)
+        live = self._box(self.bot)
+        self.assertIn(eastern(ended), live["site_release_line"])
+        self.assertFalse(live["site_release_busy"])
+        release.ended_at = ended - timedelta(days=2)
+        self.assertFalse(self._box(self.bot)["site_release"])
+
+    def test_a_release_that_ends_early_leaves_naming_the_version_to_the_servers(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        release.record_end(Stands.FAILED, {"error": "The host did not answer.", "release_verdict": "none"})
+        failed = self._box(self.bot)
+        self.assertTrue(failed["site_release_line"])
+        self.assertTrue(failed["site_release_kept"])
+        self.assertEqual(failed["site_release_request"], release.id)
+        self.assertFalse(failed["site_release_busy"])
+        self.assertEqual(self._details(self.bot, failed)["res_id"], release.id)
+
+    def _details(self, product: Product, box: dict[str, Any]) -> dict[str, Any]:
+        shown = {"release": box["site_release_request"]}
+        answer = self._call("launchplane.product", "action_release_details", product.ids[0], context=shown)
+        self.assertIn("result", answer, answer)
+        return answer["result"]
+
+    def test_details_opens_the_release_the_page_showed_after_that_step_ended(self) -> None:
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        asked = self._releases(self.site)
+        box = self._box(self.site)
+        self.assertEqual(box["site_release_request"], asked.id)
+        asked.record_end(Stands.DONE, {"answer": {"release_review": {"review": self._review(testing_id=asked.id).id}}})
+        self.env.flush_all()
+        self.assertEqual(self._details(self.site, box)["res_id"], asked.id)
+
+    def test_the_box_says_who_decides_and_then_follows_the_release_they_accepted(self) -> None:
+        client = self.people["client"]["partner_id"]
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        question = self._releases(self.site)
+        review = self._review(testing_id=question.id)
+        answer = {"release_review": {"review": review.id, "waiting": CHECKING_REVIEW, "next_actor": "Testing operator"}}
+        question.record_end(Stands.DONE, {"answer": answer})
+        asking = self._box(self.site)
+        self.assertIn(client.display_name, asking["site_release_line"])
+        self.assertTrue(asking["site_release_busy"])
+        notice = review["notice_id"]
+        review["notice_id"] = False
+        self.assertFalse(self._box(self.site)["site_release_busy"])
+        review["notice_id"] = notice
+        review.write({"decision": "accept", "decided_by_id": self.people["client"].id, "decided_at": fields.Datetime.now()})  # pyright: ignore[reportUnknownMemberType]
+        accepted = self._request(self.site, "production", build=BUILD, stands="working", release_review_id=review.id)
+        going = self._box(self.site)
+        self.assertEqual(going["site_release_request"], accepted.id)
+        self.assertNotIn(client.display_name, going["site_release_line"])
+
+    def test_a_release_planned_for_after_hours_says_when_before_and_after_the_press(self) -> None:
+        opens = datetime.now(UTC).replace(tzinfo=None, second=0, microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot), patch.object(ReleaseReview, "_release_at", return_value=opens.replace(tzinfo=UTC)):
+            dialog = self._open(self.bot)
+            self._press(dialog)
+        planned = eastern(opens, show_date=True)
+        self.assertIn(planned, dialog["next_step"])
+        release = self._releases(self.bot)
+        release.write({"release_review_id": self._review(product_id=self.bot.id, decision="accept").id})
+        release.write({"waiting_for": "Release window", "retry_at": opens, "error": "After hours."})
+        self.assertIn(planned, self._box(self.bot)["site_release_line"])
+
+    def test_going_back_ends_in_the_same_box(self) -> None:
+        with self._live(self.bot):
+            live = records(self.env, MoveRequest).search(
+                [("product_id", "=", self.bot.id), ("lane", "=", "production")], order="id desc", limit=1
+            )
+        earlier = self._request(self.bot, "production", build=BUILD)
+        back = self._request(self.bot, "production", stands="working", rollback_of_id=live.id, rollback_to_id=earlier.id)
+        going = self._box(self.bot)
+        self.assertEqual((going["site_release_request"], going["site_release_busy"]), (back.id, True))
+        ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+        back.record_end(Stands.DONE, {"release_verdict": "committed"}, at=ended)
+        done = self._box(self.bot)
+        self.assertIn(eastern(ended), done["site_release_line"])
+        self.assertFalse(done["site_release_busy"])
+        # The page drops a live release once a newer version is ready. After going back, one always is.
+        self.assertNotEqual(done["site_release"], "live")
+
+    def test_a_rejection_shows_the_clients_words_and_which_version_they_mean(self) -> None:
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        question = self._releases(self.site)
+        earlier = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=30)
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, build=False, ended_at=earlier)
+        review = self._review(testing_id=refresh.id, decision="reject", reason="The prices are wrong.")
+        question.record_end(Stands.DONE, {"answer": {"release_review": {"review": review.id}}})
+        line = self._box(self.site)["site_release_line"]
+        for told in ("The prices are wrong.", version(question), self.site["client_id"].display_name):
+            self.assertIn(told, line)
+
+    def test_a_question_that_ended_without_an_answer_leaves_release_on_offer(self) -> None:
+        with self._live(self.site):
+            self._press(self._open(self.site))
+        question = self._releases(self.site)
+        ended = {"release_review": {"waiting": "Production changed. Request it again.", "next_actor": "Release requester"}}
+        question.record_end(Stands.DONE, {"answer": ended})
+
+        def shown_unmasked(_row: MoveRequest, diagnostics: dict[str, Any], _checks: object) -> dict[str, Any]:
+            return diagnostics
+
+        with patch.object(boundary, "mask_history", side_effect=shown_unmasked):
+            box = self._box(self.site)
+            self.assertIn(ended["release_review"]["waiting"], box["site_release_line"])
+            self.assertFalse(box["site_release_busy"])
+            question.retry_at = datetime.now(UTC).replace(tzinfo=None)
+            self.assertTrue(self._box(self.site)["site_release_busy"])
+
+    def test_other_work_on_the_live_site_never_takes_the_place_of_a_release(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        self._request(self.bot, "production", settings_source_id=release.id, stands="working")
+        self._request(self.bot, "production", stands="failed")
+        self.assertEqual(self._box(self.bot)["site_release_request"], release.id)
+
+    def test_a_release_that_cannot_go_on_is_never_shown_as_going_live(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        going = self._box(self.bot)["site_release_line"]
+        now = datetime.now(UTC).replace(tzinfo=None)
+        self.bot.releases_held = True
+        lines = [self._box(self.bot)["site_release_line"]]
+        self.bot.releases_held = False
+        release.write({"stands": "working", "cancel_asked_at": now})
+        lines.append(self._box(self.bot)["site_release_line"])
+        release.write({"cancel_asked_at": False, "needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
+        lines.append(self._box(self.bot)["site_release_line"])
+        self.assertEqual(len({going, *lines}), 4)
+
+    def test_home_shows_a_pressed_release_before_it_opens(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        surface = home.move_surface(self._releases(self.bot))
+        self.assertEqual(surface and surface.label, "Deploying")
+
+    def test_a_failed_release_says_why_in_short_and_offers_the_same_version_again(self) -> None:
+        raw = "candidate: the heartbeat shows no recent Discord acknowledgement."
+        with self._live(self.bot) as newest:
+            self._press(self._open(self.bot))
+            release = self._releases(self.bot)
+            release.record_end(Stands.FAILED, {"error": raw, "release_verdict": "none"})
+            unknown = self._box(self.bot)["site_release_line"]
+            release.write({"answer": {"outcome": Outcome.CHECK_FAILED, "error": raw}})
+            known = self._box(self.bot)["site_release_line"]
+            self.assertNotEqual(known, unknown)
+            self.assertNotIn(raw, known + unknown)
+            self.assertNotIn(home.REASON_UNKNOWN, unknown)
+            self.assertTrue(self._top_line(self.bot)["site_update_again"])
+            self.bot.releases_held = True
+            self.assertTrue(self._open(self.bot)["blocked"])
+            self.bot.releases_held = False
+            newest.return_value = replace(UPDATE, build="fixture@sha256:" + "d" * 64)
+            with patch.object(release_start, "passed_on_testing", return_value=True):
+                offered = self._top_line(self.bot)
+            self.assertTrue(offered["site_update_seen"])
+            self.assertFalse(offered["site_update_again"])
+
+    def _scheduled(self, at: datetime | None = None) -> MoveRequest:
+        release = self._releases(self.bot)
+        release["release_review_id"] = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
+        later = (at or datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)).replace(tzinfo=None)
+        release.write({"waiting_for": "Release window", "retry_at": later, "error": "After hours."})
+        return release
+
+    def test_a_waiting_release_is_cancelled_through_the_existing_cancel_and_offered_again(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+            self.assertFalse(self._box(self.bot)["site_release_cancel"])
+            release = self._scheduled()
+            self.assertTrue(self._box(self.bot)["site_release_cancel"])
+
+            with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+                self.assertNotIn("error", self._cancel(release))
+            self.env.invalidate_all()
+            self.assertEqual(release.stands, Stands.CANCELLED)
+            self.assertFalse(self._box(self.bot)["site_release"])
+            self.assertFalse(self._open(self.bot)["blocked"])
+
+    def _cancel(self, release: MoveRequest) -> dict[str, Any]:
+        return self._call("launchplane.product", "action_cancel_release", self.bot.ids[0], context={"release": release.id})
+
+    def _cancel_on_server(self, env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
+        self.assertEqual(operation, "cancel")
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        with patch.object(moves, "execution") as execution:
+            execution.return_value.__enter__.return_value = (Mock(), store, Mock())
+            row = records(env, MoveRequest).browse(values["number"])
+            return moves.cancel_on_host(env, row, unless_started=values.get("unless_started") is True)
+
+    def test_a_release_that_started_is_never_cancelled_or_reported_so(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"waiting_for": False, "retry_at": False})
+        for started in changes:
+            with self.subTest(started=started):
+                self._check_it_goes_on(started)
+
+    def _check_it_goes_on(self, started: dict[str, Any]) -> None:
+        release = self._scheduled()
+        release.stands = Stands.WAITING
+        self.env.flush_all()
+
+        def start_first(env: api.Environment, operation: str, values: dict[str, Any]) -> http.Response:
+            release.write(started)
+            self.env.flush_all()
+            reply = self._cancel_on_server(env, operation, values)
+            self.assertNotEqual(release.stands, Stands.CANCELLED)
+            self.assertFalse(release.cancel_asked_at)
+            return reply
+
+        with patch.object(moves, "forward_operation", side_effect=start_first):
+            refused = self._cancel(release)
+        self.assertEqual(refused["error"]["data"]["message"], moves.ALREADY_STARTED)
+
+    def _cancel_testing(self, row: MoveRequest) -> str:
+        reply = self._call("launchplane.request", "action_cancel", row.ids[0])
+        self.env.invalidate_all()
+        return str(reply["result"]["params"]["message"]) if reply["result"] else ""
+
+    def test_testing_work_that_started_after_the_page_opened_goes_on_and_says_so(self) -> None:
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, stands="working", build=False)
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+            self.assertEqual(self._cancel_testing(refresh), moves.ALREADY_STARTED)
+            refresh.record_end(Stands.REPLACED)
+            self.assertNotIn(self._cancel_testing(refresh), ("", moves.ALREADY_STARTED))
+        self.assertFalse(refresh.cancel_asked_at)
+
+    def test_the_testing_cancel_never_reaches_production(self) -> None:
+        release = self._request(self.bot, "production", build=BUILD, stands="waiting", saved_release_changes="Next")
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server) as forward:
+            self.assertIn("error", self._call("launchplane.request", "action_cancel", release.ids[0]))
+            forward.assert_not_called()
+        self.env.invalidate_all()
+        self.assertEqual(release.stands, Stands.WAITING)
+
+    def test_waiting_testing_work_is_cancelled_from_its_page_only_by_someone_who_already_may(self) -> None:
+        waiting = {"stands": "waiting", "waiting_for": "Storage operator", "build": False}
+        refresh = self._request(self.site, "testing", work=Work.REFRESH, **waiting)
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+            for role in ("client", "staff"):
+                self._sign_in(role)
+                self.assertTrue(self._cancel_testing(refresh))
+                self.assertEqual(refresh.stands, Stands.WAITING)
+            self._sign_in("admin")
+            self.assertFalse(self._cancel_testing(refresh))
+        self.env.invalidate_all()
+        self.assertEqual(refresh.stands, Stands.CANCELLED)
+        self.assertEqual(refresh["cancel_asked_by_id"], self.people["admin"])
+
+    def test_an_old_page_never_cancels_a_newer_release(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        shown = self._releases(self.bot)
+        shown.record_end(Stands.CANCELLED)
+        newer = self._request(self.bot, "production", build=BUILD, stands="waiting", saved_release_changes="Next")
+        newer.write({"waiting_for": "Release window", "retry_at": datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=3)})
+        with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server) as forward:
+            self.assertIn("error", self._cancel(shown))
+            forward.assert_not_called()
+        self.assertEqual(newer.stands, Stands.WAITING)
+
+    def test_a_rejected_version_is_not_offered_after_another_one_was_reviewed(self) -> None:
+        with self._live(self.site):
+            self._review(decision="reject", reason="The prices are wrong.")
+            self._review(build=BASELINE)
+            self.assertIn("The prices are wrong.", self._refuses_to_start(self.site)["blocked"])
+
+    def test_trying_an_accepted_release_again_asks_nobody_and_keeps_its_time(self) -> None:
+        with self._live(self.site):
+            decided = {"decided_by_id": self.people["client"].id, "decided_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+            review = self._review(decision="accept", release_now=True, **decided)
+            accepted = self._request(self.site, "production", build=BUILD, stands="failed", release_verdict="none")
+            accepted.write(
+                {
+                    "release_review_id": review.id,
+                    "asked_by_id": self.people["client"].id,
+                    "accepted_build": BUILD,
+                    "invited_at": review["invited_at"],
+                    "accepted_description": self.site["description"],
+                    "accepted_testing_settings": "testing",
+                }
+            )
+            opens = datetime.now(UTC) + timedelta(hours=3)
+
+            def closes(row: ReleaseReview, now: datetime) -> datetime:
+                return now if row.release_now else opens
+
+            with patch.object(ReleaseReview, "_release_at", autospec=True, side_effect=closes):
+                again = self._open(self.site)
+            self.assertEqual((again["asks_client"], again["planned_for"]), (False, False))
+            review["production_use"] = "first_live_release"
+            self.assertTrue(self._open(self.site)["asks_client"])
+            review["production_use"] = "live"
+            accepted["release_switch_sent"] = True
+            self.assertTrue(self._open(self.site)["asks_client"])
+
+    def test_set_hours_opens_the_contact_on_its_release_hours(self) -> None:
+        with self._live(self.bot):
+            opened = self._call("launchplane.release.start", "action_hours", self._open(self.bot).ids[0])["result"]
+        [(view, _)] = opened["views"]
+        contacts = cast(Any, self.env["res.partner"].with_user(self.people["admin"]))
+        [page] = fromstring(contacts.get_view(view, "form")["arch"]).findall(".//page[@autofocus='autofocus']")
+        self.assertIsNotNone(page.find(".//field[@name='launchplane_release_calendar_id']"))
+
+    def test_a_release_that_has_to_wait_says_so_from_the_press_and_can_be_cancelled(self) -> None:
+        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot), patch.object(ReleaseReview, "_release_at", return_value=opens):
+            self._press(self._open(self.bot))
+            release = self._releases(self.bot)
+            self.assertTrue(requests.is_unopened_release(release))
+            pressed = self._box(self.bot)
+            self.assertIn(eastern(opens, show_date=True), pressed["site_release_line"])
+            self.assertTrue(pressed["site_release_cancel"])
+            surface = home.move_surface(release)
+            self.assertEqual(surface and surface.label, "Scheduled")
+            release.write({"waiting_for": "Launchplane", "error": "Checking it on fresh data."})
+            checking = self._box(self.bot)
+            self.assertTrue(checking["site_release_cancel"])
+            self.assertNotEqual(checking["site_release_line"], pressed["site_release_line"])
+            self._scheduled(opens)
+            self.assertEqual(self._box(self.bot)["site_release_line"], pressed["site_release_line"])
+            release.write({"release_review_id": False, "waiting_for": False, "retry_at": False, "error": False})
+            self.env.flush_all()
+            with patch.object(moves, "forward_operation", side_effect=self._cancel_on_server):
+                self.assertNotIn("error", self._cancel(release))
+        self.env.invalidate_all()
+        self.assertEqual(release.stands, Stands.CANCELLED)
+        self.assertFalse(self._box(self.bot)["site_release"])
+
+    def test_the_list_says_working_whenever_the_box_says_it_is_going(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        self.assertEqual(self._box(self.bot)["site_release_state"], "Working")
+        release.release_review_id = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
+        going_back = {"saved_release_changes": False, "rollback_to_id": self._request(self.bot, "production").id}
+        release.write(going_back)
+        self.assertEqual(self._box(self.bot)["site_release_state"], "Working")
+        self.bot.write({"releases_held": True})
+        self.assertEqual(self._box(self.bot)["site_release_state"], "Waiting")
+
+    def _went_back(self, product: Product, **values: object) -> MoveRequest:
+        earlier = self._request(product, "production", release_verdict="committed")
+        left = self._request(product, "production", build=BUILD, release_verdict="committed")
+        returned = {"rollback_of_id": left.id, "rollback_to_id": earlier.id, "release_verdict": "committed"}
+        ended = {"ended_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+        return self._request(product, "production", **(returned | ended | values))
+
+    def test_the_version_just_left_is_offered_but_never_called_new(self) -> None:
+        for product in (self.bot, self.site):
+            with self.subTest(product=product.name), self._live(product, serving=self._went_back(product)) as newest:
+                offered = self._top_line(product)
+                self.assertTrue(offered["site_update_left"])
+                self.assertIn(WHAT_CHANGED, offered["site_update"])
+                self.assertFalse(self._open(product)["blocked"])
+                newer = "fixture@sha256:" + "d" * 64
+                newest.return_value = replace(UPDATE, build=newer)
+                if product == self.site:
+                    self._passed(product, build=newer)
+                with patch.object(release_start, "passed_on_testing", return_value=True):
+                    offered = self._top_line(product)
+                self.assertTrue(offered["site_update_seen"])
+                self.assertFalse(offered["site_update_left"])
+
+    def test_a_key_change_after_going_back_does_not_make_the_left_version_new(self) -> None:
+        switched = {"outcome": Outcome.SWITCHED, "build": BASELINE, "data_set": "production"}
+        returned = self._went_back(self.bot, answer=switched)
+        changed = self._request(self.bot, "production", settings_source_id=returned.id, release_verdict="committed", answer=switched)
+        with self._live(self.bot, serving=changed):
+            self.assertTrue(self._top_line(self.bot)["site_update_left"])
+
+    def test_a_go_back_that_did_not_finish_changes_nothing_about_the_offer(self) -> None:
+        for stands, verdict in ((Stands.FAILED, "committed"), (Stands.FAILED, "none"), (Stands.CANCELLED, "abandoned")):
+            with self.subTest(stands=stands, verdict=verdict):
+                returned = self._went_back(self.bot, stands=stands, release_verdict=verdict)
+                self.assertFalse(release_start.build_left(returned))
+
+    def test_an_interrupted_release_queued_again_never_claims_to_go_live_during_business_hours(self) -> None:
+        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+        release = self._releases(self.bot)
+        release.release_review_id = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
+        with patch.object(ReleaseReview, "_release_at", return_value=opens):
+            queued = RequestStore.replace_release(release)
+            release.record_end(Stands.REPLACED)
+            box = self._box(self.bot)
+        self.assertEqual(box["site_release_request"], queued.id)
+        self.assertIn(eastern(opens, show_date=True), box["site_release_line"])

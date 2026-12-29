@@ -47,7 +47,6 @@ services:
       - operations:/run/launchplane-operations:ro
       - &reader ./private/reader:/run/launchplane/reader:ro
       - ./private/events:/run/secrets/launchplane-events:ro
-      - ./private/merge-fixture:/run/launchplane/merge-fixture:ro
       - &host_backups ./private/host-backups:/run/launchplane/host-backups:ro
     build:
       context: ../..
@@ -61,8 +60,6 @@ services:
       - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"
   worker:
     <<: *odoo
-    # noinspection ComposeUnknownValues
-    restart: ${LAUNCHPLANE_WORKER_RESTART:-on-failure}
     environment:
       <<: *odoo-environment
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
@@ -80,7 +77,9 @@ services:
       - operations:/run/launchplane-operations
       - *host_backups
       - ./private/alerts:/run/secrets/launchplane-alerts:ro
+      - ./private/mail:/run/secrets/launchplane-mail:ro
       - *reader
+      - ./private/merge-fixture:/run/launchplane/merge:ro
     env_file:
       - path: ./private/registry.env
         required: false

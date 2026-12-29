@@ -1,5 +1,9 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+
+# noinspection PyPackageRequirements
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -188,7 +192,7 @@ def read_certificates(target: Host, now: datetime, *, details: bool = True) -> C
         if due:
             earliest = min(due)
             verb = "expires" if earliest > now else "expired"
-            renewal = f"Certificate {verb} {relative_time(earliest, now)}."
+            renewal = f"Certificate {verb} {relative_time(earliest, now)}. Needs an agent."
     return Certificates(renewal, expiry, relative_time(issuer, now))
 
 
@@ -225,11 +229,11 @@ def renewal_problem(target: Host, now: datetime) -> str:
         status = json.loads((root / "renewal.json").read_text())
         if failure := status.get("error"):
             due = relative_time(datetime.fromisoformat(status["due"]), now)
-            return f"{failure} Due {due}."
+            return f"{failure} Needs an agent. Due {due}."
         if now - datetime.fromisoformat(status["checked"]) > RENEWAL_STALE:
-            return "Certificate renewal is late."
+            return "Certificate renewal is late. Needs an agent."
     except OSError, ValueError, TypeError, KeyError, AttributeError:
-        return "Certificate renewal unknown."
+        return "Certificate renewal unknown. Needs an agent."
     return ""
 
 
@@ -266,7 +270,13 @@ def read_snapshot(env: api.Environment) -> Snapshot:
     )
     key = (env, frozenset(products) if products is not None else None)
     if key not in readings:
-        readings[key] = read_hosts(env, products)
+        try:
+            readings[key] = read_hosts(env, products)
+        except InventoryUnavailable:
+            if site_being_read(env, products) is None:
+                raise
+            # A site's page still offers what Launchplane's own records allow while its servers don't answer.
+            readings[key] = read_hosts(env, set())
     return readings[key]
 
 
@@ -291,11 +301,22 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
             .encode()
         )
         return Snapshot(empty, {}, {}, {}, {}, {})
+    targets: dict[str, Host] = {}
     for row in rows:
         try:
-            answers.append(read_from_host(env, products, host_connection(row)))
-        except (ContainerHostError, InventoryUnavailable) as failure:
+            targets[str(row.name)] = host_connection(row)
+        except ContainerHostError as failure:
             failures[str(row.name)] = str(failure)
+    with ThreadPoolExecutor(max_workers=len(rows) or 1) as readers:
+        # Each reader thread needs the caller's request, which carries their sign-in to the control host reader.
+        reads = {
+            name: readers.submit(copy_context().run, partial(read_from_host, env, products, host)) for name, host in targets.items()
+        }
+    for name, read in reads.items():
+        try:
+            answers.append(read.result())
+        except (ContainerHostError, InventoryUnavailable) as failure:
+            failures[name] = str(failure)
     if not answers:
         raise InventoryUnavailable(next(iter(failures.values()), "Launchplane has no configured host."))
     if len(answers) == 1 and not failures:
@@ -325,21 +346,36 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
 
 
 def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[HostRecord]:
-    hosts = attached_hosts(env, products)
-    if products:
-        legacy = records(env(su=True), MoveRequest).search_count(
-            [
-                ("product_id", "in", sorted(products)),
-                ("host_id", "=", False),
-                "|",
-                ("lane_id", "=", False),
-                ("lane_id.host_id", "=", False),
-            ],
-            limit=1,
-        )
-        if legacy and (default := default_host_record(env)) and default not in hosts:
-            hosts.append(default)
-    return hosts
+    hosts = with_unrecorded_host(env, attached_hosts(env, products), products)
+    if (site := site_being_read(env, products)) is None:
+        return hosts
+    everything = env(su=True)
+    placed = records(everything, Product).browse(site)["host_id"]
+    placed |= records(everything, MoveRequest).search([("product_id", "=", site)])["host_id"]
+    own = with_unrecorded_host(env, [*attached_hosts(env, {site}), *placed], {site})
+    return [host for host in hosts if host in own]
+
+
+def site_being_read(env: api.Environment, products: set[int] | None) -> int | None:
+    site = cast(dict[str, object], env.context).get("site_reading")  # pyright: ignore[reportUnknownMemberType]
+    return site if isinstance(site, int) and (products is None or site in products) else None
+
+
+def with_unrecorded_host(env: api.Environment, hosts: list[HostRecord], products: set[int] | None) -> list[HostRecord]:
+    if not products:
+        return hosts
+    legacy = records(env(su=True), MoveRequest).search_count(
+        [
+            ("product_id", "in", sorted(products)),
+            ("host_id", "=", False),
+            "|",
+            ("lane_id", "=", False),
+            ("lane_id.host_id", "=", False),
+        ],
+        limit=1,
+    )
+    default = default_host_record(env) if legacy else None
+    return [*hosts, default] if default and default not in hosts else hosts
 
 
 def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) -> set[str]:

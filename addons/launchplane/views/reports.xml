@@ -11,6 +11,12 @@
                     <field name="site_return" invisible="1"/>
                     <field name="site_review" invisible="1"/>
                     <field name="site_decide" invisible="1"/>
+                    <field name="site_release" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_busy" invisible="1"/>
+                    <field name="site_release_kept" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_cancel" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_state" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_request" invisible="1"/>
                     <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                         <h1 class="mb-0"><field name="display_name" class="mb-0"/></h1>
                         <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"
@@ -37,33 +43,55 @@
                                 confirm-title="End hold?" confirm="Agents can change the version on Testing again, and its data can be refreshed." confirm-label="End hold" cancel-label="Cancel"/>
                     </div>
                     <p invisible="not site_live and not site_backup">
-                        <strong invisible="not site_live"><field name="site_live"/></strong>
+                        <span invisible="not site_live">Current version <strong><field name="site_live"/></strong></span>
                         <span invisible="not site_live or not site_backup"> · </span>
                         <field name="site_backup" invisible="not site_backup" groups="base.group_system"
                                decoration-warning="site_backup and ('Last backup' in site_backup or 'No backup' in site_backup or 'failed' in site_backup)"/>
                     </p>
-                    <p role="status" invisible="not site_progress"><field name="site_progress"/></p>
-                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or (site_update_request and site_details == site_update_request)">
+                    <p role="status" invisible="not site_progress or site_progress == site_release_line or (site_release_busy and site_details == site_release_request)"><field name="site_progress"/></p>
+                    <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_update == site_release_line or site_release_busy or (site_release == 'live' and not site_update_check) or (site_release == 'went_back' and site_update in ('Up to date', 'Checking for a new version…')) or (site_update_request and not site_update_check and site_update_request in (site_details, site_release_request))">
                         <field name="site_update" class="mb-2"/>
                         <field name="site_update_request" invisible="1"/>
-                        <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                        <field name="site_update_check" invisible="1"/>
+                        <div class="d-flex gap-2 flex-wrap">
+                            <button name="action_release_details" type="object" string="Progress"
+                                    context="{'release': site_update_request}" invisible="not site_update_request"/>
+                            <button name="action_check_again" type="object" string="Check again" invisible="not site_update_check"/>
+                        </div>
                     </div>
-                    <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_update_seen">
+                    <div groups="base.group_system" class="border rounded overflow-hidden mb-3" role="status" invisible="not site_release and not site_update_seen">
                         <div class="border-start border-3 border-primary p-3">
-                            <strong>New version ready</strong>
-                            <field name="site_update" class="mb-2"/>
-                            <field name="site_update_seen" invisible="1"/>
-                            <button name="action_release_update" type="object" string="Release" class="btn-primary"
-                                    context="{'seen': site_update_seen}" invisible="releases_held"/>
+                            <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
+                                <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
+                                <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
+                                <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"
+                                            context="{'release': site_release_request}"/>
+                                    <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
+                                            context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
+                            </div>
+                            <div invisible="not site_update_seen or site_release_busy">
+                                <strong invisible="site_update_left">New version ready</strong>
+                                <strong invisible="not site_update_left">You went back from this version</strong>
+                                <field name="site_update" class="mb-2"/>
+                                <field name="site_update_seen" invisible="1"/>
+                                <field name="site_update_again" invisible="1"/>
+                                <field name="site_update_left" invisible="1"/>
+                                <button name="action_release_update" type="object" string="Release" class="btn-primary"
+                                        context="{'seen': site_update_seen}" invisible="releases_held or site_update_again or site_update_left"/>
+                                <button name="action_release_update" type="object" string="Release" class="btn-secondary"
+                                        context="{'seen': site_update_seen}" invisible="releases_held or site_update_again or not site_update_left"/>
+                                <button name="action_release_update" type="object" string="Try again" class="btn-primary"
+                                        context="{'seen': site_update_seen}" invisible="releases_held or not site_update_again"/>
+                            </div>
                         </div>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
-                         invisible="not (site_hotfix or site_stop or site_retry or site_details or site_requests or site_testing)">
+                         invisible="not (site_hotfix or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
                         <button name="action_cancel_rollback" type="object" string="Stop update" invisible="not site_stop"/>
                         <button name="action_retry_rollback" type="object" class="btn-primary" string="Try again" invisible="not site_retry"/>
                         <button name="action_testing" type="object" string="Testing" invisible="not site_testing"/>
-                        <button name="action_details" type="object" string="Details" class="btn-link" invisible="not site_details"/>
+                        <button name="action_details" type="object" string="Details" class="btn-link" invisible="not site_details or site_details == site_release_request"/>
                         <button name="action_details" type="object" string="Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
                     </div>
@@ -84,7 +112,7 @@
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
-                                    <button name="action_review" type="object" string="Review" class="btn-primary"
+                                    <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                             invisible="id != parent.site_review or not parent.site_decide"/>
                                 </list>
                                 <kanban create="0" edit="0" delete="0">
@@ -98,7 +126,7 @@
                                             <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                             <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                                     invisible="id != parent.site_review or not parent.testing_address"/>
-                                            <button name="action_review" type="object" string="Review" class="btn-primary"
+                                            <button name="action_review" type="object" string="Review" class="btn-primary" groups="!launchplane.group_client"
                                                     invisible="id != parent.site_review or not parent.site_decide"/>
                                         </div>
                                     </t></templates>
@@ -145,11 +173,17 @@
         <field name="model">launchplane.product</field>
         <field name="priority">40</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name"/><field name="label"/>
+            <form js_class="launchplane_registration"><sheet>
+                <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger" invisible="active"/>
+                <field name="active" invisible="1"/>
+                <group><field name="name" readonly="id"/>
+                <div colspan="2" class="text-muted" invisible="id">Can't be changed later.</div>
+                <field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="production_use"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
                 <field name="testing_address" groups="base.group_system" placeholder="https://testing.example.com"/>
+                <field name="preview_address" groups="base.group_system" placeholder="https://preview.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
             </group><group string="Placement" groups="base.group_system" invisible="not id">
@@ -171,6 +205,7 @@
         <field name="res_model">launchplane.product</field>
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
+        <field name="help" type="html"><p class="o_view_nocontent_empty_folder">No active sites</p></field>
     </record>
     <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
     <record id="registration_list" model="ir.ui.view">
@@ -179,6 +214,16 @@
         <field name="priority">40</field>
         <field name="arch" type="xml">
             <list><field name="display_name"/><field name="client_id"/><field name="responsible_id"/></list>
+        </field>
+    </record>
+    <record id="product_search" model="ir.ui.view">
+        <field name="name">launchplane.product.search</field>
+        <field name="model">launchplane.product</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="name" string="Site" filter_domain="['|', ('name', 'ilike', self), ('label', 'ilike', self)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]" groups="base.group_system"/>
+            </search>
         </field>
     </record>
     <record id="action_registration" model="ir.actions.act_window">
@@ -195,6 +240,9 @@
                 <input type="hidden" name="move_request" t-att-value="move_request.id"/>
                 <span t-field="move_request.display_name"/> · <span t-field="move_request.lane"/>
             </div>
+        </xpath>
+        <xpath expr="//select[@name='team']//t[@t-out='team.name']" position="attributes">
+            <attribute name="t-out">team.sudo().launchplane_product_ids.display_name or team.name</attribute>
         </xpath>
     </template>
     <record id="ticket_reported_request_form" model="ir.ui.view">
@@ -278,15 +326,15 @@
                                     <t t-set="name" t-value="row['name']"/>
                                     <strong class="text-break" t-out="name"/>
                                     <span>
-                                        <strong t-att-class="'lp-secret-set' if row['set'] else 'lp-secret-missing'"
-                                                t-out="'Set' if row['set'] else 'Not set'"/><t t-if="row['date']">, changed <t t-out="row['date']"/>
+                                        <strong t-att-class="{'Set': 'lp-secret-set', 'Not set': 'lp-secret-missing'}.get(row['state'])"
+                                                t-out="row['state']"/><t t-if="row['date']">, changed <t t-out="row['date']"/>
                                             <t t-if="row['actor']"> by <t t-out="row['actor']"/></t>
                                         </t>
                                         <t t-set="end_details" t-value="row"/>
                                         <t t-call="launchplane.secret_end_date"/>
                                     </span>
                                     <t t-if="state['applicable'] and not state['busy'] and not state['stale']">
-                                        <t t-set="verb" t-value="'Replace' if row['set'] else 'Add'"/>
+                                        <t t-set="verb" t-value="'Add' if row['state'] == 'Not set' else 'Replace'"/>
                                         <button type="button" class="btn btn-outline-secondary btn-sm lp-secret-replace"
                                                 aria-expanded="false" t-attf-aria-controls="lp-secret-inputs-#{name}"
                                                 t-att-aria-label="verb + ' ' + name"

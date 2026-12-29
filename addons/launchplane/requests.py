@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from itertools import takewhile
 from typing import Any, ClassVar, Literal, Self, cast
 
 from odoo import api, fields, http, models
@@ -10,20 +11,23 @@ from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_lin
 from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
+from launchplane.down_alert import EASTERN
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
-from launchplane.record import Kept, Request, Stands
+from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
-from .client import is_client
-from .executor import executor_running, executor_stop
+from .executor import executor_running
+
+
+def client_zone(client: models.BaseModel) -> str:
+    return client.sudo()["tz"] or EASTERN
 
 
 def client_time(client: models.BaseModel, value: datetime, *, compact: bool = False) -> str:
     utc = value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
-    timezone = client.sudo()["tz"]
-    zone = timezone or "UTC"
+    zone = client_zone(client)
     pattern = "EEEE, MMM d 'at' h:mm a z"
     if compact:
         local = client.with_env(client.env(context={"tz": zone}))
@@ -31,7 +35,7 @@ def client_time(client: models.BaseModel, value: datetime, *, compact: bool = Fa
         current_year = fields.Datetime.context_timestamp(local, now).year
         year = fields.Datetime.context_timestamp(local, utc).year
         pattern = "MMM d, h:mm a" if year == current_year else "MMM d, y, h:mm a"
-        if not timezone:
+        if not client.sudo()["tz"]:
             pattern += " z"
     return format_datetime(client.env, utc, tz=zone, dt_format=pattern)
 
@@ -56,6 +60,10 @@ def wait_fingerprint(error: str) -> str:
 
 
 EXPECTED_WORK_SECONDS = 60
+BACKING_UP = "Backing up."
+# A normal backup takes a few minutes. One that hangs must still read as stuck.
+EXPECTED_BACKUP_SECONDS = 600
+KEEPS_CRASHING = "The worker keeps stopping during this request. It tries again, with longer pauses. Check the worker's log."
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
 ACTOR_LINKS = ("asked_by_id", "cancel_asked_by_id")
@@ -74,7 +82,7 @@ class LaneRegistration(models.Model):
     _name = "launchplane.lane.registration"
     _description = "Registered lane"
 
-    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     host_id = fields.Many2one("launchplane.host", readonly=True, ondelete="restrict", index=True)
     name = fields.Char(required=True)
     purpose = fields.Char(compute="_compute_purpose")
@@ -180,7 +188,7 @@ class MoveRequest(models.Model):
     )
 
     product = fields.Char(string="Product name", required=True)
-    product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
+    product_id = fields.Many2one("launchplane.product", readonly=True, ondelete="restrict", index=True)
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
@@ -191,6 +199,9 @@ class MoveRequest(models.Model):
     testing_settings_move = fields.Boolean(readonly=True, copy=False)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
+    # What a version's check passed on: this backup, with the settings Testing had then.
+    passed_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict", copy=False)
+    passed_settings = fields.Char(readonly=True, copy=False)
     release_changes = fields.Text(compute="_compute_diagnostics")
     saved_release_changes = fields.Text(groups=".", copy=False)
     release_source = fields.Char(compute="_compute_diagnostics")
@@ -208,7 +219,7 @@ class MoveRequest(models.Model):
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)
-    accepted_testing_data_set = fields.Char(readonly=True)
+    accepted_testing_settings = fields.Char(readonly=True)
     accepted_description = fields.Json(readonly=True)
     release_original = fields.Char(readonly=True)
     release_write_position = fields.Char(readonly=True)
@@ -266,12 +277,23 @@ class MoveRequest(models.Model):
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex(
         "(product, lane, stands) WHERE stands = 'working' OR "
-        "(stands = 'waiting' AND work <> 'refreshing' AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL)"
+        "(stands = 'waiting' AND work NOT IN ('refreshing', 'checking') AND hotfix_hold_revision IS NULL AND rollback_of_id IS NULL "
+        "AND (lane <> 'production' OR saved_release_changes IS NULL OR release_review_id IS NOT NULL))"
     )
     _recovery_place = models.UniqueIndex(
         "(product, lane) WHERE stands = 'waiting' AND (hotfix_hold_revision IS NOT NULL OR rollback_of_id IS NOT NULL)"
     )
-    _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
+    _refresh_place = models.UniqueIndex("(product, lane, work) WHERE stands = 'waiting' AND work IN ('refreshing', 'checking')")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        # A retry or a rollback finishes work the site already has.
+        new = [vals for vals in vals_list if not (vals.get("release_retry") or vals.get("rollback_of_id"))]
+        numbers = [vals["product_id"] for vals in new if vals.get("product_id")]
+        if self.env["launchplane.product"].sudo().search_count([("id", "in", numbers), ("active", "=", False)], limit=1):
+            raise Refused(SITE_ARCHIVED)
+        # noinspection PyTypeChecker
+        return super().create(vals_list)
 
     @api.private
     def record_end(self, stands: Stands, vals: dict[str, Any] | None = None, *, at: datetime | None = None) -> None:
@@ -353,9 +375,6 @@ class MoveRequest(models.Model):
         )
         blocking = {(row.product, row.lane): row for row in active}
         running = executor_running() if any(row.stands in ("working", "waiting") for row in self) else False
-        stopped = None if running else executor_stop()
-        responsible = stopped.request() if stopped else None
-        crashed = self.search([("id", "=", responsible)], limit=1) if responsible else self.browse()
         now = datetime.now(UTC).replace(tzinfo=None)
         # noinspection PyUnnecessaryCast,PyUnresolvedReferences
         seconds = cast(str, self.env["ir.config_parameter"].sudo().get_str(EXPECTED_WORK_SETTING, str(EXPECTED_WORK_SECONDS)))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
@@ -367,19 +386,13 @@ class MoveRequest(models.Model):
             if row.stands in ("working", "waiting"):
                 actor = "Lane worker"
                 if not running:
-                    if crashed:
-                        reason = (
-                            f"Launchplane's worker keeps crashing on request {crashed.id}. "
-                            "Give up that request, then restart the worker."
-                        )
-                    elif stopped:
-                        reason = "Launchplane's worker keeps crashing. Check its log."
-                    else:
-                        reason = "Launchplane's worker is stopped."
+                    reason = "Launchplane's worker is stopped."
                     actor = "Control administrator"
                 elif row.stands == "waiting" and not row.waiting_for:
                     previous = blocking.get((row.product, row.lane))
                     reason = f"Waiting for request {previous.id}." if previous else "Waiting to start."
+                elif keeps_crashing(row):
+                    reason, actor = KEEPS_CRASHING, "Control administrator"
                 else:
                     reason, actor = row._retry_reason()
                 if reason:
@@ -388,7 +401,9 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
-                    elif actor == "Director" and not row.retry_at:
+                    elif reason == BACKING_UP:
+                        deadline = since + max(window, timedelta(seconds=EXPECTED_BACKUP_SECONDS))
+                    elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
             row.wait_since = since or False
@@ -399,6 +414,11 @@ class MoveRequest(models.Model):
             row.overdue = deadline is not None and now > deadline
 
     def _retry_reason(self) -> tuple[str, str]:
+        from .people import who_acts
+
+        # The check keeps its own reason, for whoever can read it.
+        if who_acts(actor := release_check(self).next_actor):
+            return self.error or "", str(actor)
         reason = (self.error or "") if self.retry_at or self.waiting_for else ""
         return reason, self.waiting_for or ("Control administrator" if self.needs_operator else "Lane worker")
 
@@ -412,13 +432,6 @@ class MoveRequest(models.Model):
             and self.with_user(recipient["uid"]).has_access("read")
             and message.with_user(recipient["uid"]).has_access("read")
         ]
-
-    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
-        if is_client(self.env):
-            # noinspection PyUnnecessaryCast
-            return {cast(int, record.id): [] for record in self}
-        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
-        return cast(dict[int, list[dict[str, Any]]], super()._message_get_suggested_recipients_batch(*args, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
     def _compute_display_name(self) -> None:
         for row in self:
@@ -467,6 +480,15 @@ class RequestKey(models.Model):
     digest = fields.Char(required=True)
     request_id = fields.Many2one("launchplane.request", required=True, ondelete="cascade")
     _unique_digest = models.Constraint("unique(digest)", "This key already identifies a request.")
+
+
+def crashes_in_a_row(request: MoveRequest) -> int:
+    ended = [attempt for attempt in reversed(request["attempt_ids"]) if attempt.ended]
+    return len(list(takewhile(lambda attempt: attempt.ended == "interrupted", ended)))
+
+
+def keeps_crashing(request: MoveRequest) -> bool:
+    return request.stands == Stands.WORKING and crashes_in_a_row(request) > 1
 
 
 class AttemptRecord(models.Model):
@@ -521,6 +543,21 @@ def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:
     return (work == Work.REFRESH and lane == "testing") or (work == Work.RETIRE and is_routine_lane(lane))
 
 
+# Whether a release that can still open waits for this check, read from the releases so nothing outlives them.
+def is_check_awaited(row: MoveRequest) -> bool:
+    from .release_reviews import is_request_open, opening_refusal
+
+    releases = records(row.env(su=True), MoveRequest).search(
+        [("product_id", "=", row["product_id"].id), ("build", "=", row.build), ("saved_release_changes", "!=", False)]
+    )
+    return any(
+        invitation_check(release).ids == row.ids
+        and not opening_refusal(release, release["product_id"])
+        and (is_unopened_release(release) or is_request_open(release))
+        for release in releases
+    )
+
+
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]
@@ -529,8 +566,43 @@ def release_bound(row: MoveRequest) -> bool:
         or row.sudo()["settings_source_id"]
         or row["accepted_backup_id"]
         or row.release_backup_reopened
-        or (row.work == Work.REFRESH.value and row.build)
+        or (row.work == Work.CHECK.value and is_check_awaited(row))
     )
+
+
+# A release that waits for its acceptance to be recorded. It has touched nothing and holds up no work on the lane.
+UNOPENED_RELEASE = fields.Domain(
+    [
+        ("lane", "=", "production"),
+        ("stands", "=", Stands.WAITING.value),
+        ("saved_release_changes", "!=", False),
+        ("release_review_id", "=", False),
+    ]
+)
+LANE_WORK = fields.Domain(
+    [
+        *("|", "|", "|"),
+        ("lane", "!=", "production"),
+        ("stands", "!=", Stands.WAITING.value),
+        ("saved_release_changes", "=", False),
+        ("release_review_id", "!=", False),
+    ]
+)
+
+
+def is_unopened_release(row: MoveRequest) -> bool:
+    waiting = row.lane == "production" and row.stands == Stands.WAITING
+    return bool(waiting and row.sudo()["saved_release_changes"] and not row["release_review_id"])
+
+
+def invitation_check(row: MoveRequest) -> MoveRequest:
+    answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
+    opening: dict[str, Any] = answer.get("release_review") or {}
+    return row.sudo().browse(opening.get("check") or []).exists()
+
+
+def release_check(row: MoveRequest) -> MoveRequest:
+    return invitation_check(row) if is_unopened_release(row) else row.sudo().browse()
 
 
 def readable_ids(targets: models.BaseModel) -> set[int]:

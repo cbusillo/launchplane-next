@@ -24,7 +24,6 @@ RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision \
 LABEL org.opencontainers.image.revision=$LAUNCHPLANE_REVISION
 LABEL launchplane.run-id=$LAUNCHPLANE_RUN_ID
 LABEL launchplane.run-attempt=$LAUNCHPLANE_RUN_ATTEMPT
-LABEL launchplane.executor.crash-window=enabled
 USER ubuntu
 
 FROM production AS bed

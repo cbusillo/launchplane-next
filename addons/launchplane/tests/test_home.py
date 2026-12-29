@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientSession
 from cryptography import x509
-from odoo import fields, models, sql_db
+from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
 from odoo.tests import TransactionCase
@@ -33,7 +33,7 @@ from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
 from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.proxy import BACK_SOON_BODY, public_lane_url
-from launchplane.public_check import REFERENCE, Outcome, Result
+from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Result, public_url
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
@@ -455,6 +455,43 @@ class TestHome(TransactionCase):
             (prepared / "address").write_text(f"tcp://{name}.test:2376")
             (prepared / "current").symlink_to("fixture")
             return self.env["launchplane.host"].create({"name": name})
+
+    def test_a_sites_page_asks_only_its_own_servers_and_none_its_reader_may_not_see(self) -> None:
+        live, testing, former, elsewhere = (self._external_host(name) for name in ("live", "testing", "former", "elsewhere"))
+        site, other, unplaced = (self._product(name) for name in ("own-site", "other-site", "unplaced-site"))
+        records(self.env, LaneRegistration).create(
+            [
+                {"product_id": site.id, "name": "production", "host_id": live.id},
+                {"product_id": site.id, "name": "testing", "host_id": testing.id},
+                {"product_id": other.id, "name": "production", "host_id": elsewhere.id},
+                {"product_id": other.id, "name": "testing", "host_id": live.id},
+            ]
+        )
+        self._move(site)["host_id"] = former
+
+        def asked(page: models.BaseModel, products: set[int] | None) -> set[str]:
+            return {str(host.name) for host in inventory.inventory_hosts(self.env(context={"site_reading": page.id}), products)}
+
+        self.assertEqual(asked(site, None), {"live", "testing", "former"})
+        self.assertEqual(asked(other, {site.ids[0]}), {"live", "testing"})
+        self.assertEqual(asked(unplaced, None), set())
+
+    def test_a_sites_page_still_reads_its_records_while_its_servers_are_down(self) -> None:
+        site = self._product("down-site")
+        down = inventory.InventoryUnavailable("No answer.")
+        read_hosts = inventory.read_hosts
+
+        def read(env: api.Environment, products: set[int] | None) -> Snapshot:
+            if products is None:
+                raise down
+            return read_hosts(env, products)
+
+        page = SimpleNamespace(httprequest=SimpleNamespace(environ={}))
+        with patch.object(inventory, "request", page), patch.object(inventory, "read_hosts", side_effect=read):
+            with cast(TestCase, self).assertRaises(inventory.InventoryUnavailable):
+                inventory.read_snapshot(self.env)
+            shown = inventory.read_snapshot(self.env(context={"site_reading": site.id}))
+        self.assertFalse(shown.lanes)
 
     def test_failed_first_move_suppresses_warnings_only_on_a_confirmed_empty_host(self) -> None:
         product = self._product("failed-start")
@@ -1353,12 +1390,23 @@ class TestHome(TransactionCase):
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
             product.public_address = "https://user:password@example.com"
 
+    def test_an_address_without_https_is_refused_for_that_reason(self) -> None:
+        product = self._product("external")
+        with cast(TestCase, self).assertRaises(PublicAddressError) as wrong:
+            public_url("testing.example.com")
+        for typed in ("testing.example.com", "http://testing.example.com", "https://[testing.example.com"):
+            for field in ("public_address", "testing_address", "preview_address"):
+                with cast(TestCase, self).assertRaises(ValidationError) as refused, self.env.cr.savepoint():
+                    product.write({field: typed})
+                self.assertIn(str(wrong.exception), str(refused.exception))
+
     def test_lane_hostnames_are_unique_across_products_and_lanes(self) -> None:
         first, second = self._product("first-site"), self._product("second-site")
         first.public_address = "https://Shop.example.com:443/home"
         for record in (first, second):
-            with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
-                record.testing_address = "https://shop.example.com/"
+            for field in ("testing_address", "preview_address"):
+                with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+                    record.write({field: "https://shop.example.com/"})
         first.public_address = False
         second.testing_address = "https://shop.example.com/"
         with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
@@ -1451,9 +1499,7 @@ class TestHome(TransactionCase):
         number = 7
         lane = f"preview-{number}"
         now = datetime.now(UTC)
-        self._move(
-            product, lane=lane, work=Work.BEGIN_MAINTENANCE, preview_idle_before=now.replace(tzinfo=None) - preview_idle.IDLE_AGE
-        )
+        self._move(product, lane=lane, work=Work.BEGIN_MAINTENANCE, preview_idle_before=now.replace(tzinfo=None))
         observed = LaneAnswer(
             product=str(product.name),
             lane=lane,

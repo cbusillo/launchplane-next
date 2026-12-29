@@ -10,6 +10,15 @@ When a merge is interrupted, leave the site behind the back-soon page. The reque
 
 Finish any legacy control release and [disable its timer](../README.md#release-production-launchplane) before adopting the standard lane layout. The shared move runs on the control site’s host. The adopted NGINX door must forward its application, session, event and WebSocket requests to the control proxy. The legacy Compose door still targets the legacy app. The control host uses `TraefikProxy.on_control` to start or recreate a loopback-only HTTPS listener. Confirm the adopted NGINX door reaches the same instance before enabling self-release. The host uses the installed NGINX release-status directory. NGINX stays in maintenance while PostgreSQL refuses application connections and the switched route answers the database-free `/web/health` check. The candidate already passed its data and attachment checks on plain files before the switch. If that check fails, Launchplane verifies that no application connection got through before it checks the earlier build on current data. If either proof fails, the site stays in maintenance and the request names the control administrator. [Control rollback decision](https://github.com/cbusillo/launchplane-next/issues/418#issuecomment-7806968634)
 
+The Launchplane seat owns production adoption. From the installed `deploy/odoo` directory, render the door using the installed control proxy port.
+
+```sh
+python3 production/settings.py --render-control-door private/production-sign-in.json \
+    "$proxy_port" > "$candidate_door"
+```
+
+The render keeps the installed sign-in settings and sends the application, session checks, event intake and WebSockets to the same loopback proxy. A revision read also goes through that proxy to the serving build. Validate the candidate with NGINX and keep the prior door configuration. Install the candidate, update `LAUNCHPLANE_DOOR_CONFIG` in `.env` to its SHA-256, and recreate the door with `docker compose up -d --no-deps --force-recreate --wait door`. Check HTTP access, Authentik's callback and a signed-in WebSocket. Compare `/launchplane/release-status?revision=1` with the serving image label. The serving and fallback images need that revision route before adoption. The legacy installer, upgrade and `enable-production-release` commands are for the legacy door.
+
 The copy uses the production host's scoped Proxmox token for the LXC snapshot and PBS backup. Release work checks both visible storage jobs and the bound guest's lock while the site stays open. The guest lock also covers a scheduled backup run by another account. Proxmox arbitrates concurrent backup starts. If the guest lock remains, the release names the lock for the storage operator to check. If storage forces the site to reopen before the merge, Launchplane takes a fresh PBS backup and snapshot on retry. Recheck the overlay on a disposable guest after upgrading Proxmox and before using it for another release. Use the full-size proof for the product's expected back-soon window. [Overlay and recheck decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696)
 
 ## Attach a disposable bed
@@ -23,12 +32,31 @@ for each listed guest. Retirement expires the token and removes its worker
 file, including after a failed run. The token also has a six-hour expiry
 in case cleanup cannot reach the host.
 
+For a self-release rehearsal, call `BedHost.control_backup` with the control
+bed, the allocator's existing booking and the local backup image. Pass the
+legacy install as the preparation callback. The fixture verifies the fresh
+allocation before that install, then binds only the tagged control guest and
+checks access as the backup image's own user. These are the installed
+offline helper's backup inputs. The ordinary gated move still needs its
+own rehearsal. Run long work under the allocator's usual heartbeat. The scratch guest and
+every configured outside guest must refuse the credential. On exit it
+expires the executor, removes the fixture's PBS archives and binding, and
+checks that the control guest is out of the pool. Retire the pair through
+the allocator to remove its LXC snapshot.
+
+The rehearsal's pair must be on the Proxmox host its private configuration
+names. The full test run makes its pairs in the testing pool, not on that host.
+
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
 
 
 ## Testing refresh
 
-Launchplane selects the newest checked PBS archive of the serving production build and data set. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
+Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
+
+A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
+
+Before scrubbing, Launchplane compares the restored Odoo database and filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
 
 ## Standalone copies
 
@@ -42,7 +70,7 @@ curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_
 
 A standalone copy belongs to the caller. Name its data set when retiring it. Launchplane may clear older copies it made for releases after it confirms the lane is serving.
 
-An independent copy writes the full data set when storage cannot share the file blocks. Expect a longer pause on a large lane than for a release overlay.
+An independent copy writes the full data set when storage cannot share the file blocks. An Odoo copy also reads the source and copied files to verify their bytes. Expect a longer pause on a large lane than for a release overlay.
 
 ## Import a legacy Odoo capture
 
