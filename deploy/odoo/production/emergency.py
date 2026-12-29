@@ -278,7 +278,8 @@ def role_body(web: Facts, name: str, role: str, installed: Facts) -> Facts:
     service, web_service = installed["services"][service_name], installed["services"]["odoo"]
     given = {key: value.replace("$$", "$") for key, value in service["environment"].items() if value is not None}
     of_web = {f"{key}={value.replace('$$', '$')}" for key, value in web_service["environment"].items() if value is not None}
-    shared = dict(entry.split("=", 1) for entry in web["Env"] if entry not in of_web)
+    # Every part is told which site it is, whatever its own service says.
+    shared = dict(entry.split("=", 1) for entry in web["Env"] if entry not in of_web or entry.startswith("PLATFORM_INSTANCE="))
     environment = given | shared
     labels = {key: value for key, value in web["Labels"].items() if key not in ("launchplane.events", "launchplane.sizing")}
     labels |= {"launchplane.part": "background-service", "launchplane.instance": name}
