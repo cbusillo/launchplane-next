@@ -220,7 +220,12 @@ class WorkForm extends FormController {
                 return false;
             }
             clearTimeout(closing);
-            closing = setTimeout(() => waitForWindow() || refresh(), 250);
+            closing = setTimeout(() => {
+                if (!waitForWindow()) {
+                    refresh();
+                    this.env.siteChanged?.();
+                }
+            }, 250);
             return true;
         };
         // The list keeps to the box's reading. After a new step only the servers can say which version is running.

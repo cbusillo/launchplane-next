@@ -77,7 +77,7 @@
                 </div>
             </div>
             <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
-            <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
+            <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request" t-att-class="{lp_home_told: this.isToldBelow(problems)}">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
                 <span t-if="cell.request.needs" class="lp_home_muted" t-out="cell.request.needs"/>
@@ -95,15 +95,17 @@
                 Questions
             </button>
             <section t-if="this.state.open[row.id]" class="lp_home_look" t-att-aria-label="row.name">
-                <QuickLook id="row.id" onChanged="this.refreshSoon"/>
                 <button type="button" class="btn btn-link" t-on-click="() => this.openSite(row.id)">Full page</button>
+                <QuickLook id="row.id" onChanged="this.refreshSoon"/>
             </section>
         </article>
     </t>
 
     <t t-name="launchplane.QuickLook">
-        <p t-if="this.state.failed" role="status" class="lp_home_muted">Couldn't open. Try again.</p>
-        <View t-elif="this.state.mounted" t-props="this.form"/>
+        <div class="lp_home_form">
+            <p t-if="this.state.failed" role="status" class="lp_home_muted">Couldn't open. Try again.</p>
+            <View t-elif="this.state.mounted" t-props="this.form"/>
+        </div>
     </t>
 
     <t t-name="launchplane.Home">

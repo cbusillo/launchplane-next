@@ -1,16 +1,17 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { Component, onError, onMounted, onPatched, onWillDestroy, proxy, t, useListener, usePlugin, useProps } from "@odoo/owl";
+import { browser } from "@web/core/browser/browser";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { useSubEnv } from "@web/owl2/utils";
-import { useSetupAction } from "@web/search/action_hook";
 import { getDefaultConfig, View } from "@web/views/view";
 
 const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
 const LOOK_DELAY = 10_000;
 const LIVE = "Live site";
+const OPEN_ROWS = "launchplane.home.open";
 const statuses = {
     Down: { rank: 0, tone: "danger" },
     "Release failed": { rank: 1, tone: "warning", text: "Update failed" },
@@ -76,7 +77,6 @@ class QuickLook extends Component {
 class Home extends Component {
     static template = "launchplane.Home";
     static components = { QuickLook };
-    props = useProps();
 
     setup() {
         this.orm = useService("orm");
@@ -86,9 +86,8 @@ class Home extends Component {
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
             questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
-            open: { ...this.props.state?.open },
+            open: JSON.parse(browser.sessionStorage.getItem(OPEN_ROWS) || "{}"),
         });
-        useSetupAction({ getLocalState: () => ({ open: { ...this.state.open } }) });
         // The next tick refreshes, so a burst of progress costs one read.
         this.refreshSoon = () => { this.lastAttempt = -Infinity; };
         this.reading = new Map();
@@ -465,8 +464,15 @@ class Home extends Component {
         });
     }
 
+    // Kept for this tab, because the browser's Back button builds Home again.
     toggle(id) {
         this.state.open[id] = !this.state.watch && !this.state.open[id];
+        browser.sessionStorage.setItem(OPEN_ROWS, JSON.stringify(this.state.open));
+    }
+
+    // An open row's form tells about the one piece of work it finds stuck on Testing or the live site.
+    isToldBelow(problems) {
+        return problems.length === 1 && problems[0].label === "Stuck" && problems[0].column !== "Preview";
     }
 
     openSite(id) {

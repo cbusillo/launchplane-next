@@ -446,14 +446,15 @@ test("a held site stays Up, is counted once, and its hold ends from Home after o
     expect(hold("testing")).toHaveCount(1);
 });
 
-test("a hold question closes with Home instead of staying open and doing nothing", async () => {
-    class Page extends Component {
-        static components = { Home: registry.category("actions").get("launchplane.home") };
-        static template = xml`<Home t-if="this.state.shown"/>`;
-        setup() {
-            this.state = proxy({ shown: true });
-        }
+class Page extends Component {
+    static components = { Home: registry.category("actions").get("launchplane.home") };
+    static template = xml`<Home t-if="this.state.shown"/>`;
+    setup() {
+        this.state = proxy({ shown: true });
     }
+}
+
+test("a hold question closes with Home instead of staying open and doing nothing", async () => {
     onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const data = { ...twoServers("2026-12-04T18:00:00Z"), hosts: [], canEndHolds: true };
@@ -507,7 +508,7 @@ function openHome(change = () => {}) {
         change(data);
         return data;
     });
-    return mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    return mountWithCleanup(Page);
 }
 
 async function settle() {
@@ -569,4 +570,17 @@ test("a row that cannot be read says so and leaves the rest of Home working", as
     await settle();
     expect(`${siteRow("Quick")} .lp_home_look [role=status]`).toHaveCount(1);
     expect(`${siteRow("Slow")} .lp_home_look .o_form_view`).toHaveCount(1);
+});
+
+test("coming back to Home finds the same rows open", async () => {
+    const page = await openHome();
+    await settle();
+    await click(`${siteRow("Slow")} .lp_home_open`);
+    await settle();
+    page.state.shown = false;
+    await advanceFrame(3);
+    page.state.shown = true;
+    await settle();
+    expect(`${siteRow("Slow")} .lp_home_look`).toHaveCount(1);
+    expect(".lp_home_look").toHaveCount(1);
 });
