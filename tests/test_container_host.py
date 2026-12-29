@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError, NotFound
+from docker.models.containers import Container
 from requests import ReadTimeout, Response
 
 from launchplane import container_host, job_egress, overlay_copy, storage
@@ -251,6 +252,41 @@ def test_each_part_of_a_website_with_a_database_gets_only_its_own_files_from_one
     (tmp_path / "saved" / TARGET.product / "next" / "job").unlink()
     with pytest.raises(ContainerHostRefused, match="job"):
         start("production", "next")
+
+
+@pytest.mark.parametrize("use", [None, LINK], ids=["no database", "database"])
+def test_a_websites_destination_check_gets_the_key_no_visitor_network_and_only_its_declared_way_out(
+    use: DataSetUse | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path))
+    files = tmp_path / TARGET.product / "next"
+    files.mkdir(parents=True)
+    (files / "job").write_text("fixture-job")
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="way-out"))
+    made: list[container_host.RunOptions] = []
+    create = host.create
+
+    def note_and_create(options: container_host.RunOptions) -> Container:
+        made.append(options)
+        return create(options)
+
+    monkeypatch.setattr(host, "create", note_and_create)
+    run = replace(TARGET.run, odoo_bundle="next", private_variables={"JOB_KEY": "job"})
+    target = TARGET.model_copy(update={"lane": "production", "run": run})
+    endpoint = Endpoint(hostname="mail.example")
+    step = Update(target, f"{WEB}-destination-0", use, ("check",), GENERATION)
+    step = replace(step, testing_endpoints=(endpoint,), private_destination="job")
+
+    assert host.run_once(step).output == ""
+
+    [options] = made
+    assert options.environment["JOB_KEY"] == "fixture-job"
+    assert set(options.networks) == {use.network if use else LANE_NETWORK, "way-out"}
+    assert options.command == ["check"]
+    assert "remove" in docker.containers.by_name[step.container].calls
 
 
 def test_a_missing_private_value_stops_a_plain_website_before_anything_starts(

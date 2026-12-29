@@ -167,7 +167,9 @@ def test_private_settings_stay_away_from_bots_odoo_and_the_process() -> None:
     website = Product(health_path="/health", production_settings={"MAIL_KEY": "mail"})
     assert website.settings_revision_for("testing") == plain.settings_revision_for("testing")
     assert website.settings_revision != plain.settings_revision
-    refusals = [{"single_instance": True}, TK.model_dump(mode="json")]
+    checked = Product.model_validate(website.model_dump() | {"production_destinations": {"mail": {"command": ["check-mail"]}}})
+    assert checked.settings_revision_for("testing") == plain.settings_revision_for("testing")
+    refusals = [{"single_instance": True}, TK.model_dump(mode="json"), {"production_destinations": {"undeclared": None}}]
     for name in ("PATH", "PGPASSWORD", SITE_LANE_VARIABLE):
         settings: dict[str, Any] = {"production_settings": {name: "mail"}}
         refusals += [settings, {"background_service": {"command": ["work"], **settings}}]

@@ -23,6 +23,7 @@ from launchplane.act import (
     ReleaseWriteCheck,
     Stopped,
     Waiting,
+    private_check_failure,
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
@@ -61,7 +62,7 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import DestinationCheck, Odoo, ProductionJobs
 from launchplane.overlay_copy import FolderRead
 from launchplane.plan import FreshNames, Move, lane_data_set
-from launchplane.product import BackgroundService, Database, Product
+from launchplane.product import BackgroundService, Database, Product, WebsiteDestinationCheck
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.sizing import MIB, Limit, WebSize
@@ -377,7 +378,7 @@ def test_an_overlay_update_carries_the_source_data_set_whose_logins_must_survive
     run_once = proxy.host.run_once
 
     def note_update(update: Update, by: Witness) -> CommandResult:
-        uses.append(update.use)
+        uses.append(update.on_data)
         return run_once(update, by)
 
     monkeypatch.setattr(proxy.host, "run_once", note_update)
@@ -1247,6 +1248,61 @@ def test_first_production_requires_the_selected_bundle_to_pass_its_destination_c
     assert [action.private_destination for action in checked] == ["account"]
     assert released.outcome is (Outcome.SWITCHED if destination_ok else Outcome.NOT_UPDATED)
     assert (address in proxy.loaded) == destination_ok
+
+
+@pytest.mark.parametrize("database", [None, Database(image="postgres:18")], ids=["no database", "database"])
+@pytest.mark.parametrize("confirmed", [True, False], ids=["right key", "wrong key"])
+def test_a_websites_changed_key_serves_only_after_its_own_build_confirms_where_it_leads(
+    database: Database | None, monkeypatch: pytest.MonkeyPatch, *, confirmed: bool
+) -> None:
+    website = Product(
+        database=database,
+        production_settings={"SITE_KEY": "site"},
+        background_service=BackgroundService(command=["work"], production_settings={"JOB_KEY": "job"}),
+        production_destinations={"job": WebsiteDestinationCheck(command=["check-job"])},
+        odoo_bundle="same",
+    )
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": website.settings_revision})
+    lanes, proxy, old = serving(target, product=website)
+    mount_release_overlays(monkeypatch, proxy)
+    changed = website.model_copy(update={"odoo_bundle": "next"})
+    lanes.read_product = Mock(return_value=changed)
+    address = web_address_of(target.product, target.lane)
+    ran: list[Update] = []
+
+    def check(action: Update, _by: Witness) -> CommandResult:
+        assert proxy.loaded_to(address) == (BACK_SOON if database else old)
+        ran.append(action)
+        return CommandResult(0 if confirmed else 1, "invented private output")
+
+    monkeypatch.setattr(proxy.host, "run_once", check)
+    result = lanes.move_with_backup(
+        target.model_copy(update={"settings_revision": changed.settings_revision}),
+        GENERATION,
+        1,
+        first(),
+        backup=(11, lambda _: None),
+        original=website,
+        original_instance=proxy.host.instances[old],
+        destination_checks={"job": WebsiteDestinationCheck(command=["check-job"])},
+        settings_only=database is not None,
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+    [step] = ran
+    assert (step.command, step.target.run.private_variables, step.target.run.odoo_bundle) == (
+        ("check-job",),
+        {"JOB_KEY": "job"},
+        "next",
+    )
+    assert (step.use is None) == (database is None)
+    assert "invented" not in str(result)
+    if confirmed:
+        assert result.outcome is Outcome.SWITCHED
+        assert proxy.loaded_to(address) != old
+    else:
+        assert result.outcome is Outcome.NOT_UPDATED
+        assert str(result.error).startswith(private_check_failure("job"))
+        assert proxy.loaded_to(address) == old
 
 
 def test_first_database_release_switches_only_after_the_guest_backup_check() -> None:
@@ -2584,7 +2640,7 @@ def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     run_once = proxy.host.run_once
 
     def check(update: Update, by: Witness) -> CommandResult:
-        assert update.use.data_set != source
+        assert update.data_set != source
         assert not update.container.endswith(updating.MODULE_UPDATE_SUFFIX)
         if update.testing_endpoints and not account_matches:
             return CommandResult(exit_code=1, output="Wrong test account")
@@ -2951,7 +3007,7 @@ def test_the_candidate_and_its_update_reach_only_the_copy_s_network_and_files(mo
     run_once = proxy.host.run_once
 
     def note_and_update(update: Update, by: Witness) -> CommandResult:
-        updated_on.append(update.use)
+        updated_on.append(update.on_data)
         return run_once(update, by)
 
     monkeypatch.setattr(proxy.host, "run_once", note_and_update)
@@ -3184,7 +3240,7 @@ def test_recovery_keeps_populated_storage_while_an_accepted_release_can_remove_i
     run = proxy.host.run_once
 
     def update(action: Update, by: Witness) -> CommandResult:
-        updated.append(action.use.database_container)
+        updated.append(action.on_data.database_container)
         return run(action, by)
 
     def fields(container: str, command: list[str]) -> CommandResult:

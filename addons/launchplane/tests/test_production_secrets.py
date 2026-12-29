@@ -59,9 +59,9 @@ class TestProductionSecrets(TransactionCase):
         old = {"account": b"start", "legacy": b"same", "read-key": b"old"}
         new = {"account": b"next", "legacy": b"same", "read-key": b"changed"}
         host.odoo_private_values.side_effect = [old, new, old, new | {"legacy": b"other"}]
-        self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous), {"account": declared})
+        self.assertEqual(BedLanes.changed_destinations(host, target, product, previous), {"account": declared})
         with cast(TestCase, self).assertRaises(Stopped):
-            BedLanes.odoo_destination_checks(host, target, product, previous)
+            BedLanes.changed_destinations(host, target, product, previous)
 
     def test_first_managed_change_checks_only_changed_legacy_jobs_destinations(self) -> None:
         product = self.production_product()
@@ -91,9 +91,52 @@ class TestProductionSecrets(TransactionCase):
             write_version(versions, "next", Version({"account": b"next", "legacy": b"same", "read-key": b"added"}))
             host = ContainerHost(Mock(), "fixture")
             self.assertEqual(
-                BedLanes.odoo_destination_checks(host, target, selected, prior),
+                BedLanes.changed_destinations(host, target, selected, prior),
                 {"account": odoo.production_destinations["account"]},
             )
+
+    def _checked(self, selected: Product, previous: Product | None) -> set[str]:
+        target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+        lanes, route, witness = BedLanes(Mock(), Mock(), Mock()), LaneRoute(None, None), Witness(generation="working")
+        proof, refusal = lanes.private_destination_proof(
+            ContainerHost(Mock(), "fixture"), target, selected, previous, route, Verdict.NONE, witness, settings_only=False
+        )
+        self.assertIsNone(refusal)
+        return set(proof)
+
+    def test_a_website_checks_each_changed_destination_and_every_one_the_host_operator_can_still_edit(self) -> None:
+        check = {"command": ["check-key"]}
+        described = {
+            "production_settings": {"MAIL": "mail", "SIGNING": "signing"},
+            "background_service": {"command": ["work"], "production_settings": {"BILLING": "billing"}},
+            "production_destinations": {"mail": check, "billing": check},
+        }
+        first = {"mail": b"mail-1", "signing": b"signing-1", "billing": b"billing-1"}
+        versions = {"same": first, "moved": first | {"billing": b"billing-2"}, "signed": first | {"signing": b"signing-2"}}
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            saved, files = root / "versions/fixture", root / "operator/fixture/production"
+            for path in (saved, files):
+                path.mkdir(parents=True)
+            for name, value in first.items():
+                (files / name).write_bytes(value)
+            for name, values in versions.items():
+                write_version(saved, name, Version(values))
+            folders = {
+                "LAUNCHPLANE_ODOO_SETTINGS_DIR": f"{root}/versions",
+                "LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": f"{root}/operator",
+            }
+            with patch.dict(os.environ, folders):
+                for database in ({}, {"database": {"image": "postgres:18"}}):
+                    website = Product.model_validate(database | described)
+                    same, moved, signed = (website.model_copy(update={"odoo_bundle": name}) for name in versions)
+                    self.assertEqual(self._checked(website, None), {"mail", "billing"})
+                    self.assertEqual(self._checked(website, website), {"mail", "billing"})
+                    self.assertEqual(self._checked(moved, same), {"billing"})
+                    self.assertEqual(self._checked(signed, same), set())
+                    unchecked = moved.model_copy(update={"production_destinations": {"billing": None}})
+                    with cast(TestCase, self).assertRaisesRegex(Stopped, "check for the production destination billing"):
+                        self._checked(unchecked, same)
 
     def test_an_unreadable_destination_enters_recovery_only_in_the_requests_maintenance(self) -> None:
         product = self.production_product()
@@ -122,7 +165,7 @@ class TestProductionSecrets(TransactionCase):
         host = Mock(spec=ContainerHost)
         host.odoo_private_values.side_effect = [{"account": b"prior"}, {"account": b"next"}]
         self.assertEqual(
-            BedLanes.odoo_destination_checks(host, target, selected, previous, declared=odoo),
+            BedLanes.changed_destinations(host, target, selected, previous, declared=product),
             {"account": odoo.production_destinations["account"]},
         )
 
@@ -142,9 +185,9 @@ class TestProductionSecrets(TransactionCase):
             write_version(root, "prior", Version({"legacy": b"same", "read-key": b"read"}))
             write_version(root, "next", Version({"account": b"invented", "legacy": b"same", "read-key": b"read"}))
             host = ContainerHost(Mock(), "fixture")
-            self.assertEqual(BedLanes.odoo_destination_checks(host, target, staged, previous), {})
+            self.assertEqual(BedLanes.changed_destinations(host, target, staged, previous), {})
             self.assertEqual(
-                BedLanes.odoo_destination_checks(host, target, product, staged),
+                BedLanes.changed_destinations(host, target, product, staged),
                 {"account": odoo.production_destinations["account"]},
             )
 
