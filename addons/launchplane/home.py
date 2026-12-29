@@ -218,9 +218,7 @@ def save_public_checks(
             if isinstance(target, ManagedTarget) and previous_sweep is not None
             else at - previous > CHECK_FRESHNESS
         )
-        if not isinstance(target, ManagedTarget) and (
-            not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK)
-        ):
+        if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
             new.append(values | {"previous_observed": previous if same else False})
         if (
             row
@@ -585,7 +583,7 @@ def managed_check(
     if active and active.state is InstanceState.PAUSED:
         return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
     if address_down(check):
-        return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
+        return ManagedCheck(Outcome.DOWN, SITE_UNREACHABLE, check.at, generation)
     if check.serving:
         if jobs_off(check):
             return ManagedCheck(Outcome.STUCK, JOBS_OFF, check.at, generation)

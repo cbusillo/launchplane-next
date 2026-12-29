@@ -759,7 +759,6 @@ class TestHome(TransactionCase):
             address.answers = True
             post.assert_not_called()
             self._check_route_notices(product, sweep, address, post)
-            self.assertEqual(records(self.env, home.PublicCheck).search_count([("product_id", "=", number)]), 1)
 
     def _check_route_notices(
         self, product: Product, sweep: Callable[[int | OSError], str], address: MagicMock, post: MagicMock
@@ -1322,7 +1321,8 @@ class TestHome(TransactionCase):
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
 
             self._check_release_waits(move, lane, post, at, sweep, address=address)
-        self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
+        history = records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)])
+        self.assertEqual(set(history.filtered(lambda row: row.outcome == Outcome.DOWN).mapped("reason")), {home.SITE_UNREACHABLE})
 
     def _check_release_waits(
         self,
@@ -1370,6 +1370,23 @@ class TestHome(TransactionCase):
             sweep(at)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
             at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+
+    def test_a_moved_site_keeps_when_it_went_down_came_back_or_could_not_be_checked(self) -> None:
+        product = self._product("moved")
+        number, host = product.ids[0], self._external_host()
+        records(self.env, LaneRegistration).create([{"product_id": number, "name": "production", "host_id": host.id}])
+        targets = home.production_targets(self.env)
+        start = datetime.now(UTC).replace(microsecond=0)
+        up, down = (Outcome.HEALTHY, ""), (Outcome.DOWN, home.SITE_UNREACHABLE)
+        unread = (Outcome.STUCK, home.HOST_UNREAD)
+        times = [start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL) for step in range(8)]
+        for at, (outcome, reason) in zip(times, (up, up, down, down, up, unread, unread, up), strict=True):
+            home.save_public_checks(self.env, targets, {number: home.ManagedCheck(outcome, reason, at)}, at - home.CHECK_FRESHNESS)
+        rows = records(self.env, home.PublicCheck).search([("product_id", "=", number), ("latest", "=", False)], order="observed")
+        self.assertEqual(
+            [(row.observed, row.outcome, row.reason or "") for row in rows],
+            [(times[step].replace(tzinfo=None), *change) for step, change in ((0, up), (2, down), (4, up), (5, unread), (7, up))],
+        )
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")
