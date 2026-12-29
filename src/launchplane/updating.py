@@ -38,8 +38,16 @@ def update_scope(move: Move, database: str, *, live: bool = False) -> tuple[str,
     read = steps.ReadOdooUpdate(move.target, database, rollback=rollback)
     for event in move.done:
         if isinstance(event, steps.ReadOdooUpdate) and event == read:
-            return event.modules or ()
+            return updated_modules(move, event.modules or ())
     return read
+
+
+# Launchplane's saved access rules name its own fields. This addon loads before Launchplane and Odoo reads those rules
+# while it updates it, so on Launchplane's own site the update would stop there.
+def updated_modules(move: Move, installed: tuple[str, ...]) -> tuple[str, ...]:
+    if move.target.product != CONTROL_PRODUCT:
+        return installed
+    return tuple(name for name in installed if name != "document_knowledge")
 
 
 def given_up(move: Move) -> str | None:
