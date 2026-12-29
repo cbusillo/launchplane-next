@@ -213,12 +213,13 @@ def save_public_checks(
             "observed": at,
             "checked": previous_check if result.outcome is Outcome.STUCK else at,
         }
-        gap = isinstance(previous, datetime) and (
-            previous.replace(tzinfo=UTC) < previous_sweep
+        late = isinstance(previous, datetime) and at - previous > CHECK_FRESHNESS
+        gap = (
+            isinstance(previous, datetime) and previous.replace(tzinfo=UTC) < previous_sweep
             if isinstance(target, ManagedTarget) and previous_sweep is not None
-            else at - previous > CHECK_FRESHNESS
+            else late
         )
-        if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
+        if not row or not same or row.outcome != result.outcome or (late and row.outcome != Outcome.STUCK):
             new.append(values | {"previous_observed": previous if same else False})
         if (
             row

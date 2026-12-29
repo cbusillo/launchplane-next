@@ -1371,7 +1371,7 @@ class TestHome(TransactionCase):
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
             at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
 
-    def test_a_moved_site_keeps_when_it_went_down_came_back_or_could_not_be_checked(self) -> None:
+    def test_a_moved_site_keeps_each_change_and_a_quick_restart_adds_none(self) -> None:
         product = self._product("moved")
         number, host = product.ids[0], self._external_host()
         records(self.env, LaneRegistration).create([{"product_id": number, "name": "production", "host_id": host.id}])
@@ -1381,7 +1381,7 @@ class TestHome(TransactionCase):
         unread = (Outcome.STUCK, home.HOST_UNREAD)
         times = [start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL) for step in range(8)]
         for at, (outcome, reason) in zip(times, (up, up, down, down, up, unread, unread, up), strict=True):
-            home.save_public_checks(self.env, targets, {number: home.ManagedCheck(outcome, reason, at)}, at - home.CHECK_FRESHNESS)
+            home.save_public_checks(self.env, targets, {number: home.ManagedCheck(outcome, reason, at)}, previous_sweep=at)
         rows = records(self.env, home.PublicCheck).search([("product_id", "=", number), ("latest", "=", False)], order="observed")
         self.assertEqual(
             [(row.observed, row.outcome, row.reason or "") for row in rows],
