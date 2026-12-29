@@ -172,7 +172,7 @@ def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
     live = records(env, Product).sudo().search([("production_use", "=", LIVE)])
     latest = latest_public_checks(env, live.ids).values()
     finished = [row.checked if row.outcome == Outcome.STUCK and check_unread(row.reason) else row.observed for row in latest]
-    return bool(finished) and not any(at and fresh_observation(at, now) for at in finished)
+    return bool(finished) and not any(isinstance(at, datetime) and fresh_observation(at, now) for at in finished)
 
 
 def is_change(row: PublicCheck, result: Result) -> bool:

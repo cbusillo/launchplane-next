@@ -148,17 +148,20 @@ def test_stopped_checks_alert_once_while_the_address_answers_and_once_when_they_
     state = tmp_path / "state.json"
     state.write_text('{"confirmed": "Healthy", "notified": "Healthy", "failed": false, "release_since": null}')
     headers = {"Location": "/authentik/login?redirect=/odoo", CHECKS_HEADER: CHECKS_STOPPED}
+    answer = Mock(spec=HTTPResponse)
+    answer.read.return_value = b"No release needs attention."
+    answer.getheader.side_effect = headers.get
+
+    def visit(_method: str, path: str, **_headers: object) -> None:
+        answer.status = 303 if path == "/" else 200
+
     with (
         patch("launchplane.down_alert.HTTPSConnection") as connection,
         patch("launchplane.down_alert.post_notice", return_value=True) as post,
         patch("launchplane.down_alert.time") as clock,
     ):
-        answer = connection.return_value.getresponse.return_value
-        answer.read.return_value = b"No release needs attention."
-        answer.getheader.side_effect = headers.get
-        connection.return_value.request.side_effect = lambda _method, path, **_: setattr(
-            answer, "status", 303 if path == "/" else 200
-        )
+        connection.return_value.getresponse.return_value = answer
+        connection.return_value.request.side_effect = visit
         for elapsed in range(0, 2 * CHECKS_GRACE, 30):
             clock.return_value = 1000 + elapsed
             assert watch_once(ADDRESS, state, WEBHOOK)
