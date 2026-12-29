@@ -24,6 +24,7 @@ from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
+from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
@@ -477,6 +478,10 @@ class ContainerHost:
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
+        # A closed client leaves its connections to the garbage collector, and a streamed answer over TLS keeps them from it.
+        adapter = HTTPAdapter()
+        adapter.poolmanager.pools.dispose_func = lambda pool: pool.close()
+        client.api.mount("https://", adapter)
         return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
     def close(self) -> None:
