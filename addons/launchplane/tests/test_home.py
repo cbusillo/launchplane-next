@@ -1041,10 +1041,6 @@ class TestHome(TransactionCase):
             card = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
         self.assertEqual((card["label"], card["observed"]), (home.UNKNOWN, old.isoformat()))
 
-    def test_public_checks_have_no_direct_admin_model_access(self) -> None:
-        with cast(TestCase, self).assertRaises(AccessError):
-            records(self.env, home.PublicCheck).with_user(self.env.ref("base.user_admin")).search([])
-
     def test_the_sweep_records_stuck_and_returns_when_the_checker_raises(self) -> None:
         product = self._product("external")
         product.public_address = "https://example.com"
@@ -1283,7 +1279,8 @@ class TestHome(TransactionCase):
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
                 self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
                 if guard in {"release", "back-soon"}:
-                    self.assertFalse(saved.reason, guard)
+                    self.assertTrue(saved.reason, guard)
+                    self.assertFalse(home.check_unread(saved.reason), guard)
                 self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
             self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))

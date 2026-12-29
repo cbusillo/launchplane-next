@@ -66,6 +66,9 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
+WORK_UNDER_WAY = "Update or restart in progress."
+SHOWS_BACK_SOON = "The site shows Back soon."
+QUIET_CHECKS = {PAUSED_CHECK, WORK_UNDER_WAY, SHOWS_BACK_SOON}
 HOST_UNREAD = "Server didn't answer."
 REASON_UNKNOWN = "Reason unknown."
 JOBS_OFF = "Up, but scheduled jobs are off."
@@ -162,7 +165,11 @@ def fresh_observation(at: datetime, now: datetime) -> bool:
 
 
 def check_unread(reason: str | bool | None) -> bool:
-    return bool(reason and reason != PAUSED_CHECK)
+    return bool(reason and reason not in QUIET_CHECKS)
+
+
+def is_change(row: PublicCheck, result: Result) -> bool:
+    return row.outcome != result.outcome or (result.outcome is Outcome.STUCK and (row.reason or "") != result.reason)
 
 
 def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetime) -> dict[str, Any]:
@@ -219,7 +226,7 @@ def save_public_checks(
             if isinstance(target, ManagedTarget) and previous_sweep is not None
             else late
         )
-        if not row or not same or row.outcome != result.outcome or (late and row.outcome != Outcome.STUCK):
+        if not row or not same or is_change(row, result) or (late and row.outcome != Outcome.STUCK):
             new.append(values | {"previous_observed": previous if same else False})
         if (
             row
@@ -577,8 +584,10 @@ def managed_check(
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
     if waiting and not address_down(check):
         return ManagedCheck(Outcome.STUCK, waiting, check.at)
-    if not waiting and (lane.a_move_is_at_work or (address and address.shows_back_soon_page)):
-        return ManagedCheck(Outcome.STUCK, at=check.at)
+    if not waiting and lane.a_move_is_at_work:
+        return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
+    if not waiting and address and address.shows_back_soon_page:
+        return ManagedCheck(Outcome.STUCK, SHOWS_BACK_SOON, check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
     if active and active.state is InstanceState.PAUSED:
