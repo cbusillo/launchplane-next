@@ -12,7 +12,7 @@ pytestmark = optional_bed_fixture(
 )
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 FIXTURE = "/opt/step43"
-SITE = "https://release-proof.test"
+SITE = "https://release-proof.invalid"
 SERVICE = "launchplane-control-move.service"
 SETTINGS = (
     f"export LAUNCHPLANE_RELEASE_GIT={FIXTURE}/source.git LAUNCHPLANE_RELEASE_IMAGE=127.0.0.1:5000/launchplane "

@@ -33,7 +33,7 @@ sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted bash "$fixture/sou
 printf 'Production setup seconds: %d\n' "$((SECONDS - start))" > "$out/timing.txt"
 export LAUNCHPLANE_CONTROL_SHELL="sudo bash -c"
 if [[ $setup == emergency_setup ]]; then export LAUNCHPLANE_EMERGENCY_WATCH=1; fi
-export LAUNCHPLANE_RELEASE_WATCH=https://release-proof.test
+export LAUNCHPLANE_RELEASE_WATCH=https://release-proof.invalid
 sudo cat "$fixture/ca.pem" | tee "$out/ca.pem" >/dev/null
 export LAUNCHPLANE_RELEASE_WATCH_CA="$out/ca.pem"
 export LAUNCHPLANE_RELEASE_WATCH_COLLECTION="$out/collection.json"

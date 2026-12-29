@@ -5,7 +5,7 @@ test ! -e /opt/launchplane-odoo
 
 fixture=/opt/step43
 source=$fixture/source.git
-door=release-proof.test
+door=release-proof.invalid
 registry=127.0.0.1:5000/launchplane
 ip=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
 cd "$source"
