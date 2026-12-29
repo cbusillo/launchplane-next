@@ -247,7 +247,10 @@ def lock_owner(env: api.Environment, owners: RepositoryOwners, product: Product,
     changed = waiting("A product's record is changing. Check the change again.", "Launchplane")
     try:
         with env.cr.savepoint(flush=False):
-            env.cr.execute("LOCK TABLE launchplane_product IN SHARE MODE NOWAIT", log_exceptions=False)  # pyright: ignore[reportUnknownMemberType]
+            # PostgreSQL cancels its own cleanup of the table after one second of this wait.
+            env.cr.execute("SET LOCAL lock_timeout = '2s'")  # pyright: ignore[reportUnknownMemberType]
+            env.cr.execute("LOCK TABLE launchplane_product IN SHARE MODE", log_exceptions=False)  # pyright: ignore[reportUnknownMemberType]
+            env.cr.execute("SET LOCAL lock_timeout TO DEFAULT")  # pyright: ignore[reportUnknownMemberType]
     except OperationalError:
         return changed
     return changed if published_repositories(env) != owners.names else owners.refuse(product, repository)
