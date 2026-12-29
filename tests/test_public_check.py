@@ -1,13 +1,20 @@
 import asyncio
+import errno
 import socket
 import ssl
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
-from aiohttp import ClientConnectorCertificateError, ClientResponse, ClientSession, ThreadedResolver
+from aiohttp import (
+    ClientConnectorCertificateError,
+    ClientConnectorDNSError,
+    ClientResponse,
+    ClientSession,
+    ThreadedResolver,
+)
 from aiohttp.abc import ResolveResult
 
 from launchplane.proxy import BACK_SOON_BODY
@@ -71,6 +78,14 @@ def test_transport_failure_uses_an_independent_reference_even_for_one_product(fa
     targets = {1: Target(SITE, "/")}
     assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, SITE_UNREACHABLE)}
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
+
+
+@pytest.mark.parametrize("wrap", [lambda error: error, lambda error: ClientConnectorDNSError(MagicMock(), error)])
+def test_a_site_is_not_down_when_launchplane_has_no_open_files_left(wrap: Callable[[OSError], Exception]) -> None:
+    pages = {SITE: wrap(OSError(errno.EMFILE, "Too many open files")), OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}
+    results = run_checks(pages, {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")})
+    assert results[1][0] is Outcome.STUCK
+    assert results[2] == (Outcome.DOWN, SITE_UNREACHABLE)
 
 
 def test_an_invalid_site_certificate_is_down_even_if_the_name_resolves() -> None:

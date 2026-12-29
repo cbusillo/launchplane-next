@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -26,6 +27,9 @@ from launchplane.proxy import (
 
 REFERENCE: Final = "https://www.google.com/generate_204"
 SITE_UNREACHABLE: Final = "No answer"
+NO_CONNECTION_OPENED: Final = "Launchplane couldn't open a connection"
+# Raised before anything leaves this machine, so they say nothing about the site.
+LOCAL_FAILURES: Final = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.EADDRNOTAVAIL})
 CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8
@@ -172,7 +176,9 @@ async def check_product(visitor: ClientSession, target: Target, slots: asyncio.S
         try:
             async with asyncio.timeout(CHECK_SECONDS):
                 return await read_public_page(visitor, target)
-        except ClientError, OSError:
+        except (ClientError, OSError) as error:
+            if isinstance(error, OSError) and error.errno in LOCAL_FAILURES:
+                return Result(Outcome.STUCK, NO_CONNECTION_OPENED)
             return None
         except ValueError:
             return Result(Outcome.STUCK, "Public address or health path unavailable")
