@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -580,6 +581,7 @@ def exercise_takeover(base: str) -> None:
 
 
 DB, PROJECT, VOLUME, LOGIN, PASSWORD = "old-db", "old-site", "old-db-data", "shop_owner", "in$vented/1"
+ADDONS = "/odoo/addons,/opt/project/addons,/opt/launchplane/addons,/opt/extra_addons"
 HOLD = "node.labels.old-site==held"
 CLUSTER = "/var/lib/postgresql/18/docker"
 SHOP = """
@@ -669,7 +671,8 @@ class Pair:
             docker_command("service", "update", "--detach", "--constraint-add", HOLD, "--replicas", "0", name)
             while self.tasks(name):
                 sleep(0.2)
-            spec = self.client.services.get(name).attrs["Spec"]["TaskTemplate"]["ContainerSpec"]
+            service: dict[str, Any] = json.loads(docker_command("service", "inspect", name))[0]
+            spec = service["Spec"]["TaskTemplate"]["ContainerSpec"]
             services[name] = {
                 "container_name": name,
                 "image": spec["Image"],
@@ -749,15 +752,14 @@ def rehearse(site: Website, postgres: str) -> Adoption:
 
 # The worker's own takeover. The bed has no backup server and no request record, so those two stand in.
 def adopt(site: Website, proof: Adoption, killed: KilledAfter, *, cancel: bool = False) -> MoveResult | None:
-    from odoo.addons.launchplane.self_move import BedLanes
-
+    bed_lanes = import_module("odoo.addons.launchplane.self_move").BedLanes
     store = Mock()
     store.release_recovery.return_value = (None, ReleaseWriteCheck(lambda _position: None, lambda _position: None))
     store.release_permission.return_value = None
     accepted = Mock(switch_recorded=False, description=site.description)
     accepted.invitation.registration = 1
     target = LaneBuild(product=site.product, lane="production", build=proof.build)
-    generation, lanes = new_generation(), BedLanes(site.host, site.proxy, store)
+    generation, lanes = new_generation(), bed_lanes(site.host, site.proxy, store)
 
     def attempt(number: int) -> MoveResult:
         by = Witness(generation=generation, attempt=number, cancel_asked=lambda: cancel and number > 1)
@@ -768,7 +770,7 @@ def adopt(site: Website, proof: Adoption, killed: KilledAfter, *, cancel: bool =
 
     with (
         patch.object(lanes, "check_legacy_backup", check_backup),
-        patch.object(BedLanes, "bind_legacy_storage"),
+        patch.object(bed_lanes, "bind_legacy_storage"),
         patch.object(lanes, "require_release_start"),
     ):
         try:
@@ -805,11 +807,9 @@ def read_old_database(client: docker.DockerClient, postgres: str) -> tuple[list[
 
 
 def exercise_database(base: str, postgres: str) -> None:
-    import odoo.modules.module
-    from odoo.tools import config
-
-    config.parse_config(["--addons-path=/odoo/addons,/opt/project/addons,/opt/launchplane/addons,/opt/extra_addons"])
-    odoo.modules.module.initialize_sys_path()
+    sys.path.insert(0, "/odoo")
+    import_module("odoo.tools").config.parse_config([f"--addons-path={ADDONS}"])
+    import_module("odoo.modules.module").initialize_sys_path()
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
     Path(str(DATA)).mkdir(parents=True, exist_ok=True)
     host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))

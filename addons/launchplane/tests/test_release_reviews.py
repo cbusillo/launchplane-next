@@ -3,7 +3,7 @@ import re
 import subprocess
 import sys
 from base64 import b64encode
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -1868,13 +1868,13 @@ class TestReleaseReviews(HttpCase):
     def test_a_live_website_is_rehearsed_for_its_database_until_its_first_release(self) -> None:
         self.product["production_use"] = LIVE
         self.product.public_address = "https://site.example.invalid"
-        for description, rehearsed in (({}, 0), ({"database": {"image": "postgres:18"}}, 1)):
-            self.product["description"] = description
+        for database, rehearsed in ((None, 0), ({"image": "postgres:18"}, 1)):
+            self.product["description"] = {"database": database}
             with patch.object(release_reviews.ProductionStorage, "for_registration", return_value=None) as storage:
                 release_reviews.rehearse_if_needed(self.env, self.product, BUILD)
                 self.assertEqual(storage.call_count, rehearsed)
 
-    def _adopt_live_site(self, description: dict[str, object]) -> None:
+    def _adopt_live_site(self, description: Mapping[str, object]) -> None:
         product = records(self.env, Product).create(
             {
                 "name": "live-adoption-fixture",
