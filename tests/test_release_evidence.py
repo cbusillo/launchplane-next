@@ -2,7 +2,7 @@ import io
 import json
 import shlex
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -50,7 +50,7 @@ class Actions:
 
 
 @pytest.fixture
-def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions]:
+def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Actions:
     assignment = tmp_path / "hosted.json"
     assignment.write_text(json.dumps({"ordinary": [HOSTED]}))
     monkeypatch.setattr(hosted_bed_plan, "GROUPS", assignment)
@@ -129,12 +129,12 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
         if route[2:] == ["artifacts"]:
             listed = [artifact for artifact in artifacts.values() if artifact["workflow_run"]["id"] == requested_id]
             return httpx2.Response(200, json={"total_count": len(listed), "artifacts": listed})
-        run = next(entry for entry in runs.values() if entry["id"] == requested_id)
+        found_run = next(entry for entry in runs.values() if entry["id"] == requested_id)
         if route[-1] == "jobs":
             every = request.url.params.get("filter") == "all"
-            listed = [job for job in jobs[requested_id] if every or job["run_attempt"] == run["run_attempt"]]
+            listed = [each for each in jobs[requested_id] if every or each["run_attempt"] == found_run["run_attempt"]]
             return httpx2.Response(200, json={"total_count": len(listed), "jobs": listed})
-        return httpx2.Response(200, json=run)
+        return httpx2.Response(200, json=found_run)
 
     actions = Actions(half, respond, reports.__getitem__, runs, jobs, artifacts, reports)
 
@@ -142,7 +142,7 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
         return httpx2.MockTransport(lambda request: actions.answer(request))
 
     monkeypatch.setattr(release_evidence, "SignedInReads", transport)
-    yield actions
+    return actions
 
 
 def qualifying(actions: Actions, downloaded: Callable[[int], bytes] | None = None) -> dict[str, str | None]:
@@ -318,7 +318,15 @@ def test_a_failed_case_ends_the_watch_while_other_github_work_is_unfinished(
         actions.runs[failing].update(status="in_progress", conclusion=None)
     with pytest.raises(ValueError) as refused:
         actions.half.watch(later(lambda: pytest.fail("The failure was already there on the first look.")))
-    assert f"{node!r} did not pass" in str(refused.value)
+    assert repr(node) in str(refused.value) and "('call', 'failed')" in str(refused.value)
+
+
+def test_a_failed_run_never_counts_when_only_its_earlier_passing_jobs_are_listed(actions: Actions) -> None:
+    actions.runs[HOSTED_WORKFLOW].update(run_attempt=2, conclusion="failure")
+    with pytest.raises(ValueError, match=HOSTED_WORKFLOW):
+        actions.half.watch(later(lambda: pytest.fail("The run had already ended.")))
+    with pytest.raises(ValueError, match=HOSTED_WORKFLOW):
+        qualifying(actions)
 
 
 def test_a_failed_image_job_ends_the_watch(actions: Actions) -> None:
@@ -382,7 +390,7 @@ def test_a_failed_rerun_on_a_later_page_is_not_hidden_by_an_earlier_pass(actions
     old = actions.jobs[1][0]
     failed = old | {"id": 3, "run_attempt": 2, "conclusion": "failure"}
     run = actions.runs[HOSTED_WORKFLOW] | {"run_attempt": 2}
-    answers = {
+    replies = {
         "2": {"total_count": 3, "jobs": [failed]},
         "jobs": {"total_count": 3, "jobs": actions.jobs[1]},
         "runs": {"total_count": 1, "workflow_runs": [run]},
@@ -390,7 +398,7 @@ def test_a_failed_rerun_on_a_later_page_is_not_hidden_by_an_earlier_pass(actions
         "report": None,
         "run": run,
     }
-    for name, answer in answers.items():
+    for name, answer in replies.items():
         head = "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n"
         if name == "jobs":
             head += 'Link: <https://api.github.com/jobs?page=2>; rel="next"\r\n'
@@ -400,6 +408,7 @@ def test_a_failed_rerun_on_a_later_page_is_not_hidden_by_an_earlier_pass(actions
     folder = shlex.quote(str(tmp_path))
     reader.write_text(
         f"""#!/bin/sh
+case " $* " in *" --include "*) ;; *) exit 1 ;; esac
 for path; do :; done
 case "$path" in
 *jobs?page=2) cat {folder}/2 ;;

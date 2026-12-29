@@ -432,9 +432,9 @@ def run_beside_github(github: GitHubHalf, run_studio: Callable[[Event], bool]) -
             if passed or watching.done():
                 watching.result()
             return passed
-        except BookingLost:
-            if watching.done():
-                watching.result()
+        except RuntimeError as error:
+            if watching.done() and (cause := watching.exception()):
+                raise RuntimeError(f"{error} {cause}") from None
             raise
         finally:
             cancelled.set()

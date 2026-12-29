@@ -378,10 +378,9 @@ def test_a_failed_github_case_stops_running_groups_and_gives_their_pairs_back(
     monkeypatch.setattr(nightly_beds, "exchange", exchange)
     monkeypatch.setattr(Allocation, "from_reply", pair)
     monkeypatch.setattr(nightly_beds, "exercise_allocation", exercise)
-    with pytest.raises(ValueError, match="test_planted"):
+    with pytest.raises(RuntimeError, match="test_planted"):
         nightly_beds.run_beside_github(failing_github(all_running.wait), run_studio)
-    assert commands.count("allocate") == 2
-    assert {command for command in commands if command != "allocate"} == {"retire 300 pair-1", "retire 300 pair-2"}
+    assert sorted(commands) == ["allocate", "allocate", "retire 300 pair-1", "retire 300 pair-2"]
 
 
 def test_a_failed_github_case_stops_the_template_and_ends_the_booking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -411,7 +410,7 @@ def test_a_failed_github_case_stops_the_template_and_ends_the_booking(tmp_path: 
     monkeypatch.setattr(nightly_beds, "make_bed", Mock(return_value=Mock(environment=Mock(return_value={}))))
     monkeypatch.setattr(nightly_beds, "wait_for_pair", Mock())
     monkeypatch.setattr(nightly_beds, "run_while_booked", run_while_booked)
-    with pytest.raises(ValueError, match="test_planted"):
+    with pytest.raises(RuntimeError, match="test_planted"):
         nightly_beds.run_beside_github(
             failing_github(lambda: seeding.wait(5)),
             lambda cancelled: nightly_beds.run_groups(

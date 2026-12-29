@@ -96,12 +96,14 @@ def test_qualification_needs_both_halves_and_only_runs_the_remaining_groups(
     output = tmp_path / "reports"
     revision, run = "a" * 40, "nightly-run-abcdefgh"
     studio_done = Event()
+    stops: list[bool] = []
 
     def watch(stopped: Event) -> None:
         assert studio_done.wait(5)
         if outcome == "github failed":
             raise ValueError("test_hosted failed")
-        assert outcome != "studio failed" or stopped.wait(5)
+        if outcome == "studio failed":
+            stops.append(stopped.wait(5))
 
     gone = ValueError("no report for test_hosted")
     evidence = gone if outcome == "evidence gone" else ({hosted: None, dns: None}, ProductionBuild(7, 1, "example@sha256:5"))
@@ -138,8 +140,10 @@ def test_qualification_needs_both_halves_and_only_runs_the_remaining_groups(
         assert nightly_beds.qualify(arguments, groups, required)
         assert json.loads(capsys.readouterr().out)["passed"] == sorted(required)
         assert (output / "image.txt").read_text() == "7 1 example@sha256:5\n"
+        assert github.keep_asking.call_args.args[0] == github.verify
     elif outcome == "studio failed":
         assert not nightly_beds.qualify(arguments, groups, required)
+        assert stops == [True]
     else:
         with pytest.raises(ValueError, match="test_hosted"):
             nightly_beds.qualify(arguments, groups, required)

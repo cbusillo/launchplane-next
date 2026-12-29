@@ -57,8 +57,8 @@ def completed_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
         raise ValueError(f"Run {run.id} is not a push to main in {REPOSITORY} for {revision} from {workflow}.")
     if run.status != "completed":
         raise Unfinished(f"Run {run.id} from {workflow} is still going for {revision}.")
-    if run.conclusion not in {"success", "failure"}:
-        raise ValueError(f"Run {run.id} ended without a pass or failure for {revision}: {run.conclusion}.")
+    if run.conclusion != "success":
+        raise ValueError(f"Run {run.id} from {workflow} ended with {run.conclusion} for {revision}.")
     if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
         raise ValueError(f"Run {run.id} has no completed attempt for {revision}.")
     return run.run_attempt
@@ -235,7 +235,8 @@ class SignedInReads(httpx2.BaseTransport):
         try:
             answer = subprocess.run([*self.command, path], capture_output=True, check=True, timeout=60).stdout  # noqa: S603
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            raise httpx2.ConnectError(f"The read-only GitHub client could not read {path} ({type(error).__name__}).") from None
+            reason = (error.stderr or b"").decode().strip() or type(error).__name__
+            raise httpx2.ConnectError(f"The read-only GitHub client could not read {path}: {reason}") from None
         reply = io.BytesIO(answer)
         reply.readline()
         headers = parse_headers(reply).items()
@@ -259,11 +260,13 @@ class GitHubHalf:
                     return ask(client)
             except (Unfinished, GitHubException) as error:
                 reason = str(error)
-            if time.monotonic() >= self.deadline:
-                raise ValueError(f"GitHub did not finish {self.revision} within {GITHUB_SECONDS // 60} minutes. {reason}")
-            if reason != said:
-                sys.stderr.write(f"Waiting for GitHub. {reason}\n")
-                said = reason
+                if time.monotonic() >= self.deadline:
+                    raise ValueError(
+                        f"GitHub did not finish {self.revision} within {GITHUB_SECONDS // 60} minutes. {reason}"
+                    ) from None
+                if reason != said:
+                    sys.stderr.write(f"Waiting for GitHub. {reason}\n")
+                    said = reason
             if stopped.wait(POLL_SECONDS):
                 raise ValueError("The run stopped before GitHub finished.")
 
