@@ -23,6 +23,14 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 
 The web part and the background service reach their database through libpq's own variables: `PGHOST=database`, `PGPORT=5432`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`. The login is the instance's own: see [logins](#logins).
 
+## A website that changes its own database
+
+A website that isn't Odoo applies its own database changes when it starts. In production, a release starts the new version on a copy first. If it fails there, Launchplane discards the copy and opens the old version again on its unchanged data. On Testing, the new version starts straight on Testing's own data, so a failed change can leave that data half changed.
+
+The site has 20 s to answer `health_path`, its database changes included. A slower change is refused.
+
+Going back starts the earlier version on a copy of today's data. Launchplane refuses if `health_path` or the front page fails there. It checks no other page. If both of those hide a database error, going back succeeds while other pages fail. Make `health_path` fail when the site can't read the tables it needs.
+
 ## What is on the host
 
 Everything is tied by labels and by networks, never by container names. A data set's name is 12 random hex digits, and an instance's container takes 12 more.
