@@ -16,6 +16,7 @@ class Site extends models.Model {
     site_running = fields.Integer();
     site_now = fields.Char();
     site_work = fields.Char();
+    site_testing_hold = fields.Char();
     site_update_request = fields.Integer();
     site_update_check = fields.Boolean();
     site_progress = fields.Char();
@@ -39,7 +40,7 @@ defineMailModels();
 defineModels([Site]);
 
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
-    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/>
+    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_testing_hold"/><field name="site_update_request"/>
     <field name="site_update_check" invisible="1"/><button name="again" type="object" string="Check again" invisible="not site_update_check"/>
     <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_seen"/>
     <field name="site_update_seen" invisible="1"/><field name="site_update_again" invisible="1"/><field name="site_update_left" invisible="1"/>
@@ -107,6 +108,10 @@ test("the update answer arrives after the page and is not asked for on every ref
     await advanceTime(31_000);
     await animationFrame();
     expect(asked).toBe(2);
+    MockServer.env["launchplane.product"].write([1], { site_testing_hold: "On hold" });
+    await advanceTime(31_000);
+    await animationFrame();
+    expect(asked).toBe(3);
 });
 
 test("a version that needs another check offers one", async () => {

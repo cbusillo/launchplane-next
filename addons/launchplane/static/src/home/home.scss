@@ -136,7 +136,7 @@
             font: 600 16px $lp-heading-font;
         }
 
-        > span { color: var(--lp-muted); font-size: 12px; }
+        > span { min-width: 0; color: var(--lp-muted); font-size: 12px; }
     }
 
     .lp_home_ellipsis {
