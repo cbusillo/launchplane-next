@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path, PurePosixPath
-from threading import Event, Thread
+from socket import socket
+from threading import Semaphore, Thread
 
 import pytest
 from cryptography import x509
@@ -25,24 +26,24 @@ class DockerOverTls(ThreadingHTTPServer):
 
     def __init__(self, credentials: Path) -> None:
         super().__init__(("127.0.0.1", 0), Answers)
-        self.ended: list[Event] = []
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.load_cert_chain(credentials / "cert.pem", credentials / "key.pem")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(credentials / "cert.pem", credentials / "key.pem")
+        self.socket = tls.wrap_socket(self.socket, server_side=True)
+        self.opened = 0
+        self.ended = Semaphore(0)
+
+    def get_request(self) -> tuple[socket, tuple[str, int]]:
+        accepted = super().get_request()
+        self.opened += 1
+        return accepted
+
+    def shutdown_request(self, request: socket | tuple[bytes, socket]) -> None:
+        super().shutdown_request(request)
+        self.ended.release()
 
 
 class Answers(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server: DockerOverTls
-
-    def setup(self) -> None:
-        self.ended = Event()
-        self.server.ended.append(self.ended)
-        self.request = self.server.tls.wrap_socket(self.request, server_side=True)
-        super().setup()
-
-    def finish(self) -> None:
-        super().finish()
-        self.ended.set()
 
     def do_GET(self) -> None:
         body = tar_of("route.yml", b"route") if "/archive" in self.path else b'{"Id": "proxy", "Name": "/proxy"}'
@@ -84,6 +85,6 @@ def test_repeated_reads_of_a_servers_routes_leave_no_connection_open(docker_over
         host = ContainerHost.connect(f"tcp://127.0.0.1:{docker_over_tls.server_port}", credentials)
         with closing(host.client):
             assert host.read_folder("proxy", PurePosixPath("/routes"))["route.yml"].text == "route"
-    assert len(docker_over_tls.ended) >= ROUNDS
-    left_open = [ended for ended in docker_over_tls.ended if not ended.wait(1)]
+    assert docker_over_tls.opened >= ROUNDS
+    left_open = [each for each in range(docker_over_tls.opened) if not docker_over_tls.ended.acquire(timeout=1)]
     assert not left_open
