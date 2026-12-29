@@ -51,6 +51,6 @@ def refuse_what_was_left(host: CopyHost, action: Update, ran: CommandResult) -> 
         why = f"The website's check of its cleaned copy ended with code {ran.exit_code} and named no column. {HIDDEN}"
         return UpdateRefused(action.container, why)
     if not left:
-        left = host.columns_with_keys(database, [(name, query) for name, query in columns if query])
+        left = host.columns_with_keys(database, [(name, query) for name, query in columns if query is not None])
         what = "Something that looks like a key or token is"
     return UpdateRefused(action.container, f"{what} still in {', '.join(left)}. The copy stays closed.") if left else None

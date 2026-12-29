@@ -3242,8 +3242,10 @@ class TestReleaseReviews(HttpCase):
                 self.assertEqual(lanes.refresh(requests.as_request(row), 1).outcome, Outcome.CHECKED)
                 row.record_end(Stands.DONE)
                 self.assertEqual((asked().build, asked().snapshot), (build, backup))
+            # The next backup is taken once this version is live. One from before would not count.
+            went_live = (taken - timedelta(minutes=1)).replace(tzinfo=None)
             released = self._testing_request(build, requested=False, lane="production")
-            released.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
+            released.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED}, at=went_live)
             live = live.model_copy(update={"build": build, "generation": str(released.generation)})
 
     def test_unconfirmed_candidate_retirement_cannot_be_replaced_or_cancelled_as_waiting(self) -> None:

@@ -172,14 +172,13 @@ class Shop:
         assert live.build
         assert live.settings_revision
         assert self.host.run_in(self.database("production"), ["psql", "-U", "postgres", "-c", "CHECKPOINT"]).succeeded
-        folder = str(DATA / live.data_set)
-        packed = self.host.client.containers.run(
-            OVERLAY_IMAGE,
-            ["tar", "-C", "/live", "-cf", "-", "plain"],
-            network_mode="none",
-            remove=True,
-            volumes={folder: {"bind": "/live", "mode": "ro"}},
-        )
+        live_folder = {str(DATA / live.data_set): {"bind": "/live", "mode": "ro"}}
+        reader = self.host.client.containers.create(OVERLAY_IMAGE, network_mode="none", volumes=live_folder)
+        try:
+            chunks, _ = reader.get_archive("/live/plain")
+            packed = b"".join(chunks)
+        finally:
+            reader.remove()
         facts = BackupFacts(
             product=self.product,
             lane="production",
