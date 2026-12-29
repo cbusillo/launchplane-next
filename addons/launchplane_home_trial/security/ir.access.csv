@@ -1,0 +1,2 @@
+id,name,model_id,group_id/id,operation
+access_home_trial,Home trial reader,launchplane.home.trial,base.group_user,r

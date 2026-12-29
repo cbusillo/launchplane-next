@@ -1,0 +1,120 @@
+<odoo>
+    <record id="view_home_search" model="ir.ui.view">
+        <field name="model">launchplane.home.trial</field>
+        <field name="arch" type="xml">
+            <search>
+                <filter name="needs_you" string="Needs you" domain="[('ask_count', '>', 0)]" context="{'open_rows': True}"/>
+            </search>
+        </field>
+    </record>
+
+    <record id="view_home_kanban" model="ir.ui.view">
+        <field name="model">launchplane.home.trial</field>
+        <field name="arch" type="xml">
+            <kanban js_class="launchplane_home" class="o_kanban_list o_lp_home" can_open="0" create="0" edit="0" delete="0"
+                    records_draggable="0" archivable="0" group_edit="0">
+                <field name="preview_state"/>
+                <field name="preview_what"/>
+                <field name="preview_age"/>
+                <field name="testing_state"/>
+                <field name="testing_what"/>
+                <field name="testing_age"/>
+                <field name="production_state"/>
+                <field name="production_what"/>
+                <field name="production_age"/>
+                <field name="changed"/>
+                <field name="week_line"/>
+                <field name="problems"/>
+                <field name="releases"/>
+                <field name="starts_open"/>
+                <field name="ask_count"/>
+                <templates>
+                    <t t-name="card" class="p-0">
+                        <t t-set="tones" t-value="{'Down': 'danger', 'Release failed': 'warning', 'Stuck': 'warning', 'Backup overdue': 'warning', 'Deploying': 'info', 'Awaiting approval': 'secondary', 'Staff testing': 'secondary'}"/>
+                        <t t-set="down" t-value="record.production_state.raw_value === 'Down'"/>
+                        <t t-set="calm" t-value="!record.ask_count.raw_value"/>
+                        <details t-att-name="context.open_rows ? false : 'site'" t-att-open="record.starts_open.raw_value or context.open_rows" t-att-class="down ? 'o_lp_down bg-danger-subtle' : ''">
+                            <summary class="o_lp_row row g-0 align-items-center p-2" t-att-class="calm ? 'o_lp_calm' : ''">
+                                <div class="o_lp_name col-md-3">
+                                    <span t-if="record.changed.raw_value" class="o_lp_dot o_lp_changed d-none d-md-inline-block bg-primary rounded-circle p-1" role="img" title="Changed since 8:15 AM" aria-label="Changed since 8:15 AM"/>
+                                    <field name="name" class="h5 m-0 d-md-block text-truncate"/>
+                                    <span class="small text-muted"><span class="d-none d-md-inline"><field name="kind"/> · </span><field name="client"/></span>
+                                </div>
+                                <t t-foreach="['preview', 'testing', 'production']" t-as="lane" t-key="lane">
+                                    <t t-set="state" t-value="record[lane + '_state'].raw_value"/>
+                                    <t t-set="tone" t-value="tones[state]"/>
+                                    <div t-attf-class="o_lp_lane o_lp_{{lane}} {{lane === 'production' ? 'col-md-3' : 'col-md-2'}} {{(calm ? lane === 'production' : tone) ? 'd-flex' : 'd-none d-md-flex'}} align-items-center">
+                                        <div class="o_lp_reading d-flex flex-wrap align-items-center column-gap-2 flex-grow-1 min-w-0">
+                                            <span class="o_lp_label d-md-none small text-muted text-capitalize" t-out="lane"/>
+                                            <span t-if="tone" class="o_lp_state w-md-100"><span t-attf-class="badge bg-{{tone}}-subtle text-{{tone}}-emphasis" t-out="state"/></span>
+                                            <span t-elif="['Paused', 'Not live'].includes(state)" class="o_lp_state w-md-100 small text-muted"><span class="o_lp_dot d-inline-block bg-secondary rounded-circle p-1"/> <t t-out="state"/></span>
+                                            <span t-elif="lane === 'production'" class="o_lp_dot d-inline-block bg-success rounded-circle p-1" role="img" title="Up" aria-label="Up"/>
+                                            <span class="o_lp_what text-truncate" t-out="record[lane + '_what'].raw_value or '—'"/>
+                                            <span t-if="record[lane + '_age'].raw_value" class="o_lp_age text-muted text-nowrap" t-out="record[lane + '_age'].raw_value"/>
+                                        </div>
+                                        <svg t-if="lane === 'production' and record.week_line.raw_value" t-attf-class="d-none d-md-block flex-shrink-0 text-{{down ? 'danger' : 'success'}}" width="72" height="26" viewBox="0 0 72 26" role="img" aria-label="Uptime this week">
+                                            <polyline t-att-points="record.week_line.raw_value" fill="none" stroke="currentColor" stroke-width="1.6"/>
+                                        </svg>
+                                    </div>
+                                </t>
+                                <div class="o_lp_asks col-md-1 d-none d-md-block text-end">
+                                    <t t-set="worst" t-value="record.problems.raw_value and record.problems.raw_value[0].tone"/>
+                                    <span t-if="!calm" t-attf-class="badge rounded-pill bg-{{worst}}-subtle text-{{worst}}-emphasis" t-out="record.ask_count.raw_value"/>
+                                </div>
+                            </summary>
+                            <div class="o_lp_open p-3 pt-1">
+                                <div t-foreach="record.problems.raw_value or []" t-as="problem" t-key="problem.text" role="status" t-attf-class="alert alert-{{problem.tone}} d-flex flex-wrap align-items-center gap-2">
+                                    <span class="flex-grow-1" t-out="problem.text"/>
+                                    <button t-if="problem.first" type="object" name="action_sample" class="btn btn-primary" confirm="This is sample data. Nothing real will run." confirm-title="Go ahead?" confirm-label="Go ahead"><t t-out="problem.first"/></button>
+                                    <button t-if="problem.second" type="object" name="action_sample" class="btn btn-secondary"><t t-out="problem.second"/></button>
+                                </div>
+                                <div class="row">
+                                    <div class="col-md-4 d-none d-md-block">
+                                        <div class="o_lp_heading small fw-bold text-muted">Production history</div>
+                                        <div t-foreach="record.releases.raw_value or []" t-as="release" t-key="release[0]" class="o_lp_fact d-flex justify-content-between border-top py-1">
+                                            <span t-out="release[0]"/><span class="text-muted" t-out="release[1]"/>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-4">
+                                        <div class="o_lp_heading small fw-bold text-muted d-none d-md-block">Health</div>
+                                        <field name="week_summary" class="o_lp_fact d-block border-top py-1"/>
+                                        <field name="backup" class="o_lp_fact d-block border-top py-1"/>
+                                        <field name="last_check" class="o_lp_fact d-none d-md-block border-top py-1"/>
+                                    </div>
+                                    <div class="o_lp_links col-md-4 d-flex flex-md-column flex-wrap column-gap-3">
+                                        <div class="o_lp_heading small fw-bold text-muted d-none d-md-block">Open</div>
+                                        <a type="object" name="action_sample" class="py-1">Production site</a>
+                                        <a type="object" name="action_sample" class="py-1 d-none d-md-block">Testing site</a>
+                                        <a type="object" name="action_sample" class="py-1">Releases<span class="d-none d-md-inline"> and backups</span></a>
+                                        <a type="object" name="action_sample" class="py-1"><span class="d-none d-md-inline">Helpdesk tickets</span><span class="d-md-none">Tickets</span> · <field name="tickets"/></a>
+                                    </div>
+                                </div>
+                            </div>
+                        </details>
+                    </t>
+                </templates>
+            </kanban>
+        </field>
+    </record>
+
+    <record id="action_good_day" model="ir.actions.act_window">
+        <field name="name">Good day</field>
+        <field name="res_model">launchplane.home.trial</field>
+        <field name="path">home-good-day</field>
+        <field name="view_mode">kanban</field>
+        <field name="domain">[('day', '=', 'good')]</field>
+        <field name="context">{'home_day': 'good'}</field>
+    </record>
+    <record id="action_bad_day" model="ir.actions.act_window">
+        <field name="name">Bad day</field>
+        <field name="res_model">launchplane.home.trial</field>
+        <field name="path">home-bad-day</field>
+        <field name="view_mode">kanban</field>
+        <field name="domain">[('day', '=', 'bad')]</field>
+        <field name="context">{'home_day': 'bad'}</field>
+    </record>
+    <menuitem id="menu_home" name="Launchplane" sequence="1">
+        <menuitem id="menu_good_day" action="action_good_day" sequence="1"/>
+        <menuitem id="menu_bad_day" action="action_bad_day" sequence="2"/>
+    </menuitem>
+</odoo>

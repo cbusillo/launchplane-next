@@ -1,0 +1,40 @@
+<templates>
+    <t t-name="launchplane_home_trial.Renderer" t-inherit="web.KanbanRenderer" t-inherit-mode="primary">
+        <xpath expr="//div[hasclass('o_kanban_renderer')]" position="before">
+            <HomeTiles t-key="this.props.list.id"/>
+            <div class="o_lp_row o_lp_head row g-0 d-none d-md-flex p-2 small fw-bold text-muted">
+                <div class="o_lp_name col-md-3">Product</div>
+                <div class="col-md-2">Preview</div>
+                <div class="col-md-2">Testing</div>
+                <div class="col-md-3">Production</div>
+                <div class="col-md-1 text-end">Needs you</div>
+            </div>
+        </xpath>
+    </t>
+
+    <t t-name="launchplane_home_trial.Tiles">
+        <section class="o_lp_tiles d-none d-md-flex gap-2 p-2">
+            <button type="button" class="o_lp_tile btn btn-light flex-fill text-start" t-att-aria-pressed="this.needsYou.isActive ? 'true' : 'false'" t-on-click="this.toggleNeedsYou">
+                <span class="small fw-bold d-block">Needs you</span>
+                <span class="o_lp_value fs-2" t-att-class="this.tiles.down ? 'text-danger-emphasis' : ''" t-out="this.tiles.needs_you or 'Nothing'"/>
+            </button>
+            <div class="o_lp_tile border flex-fill p-2">
+                <span class="small fw-bold d-block">Production</span>
+                <span class="o_lp_value fs-2" t-att-class="this.tiles.down ? 'text-danger-emphasis' : ''" t-out="this.tiles.down ? this.tiles.down + ' Down' : 'All healthy'"/>
+            </div>
+            <div class="o_lp_tile border flex-fill p-2">
+                <span class="small fw-bold d-block">Last 7 days</span>
+                <span class="o_lp_value fs-2"><t t-out="this.tiles.week"/>%</span>
+            </div>
+            <div class="o_lp_tile border flex-fill p-2">
+                <span class="small fw-bold d-block">Since 8:15 AM</span>
+                <span class="o_lp_value fs-2"><t t-out="this.tiles.releases"/> releases<t t-if="this.tiles.failed"> · <t t-out="this.tiles.failed"/> failed</t></span>
+            </div>
+        </section>
+        <section class="o_lp_summary d-md-none p-3 pb-2 text-muted">
+            <button type="button" class="btn btn-link p-0 fw-bold" t-att-class="this.tiles.down ? 'text-danger-emphasis' : ''" t-att-aria-pressed="this.needsYou.isActive ? 'true' : 'false'" t-on-click="this.toggleNeedsYou"><t t-out="this.tiles.needs_you or 'Nothing'"/> need you</button>
+            <div><t t-out="this.tiles.week"/>% this week · <t t-out="this.tiles.healthy"/> of <t t-out="this.tiles.live"/> live healthy · <t t-out="this.tiles.not_live"/> not live</div>
+            <div>Since 8:15 AM · <t t-out="this.tiles.releases"/> releases<t t-if="this.tiles.failed"> · <t t-out="this.tiles.failed"/> failed</t></div>
+        </section>
+    </t>
+</templates>

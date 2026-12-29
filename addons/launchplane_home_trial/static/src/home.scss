@@ -1,0 +1,274 @@
+.o_web_client .o_kanban_view.o_lp_home {
+    @each $tone, $name in (danger: red, warning: amber, info: blue, secondary: gray) {
+        --#{$prefix}#{$tone}-bg-subtle: var(--lp-#{$name}-bg);
+        --#{$prefix}#{$tone}-text-emphasis: var(--lp-#{$name});
+        --#{$prefix}#{$tone}-border-subtle: color-mix(in srgb, var(--lp-#{$name}) 30%, var(--lp-#{$name}-bg));
+    }
+
+    --lp-side: max(24px, calc((100% - 1280px) / 2));
+
+    .o_content { background: var(--lp-page); }
+    .o_kanban_renderer { --Kanban-background: var(--lp-page); }
+
+    summary {
+        list-style: none;
+
+        &::-webkit-details-marker { display: none; }
+    }
+
+    .badge {
+        max-width: none;
+        padding: 0 8px;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 22px;
+
+        &:not(.rounded-pill) { border-radius: $lp-control-radius; }
+        &.rounded-pill { min-width: 40px; }
+    }
+
+    .o_lp_name {
+        position: relative;
+
+        .h5 { font-size: 16px; font-weight: 600; }
+        .small { font-size: 12px; }
+    }
+
+    .o_lp_dot { flex: none; width: 8px; height: 8px; padding: 0 !important; }
+    .o_lp_dot.bg-primary { background: var(--lp-link) !important; }
+    .o_lp_dot.bg-success { background: var(--lp-green) !important; }
+    .o_lp_dot.bg-secondary { background: var(--lp-idle) !important; }
+    svg.text-success { color: var(--lp-green) !important; }
+    svg.text-danger { color: var(--lp-red) !important; }
+
+    .o_lp_head, .o_lp_heading, .o_lp_tile .small { font-size: 12px; font-weight: 600 !important; }
+    .o_lp_heading { margin-bottom: 4px; }
+
+    .o_lp_open .alert {
+        gap: 8px 14px !important;
+        margin-bottom: 12px;
+        padding: 12px 14px;
+        border: 1px solid var(--#{$prefix}alert-border-color);
+        border-radius: $lp-detail-radius;
+        font-size: 14px;
+
+        .btn { min-height: 44px; padding: 0 14px; border-radius: $lp-control-radius; font-size: 13px; font-weight: 600; }
+        .btn-primary { border-color: var(--lp-brand); background: var(--lp-brand); color: #fff; }
+        .btn-secondary { border: 1px solid var(--lp-border); background: transparent; color: var(--lp-text); }
+    }
+
+    @include media-breakpoint-up(md) {
+        .o_lp_tiles, .o_lp_head, .o_kanban_renderer { margin-inline: var(--lp-side); }
+
+        .o_lp_tiles {
+            display: grid !important;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 12px !important;
+            margin-block: 20px;
+            padding: 0 !important;
+        }
+
+        .o_lp_tile {
+            padding: 16px !important;
+            border: 1px solid var(--lp-border);
+            border-radius: $lp-card-radius;
+            background: var(--lp-card);
+            line-height: 1.2;
+
+            &[aria-pressed="true"] { border-color: var(--lp-link); background: var(--lp-nav-on); }
+            .small { color: var(--lp-muted); }
+        }
+
+        .o_lp_value {
+            display: block;
+            margin-top: 4px;
+            overflow: hidden;
+            font-family: $lp-heading-font;
+            font-size: 28px !important;
+            font-weight: 600;
+            line-height: 36px;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+
+            &:not(.text-danger-emphasis) { color: var(--lp-strong); }
+        }
+
+        .o_lp_row {
+            display: grid !important;
+            grid-template-columns: 220px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr) 96px;
+            gap: 14px;
+            padding: 12px 16px 12px 34px !important;
+
+            > * { width: auto; max-width: none; }
+        }
+
+        .o_lp_head {
+            padding-block: 10px !important;
+            border: 1px solid var(--lp-border);
+            border-radius: $lp-card-radius $lp-card-radius 0 0;
+            background: var(--lp-card);
+            line-height: 16px;
+        }
+
+        .o_kanban_renderer {
+            min-height: 0;
+            margin-bottom: 24px;
+            padding: 0;
+            overflow: hidden;
+            border: 1px solid var(--lp-border);
+            border-top: 0;
+            border-radius: 0 0 $lp-card-radius $lp-card-radius;
+
+            .o_kanban_ghost { display: none; }
+
+            .o_kanban_record:not(.o_kanban_ghost) {
+                margin: 0;
+                border-width: 0 0 1px;
+                border-color: var(--lp-divider);
+                border-radius: 0;
+            }
+        }
+
+        summary.o_lp_row { min-height: 68px; }
+        .o_lp_down { background: var(--lp-down-row) !important; }
+        .o_lp_name .o_lp_changed { position: absolute; top: calc(50% - 3px); left: -23px; width: 6px; height: 6px; }
+        .o_lp_lane { gap: 10px; }
+
+        .o_lp_reading {
+            display: grid !important;
+            grid-template-columns: max-content minmax(0, max-content) max-content;
+            gap: 3px 0 !important;
+            font-size: 13px;
+            line-height: 18px;
+
+            > .o_lp_dot { margin-right: 8px; }
+        }
+
+        .o_lp_state {
+            grid-column: 1 / -1;
+            width: 0 !important;
+            height: 22px;
+            font-size: 12px;
+            line-height: 22px;
+            white-space: nowrap;
+
+            .o_lp_dot { margin-right: 2px; }
+        }
+
+        .o_lp_what { grid-column: 2; }
+        .o_lp_age { margin-left: 6px; }
+        .o_lp_open { padding: 2px 16px 18px 254px !important; font-size: 13px; }
+        .o_lp_open .row { --#{$prefix}gutter-x: 16px; }
+        .o_lp_fact, .o_lp_links a { padding-block: 5px !important; line-height: 16px; }
+        .o_lp_fact { border-color: var(--lp-divider) !important; }
+    }
+
+    @include media-breakpoint-down(md) {
+        .o_lp_summary {
+            padding: 12px 12px 0 !important;
+            font-size: 14px;
+            line-height: 21px;
+
+            .btn { min-height: 0; border: 0; font-size: 14px; font-weight: 600 !important; line-height: 21px; }
+            .btn:not(.text-danger-emphasis) { color: var(--lp-strong); }
+        }
+
+        .o_kanban_renderer.o_kanban_grouped {
+            flex-direction: column;
+            height: auto;
+            padding: 0 12px 24px;
+            overflow: visible !important;
+
+            .o_kanban_group { flex: none; min-width: 0; max-width: none; padding: 0; overflow: visible; }
+            .o_kanban_header_title { line-height: 16px !important; }
+            .o_kanban_header { position: static !important; padding: 14px 0 8px !important; }
+            .o_kanban_group + .o_kanban_group .o_kanban_header { padding-top: 6px !important; }
+            .o_column_title { color: var(--lp-muted) !important; font-family: $lp-body-font; font-size: 12px !important; font-weight: 600 !important; line-height: 16px; }
+            .o_group_config { display: none !important; }
+
+            .o_kanban_record { margin: 0 0 8px; border: 1px solid var(--lp-border); border-radius: $lp-detail-radius; }
+            .o_kanban_record:has(.o_lp_down) { border-color: var(--lp-red-line); }
+
+            .o_kanban_record:has(.o_lp_calm) {
+                margin: 0;
+                border-top-color: var(--lp-divider);
+                border-bottom: 0;
+                border-radius: 0;
+
+                &:nth-child(2) { border-top-color: var(--lp-border); border-radius: $lp-detail-radius $lp-detail-radius 0 0; }
+                &:last-child { border-bottom: 1px solid var(--lp-border); border-radius: 0 0 $lp-detail-radius $lp-detail-radius; }
+            }
+        }
+
+        .o_lp_down { background: none !important; }
+        .o_lp_row { gap: 6px; padding: 12px !important; }
+
+        .o_lp_name {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 8px;
+
+            .h5 { font-family: $lp-body-font; font-size: 15px; }
+        }
+
+        .o_lp_production { order: 1; }
+        .o_lp_testing { order: 2; }
+        .o_lp_preview { order: 3; }
+
+        .o_lp_reading {
+            display: grid !important;
+            grid-template-columns: 80px max-content 1fr;
+            gap: 2px 0 !important;
+            font-size: 13px;
+            line-height: 16px;
+        }
+
+        .o_lp_label, .o_lp_age { font-size: 12px; }
+        .badge:not(.rounded-pill) { padding: 0 6px; line-height: 18px; }
+        .o_lp_what { grid-row: 2; grid-column: 2 / -1; }
+        .o_lp_age { grid-row: 1; grid-column: 3; justify-self: end; }
+
+        .o_lp_calm {
+            flex-wrap: nowrap;
+            gap: 10px;
+            min-height: 48px;
+            padding-block: 0 !important;
+
+            .o_lp_production, .o_lp_reading { display: contents !important; }
+            .o_lp_label, .o_lp_age, .o_lp_name .small { display: none; }
+            .o_lp_name { flex: 1 1 auto; order: 1; width: auto; min-width: 0; }
+            .o_lp_name .h5 { font-size: 14px; }
+            .o_lp_state { order: 2; width: auto; }
+            .o_lp_what { flex: 0 1 auto; order: 3; width: auto; min-width: 0; color: var(--lp-muted); font-size: 12px; }
+            .badge { padding: 0; background: none !important; font-weight: 400; }
+
+            .o_lp_production:has(.badge)::before {
+                flex: none;
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                background: var(--lp-blue);
+                content: "";
+            }
+        }
+
+        .o_lp_open { padding: 0 12px 12px !important; font-size: 13px; }
+
+        .o_lp_open .alert {
+            margin-bottom: 8px;
+            padding: 10px;
+            font-size: 13px;
+            line-height: 16px;
+
+            gap: 8px !important;
+            > span { flex-basis: 100%; }
+            .btn { flex: 1 1 120px; }
+        }
+
+        .o_lp_fact:not(.d-none) { display: inline !important; padding: 0 !important; border: 0 !important; color: var(--lp-muted); font-size: 12px; }
+        .o_lp_fact + .o_lp_fact::before { content: " · "; }
+        .o_lp_links { column-gap: 14px !important; }
+        .o_lp_links a { padding-block: 10px !important; }
+    }
+}

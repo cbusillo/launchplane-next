@@ -1,0 +1,112 @@
+{
+    "every_site": {
+        "week_uptime": 100,
+        "week_line": "0,13 72,13",
+        "week_summary": "100% · 7 days",
+        "backup": "Backup verified · 3:00 AM",
+        "last_check": "Last check · 1 min ago"
+    },
+    "sites": [
+        {
+            "name": "Maple Bikes website", "kind": "Website", "client": "Maple Bikes", "changed": true, "tickets": 1,
+            "preview_state": "Healthy", "preview_what": "2 PRs open",
+            "testing_state": "Healthy", "testing_what": "PR #497 · Repair page copy", "testing_age": "40 min ago",
+            "production_state": "Healthy", "production_what": "Release 22", "production_age": "6 days ago",
+            "releases": [["Release 22", "Nov 24"], ["Release 21", "Nov 19"]]
+        },
+        {
+            "name": "Maple Bikes Odoo", "kind": "Odoo", "client": "Maple Bikes",
+            "preview_state": "Stuck", "preview_what": "PR #796 · Setup incomplete", "preview_age": "Since 4:16 PM",
+            "testing_state": "Healthy", "testing_what": "Release 9", "testing_age": "9 hours ago",
+            "production_state": "Not live", "production_what": "Inventory cutover",
+            "week_line": false, "week_summary": "Not live",
+            "problems": [{"tone": "warning", "text": "PR #796 preview · Setup incomplete · No creation record", "first": "Replace preview", "second": "Keep"}],
+            "releases": [["No releases", ""]]
+        },
+        {
+            "name": "Harbor Supply Odoo", "kind": "Odoo", "client": "Harbor Supply", "tickets": 2,
+            "preview_state": "Healthy", "preview_what": "PR #840 · Shopify API 2026-10", "preview_age": "2 hours ago",
+            "testing_state": "Staff testing", "testing_what": "Odoo 20", "testing_age": "Since Nov 24",
+            "production_state": "Healthy", "production_what": "Release 31 · Odoo 18", "production_age": "12 days ago",
+            "week_uptime": 99.94, "week_line": "0,13 16.6,13 22.2,13.9 27.7,13 49.8,13 55.4,19.6 60.9,13 72,13",
+            "week_summary": "99.94% · 7 days · 1 dip, 6 min",
+            "problems": [{"tone": "secondary", "text": "Odoo 20 cutover · Staff testing · 6 days", "second": "Open checklist"}],
+            "releases": [["Release 31", "Nov 18"], ["Release 30", "Nov 12"]]
+        },
+        {
+            "name": "Cedar Dental website", "kind": "Odoo", "client": "Cedar Dental",
+            "testing_state": "Awaiting approval", "testing_what": "Release 15 · Listing cards", "testing_age": "3 hours ago",
+            "production_state": "Healthy", "production_what": "Release 14", "production_age": "4 days ago",
+            "problems": [{"tone": "secondary", "text": "Release 15 · No database changes · About 20 sec offline", "first": "Approve release", "second": "View changes"}],
+            "releases": [["Release 14", "Nov 26"], ["Release 13", "Nov 25"]]
+        },
+        {
+            "name": "Lakeside Rentals", "kind": "Website", "client": "Harbor Supply", "changed": true,
+            "testing_state": "Healthy", "testing_what": "Release 8", "testing_age": "9 hours ago",
+            "production_state": "Healthy", "production_what": "Release 8", "production_age": "9 hours ago",
+            "releases": [["Release 8", "Today"], ["Release 7", "Nov 21"]]
+        },
+        {
+            "name": "Launchplane", "kind": "Odoo", "client": "Director", "changed": true,
+            "testing_state": "Healthy", "testing_what": "Release 37", "testing_age": "2 hours ago",
+            "production_state": "Healthy", "production_what": "Release 37", "production_age": "2 hours ago",
+            "releases": [["Release 37", "Today"], ["Release 36", "Today"]]
+        },
+        {
+            "name": "Pine Street Books", "kind": "Website", "client": "Director",
+            "testing_state": "Healthy", "testing_what": "Release 12", "testing_age": "3 days ago",
+            "production_state": "Healthy", "production_what": "Release 12", "production_age": "3 days ago",
+            "releases": [["Release 12", "Nov 27"]]
+        },
+        {
+            "name": "Birch Prints", "kind": "App", "client": "Director",
+            "preview_state": "Healthy", "preview_what": "1 PR open",
+            "testing_state": "Healthy", "testing_what": "Release 58", "testing_age": "1 day ago",
+            "production_state": "Healthy", "production_what": "Release 58", "production_age": "1 day ago",
+            "releases": [["Release 58", "Yesterday"]]
+        },
+        {
+            "name": "Quarry Panel", "kind": "App", "client": "Director",
+            "testing_state": "Healthy", "testing_what": "Release 40", "testing_age": "2 days ago",
+            "production_state": "Healthy", "production_what": "Release 40", "production_age": "2 days ago",
+            "releases": [["Release 40", "Nov 28"]]
+        },
+        {
+            "name": "Night Owl Bot", "kind": "Bot", "client": "Director",
+            "testing_state": "Paused", "testing_what": "Release 9",
+            "production_state": "Healthy", "production_what": "Release 9", "production_age": "11 days ago",
+            "releases": [["Release 9", "Nov 19"]]
+        }
+    ],
+    "bad_day": {
+        "Maple Bikes website": {
+            "starts_open": true,
+            "production_state": "Down", "production_what": "Release 22 · 502 on /health", "production_age": "4 min",
+            "week_uptime": 99.1, "week_line": "0,13 60.9,13 66.5,17.4 72,24", "week_summary": "99.1% · 7 days · down now",
+            "problems": [{"tone": "danger", "text": "Release 22 · 502 on /health · Down 4 min · Release 21 ready", "first": "Roll back to Release 21", "second": "Retry check"}]
+        },
+        "Harbor Supply Odoo": {
+            "production_state": "Stuck", "production_what": "Health check · 34 min old", "production_age": false,
+            "last_check": "Last check · 34 min ago",
+            "problems": [
+                {"tone": "warning", "text": "Release 31 · Last check 34 min ago · Checker not answering", "first": "Run check"},
+                {"tone": "secondary", "text": "Odoo 20 cutover · Staff testing · 6 days", "second": "Open checklist"}
+            ]
+        },
+        "Cedar Dental website": {
+            "changed": true, "testing_state": "Healthy",
+            "production_state": "Release failed", "production_what": "Release 14 still live", "production_age": "2 min ago",
+            "problems": [{"tone": "warning", "text": "Release 15 · Failed at database migration · Release 14 still live", "first": "Retry release", "second": "View log"}]
+        },
+        "Lakeside Rentals": {
+            "testing_what": "Release 9", "testing_age": "5 min ago",
+            "production_state": "Deploying", "production_what": "Release 9 · Step 2 of 4", "production_age": "1 min",
+            "problems": [{"tone": "info", "text": "Release 9 · Migrating database · 1 min", "second": "View log"}]
+        },
+        "Pine Street Books": {
+            "production_state": "Backup overdue", "production_what": "Release 12 · Last backup 2 days ago", "production_age": false,
+            "backup": "Last verified backup · Nov 28",
+            "problems": [{"tone": "warning", "text": "Last verified backup · Nov 28, 3:00 AM · Last two runs failed", "first": "Run backup", "second": "View log"}]
+        }
+    }
+}
