@@ -11,9 +11,16 @@ pytestmark = needs_test_bed
 PROBE = Path(__file__).with_name("bed_website.py").read_text()
 
 
-def test_a_websites_form_arrives_or_says_it_failed_while_its_private_values_and_build_change() -> None:
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("settings", id="a form arrives or says it failed while a value and the build change"),
+        pytest.param("database", id="both parts of a site with a database change and restore their keys on its own data"),
+    ],
+)
+def test_a_website_keeps_serving_with_its_own_private_values(case: str) -> None:
     try:
-        proof = odoo_exec("worker", "/venv/bin/python", "-", "settings", build_of(RUN), given=PROBE)
+        proof = odoo_exec("worker", "/venv/bin/python", "-", case, build_of(RUN), given=PROBE)
     except CalledProcessError as error:
         pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
     print(proof, end="")  # noqa: T201

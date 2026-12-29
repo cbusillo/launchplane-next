@@ -504,9 +504,8 @@ class BedLanes(Lanes):
                     "public_host": addresses.host if addresses else lane.route.public_host,
                 }
             )
-            odoo_settings = bool(accepted.settings_change and description.odoo)
             destination_checks, destination_refusal = self.private_destination_proof(
-                source, candidate, description, original, lane.route, verdict, witness, settings_only=odoo_settings
+                source, candidate, description, original, lane.route, verdict, witness, settings_only=accepted.settings_on_copy
             )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
@@ -551,7 +550,7 @@ class BedLanes(Lanes):
                 return self.old_site_refusal(source, current.lane(target.product, target.lane), accepted) or forward()
 
             def verify(action: VerifyReleaseBackup) -> None:
-                self.verify_release_copy(action, proof, check_host_backup, settings_only=odoo_settings)
+                self.verify_release_copy(action, proof, check_host_backup, settings_only=accepted.settings_on_copy)
                 recovery.verified(switching=action.switching)
 
             with recover_deferred_backup(production, candidate, serving.container if serving else "", witness, recovery):
@@ -590,7 +589,7 @@ class BedLanes(Lanes):
                     forward=may_switch if accepted.old_site else forward,
                     destination_checks=destination_checks,
                     destination_refusal=destination_refusal,
-                    settings_only=odoo_settings,
+                    settings_only=accepted.settings_on_copy,
                 )
             old_site = accepted.old_site
             if old_site and (result.outcome, result.container_receiving_visitors) == (
@@ -1015,8 +1014,8 @@ class BedLanes(Lanes):
             original = target.model_copy(update={"run": previous.run_for(target.lane)})
             old = host.odoo_private_values(original, names=previous.odoo.production_key_names)
             if previous.odoo_bundle is None:
-                variables = host.read_private_variables(original, previous.private_variables)
-                old.update({name: variables[variable].encode() for variable, name in previous.private_variables.items()})
+                variables = host.read_private_variables(original, previous.job_variables)
+                old.update({name: variables[variable].encode() for variable, name in previous.job_variables.items()})
         new = host.odoo_private_values(
             target.model_copy(update={"run": description.run}),
             validate_empty=declared is not None,
@@ -1244,7 +1243,7 @@ class BedLanes(Lanes):
         if untested and not accepted.retry:
             raise Stopped("This version has not passed on Testing with fresh production data. Request the release again.")
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
-        if stateless and not accepted.first_production and not (accepted.settings_change and accepted.description.odoo):
+        if stateless and not accepted.first_production and not accepted.settings_on_copy:
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
         elif accepted.rollback and (serving is None or not serving.data_set or accepted.description.database is None):

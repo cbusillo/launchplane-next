@@ -207,6 +207,52 @@ def test_only_a_plain_websites_production_gets_its_private_values(tmp_path: Path
         assert not secrets
 
 
+def test_each_part_of_a_website_with_a_database_gets_only_its_own_files_from_one_version_and_testing_never_a_live_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    website = Product.model_validate(
+        {
+            "database": {"image": "postgres:18"},
+            "production_settings": {"KEY": "site", "ADDRESS": "address"},
+            "background_service": {"command": ["work"], "production_settings": {"KEY": "job"}},
+        }
+    )
+    for setting, folder, words in (
+        ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", "production", "operator"),
+        ("LAUNCHPLANE_ODOO_SETTINGS_DIR", "next", "saved"),
+        ("LAUNCHPLANE_TEST_SETTINGS_DIR", "testing", "test"),
+    ):
+        monkeypatch.setenv(setting, str(tmp_path / words))
+        files = tmp_path / words / TARGET.product / folder
+        files.mkdir(parents=True)
+        for name in ("site", "job", "address"):
+            (files / name).write_text(f"{words}-{name}")
+    (tmp_path / "test" / TARGET.product / "testing" / "address").unlink()
+
+    def start(lane: str, version: str | None) -> tuple[dict[str, str], ...]:
+        docker = RecordingDocker()
+        host = database_made(docker)
+        host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+        monkeypatch.setattr(host.images, "ensure", Mock())
+        run = website.model_copy(update={"odoo_bundle": version}).run_for(lane)
+        target = TARGET.model_copy(update={"lane": lane, "run": run})
+        host.prepare_build(target)
+        host.start_instance(target, WEB, LINK)
+        host.start_background_service(target, WEB, LINK, ["work"], GENERATION)
+        parts = [given_to(docker, part) for part in (WEB, BACKGROUND_SERVICE)]
+        assert {part["KEY"] for part in parts if "KEY" in part} <= ContainerHost(docker.as_client(), "test").read_secrets()
+        return tuple({name: part[name] for name in ("KEY", "ADDRESS") if name in part} for part in parts)
+
+    for version, words in ((None, "operator"), ("next", "saved")):
+        web = {"KEY": f"{words}-site", "ADDRESS": f"{words}-address"}
+        assert start("production", version) == (web, {"KEY": f"{words}-job"})
+        assert start("testing", version) == ({"KEY": "test-site"}, {"KEY": "test-job"})
+        assert start("preview-1", version) == ({}, {})
+    (tmp_path / "saved" / TARGET.product / "next" / "job").unlink()
+    with pytest.raises(ContainerHostRefused, match="job"):
+        start("production", "next")
+
+
 def test_a_missing_private_value_stops_a_plain_website_before_anything_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1007,7 +1007,8 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
-        self.read_private_variables(target, target.run.private_variables)
+        for variables in (target.run.private_variables, target.run.background_variables):
+            self.read_private_variables(target, variables)
         if (jobs := target.run.jobs) is not None:
             self.read_private_variables(target, jobs.settings)
 
@@ -1449,6 +1450,7 @@ class ContainerHost:
         name = background_service_container_of(instance)
         options = part_options(target, name, "background-service", networks, command)
         with attempting(f"Starting the background service of the instance {instance}", self.address):
+            options = with_private_variables(options, self.read_private_variables(target, target.run.background_variables))
             if (jobs := target.run.jobs) is not None:
                 if target.lane != jobs.lane or use is None or use.files is None:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
@@ -1551,7 +1553,9 @@ class ContainerHost:
         if target.lane == "production" and target.run.odoo_bundle is not None:
             values = self.odoo_private_values(target, names=settings.values())
             return {variable: values[name].decode() for variable, name in settings.items()}
-        return self.read_private_inputs(target.product, target.lane, dict(settings)) if settings else {}
+        # Testing may do without a value, such as a payment key. A live site may not.
+        optional = tuple(settings) if target.lane == "testing" else ()
+        return self.read_private_inputs(target.product, target.lane, dict(settings), optional=optional) if settings else {}
 
     def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)

@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -6682,43 +6683,76 @@ class TestReleaseReviews(HttpCase):
         )
         return target, second_reading
 
-    def test_a_plain_websites_saved_values_reach_production_through_its_own_settings_release(self) -> None:
-        serving, _ = self._website_candidate()
-        self.product["description"] = {"production_settings": {"MAIL_KEY": "mail"}}
-        director = self._director()
-        released = ProductDescription.model_validate(serving["accepted_description"])
-        active = self.production_source.model_copy(
-            update={
-                "data_set": None,
-                "build": BUILD,
-                "generation": serving.generation,
-                "settings_revision": released.settings_revision,
-            }
-        )
-        env = self.env(user=director.ids[0], su=False)
+    def _active_website(self, serving: MoveRequest, data_set: str | None) -> RunningInstance:
+        revision = ProductDescription.model_validate(serving["accepted_description"]).settings_revision
+        update = {"data_set": data_set, "build": BUILD, "generation": serving.generation, "settings_revision": revision}
+        return self.production_source.model_copy(update=update)
+
+    # Saves values on Keys when there are any, or else restores the previous ones, and runs the release to its end.
+    def _change_keys(
+        self, env: api.Environment, root: Path, serving: MoveRequest, data_set: str | None, **values: str
+    ) -> tuple[MoveRequest, Path]:
+        active = self._active_website(serving, data_set)
         asked: dict[str, JsonValue] = {"product": str(self.product.name), "baseline": serving.ids[0]}
+        folder = root / "versions" / str(self.product.name)
         with (
-            TemporaryDirectory() as directory,
-            patch.object(production_secrets, "odoo_bundle_root", return_value=Path(directory)),
+            patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": str(root / "operator")}),
+            patch.object(production_secrets, "odoo_bundle_root", return_value=root / "versions"),
             patch.object(production_secrets, "read_production", return_value=rollback.ProductionReading(active, True, 0)),
             patch.object(production_secrets, "lane_host", return_value=Mock(id=False, is_default=True)),
         ):
-            saved = production_secrets.save_from_session(env, {**asked, "action": "save", "values": {"mail": "invented"}})
-            self.assertEqual(saved.status, 200, saved.body)
-            path = Path(directory) / str(self.product.name) / production_secrets.WAITING
-            version = production_secrets.Waiting.model_validate_json(path.read_bytes()).version
-            applied = production_secrets.save_from_session(env, {**asked, "action": "apply", "expected": version})
+            action: dict[str, JsonValue] = {"action": "previous"}
+            if values:
+                saved = production_secrets.save_from_session(env, {**asked, "action": "save", "values": dict(values)})
+                self.assertEqual(saved.status, 200, saved.body)
+                waiting = production_secrets.Waiting.model_validate_json((folder / production_secrets.WAITING).read_bytes())
+                action = {"action": "apply", "expected": waiting.version}
+            applied = production_secrets.save_from_session(env, asked | action)
             self.assertEqual(applied.status, 200, applied.body)
         request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
-        self.assertNotIn("invented", str(request.read()))
         release = self.store.accepted_release(str(request.generation))
         if release is None:
             self.fail("The saved values did not reach the release worker.")
+        released = ProductDescription.model_validate(serving["accepted_description"])
+        version = str(release.description.odoo_bundle)
         self.assertEqual(release.description, released.model_copy(update={"odoo_bundle": version}))
-        check = Mock()
-        BedLanes(Mock(), Mock(), self.store).require_release_start(release, active, str(request.generation), check)
+        lanes, check = BedLanes(Mock(), Mock(), self.store), Mock()
+        lanes.require_release_start(release, active, str(request.generation), check)
         check.assert_called_once()
-        self._finish_production(request, data_set=None)
+        if data_set:
+            verified = Mock(switching=True, facts=self.snapshot.facts)
+            lanes.verify_release_copy(verified, release.invitation, check, settings_only=release.settings_on_copy)
+        self._finish_production(request, data_set=data_set)
+        return request, folder / version
+
+    def test_a_website_with_a_database_changes_and_restores_the_keys_of_both_its_parts_on_its_own_data(self) -> None:
+        self.product["description"] = {
+            "database": {"image": "postgres:18"},
+            "production_settings": {"KEY": "site"},
+            "background_service": {"command": ["work"], "production_settings": {"KEY": "job"}},
+        }
+        serving = self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "production")
+        env = self.env(user=self._director().ids[0], su=False)
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            files = root / "operator" / str(self.product.name) / "production"
+            files.mkdir(parents=True)
+            for name in ("site", "job"):
+                (files / name).write_text(f"first-{name}")
+            changed, version = self._change_keys(env, root, serving, "production", job="invented")
+            self.assertNotIn("invented", str(changed.read()))
+            self.assertEqual([(version / name).read_text() for name in ("site", "job")], ["first-site", "invented"])
+            _, version = self._change_keys(env, root, changed, "production")
+            self.assertEqual([(version / name).read_text() for name in ("site", "job")], ["first-site", "first-job"])
+
+    def test_a_plain_websites_saved_values_reach_production_through_its_own_settings_release(self) -> None:
+        serving, _ = self._website_candidate()
+        self.product["description"] = {"production_settings": {"MAIL_KEY": "mail"}}
+        env = self.env(user=self._director().ids[0], su=False)
+        with TemporaryDirectory() as directory:
+            request, folder = self._change_keys(env, Path(directory).resolve(), serving, None, mail="invented")
+        version = folder.name
+        self.assertNotIn("invented", str(request.read()))
         proof = WebsiteInvitation(self.product.ids[0], str(self.product.name), BASELINE, self.proof.invited_at)
         declared = self.store.description(self.product)
         kept = self.store.accepted_values(self.env, proof, declared)

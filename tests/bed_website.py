@@ -312,6 +312,192 @@ def exercise_settings(base: str) -> None:
             site.check_forms(build, "saved")
 
 
+# A website that keeps notes and a job that signs one note a second, each saying which private values its process has.
+NOTES = """
+import json, os, signal, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import psycopg2
+
+def run(statement, *values):
+    with psycopg2.connect(connect_timeout=3) as connection, connection.cursor() as cursor:
+        cursor.execute(statement, values)
+        return cursor.fetchall() if cursor.description else []
+
+has = json.dumps({name: os.environ[name] for name in ("SITE_KEY", "JOB_KEY", "ADDRESS") if name in os.environ})
+
+class Notes(BaseHTTPRequestHandler):
+    def answer(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        notes = [body for [body] in run("SELECT body FROM notes ORDER BY id")]
+        [[jobs]] = run("SELECT coalesce((SELECT has FROM jobs ORDER BY id DESC LIMIT 1), 'null')")
+        self.answer({"site": json.loads(has), "job": json.loads(jobs), "notes": notes})
+
+    def do_POST(self):
+        run("INSERT INTO notes (body) VALUES (%s)", self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.answer("kept")
+
+    def log_message(self, *args):
+        pass
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if sys.argv[1:] == ["job"]:
+    while True:
+        run("INSERT INTO jobs (has) VALUES (%s)", has)
+        time.sleep(1)
+if "SITE_KEY" not in os.environ:
+    sys.exit("This site needs its key.")
+run("CREATE TABLE IF NOT EXISTS notes (id serial PRIMARY KEY, body text NOT NULL)")
+run("CREATE TABLE IF NOT EXISTS jobs (id serial PRIMARY KEY, has text NOT NULL)")
+ThreadingHTTPServer(("", 80), Notes).serve_forever()
+"""
+KEY_FILES = {"SITE_KEY": "site-key", "ADDRESS": "address", "JOB_KEY": "job-key"}
+
+
+def keys_saying(word: str) -> dict[str, str]:
+    return {name: f"fixture-{word}-{file}" for name, file in KEY_FILES.items()}
+
+
+@dataclass
+class NotesSite:
+    host: ContainerHost
+    proxy: TraefikProxy
+    product: str
+    image: str
+    origin: str
+    description: Product
+    data_sets: set[str | None] = field(default_factory=set[str | None])
+
+    def lanes(self, description: Product) -> Lanes:
+        return Lanes(self.host, self.proxy, lambda _name: description)
+
+    def move(self, lane: str, description: Product, *, first: bool = False) -> None:
+        by = Witness(generation=new_generation(), attempt=1)
+        lanes = self.lanes(description)
+        active = lanes.read(Scope(lane=(self.product, lane))).lane(self.product, lane).active
+        target = LaneBuild(
+            product=self.product, lane=lane, build=self.image, settings_revision=description.settings_revision_for(lane)
+        )
+        if lane != "production":
+            result = lanes.move(target, by.generation, by.attempt, by)
+        else:
+            with patch.object(self.host, "require_merge_snapshot"):
+                result = lanes.move_with_backup(
+                    target,
+                    by.generation,
+                    by.attempt,
+                    by,
+                    first_production=first,
+                    backup=(1, lambda _step: None),
+                    check_host_backup=lambda: None,
+                    original=None if first else self.description,
+                    original_instance=active,
+                    settings_only=not first,
+                    writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
+                )
+            self.description = description
+            self.data_sets.add(result.data_set)
+        assert result.outcome is Outcome.SWITCHED, result
+
+    def ask(self, lane: str, note: str = "") -> dict[str, Any]:
+        headers = {"Host": web_address_of(self.product, lane)}
+        method = "POST" if note else "GET"
+        answer = requests.request(method, self.origin, data=note, headers=headers, timeout=10, verify=False)  # noqa: S501
+        answer.raise_for_status()
+        return {} if note else answer.json()
+
+    def check(self, lane: str, site: dict[str, str], job: dict[str, str], notes: list[str]) -> None:
+        said: dict[str, Any] = {}
+        for _ in range(40):
+            said = self.ask(lane)
+            if said["job"] == job:
+                break
+            sleep(0.5)
+        assert said == {"site": site, "job": job, "notes": notes}
+        print(json.dumps({"lane": lane} | said), flush=True)  # noqa: T201
+
+    def environments(self, lane: str) -> str:
+        found = self.host.client.containers.list(all=True, filters={"label": f"launchplane.product={self.product}"})
+        return json.dumps([part.attrs["Config"] for part in found if part.labels["launchplane.lane"] == lane])
+
+    def remove(self) -> None:
+        for lane in ("testing", "production"):
+            lanes, scope = self.lanes(self.description), Scope(lane=(self.product, lane))
+            lanes.retire(self.product, lane, witness=Witness(generation=new_generation(), attempt=1))
+            data = lanes.read(scope).lane(self.product, lane).data_sets
+            for pair in sorted(data, key=lambda item: item.copy_of is None):
+                by = Witness(generation=new_generation(), attempt=1)
+                lanes.retire(self.product, lane, delete_data_set=pair.data_set, witness=by)
+            left = lanes.read(scope).lane(self.product, lane)
+            assert not (left.instances or left.background_services or left.data_sets or left.route.names)
+
+
+def exercise_database_keys(base: str) -> None:
+    urllib3.disable_warnings()
+    host = ContainerHost.from_environment()
+    origin = public_ingress(host.address, None)
+    assert origin
+    product = f"notes-proof-{uuid4().hex[:10]}"
+    image = f"launchplane-test-{product}:one"
+    command = ["python3", "-u", "-c", NOTES]
+    declared = Product.model_validate(
+        {
+            "database": {"image": "postgres:18-alpine"},
+            "production_settings": {name: KEY_FILES[name] for name in ("SITE_KEY", "ADDRESS")},
+            "background_service": {"command": ["job"], "production_settings": {"JOB_KEY": "job-key"}},
+        }
+    )
+    with TemporaryDirectory() as folder, closing(host.client):
+        root = Path(folder).resolve()
+        for setting, path, word in (
+            ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", f"operator/{product}/production", "first"),
+            ("LAUNCHPLANE_ODOO_SETTINGS_DIR", f"versions/{product}/original", "first"),
+            ("LAUNCHPLANE_ODOO_SETTINGS_DIR", f"versions/{product}/next", "next"),
+            ("LAUNCHPLANE_TEST_SETTINGS_DIR", f"test/{product}/testing", "test"),
+        ):
+            os.environ[setting] = str(root / path.partition("/")[0])
+            (root / path).mkdir(parents=True)
+            for name, value in keys_saying(word).items():
+                (root / path / KEY_FILES[name]).write_text(value)
+        (root / "test" / product / "testing" / "address").unlink()
+        host.images.ensure(base, published=True)
+        recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps(command)}\nCMD []\n"
+        host.client.images.build(fileobj=io.BytesIO(recipe.encode()), tag=image, network_mode="none", rm=True)
+        site = NotesSite(host, TraefikProxy(host, attached_address=host.address), product, image, origin, declared)
+        try:
+            exercise_notes(site, declared)
+        finally:
+            site.remove()
+            host.client.images.remove(image, force=True)
+
+
+def exercise_notes(site: NotesSite, declared: Product) -> None:
+    def parts(word: str, *site_keys: str) -> tuple[dict[str, str], dict[str, str]]:
+        keys = keys_saying(word)
+        return {name: keys[name] for name in site_keys}, {"JOB_KEY": keys["JOB_KEY"]}
+
+    notes: list[str] = []
+    site.move("production", declared, first=True)
+    for version, word in (("", "first"), ("next", "next"), ("original", "first")):
+        if version:
+            site.move("production", declared.model_copy(update={"odoo_bundle": version}))
+        site.check("production", *parts(word, "SITE_KEY", "ADDRESS"), notes)
+        notes.append(f"written while the keys were {version or 'the first ones'}")
+        site.ask("production", notes[-1])
+    site.check("production", *parts("first", "SITE_KEY", "ADDRESS"), notes)
+    assert len(site.data_sets) == 1, site.data_sets
+
+    site.move("testing", declared)
+    site.check("testing", *parts("test", "SITE_KEY"), [])
+    environments = site.environments("testing")
+    assert not [value for word in ("first", "next") for value in keys_saying(word).values() if value in environments]
+
+
 ADDRESS = "form.example.invalid"
 OLD, FRONT, INGRESS = "old-web", "old-front", "old-ingress"
 REGISTRY_IMAGE = "registry:2"
@@ -542,4 +728,5 @@ def exercise_takeover(base: str) -> None:
 
 
 if __name__ == "__main__":
-    {"settings": exercise_settings, "takeover": exercise_takeover}[sys.argv[1]](sys.argv[2])
+    cases = {"settings": exercise_settings, "database": exercise_database_keys, "takeover": exercise_takeover}
+    cases[sys.argv[1]](sys.argv[2])
