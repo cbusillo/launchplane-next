@@ -31,9 +31,9 @@ from tests.test_bed_people import rpc, signed_in
 
 pytestmark = needs_test_bed
 # Two published versions of one website. The Server header says which one answers.
-OLD = "nginx@sha256:901e593c95dc85f5a729f5765516321366ef4ac401821431d408897e95287d0a"
-NEW = "nginx@sha256:fed7e14be83cbd2661a75cdc5b872d936cf155d46c327084d30b8df19ae88d72"
-SAYS = {OLD: "nginx/1.30.6", NEW: "nginx/1.31.8"}
+OLD = "httpd@sha256:968c8b4098fcecb473762b45f6c541a3b2b2cfab2caccb1edbd2cece071ef160"
+NEW = "httpd@sha256:0136c2d4462f3b8ecc92bea70efdfef4d06523999ae8d7aa533969dea6db4576"
+SAYS = {OLD: "Apache/2.4.66 (Unix)", NEW: "Apache/2.4.67 (Unix)"}
 
 # A live website that Launchplane already released once, with the Client who accepts its next version.
 SEED = """
