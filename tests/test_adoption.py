@@ -147,7 +147,14 @@ def test_a_website_moves_the_database_its_own_address_names(legacy: dict[str, di
     assert (pair.database, pair.filestore_path) == ("my shop", None)
 
 
-@pytest.mark.parametrize("env", [(), ("DATABASE_URL=postgresql://shop:half#word@old-db:5432/shop",)])
+@pytest.mark.parametrize(
+    "env",
+    [
+        (),
+        ("DATABASE_URL=postgresql://shop:half#word@old-db:5432/shop",),
+        ("DATABASE_URL=host=old-db user=shop password=invented",),
+    ],
+)
 def test_a_website_that_names_no_database_never_moves_the_clusters_default_one(
     legacy: dict[str, dict[str, object]], proof: Adoption, env: tuple[str, ...]
 ) -> None:

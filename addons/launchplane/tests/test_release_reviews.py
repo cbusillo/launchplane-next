@@ -1868,11 +1868,25 @@ class TestReleaseReviews(HttpCase):
     def test_a_live_website_is_rehearsed_for_its_database_until_its_first_release(self) -> None:
         self.product["production_use"] = LIVE
         self.product.public_address = "https://site.example.invalid"
-        for database, rehearsed in ((None, 0), ({"image": "postgres:18"}, 1)):
-            self.product["description"] = {"database": database}
-            with patch.object(release_reviews.ProductionStorage, "for_registration", return_value=None) as storage:
+        lane = LaneReading("site", "production", LaneRoute(None, WrittenRoute("old-web", datetime.now(UTC))))
+
+        def rehearsed(description: Mapping[str, object]) -> list[bool]:
+            self.product["description"] = description
+            with (
+                patch.object(release_reviews.ProductionStorage, "for_registration"),
+                patch.object(release_reviews, "Lanes") as lanes,
+                patch.object(release_reviews, "rehearse_on_host") as rehearse,
+                patch.object(self.env.cr, "rollback"),
+            ):
+                lanes.return_value.read.return_value.lane.return_value = lane
                 release_reviews.rehearse_if_needed(self.env, self.product, BUILD)
-                self.assertEqual(storage.call_count, rehearsed)
+            return [call.args[1].keywords["keeps_files"] for call in rehearse.call_args_list]
+
+        shop = {"database": {"image": "postgres:18"}}
+        self.assertEqual([rehearsed(each) for each in ({}, shop, ODOO_DESCRIPTION)], [[], [False], [True]])
+        released = self._testing_request(BUILD, requested=False)
+        released.write({"lane": "production", "release_verdict": Verdict.COMMITTED})
+        self.assertEqual(rehearsed(shop), [])
 
     def _adopt_live_site(self, description: Mapping[str, object]) -> None:
         product = records(self.env, Product).create(

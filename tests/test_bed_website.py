@@ -22,12 +22,9 @@ def test_a_websites_form_arrives_or_says_it_failed_while_its_private_values_and_
 # It turns the control guest into an old tool's host, so each case needs a pair of its own.
 def take_over_on_control(exercise: str, *others: str, base: str = "") -> None:
     worker = on_control(f"{odoo_compose()} ps -q worker").strip()
-    image = on_control(f"docker inspect --format '{{{{.Config.Image}}}}' {worker}").strip()
+    image = on_control(f"docker inspect --format '{{{{.Image}}}}' {worker}").strip()
     plugins = "/usr/libexec/docker/cli-plugins"
-    tools = (
-        "-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro "
-        f"-v {plugins}:{plugins}:ro -v /srv/launchplane:/srv/launchplane"
-    )
+    tools = f"-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro -v {plugins}:{plugins}:ro"
     run = f"docker run --rm -i --user 0 --network host --add-host form.example.invalid:127.0.0.1 {tools}"
     arguments = " ".join((exercise, base or image, *others))
     try:

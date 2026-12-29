@@ -218,31 +218,39 @@ Swarm restarts a container that Launchplane stops, so the adoption refuses a Swa
 window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
 use the site while that runs.
 
-1. Turn off deploys and scheduled jobs for both services in the tool that made them. Check that the database's data
-   folder is on a named volume. Swarm deletes an unnamed one with its container.
-2. Write the Compose project from the services themselves. It holds their passwords, so keep the file private. Add any user,
-   secret, config, limit or health check the services have. `NETWORK` is the overlay they share.
+1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
+   server and check them. Name the parts for the commands below. The database's data folder must be on a named volume,
+   because Swarm deletes an unnamed one with its container.
+
+   ```sh
+   WEB=old-web DATABASE=old-db VOLUME=old-db-data
+   docker volume inspect --format '{{.Mountpoint}}' "$VOLUME"
+   ```
+
+2. Write the Compose project from the services themselves. It holds their passwords, so keep the file private and delete it with
+   the old site. Add any user, secret, config, limit or health check the services have. Their networks must be attachable.
 
    ```sh
    umask 077
-   docker service inspect "$WEB" "$DATABASE" | jq --arg network "$NETWORK" '
-     (map(.Spec.TaskTemplate.ContainerSpec.Mounts // [] | .[]) | map(select(.Type == "volume"))) as $volumes
+   docker service inspect "$WEB" "$DATABASE" | jq '
+     def literal: gsub("\\$"; "$$");
+     map(.Spec | . + {run: .TaskTemplate.ContainerSpec, nets: (.TaskTemplate.Networks // .Networks // [])}) as $specs
      | {
-         services: (map(.Spec as $spec | $spec.TaskTemplate.ContainerSpec as $run | {
-           key: $spec.Name,
+         services: ($specs | map({
+           key: .Name,
            value: ({
-             container_name: $spec.Name,
-             image: $run.Image,
-             environment: (($run.Env // []) | map(gsub("\\$"; "$$"))),
-             volumes: (($run.Mounts // []) | map({type: .Type, source: .Source, target: .Target, read_only: (.ReadOnly // false)})),
-             networks: ["old"],
+             container_name: .Name,
+             image: .run.Image,
+             entrypoint: (.run.Command | if . then map(literal) else null end),
+             command: (.run.Args | if . then map(literal) else null end),
+             environment: ((.run.Env // []) | map(literal)),
+             volumes: ((.run.Mounts // []) | map({type: .Type, source: .Source, target: .Target, read_only: .ReadOnly} | del(.[] | nulls))),
+             networks: (.nets | map({key: .Target, value: {aliases: (.Aliases // [])}}) | from_entries),
              restart: "always"
-           }
-           + (if $run.Command then {entrypoint: ($run.Command | map(gsub("\\$"; "$$")))} else {} end)
-           + (if $run.Args then {command: ($run.Args | map(gsub("\\$"; "$$")))} else {} end))
+           } | del(.[] | nulls))
          }) | from_entries),
-         networks: {old: {external: true, name: $network}},
-         volumes: ($volumes | map({key: .Source, value: {external: true}}) | from_entries)
+         networks: ([$specs[].nets[].Target] | unique | map({key: ., value: {external: true, name: .}}) | from_entries),
+         volumes: ([$specs[].run.Mounts[]? | select(.Type == "volume").Source] | map({key: ., value: {external: true}}) | from_entries)
        }' > old-site.json
    docker compose -p old-site -f old-site.json config --quiet
    ```
@@ -253,14 +261,15 @@ use the site while that runs.
    ```sh
    for service in "$WEB" "$DATABASE"; do
      docker service update --detach --constraint-add 'node.labels.old-site==held' --replicas 0 "$service"
-     while [ -n "$(docker ps -aq --filter "label=com.docker.swarm.service.name=$service")" ]; do sleep 1; done
+     while [ -n "$(docker ps -q --filter "label=com.docker.swarm.service.name=$service")" ]; do sleep 1; done
    done
    ```
 
-4. Check that nothing runs on the database's volume, then start the pair. Two PostgreSQL servers on one volume damage it.
+4. Start the pair, but only if nothing runs on the database's volume. Two PostgreSQL servers on one volume damage it.
 
    ```sh
-   test -z "$(docker ps -q --filter "volume=$VOLUME")" && docker compose -p old-site -f old-site.json up --detach
+   running=$(docker ps -q --filter "volume=${VOLUME:?}") && test -z "$running" &&
+     docker compose -p old-site -f old-site.json up --detach
    ```
 
 5. Open the site and compare its data. The containers keep the services' names, so the old proxy still finds them. Then put

@@ -274,8 +274,9 @@ def source_layout(database: dict[str, object], web: dict[str, object], *, keeps_
     if keeps_files:
         name = variable_value(web_env, "ODOO_DB_NAME") or variable_value(env, "POSTGRES_DB") or login
     else:
-        name = unquote(urlsplit(variable_value(web_env, "DATABASE_URL") or "").path.removeprefix("/"))
-        if not name:
+        address = urlsplit(variable_value(web_env, "DATABASE_URL") or "")
+        name = unquote(address.path.removeprefix("/"))
+        if address.scheme not in ("postgres", "postgresql") or not name:
             unnamed = "The old site's DATABASE_URL does not name its database."
             raise ContainerHostRefused(unnamed)
     files = variable_value(web_env, "ODOO_DATA_DIR") or "/var/lib/odoo"

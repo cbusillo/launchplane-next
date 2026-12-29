@@ -667,14 +667,11 @@ class Pair:
     client: docker.DockerClient
 
     def tasks(self, service: str) -> list[Container]:
-        return self.client.containers.list(all=True, filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
+        return self.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
 
     def swap(self) -> None:
         services: dict[str, dict[str, Any]] = {}
         for name in (OLD, DB):
-            docker_command("service", "update", "--detach", "--constraint-add", HOLD, "--replicas", "0", name)
-            while self.tasks(name):
-                sleep(0.2)
             service: dict[str, Any] = json.loads(docker_command("service", "inspect", name))[0]
             spec = service["Spec"]["TaskTemplate"]["ContainerSpec"]
             services[name] = {
@@ -687,6 +684,10 @@ class Pair:
                 "networks": ["old"],
                 "restart": "always",
             }
+        for name in (OLD, DB):
+            docker_command("service", "update", "--detach", "--constraint-add", HOLD, "--replicas", "0", name)
+            while self.tasks(name):
+                sleep(0.2)
         assert not docker_command("ps", "--quiet", "--filter", f"volume={VOLUME}")
         networks = {"old": {"external": True, "name": INGRESS}}
         volumes = {VOLUME: {"external": True}}
@@ -729,12 +730,19 @@ def entries_in(site: Website, container: str, login: str, database: str) -> list
     return entries
 
 
+WRITE_PROFILE = """
+import pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+folder.mkdir(mode=0o700, exist_ok=True)
+(folder / "source.json").write_text(sys.argv[2])
+"""
+
+
 def rehearse(site: Website, postgres: str) -> Adoption:
     client, host = site.host.client, site.host
-    folder = Path(str(DATA)) / f"adopt-{site.product}"
-    folder.mkdir(mode=0o700, exist_ok=True)
     serving = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
-    (folder / "source.json").write_text(json.dumps({"serving": serving}))
+    arguments = ["python3", "-c", WRITE_PROFILE, f"/data/adopt-{site.product}", json.dumps({"serving": serving})]
+    client.containers.run(OVERLAY_IMAGE, arguments, volumes={str(DATA): {"bind": "/data", "mode": "rw"}}, remove=True)
     lane = site.lanes.read(Scope(lane=(site.product, "production"), storage=False)).lane(site.product, "production")
     address, settings, build = f"https://{ADDRESS}", site.description.settings_revision, site.images["one"]
     prepare_rehearsal(
@@ -814,7 +822,6 @@ def exercise_database(base: str, postgres: str) -> None:
     import_module("odoo.tools").config.parse_config([f"--addons-path={ADDONS}"])
     import_module("odoo.modules.module").initialize_sys_path()
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
-    Path(str(DATA)).mkdir(parents=True, exist_ok=True)
     host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))
     for image in (*TAKEOVER_IMAGES, postgres):
         if not host.images.has_image(image):
