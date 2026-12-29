@@ -1008,6 +1008,30 @@ class TestHome(TransactionCase):
             self.assertIn("again", call.kwargs["message"])
             self.assertNotIn("is back", call.kwargs["message"])
 
+    def test_one_unread_server_check_after_a_long_pause_or_release_sends_nothing(self) -> None:
+        started = datetime.now(UTC).replace(microsecond=0)
+        host = self._external_host()
+        for name, quiet in (("paused", home.PAUSED_CHECK), ("releasing", "")):
+            with self.subTest(name):
+                product = self._product(name)
+                number = product.ids[0]
+                records(self.env, LaneRegistration).create([{"product_id": number, "name": "production", "host_id": host.id}])
+                targets = home.production_targets(self.env)
+                at = started
+                home.save_public_checks(self.env, targets, {number: home.ManagedCheck(Outcome.HEALTHY, at=at)})
+                while at - started <= home.CHECK_GAP_GRACE:
+                    at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                    home.save_public_checks(self.env, targets, {number: home.ManagedCheck(Outcome.STUCK, quiet, at=at)})
+                at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at=at)
+                home.save_public_checks(self.env, targets, {number: unread})
+                with (
+                    patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+                    patch.object(home, "post_notice", return_value=True) as post,
+                ):
+                    self._checking_tick(at)
+                post.assert_not_called()
+
     def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
         old = datetime.now(UTC).replace(microsecond=0)
         now = old + timedelta(minutes=6)
