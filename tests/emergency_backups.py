@@ -4,6 +4,7 @@ import json
 import ssl
 import sys
 import time
+from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,10 +16,10 @@ STORAGE = "/nodes/drill/storage/pbs/content"
 
 
 class Backups(BaseHTTPRequestHandler):
-    config: dict[str, str]
+    config: Mapping[str, str]
     refuse: Path
     archives: ClassVar[list[dict[str, object]]] = []
-    snapshots: ClassVar[dict[str, dict[str, object]]] = {}
+    snapshots: ClassVar[dict[str, dict[str, str | int]]] = {}
 
     def reply(self, data: object, status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps({"data": data}).encode()
@@ -54,7 +55,7 @@ class Backups(BaseHTTPRequestHandler):
         sent = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
         now = int(time.time())
         if path == f"{GUEST}/snapshot":
-            self.snapshots[sent["snapname"][0]] = self.config | {"description": sent["description"][0], "snaptime": now}
+            self.snapshots[sent["snapname"][0]] = {**self.config, "description": sent["description"][0], "snaptime": now}
             self.reply(f"UPID:drill:vzsnapshot:{now}")
             return
         volume = f"pbs:backup/ct/104/{now}-{len(self.archives)}"
