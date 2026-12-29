@@ -271,18 +271,22 @@ def accepted_layout(parts: dict[str, dict[str, object]], proof: Adoption) -> Sto
 
 def old_address(web: dict[str, object]) -> SplitResult:
     address = urlsplit(variable_value(environment(web), "DATABASE_URL") or "")
-    redirected = REDIRECTS & parse_qs(address.query).keys()
+    redirected = REDIRECTS & parse_qs(address.query, keep_blank_values=True).keys()
     if address.scheme not in ("postgres", "postgresql") or redirected or not address.path.removeprefix("/"):
         unnamed = "The old site's DATABASE_URL does not name its database as postgresql://USER:PASSWORD@SERVER/DATABASE."
         raise ContainerHostRefused(unnamed)
     return address
 
 
+def networks_of(row: dict[str, object]) -> dict[str, object]:
+    return OBJECT.validate_python(OBJECT.validate_python(row.get("NetworkSettings")).get("Networks") or {})
+
+
 def check_old_address(web: dict[str, object], database: dict[str, object]) -> None:
-    joined = OBJECT.validate_python(OBJECT.validate_python(database.get("NetworkSettings")).get("Networks") or {})
-    networks = [OBJECT.validate_python(network) for network in joined.values()]
+    shared = networks_of(web).keys() & networks_of(database).keys()
+    networks = [OBJECT.validate_python(network) for name, network in networks_of(database).items() if name in shared]
     aliases = [alias for network in networks for alias in ENVIRONMENT.validate_python(network.get("Aliases") or [])]
-    if old_address(web).hostname not in (str(database.get("Name")).removeprefix("/"), *aliases):
+    if not shared or old_address(web).hostname not in (str(database.get("Name")).removeprefix("/"), *aliases):
         elsewhere = "The old site's DATABASE_URL leads to another server than the database container the profile names."
         raise ContainerHostRefused(elsewhere)
 

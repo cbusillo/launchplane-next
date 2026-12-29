@@ -228,6 +228,13 @@ use the site while that runs.
    python3 swap-swarm-pair.py swap WEB_SERVICE DATABASE_SERVICE
    ```
 
+   If only this site uses one of its networks, the script asks for another container there. Docker can lose such a network for
+   a moment when the site stops, and then the old site might not start again. Keep one there until the move is finished:
+
+   ```sh
+   docker run --detach --restart always --name keep-NETWORK --network NETWORK DATABASE_IMAGE sleep infinity
+   ```
+
 3. Open the site and compare its data. If anything is wrong, undo the swap. Then put [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site),
    with the site's own `web_port` and `health` and `"events": false`, and rehearse. The project is `old-site`, and each
    container has its service's name.
@@ -237,7 +244,8 @@ meets, so setting one back to 1 copy starts nothing. A new deploy from the old t
 on one volume damage it.
 
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
-`swap`. Then turn its deploys and jobs back on. Never run it while a takeover is under way or after one has finished.
+`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then turn the old deploys and jobs back
+on. Never run it while a takeover is under way or after one has finished.
 
 #### When going back stops being free
 

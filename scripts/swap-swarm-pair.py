@@ -4,6 +4,7 @@ Run by the host operator, with no other packages, on the server that runs both. 
 """
 
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -55,11 +56,14 @@ def mounts_of(spec: dict[str, Any]) -> list[dict[str, Any]]:
     return spec["TaskTemplate"]["ContainerSpec"].get("Mounts") or []
 
 
-# A server drops an overlay that no container uses, and can attach a container to it again only by name.
-def network_name(network: str) -> str:
-    name, attachable = docker("network", "inspect", "--format", "{{.Name}} {{.Attachable}}", network).split()
-    if attachable != "true":
+# A server loses an overlay for a moment when its last container leaves, and a container started then fails.
+def network_name(network: str, pair: set[str]) -> str:
+    found: dict[str, Any] = json.loads(docker("network", "inspect", network))[0]
+    name: str = found["Name"]
+    if not found["Attachable"]:
         refuse(f"The network {name} takes no plain containers, because it is not attachable.")
+    if not any(re.fullmatch("[a-f0-9]{64}", each) and each not in pair for each in found["Containers"]):
+        refuse(f"Only this site uses the network {name}, so it might not start again once stopped. Keep another container on it.")
     return name
 
 
@@ -77,7 +81,7 @@ def literal(values: list[str] | None) -> list[str]:
 
 
 # The same image and settings as the container that runs now, whatever the service's tag means by this time.
-def plain_container(name: str, spec: dict[str, Any], running: dict[str, Any]) -> dict[str, Any]:
+def plain_container(name: str, spec: dict[str, Any], running: dict[str, Any], pair: set[str]) -> dict[str, Any]:
     task: dict[str, Any] = spec["TaskTemplate"]
     endpoint: dict[str, Any] = spec.get("EndpointSpec") or {}
     networks, config = list[dict[str, Any]](task.get("Networks") or []), running["Config"]
@@ -99,43 +103,57 @@ def plain_container(name: str, spec: dict[str, Any], running: dict[str, Any]) ->
             | ({"source": each["Source"]} if each.get("Source") else {})
             for each in mounts_of(spec)
         ],
-        "networks": {network_name(each["Target"]): {"aliases": each.get("Aliases") or []} for each in networks},
+        "networks": {network_name(each["Target"], pair): {"aliases": each.get("Aliases") or []} for each in networks},
         "restart": "always",
     }
     return {key: value for key, value in container.items() if value}
 
 
-# Swarm deletes an unnamed volume with its container. PostgreSQL's image makes one beside a data folder mounted deeper.
-def check_volumes(name: str, spec: dict[str, Any], running: dict[str, Any]) -> None:
+# Swarm deletes an unnamed volume with its container.
+def check_named(name: str, spec: dict[str, Any], mounts: list[dict[str, Any]]) -> None:
     named = {each["Source"] for each in mounts_of(spec) if each.get("Source")}
-    mounts = {PurePosixPath(each["Destination"]): each for each in running["Mounts"]}
-    kept = list(mounts)
-    if data := next((each.removeprefix("PGDATA=") for each in running["Config"]["Env"] if each.startswith("PGDATA=")), ""):
-        around = [path for path in mounts if PurePosixPath(data).is_relative_to(path)]
-        if not around:
-            refuse(f"{name} keeps {data} inside its container, and stopping it would delete it.")
-        kept = [max(around, key=lambda path: len(path.parts))]
-    for path in kept:
-        if mounts[path]["Type"] == "volume" and mounts[path]["Name"] not in named:
-            refuse(f"{name} keeps {path} on an unnamed volume, and stopping it could delete it.")
+    for each in mounts:
+        if each["Type"] == "volume" and each["Name"] not in named:
+            refuse(f"{name} keeps {each['Destination']} on an unnamed volume, and stopping it could delete it.")
+
+
+# PostgreSQL's image makes an unnamed volume beside a data folder mounted deeper, so only the mount with the data counts.
+def check_database(name: str, spec: dict[str, Any], running: dict[str, Any]) -> None:
+    folder = next((each.removeprefix("PGDATA=") for each in running["Config"]["Env"] if each.startswith("PGDATA=")), "")
+    around = [each for each in running["Mounts"] if folder and PurePosixPath(folder).is_relative_to(each["Destination"])]
+    holding = max(around, key=lambda each: len(PurePosixPath(each["Destination"]).parts), default=dict[str, Any]())
+    if holding.get("Type") != "volume":
+        refuse(f"{name} must keep its PostgreSQL data on a named volume.")
+    check_named(name, spec, [holding])
+    if users_of_data(spec) != {running["Id"]}:
+        refuse(f"Another container uses the data volume of {name}. Stop it first.")
+
+
+def users_of_data(database: dict[str, Any]) -> set[str]:
+    volumes = [each["Source"] for each in mounts_of(database) if each["Type"] == "volume" and each.get("Source")]
+    used = [docker("ps", "--quiet", "--no-trunc", "--filter", f"volume={volume}") for volume in volumes]
+    return {container for each in used for container in each.split()}
 
 
 # Two PostgreSQL servers on one volume damage it.
-def wait_for_free_volumes(database: dict[str, Any]) -> None:
-    for each in mounts_of(database):
-        if each["Type"] == "volume":
-            used = ("ps", "--quiet", "--filter", f"volume={each['Source']}")
-            wait_until(lambda used=used: not docker(*used), f"the volume {each['Source']} to be free")
+def wait_for_free_data(database: str) -> None:
+    spec = read_service(database)
+    wait_until(lambda: not users_of_data(spec), f"the data volume of {database} to be free")
 
 
 def swap(web: str, database: str) -> None:
     if plain_pair():
         refuse(f"The Compose project {PROJECT} already has containers.")
+    containers = {name: running_container(name) for name in (web, database)}
+    pair = {running["Id"] for running in containers.values()}
     services: dict[str, dict[str, Any]] = {}
-    for name in (web, database):
-        spec, running = read_service(name), running_container(name)
-        check_volumes(name, spec, running)
-        services[name] = plain_container(name, spec, running)
+    for name, running in containers.items():
+        spec = read_service(name)
+        if name == database:
+            check_database(name, spec, running)
+        else:
+            check_named(name, spec, running["Mounts"])
+        services[name] = plain_container(name, spec, running, pair)
     networks = {name for service in services.values() for name in service.get("networks", {})}
     volumes = {each["source"] for service in services.values() for each in service.get("volumes", ()) if each["type"] == "volume"}
     project = {
@@ -149,26 +167,33 @@ def swap(web: str, database: str) -> None:
         for name in (web, database):
             docker("service", "update", "--detach", "--constraint-add", HOLD, "--replicas", "0", name)
             wait_until(lambda name=name: not tasks(name), f"{name} to stop")
-        wait_for_free_volumes(read_service(database))
-        docker(*compose, "up", "--detach", given=json.dumps(project))
+        wait_for_free_data(database)
+        # Both exist before either starts, so an interrupted start leaves nothing that undo can't see.
+        docker(*compose, "create", given=json.dumps(project))
+        docker("start", database, web)
     except BaseException:
         sys.stderr.write("The swap failed. Putting the services back.\n")
         undo(web, database)
         raise
 
 
+def remove_plain_pair() -> None:
+    if pair := plain_pair():
+        docker("stop", "--timeout", "60", *pair)
+        docker("rm", *pair)
+
+
 def undo(web: str, database: str) -> None:
-    docker("compose", "--project-name", PROJECT, "down", "--timeout", "60")
+    remove_plain_pair()
     for name in (database, web):
         placement: dict[str, Any] = read_service(name)["TaskTemplate"].get("Placement") or {}
         if HOLD in placement.get("Constraints", ()):
             if name == database:
-                wait_for_free_volumes(read_service(database))
+                wait_for_free_data(database)
             docker("service", "update", "--detach", "--constraint-rm", HOLD, "--replicas", "1", name)
         wait_until(lambda name=name: bool(tasks(name)), f"{name} to start")
-    # Compose leaves a container that never started, and Docker may finish making it a moment later.
-    if left := plain_pair():
-        docker("rm", *left)
+    # Docker may finish making a container a moment after an interrupted swap gave up on it. It never starts by itself.
+    remove_plain_pair()
 
 
 if __name__ == "__main__":

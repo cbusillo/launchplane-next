@@ -156,6 +156,7 @@ def test_a_website_moves_the_database_its_own_address_names(legacy: dict[str, di
         ("DATABASE_URL=postgresql://shop:half#word@old-db:5432/shop",),
         ("DATABASE_URL=postgresql://shop:invented@old-db/unused?dbname=shop",),
         ("DATABASE_URL=postgresql://shop:invented@old-db/shop?host=elsewhere",),
+        ("DATABASE_URL=postgresql://shop:invented@old-db/shop?host=",),
         ("DATABASE_URL=host=old-db user=shop password=invented",),
     ],
 )
@@ -172,6 +173,7 @@ def test_a_website_that_names_no_database_never_moves_the_clusters_default_one(
         ("web files", "/app/uploads"),
         ("job files", "/app/exports"),
         ("other server", "leads to another server"),
+        ("same name on a network the web is not on", "leads to another server"),
         ("", "copying started"),
     ],
 )
@@ -180,7 +182,9 @@ def test_a_websites_practice_copies_nothing_it_would_lose_files_from_or_cannot_i
 ) -> None:
     server = "elsewhere" if problem == "other server" else "db"
     website(legacy, proof, f"DATABASE_URL=postgresql://shop:invented@{server}:5432/shop")
-    legacy[DATABASE]["NetworkSettings"] = {"Networks": {"old": {"Aliases": ["db"]}}}
+    legacy[DATABASE]["NetworkSettings"] = {"Networks": {"private": {"Aliases": ["db"]}, "shared": {}}}
+    joined = ("shared",) if problem.startswith("same name") else ("shared", "private")
+    legacy[WEB]["NetworkSettings"] = {"Networks": {name: {} for name in joined}}
     legacy[JOB] = legacy[WEB] | {"Id": JOB}
     if problem.endswith("files"):
         part, path = (WEB, "/app/uploads") if problem == "web files" else (JOB, "/app/exports")
