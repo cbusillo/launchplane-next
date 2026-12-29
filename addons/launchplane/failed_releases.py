@@ -11,61 +11,73 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome, post_notice
+from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.steps import Outcome as MoveOutcome
+from launchplane.updating import NOT_FINISHED
 
 from .controllers import product_form_path
-from .home import PublicCheck, latest_public_checks, notified_outcomes, read_alert_webhook
+from .home import PublicCheck, fresh_observation, latest_public_checks, notified_outcomes, read_alert_webhook
 from .release_state import kept_the_old_version
-from .reports import PRELAUNCH
 from .requests import MoveRequest, records
 
-NOTICE_LIFE = timedelta(days=1)
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
 CHECK_GRACE = timedelta(minutes=3)
 EARLIER = "The earlier version is still running."
+LATER = "Another version has gone live since."
+JOBS_OFF = "The new version is running, but its scheduled jobs are off."
 UNKNOWN = "Launchplane can't tell which version is running."
 
 _logger = logging.getLogger(__name__)
 
 
-def unreported_failures(env: api.Environment, now: datetime) -> MoveRequest:
+def unreported_failures(env: api.Environment) -> MoveRequest:
     rows = records(env, MoveRequest).search(
         [
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE.value),
             ("stands", "=", Stands.FAILED),
-            ("ended_at", ">", now.replace(tzinfo=None) - NOTICE_LIFE),
             ("failure_notified", "=", False),
             ("settings_source_id", "=", False),
-            ("cancel_asked_at", "=", False),
-            ("replaced_by_id", "=", False),
-            ("product_id.production_use", "!=", PRELAUNCH),
             ("product_id.name", "!=", CONTROL_PRODUCT),
         ],
         order="id",
     )
-    return rows.filtered(lambda row: not is_live_without_jobs(row))
+    return rows.filtered(lambda row: not goes_on_by_itself(row))
 
 
-# The new version is live. The site's own check already says that its scheduled jobs are off.
-def is_live_without_jobs(row: MoveRequest) -> bool:
-    answer: dict[str, object] = row["saved_answer"] or {}
-    return answer.get("outcome") == MoveOutcome.BACKGROUND_SERVICE_FAILED
+# An interrupted release is queued again once, as a new request. That one reports how it ends.
+def goes_on_by_itself(row: MoveRequest) -> bool:
+    return bool(row["replaced_by_id"] and not row.release_retry and str(row["saved_error"] or "").startswith(NOT_FINISHED))
 
 
-def told_down(check: PublicCheck | None) -> bool:
-    return bool(check and check.outcome == Outcome.DOWN and Outcome.DOWN in notified_outcomes(check))
+def went_live_since(row: MoveRequest) -> bool:
+    live = [("release_verdict", "=", Verdict.COMMITTED), ("product_id", "=", row["product_id"].id), ("lane", "=", "production")]
+    return bool(row.search_count([*live, ("id", ">", row.id)], limit=1))
 
 
-# None while the site's next check may still settle it.
+# None while the site's next check may still settle it, or while a Down message is on its way instead.
 def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
+    answer: dict[str, object] = row["saved_answer"] or {}
+    if went_live_since(row):
+        return LATER
     ended = cast(datetime, row.ended_at)
-    up = check is not None and bool(check.observed and check.observed > ended) and check.outcome == Outcome.HEALTHY
-    if up:
-        return EARLIER if not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row) else UNKNOWN
+    observed = check.observed if check else None
+    outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
+    if outcome == Outcome.DOWN:
+        return None
+    if answer.get("outcome") == MoveOutcome.BACKGROUND_SERVICE_FAILED:
+        return JOBS_OFF
+    kept = not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
+    if outcome == Outcome.HEALTHY:
+        return EARLIER if kept else UNKNOWN
     return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else UNKNOWN
+
+
+def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
+    since = check and check.observed and check.observed > cast(datetime, row.ended_at)
+    return bool(check and since and check.outcome == Outcome.DOWN and Outcome.DOWN in notified_outcomes(check))
 
 
 def report_failed_releases(registry: Registry, stopped: Event, now: datetime) -> None:
@@ -77,13 +89,13 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
         if cursor.fetchone() != (True,):
             return
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        failures = unreported_failures(env, now)
+        failures = unreported_failures(env)
         checks = latest_public_checks(env, failures["product_id"].ids)
         for row in failures:
             if stopped.is_set():
                 return
             product, check = row["product_id"], checks.get(row["product_id"].id)
-            if told_down(check):
+            if told_down(row, check):
                 row.failure_notified = True
                 continue
             if (runs := what_runs(row, check, now)) is None:
@@ -93,5 +105,7 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
             link = urljoin(origin, product_form_path(env, product.id)) if origin else ""
             if post_notice(webhook, product.display_name, Outcome.STUCK, link=link, message=message):
                 row.failure_notified = True
+                # The next pass sends the next one, so a crash can repeat one message at most.
+                return
             else:
                 _logger.warning("Could not deliver the failed release notice for product %s. Housekeeping will retry.", product.id)

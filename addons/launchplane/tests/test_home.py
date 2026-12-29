@@ -37,6 +37,7 @@ from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Res
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 from launchplane.steps import Outcome as MoveOutcome
+from launchplane.updating import NOT_FINISHED
 
 from .. import (
     boundary,
@@ -1114,6 +1115,8 @@ class TestHome(TransactionCase):
         ended = now.replace(tzinfo=None) - timedelta(seconds=20)
         failed: dict[str, Any] = {"stands": "failed", "ended_at": ended, "release_verdict": Verdict.NONE}
 
+        targets: dict[int, home.Target] = {}
+
         def site(name: str, outcome: Outcome | None = Outcome.HEALTHY, **values: Any) -> str:  # noqa: ANN401
             product = self._product(name)
             baseline, tested = self._move(product), self._move(product, lane="testing")
@@ -1134,45 +1137,60 @@ class TestHome(TransactionCase):
             if outcome:
                 product.public_address = f"https://{name.lower().replace(' ', '-')}.example.com"
                 target = {product.ids[0]: home.production_targets(self.env)[product.ids[0]]}
+                if outcome is Outcome.HEALTHY:
+                    targets.update(target)
                 home.save_public_checks(self.env, target, {product.ids[0]: Result(outcome, at=now)})
             return str(product.display_name)
 
-        kept, unknown = site("Kept fixture"), site("Switched fixture", release_verdict="committed", release_switch_sent=True)
-        silent = site("Unchecked fixture", None)
-        site("Cancelled fixture", cancel_asked_at=ended)
-        site("Jobs fixture", answer={"outcome": MoveOutcome.BACKGROUND_SERVICE_FAILED})
+        committed: dict[str, Any] = {"release_verdict": Verdict.COMMITTED, "release_switch_sent": True}
+        jobs_off = {"answer": {"outcome": MoveOutcome.BACKGROUND_SERVICE_FAILED}}
+        expected = {
+            site("Kept fixture"): failed_releases.EARLIER,
+            site("Cancelled too late fixture", cancel_asked_at=ended): failed_releases.EARLIER,
+            site("Switched fixture", **committed): failed_releases.UNKNOWN,
+            site("Unchecked fixture", None): failed_releases.UNKNOWN,
+            site("Jobs fixture", **jobs_off, **committed): failed_releases.JOBS_OFF,
+            site("Overtaken fixture"): failed_releases.LATER,
+        }
+        products = {str(row["display_name"]): row for row in records(self.env, Product).search([])}
+        overtaken = next(product for name, product in products.items() if name.startswith("Overtaken"))
+        self._move(overtaken, release_verdict=Verdict.COMMITTED)
+        prelaunch = next(product for name, product in products.items() if name.startswith("Unchecked"))
+        prelaunch.production_use = reports.PRELAUNCH
+        site("Cancelled fixture", stands="cancelled", cancel_asked_at=ended)
         site("Keys fixture", settings_source_id=self._move(self._product("Keys source")).id)
-        site("Queued again fixture", replaced_by_id=self._move(self._product("Queued source")).id)
-        down = site("Down fixture", Outcome.DOWN)
-        found = home.latest_public_checks(self.env, self.env["launchplane.product"].search([("name", "=", "Down fixture")]).ids)
-        next(iter(found.values())).notified_outcome = Outcome.DOWN.value
-        posted: list[str] = []
+        again = self._move(self._product("Queued source"))
+        site("Queued again fixture", replaced_by_id=again.id, error=NOT_FINISHED)
+        site("Down fixture", Outcome.DOWN)
+        found = home.latest_public_checks(self.env, records(self.env, Product).search([("name", "=", "Down fixture")]).ids)
+        for check in found.values():
+            check.notified_outcome = Outcome.DOWN.value
+        posted: list[tuple[str, str]] = []
 
-        def deliver(*_args: object, message: str, **_kwargs: object) -> bool:
-            posted.append(message)
+        def deliver(*_args: object, message: str, link: str) -> bool:
+            posted.append((message, link))
             return len(posted) > 1
 
         with (
             patch.object(failed_releases, "read_alert_webhook", return_value="fixture-sender"),
             patch.object(home, "read_alert_webhook", return_value=""),
             patch.object(failed_releases, "post_notice", side_effect=deliver),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://launchplane.example.com"}),
         ):
-            for _ in range(3):
-                self._checking_tick(now)
-            early = [message for message in posted if silent in message]
-            self._checking_tick(now + timedelta(minutes=4))
-            self._checking_tick(now + timedelta(minutes=5))
+            self._checking_tick(now)
+            self._checking_tick(now)
+            early = [message for message, _link in posted if "Unchecked" in message]
+            for minutes in range(4, 12):
+                home.save_public_checks(
+                    self.env, targets, {number: Result(Outcome.HEALTHY, at=now + timedelta(minutes=minutes)) for number in targets}
+                )
+                self._checking_tick(now + timedelta(minutes=minutes))
         self.assertFalse(early, "The site's check hasn't had its say yet.")
-        self.assertEqual(posted[0], posted[2], "It tries again until Discord takes it.")
+        self.assertIn(posted[0], posted[1:], "It tries again until Discord takes it.")
         self.assertCountEqual(
-            posted[1:],
-            [
-                f"{kept}'s release failed. {failed_releases.EARLIER}",
-                f"{unknown}'s release failed. {failed_releases.UNKNOWN}",
-                f"{silent}'s release failed. {failed_releases.UNKNOWN}",
-            ],
+            [message for message, _link in posted[1:]], [f"{name}'s release failed. {runs}" for name, runs in expected.items()]
         )
-        self.assertFalse(any(down in message for message in posted), "The Down message is enough.")
+        self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
 
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")
