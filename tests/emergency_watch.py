@@ -17,10 +17,9 @@ def names(*filters: str) -> list[str]:
 
 
 def is_at(point: str) -> bool:
-    try:
-        saved = json.loads(SAVED.read_text())
-    except OSError, ValueError:
+    if not SAVED.exists():
         return False
+    saved = json.loads(SAVED.read_text())
     made = names(f"label=launchplane.generation={saved['generation']}", "label=launchplane.part=web", "status=running")
     if point != "later":
         return bool(made)
