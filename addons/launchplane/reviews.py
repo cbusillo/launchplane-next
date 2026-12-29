@@ -67,12 +67,21 @@ class ReleaseReview(models.Model):
         )
 
     def _superseded(self) -> bool:
-        return bool(
-            records(self.env, MoveRequest).search_count(
-                [("rollback_of_id.release_review_id", "=", self.id), ("stands", "=", "done"), ("release_verdict", "=", "committed")],
-                limit=1,
-            )
+        rollbacks = records(self.env(su=True), MoveRequest).search(
+            [
+                ("product_id", "=", self["product_id"].id),
+                ("rollback_of_id", "!=", False),
+                ("stands", "=", "done"),
+                ("release_verdict", "=", "committed"),
+            ]
         )
+        undone: MoveRequest = rollbacks["rollback_of_id"]
+        while undone:
+            if self in undone["release_review_id"]:
+                return True
+            # A settings change keeps the build it started from, so undoing it undoes that build's acceptance.
+            undone = undone["settings_source_id"]
+        return False
 
     def _eligible(self) -> bool:
         if not self.temporary_hotfix:

@@ -8161,6 +8161,35 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(new_review.decision, "reject")
         self.assertEqual(review.decision, "accept")
 
+    def test_asking_again_after_undoing_settings_changes_opens_a_new_review(self) -> None:
+        self.product["description"] = ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        fixture = self._rollback_fixture()
+        undone: ReleaseReview = fixture.original["release_review_id"]
+        director = self._director()
+        name = str(self.product.name)
+        serving = fixture.original
+        for version in ("first", "second"):
+            changed = self.store.admit_private_settings(
+                name, serving.ids[0], version, f"{version}-settings", director.ids[0], key="odoo_bundle"
+            )
+            serving = records(self.env, MoveRequest).browse(changed.id)
+            self._finish_production(serving, data_set="changed-data")
+
+        active = fixture.active.model_copy(update={"generation": serving.generation})
+        with patch.object(rollback, "read_production", return_value=rollback.ProductionReading(active, True)):
+            admitted = rollback.rollback_from_session(self.env(user=director.ids[0], su=False), self._rollback_args(serving))
+        self.assertEqual(admitted.status, 202, admitted.body)
+        undo = records(self.env, MoveRequest).search([("rollback_of_id", "=", serving.id)]).ensure_one()
+        self._finish_production(undo, data_set="changed-data")
+
+        source = active.model_copy(update={"generation": undo.generation, "build": BUILD})
+        proof = self._rollback_proof(source, BASELINE, "asked-again")
+        again = self._testing_request(BASELINE)
+        self._finish_testing(again, replace(fixture.reading, proof=proof, baseline=BUILD, original=str(undo.generation)))
+        opened = records(self.env, ReleaseReview).browse(again["answer"]["release_review"]["review"])
+        self.assertNotEqual(opened, undone)
+        self.assertEqual((opened.build, opened.decision, opened["client_id"]), (BASELINE, False, self.product["client_id"]))
+
     def test_reassigned_client_blocks_a_rollback_but_not_its_cleanup(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()
