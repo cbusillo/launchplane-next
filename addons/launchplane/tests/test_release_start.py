@@ -636,7 +636,8 @@ class TestReleaseStart(HttpCase):
     def test_a_website_that_cannot_clean_its_copies_says_so_instead_of_offering_a_release_or_a_check(self) -> None:
         self.site.sudo().description = {"database": {"image": "postgres:18"}, "publisher": BOT_DESCRIPTION["publisher"]}
         with self._live(self.site):
-            self.assertFalse(self._not_ready(self.site)["site_update_check"])
+            line = self._not_ready(self.site)
+            self.assertEqual((line["site_update"], line["site_update_check"]), (release_start.CANNOT_TEST, False))
 
     def test_each_new_version_of_a_website_that_cleans_its_copies_is_due_a_check_and_no_other_website_is(self) -> None:
         cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
