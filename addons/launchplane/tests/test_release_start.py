@@ -31,7 +31,7 @@ from launchplane.record import Gate, Stands
 from launchplane.running import LaneAnswer, running_answer
 from launchplane.steps import Outcome
 
-from .. import boundary, home, inventory, moves, release_start, requests, sites, store
+from .. import boundary, home, inventory, moves, release_reviews, release_start, requests, sites, store
 from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
@@ -650,6 +650,17 @@ class TestReleaseStart(HttpCase):
                     self._request(self.site, "testing", build=tested, release_verdict="committed", ended_at=ended)
                     asked = build_due_for_check(self.site, RequestStore.description(self.site))
                     self.assertEqual(asked, tested if due else None)
+
+    def test_a_live_website_is_taken_over_first_and_its_versions_are_checked_on_fresh_data_only_after_that(self) -> None:
+        cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
+        self.site.sudo().write({"description": cleaned, "production_use": "live"})
+        description, ended = RequestStore.description(self.site), datetime.now(UTC).replace(tzinfo=None)
+        self._request(self.site, "testing", build=BUILD, release_verdict="committed", ended_at=ended)
+        rules = [release_reviews.awaits_adoption(self.site, description), build_due_for_check(self.site, description)]
+        self.assertEqual(rules, [True, None])
+        self._request(self.site, "production", build=BASELINE, release_verdict="committed", ended_at=ended)
+        rules = [release_reviews.awaits_adoption(self.site, description), build_due_for_check(self.site, description)]
+        self.assertEqual(rules, [False, BUILD])
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()
