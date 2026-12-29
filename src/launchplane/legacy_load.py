@@ -65,7 +65,15 @@ psql -XAt -v ON_ERROR_STOP=1 <<'SQL' > /work/sequences
 SQL
 pg_dump --format=custom --no-acl --no-owner --no-password --file=/work/dump
 """
-LOAD_DUMP: Final = f"""
+LIST_ATTACHMENTS: Final = f"""
+{PSQL} --dbname={DATABASE_NAME} <<'SQL' > /work/attachments.json
+{ATTACHMENT_SQL}
+SQL
+"""
+
+
+def load_dump(check_loaded: str) -> str:
+    return f"""
 mkdir /tmp/new-socket
 chmod 700 /tmp/new-socket
 trap 'pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true' EXIT
@@ -86,14 +94,14 @@ cmp /work/sequences /tmp/loaded-sequences || {{ echo 'The sequence values change
 {APP_OWNS_RELATIONS}
 SQL
 test "$(cat /tmp/other-owners)" = 0
-{PSQL} --dbname={DATABASE_NAME} <<'SQL' > /work/attachments.json
-{ATTACHMENT_SQL}
-SQL
+{check_loaded}
 test -f "$PGDATA/global/pg_control"
 touch "$PGDATA/{SET_UP_COMPLETE}"
 pg_ctl -m fast -w stop >/dev/null
 rm /work/dump /work/create-app.sql /work/settings /work/sequences
 """
+
+
 # Run by the image the old site's own database runs: only its PostgreSQL can start the old cluster.
 PREPARE_SOURCE: Final = """
 test -f /old/global/pg_control
@@ -117,7 +125,7 @@ exec "$as_postgres" postgres bash -e -o pipefail -c "$1" dump "$2" "$3"
 # Run by the serving database's own image inside that database's network, where its stock rules trust a replication client.
 # The dump is gone before the files arrive. Keep one extra database folder free for the serving site.
 COPY_SERVING: Final = f"""
-read -r database files <<< "$(du -sk /old /files | cut -f1 | tr '\\n' ' ')"
+read -r database files <<< "$(du -sk "${{@:2}}" | cut -f1 | tr '\\n' ' ')"
 needed=$(( 4 * database + (database > files ? database : files) ))
 free=$(df -Pk /practice | awk 'NR == 2 {{print $4}}')
 test "$free" -ge "$needed" || {{ echo $(( (needed - free) / 1024 + 1 )); exit {NO_ROOM}; }}
@@ -168,10 +176,14 @@ subprocess.run(["sync", "-f", str(work)], check=True)
 @dataclass(frozen=True)
 class StoppedPair:
     database_path: PurePosixPath
-    filestore_path: PurePosixPath
+    filestore_path: PurePosixPath | None
     login: str
     database: str
     image: str
+
+    @property
+    def folders(self) -> tuple[PurePosixPath, ...]:
+        return (self.database_path,) if self.filestore_path is None else (self.database_path, self.filestore_path)
 
 
 def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
@@ -183,7 +195,7 @@ def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
 def run_loader(
     host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, *, network: str = "none"
 ) -> None:
-    with attempting("Loading the fenced Odoo pair", host.address):
+    with attempting("Loading the fenced site's data", host.address):
         container = host.client.containers.create(
             image,
             command,
@@ -225,9 +237,11 @@ def fence_loader(host: ContainerHost, work: PurePosixPath) -> None:
 
 
 def copy_serving_pair(host: ContainerHost, live: StoppedPair, database: str, work: PurePosixPath) -> StoppedPair:
-    copy, files_mount = work.parent / "serving", legacy_mount(live.filestore_path, "/files")
-    practice = [Mount("/practice", str(work.parent), type="bind"), legacy_mount(live.database_path, "/old"), files_mount]
-    run_loader(host, live.image, ["bash", "-ec", COPY_SERVING, "copy", live.login], practice, work, network=f"container:{database}")
+    copy = work.parent / "serving"
+    sources = [legacy_mount(path, inside) for path, inside in zip(live.folders, ("/old", "/files"), strict=False)]
+    practice = [Mount("/practice", str(work.parent), type="bind"), *sources]
+    command = ["bash", "-ec", COPY_SERVING, "copy", live.login, *(mount["Target"] for mount in sources)]
+    run_loader(host, live.image, command, practice, work, network=f"container:{database}")
     run_loader(host, live.image, ["bash", "-ec", SETTLE_COPY], [Mount("/copy", str(copy), type="bind")], work)
     return replace(live, database_path=copy / "database")
 
@@ -238,7 +252,7 @@ def load_stopped_pair(
     root = PurePosixPath(host.lane_storage().root)
     if work == root or not work.is_relative_to(root) or ".." in work.parts:
         raise ContainerHostError("The private load folder is outside the backed-up production storage.")
-    if any(work.is_relative_to(path) or path.is_relative_to(work) for path in (source.database_path, source.filestore_path)):
+    if any(work.is_relative_to(path) or path.is_relative_to(work) for path in source.folders):
         raise ContainerHostRefused("The legacy source and managed destination must use separate storage.")
     host.images.ensure(image)
     host.images.ensure(OVERLAY_IMAGE)
@@ -249,8 +263,12 @@ def load_stopped_pair(
     run_loader(host, source.image, dump, [work_mount, legacy_mount(source.database_path, "/old")], work)
     hold()
     managed = Mount(DATA_PATH, str(work / "plain" / "database"), type="bind")
-    run_loader(host, image, ["bash", "-ec", PREPARE_COPY, "prepare", LOAD_DUMP], [work_mount, managed], work)
+    load = load_dump("" if source.filestore_path is None else LIST_ATTACHMENTS)
+    run_loader(host, image, ["bash", "-ec", PREPARE_COPY, "prepare", load], [work_mount, managed], work)
     hold()
+    if source.filestore_path is None:
+        run_loader(host, OVERLAY_IMAGE, ["sh", "-ec", "rm -r /work/source; sync -f /work"], [work_mount], work)
+        return
     run_loader(
         host,
         OVERLAY_IMAGE,

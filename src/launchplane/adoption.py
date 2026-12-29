@@ -6,6 +6,7 @@ from json import dumps
 from pathlib import PurePosixPath
 from time import monotonic
 from typing import Annotated, Final
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 from docker.errors import NotFound
 from docker.models.containers import Container
@@ -26,6 +27,8 @@ type Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 OBJECT: Final = TypeAdapter(dict[str, object])
 ROWS: Final = TypeAdapter(list[dict[str, object]])
 ENVIRONMENT: Final = TypeAdapter(list[str])
+# In the query of a PostgreSQL address, these win over what the address itself says.
+REDIRECTS: Final = frozenset({"dbname", "host", "hostaddr", "port", "service"})
 SWARM_SERVICE_LABEL: Final = "com.docker.swarm.service.name"
 
 
@@ -71,6 +74,7 @@ class Adoption(BaseModel, extra="forbid", frozen=True):
     web_name: Slug
     port: int = Field(ge=1, le=65535)
     events: bool = False
+    keeps_files: bool = Field(default=True, exclude_if=lambda keeps: keeps)
     route: Digest
     rehearsed_at: AwareDatetime
     pause_seconds: float = Field(gt=0, allow_inf_nan=False)
@@ -100,6 +104,16 @@ def serving_container(host: ContainerHost, name: str) -> Container:
     return running[0]
 
 
+def writable_paths(mounts: list[dict[str, object]]) -> str:
+    return ", ".join(f"{mount['Destination']}" for mount in mounts if mount["RW"])
+
+
+def refuse_kept_files(rows: list[dict[str, object]]) -> None:
+    if kept := writable_paths([mount for row in rows for mount in ROWS.validate_python(row["Mounts"])]):
+        reason = f"The old site keeps files in {kept}, and only its database moves. Move what it needs out of them first."
+        raise ContainerHostRefused(reason)
+
+
 def read_old_site(host: ContainerHost, lane: LaneReading, build: str) -> OldSite | None:
     file = lane.route.file
     if (
@@ -111,14 +125,14 @@ def read_old_site(host: ContainerHost, lane: LaneReading, build: str) -> OldSite
     name, reason = file.container, ""
     with attempting(f"Reading the old site {name}", host.address):
         web = serving_container(host, name)
-        kept = [mount["Destination"] for mount in web.attrs["Mounts"] if mount["RW"]]
+        kept = writable_paths(web.attrs["Mounts"])
         if not is_loaded_as_written(lane.route) or file.events or file.private:
             reason = f"The staged route to {name} is not the plain website route the proxy serves."
         elif web.status != "running" or PRODUCT_LABEL in web.labels:
             reason = f"{name} is not a running site that Launchplane could take over."
         elif kept:
             reason = (
-                f"The old site keeps files in {', '.join(kept)}, and a website with no database takes none over. "
+                f"The old site keeps files in {kept}, and a website with no database takes none over. "
                 "Move what it needs out of them first."
             )
         elif build not in (host.client.images.get(web.attrs["Image"]).attrs.get("RepoDigests") or ()):
@@ -248,22 +262,50 @@ def stopped_pair(parts: dict[str, dict[str, object]], proof: Adoption) -> Stoppe
         restart = observed_part(row, part.container, proof.project).restart
         if restart.name != "no" or OBJECT.validate_python(row.get("State")).get("Status") != "exited":
             raise ContainerHostRefused("A legacy writer could still run. No data was loaded.")
-    return source_layout(parts[proof.database.container], parts[proof.web.container])
+    return accepted_layout(parts, proof)
 
 
-def source_layout(database: dict[str, object], web: dict[str, object]) -> StoppedPair:
+def accepted_layout(parts: dict[str, dict[str, object]], proof: Adoption) -> StoppedPair:
+    return source_layout(parts[proof.database.container], parts[proof.web.container], keeps_files=proof.keeps_files)
+
+
+def old_address(web: dict[str, object]) -> SplitResult:
+    address = urlsplit(variable_value(environment(web), "DATABASE_URL") or "")
+    redirected = REDIRECTS & parse_qs(address.query, keep_blank_values=True).keys()
+    if address.scheme not in ("postgres", "postgresql") or redirected or not address.path.removeprefix("/"):
+        unnamed = "The old site's DATABASE_URL does not name its database as postgresql://USER:PASSWORD@SERVER/DATABASE."
+        raise ContainerHostRefused(unnamed)
+    return address
+
+
+def networks_of(row: dict[str, object]) -> dict[str, object]:
+    return OBJECT.validate_python(OBJECT.validate_python(row.get("NetworkSettings")).get("Networks") or {})
+
+
+def check_old_address(web: dict[str, object], database: dict[str, object]) -> None:
+    shared = networks_of(web).keys() & networks_of(database).keys()
+    networks = [OBJECT.validate_python(network) for name, network in networks_of(database).items() if name in shared]
+    aliases = [alias for network in networks for alias in ENVIRONMENT.validate_python(network.get("Aliases") or [])]
+    if not shared or old_address(web).hostname not in (str(database.get("Name")).removeprefix("/"), *aliases):
+        elsewhere = "The old site's DATABASE_URL leads to another server than the database container the profile names."
+        raise ContainerHostRefused(elsewhere)
+
+
+def source_layout(database: dict[str, object], web: dict[str, object], *, keeps_files: bool) -> StoppedPair:
     env, web_env = environment(database), environment(web)
     home = variable_value(env, "PGDATA")
     login = variable_value(env, "POSTGRES_USER") or "postgres"
-    name = variable_value(web_env, "ODOO_DB_NAME") or variable_value(env, "POSTGRES_DB") or login
+    if keeps_files:
+        name = variable_value(web_env, "ODOO_DB_NAME") or variable_value(env, "POSTGRES_DB") or login
+    else:
+        name = unquote(old_address(web).path.removeprefix("/"))
     files = variable_value(web_env, "ODOO_DATA_DIR") or "/var/lib/odoo"
     image = database.get("Image")
     if not home or not name or "/" in name or name in (".", "..") or not isinstance(image, str) or not image:
         unidentified = "The legacy database does not identify its cluster, image and filestore."
         raise ContainerHostRefused(unidentified)
-    return StoppedPair(
-        backing_path(database, PurePosixPath(home)), backing_path(web, PurePosixPath(files) / "filestore" / name), login, name, image
-    )
+    filestore = backing_path(web, PurePosixPath(files) / "filestore" / name) if keeps_files else None
+    return StoppedPair(backing_path(database, PurePosixPath(home)), filestore, login, name, image)
 
 
 def check_serving_route(lane: LaneReading, proof: Adoption) -> None:
@@ -319,6 +361,7 @@ def prepare_rehearsal(
     address: str,
     settings: str,
     image: str,
+    keeps_files: bool,
     hold: Callable[[], None],
 ) -> None:
     storage = host.lane_storage()
@@ -366,9 +409,12 @@ def prepare_rehearsal(
             host.client.images.get(str(web["Image"])).attrs.get("RepoDigests") or ()
         ):
             raise ContainerHostRefused("The visitor route and verified build do not match the legacy site.")
+        if not keeps_files:
+            refuse_kept_files([parts[container] for container in (group.web, *group.jobs)])
+            check_old_address(web, parts[group.database])
     storage.overlay("adoption-reset", name, "record", owner, new_generation())
     try:
-        copy = copy_serving_pair(host, source_layout(parts[group.database], web), group.database, work)
+        copy = copy_serving_pair(host, source_layout(parts[group.database], web, keeps_files=keeps_files), group.database, work)
         started = monotonic()
         load_stopped_pair(host, copy, image, work, hold=hold)
         seconds = monotonic() - started
@@ -391,6 +437,7 @@ def prepare_rehearsal(
         web_name=route.file.container,
         port=route.file.port,
         events=route.file.events,
+        keeps_files=keeps_files,
         route=digest(route.installed),
         rehearsed_at=datetime.now(UTC),
         pause_seconds=seconds,
