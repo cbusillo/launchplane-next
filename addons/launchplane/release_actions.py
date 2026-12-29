@@ -109,23 +109,25 @@ class ReleaseReading:
 
 
 # The page reads the records itself, so recording an action never waits for or fails on what they say.
+def tell_open_pages(events: models.BaseModel) -> None:
+    jobs = events.sudo()["attempt_id"]["request_id"].filtered_domain([("lane", "=", "production"), ("work", "=", Work.MOVE)])
+    if jobs:
+        cast(Any, events.env.ref("base.group_system"))._bus_send("launchplane.step", jobs.ids)
+
+
 class RecordedAction(models.Model):
     _inherit = "launchplane.event"
 
-    def _tell_open_pages(self) -> None:
-        jobs = self.sudo()["attempt_id"]["request_id"].filtered_domain([("lane", "=", "production"), ("work", "=", Work.MOVE)])
-        if jobs:
-            cast(Any, self.env.ref("base.group_system"))._bus_send("launchplane.step", jobs.ids)
-
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
-        # noinspection PyTypeChecker,PyUnresolvedReferences
+        # noinspection PyUnresolvedReferences
         events = super().create(vals_list)
-        events._tell_open_pages()
+        tell_open_pages(events)
+        # noinspection PyTypeChecker
         return events
 
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         # noinspection PyUnresolvedReferences
         written = super().write(vals)
-        self._tell_open_pages()
+        tell_open_pages(self)
         return written
