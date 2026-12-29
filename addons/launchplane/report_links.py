@@ -12,7 +12,8 @@ def reported_record(model: str, identifier: str) -> models.BaseModel:
         number = int(identifier)
     except (TypeError, ValueError) as error:
         raise BadRequest() from error
-    row = current.env[model].search([("id", "=", number)], limit=1)
+    records = current.env[model].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
+    row = records.search([("id", "=", number)], limit=1)
     if not row:
         raise NotFound()
     return row

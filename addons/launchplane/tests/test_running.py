@@ -1,6 +1,12 @@
 import json
 from contextlib import nullcontext
+
+# noinspection PyPackageRequirements
+from contextvars import ContextVar
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
+from types import SimpleNamespace
 from typing import cast
 from unittest import TestCase
 from unittest.mock import patch
@@ -118,6 +124,31 @@ class TestRunning(TransactionCase):
                 self.assertEqual(model.search([])[field], "from-host")
                 for operation in ("create", "write", "unlink"):
                     self.assertFalse(model.has_access(operation), operation)
+
+    def test_servers_are_read_side_by_side_for_the_same_caller_and_a_dead_one_is_named(self) -> None:
+        everyone_asked = Barrier(3, timeout=10)
+        caller = ContextVar("caller", default="nobody")
+        empty = inventory.read_hosts(self.env, set())
+
+        def read(_env: object, _products: object, target: SimpleNamespace) -> inventory.Snapshot:
+            everyone_asked.wait()
+            if target.name == "dead":
+                raise inventory.InventoryUnavailable("No answer.")
+            return replace(empty, lanes={(target.name, caller.get()): 1})
+
+        def connection(row: SimpleNamespace) -> SimpleNamespace:
+            return row
+
+        caller.set("signed in")
+        rows = [SimpleNamespace(name=name) for name in ("first", "dead", "last")]
+        with (
+            patch.object(inventory, "inventory_hosts", return_value=rows),
+            patch.object(inventory, "host_connection", side_effect=connection),
+            patch.object(inventory, "read_from_host", side_effect=read),
+        ):
+            snapshot = inventory.read_hosts(self.env, None)
+        self.assertEqual(set(snapshot.lanes), {("first", "signed in"), ("last", "signed in")})
+        self.assertEqual(json.loads(snapshot.body)["host_errors"], {"dead": "No answer."})
 
     def test_a_privileged_lane_read_does_not_grant_a_client_the_other_products_row(self) -> None:
         group = self.env.ref("launchplane.group_client")

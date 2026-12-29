@@ -64,6 +64,7 @@ class Gate:
 RELEASE_HOLD_CHANGED: Final = "The release hold changed. Review the hotfix again."
 RELEASES_ON_HOLD: Final = "Releases are on hold for this product."
 RELEASE_HELD: Final = "Releases are paused. Waiting for the administrator."
+SITE_ARCHIVED: Final = "This site is archived. Unarchive it first."
 
 
 class Stands(StrEnum):
