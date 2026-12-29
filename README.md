@@ -174,18 +174,30 @@ For emergency recovery, stop `launchplane-production-release.timer` and let any 
 
 If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
 
-### Start a qualified release on the adopted control host
+### Move the control site to its own gated release
 
-The Launchplane seat owns production adoption. After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), use an installed checkout and serving image that both carry `launchplane.control_entry`, the qualified release driver. From `/opt/launchplane-odoo/deploy/odoo`, finish any pending legacy recovery and disable its timer before enabling the boot service.
+The Launchplane seat runs this once on the control guest. The installed checkout and the serving image must both carry `launchplane.control_adopt`. The guest needs [its backup binding](#release-production-launchplane) first. Its data disk needs free space for two more copies of the database and one of the attachments.
+
+From `/opt/launchplane-odoo/deploy/odoo`, finish any recorded upgrade, then run:
 
 ```sh
 sudo systemctl disable --now launchplane-production-release.timer
-sudo install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now launchplane-control-move.service
+sudo ./production/adopt-control
 ```
 
-For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on the disposable guest. Use the full commit ID from its suite receipt. The command checks the publication, saves the Odoo request and starts the service. Boot resumes a saved request. Run the same command after an interruption to continue that request. Read the result with `journalctl -u launchplane-control-move.service`.
+People see Back soon while it runs. The command stops the installed site, copies its database and attachments, checks the copy, and starts the web part, the worker, the host reader and Odoo's scheduled jobs on it. Then it points the sign-in door at the private proxy, opens it and compares the answering revision. The old containers and their data stay stopped and unchanged, and Compose no longer starts them, also after a reboot.
+
+While it copies, `sudo ./production/adopt-control --undo` puts the installed site back on its own data. Once the copy is checked and the new parts start, they may write, so undo is refused. Run `adopt-control` again to finish.
+
+### Release the control site through its own gate
+
+Run this on the control guest, with the full commit ID from the suite receipt:
+
+```sh
+sudo ./production/control-move MAIN_COMMIT
+```
+
+The command checks the publication, sets that commit's own scripts and settings aside, saves the Odoo request and starts `launchplane-control-move.service`. The new containers are made from those settings. Once the new build serves, its scripts and settings replace the ones in `deploy/odoo`, and the sign-in door and boot services are refreshed. If the release goes back or stops, the server's files were never touched. `private`, `tls`, `executor-tls` and `offline-backups` are never replaced, and only the door's line in `.env` changes. A reboot resumes a saved request, and so does the same command. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
 
 ### Send the release email
 

@@ -444,6 +444,7 @@ class ContainerHost:
         self.clock = clock
         self.restricted = restricted
         self.control_roles: ControlRoles | None = None
+        self.earlier_control_roles: ControlRoles | None = None
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
@@ -1529,24 +1530,22 @@ class ContainerHost:
             return
         with attempting("Checking the installed control roles", self.address):
             web = self.client.containers.get(serving)
-            expected = (
-                earlier.networks
-                if earlier is not None and earlier.container == serving
-                else self.control_roles.role("odoo").networks
-            )
+            checks, expected = self.control_roles, self.control_roles.role("odoo").networks
+            if earlier is not None and earlier.container == serving:
+                checks, expected = self.earlier_control_roles or self.control_roles, earlier.networks
             if not set(expected) <= web.attrs["NetworkSettings"]["Networks"].keys():
                 reason = "The control web role has not joined its installed network."
                 raise ContainerHostRefused(reason)
             for role in BACKGROUND_ROLES:
                 name = control_background_name(serving, role)
                 part = self.find_container(name)
-                check = self.control_roles.role(role).healthcheck
+                check = checks.role(role).healthcheck
                 if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
                     reason = f"The control {role} has not joined the serving build."
                     raise ContainerHostRefused(reason)
                 if role != "jobs":
                     self.await_control_role(name, role, check)
-            self.await_control_role(serving, "reader", self.control_roles.role("reader").healthcheck)
+            self.await_control_role(serving, "reader", checks.role("reader").healthcheck)
 
     def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
         empty = f"The installed control {role} has no health check."
