@@ -17,6 +17,11 @@ EASTERN: Final = "America/New_York"
 NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
+# After an update or restart the worker needs a moment for its first checks.
+CHECKS_GRACE: Final = 4 * 60
+CHECKS_HEADER: Final = "X-Launchplane-Checks"
+CHECKS_STOPPED: Final = "stopped"
+STOPPED_NOTICE: Final = "Launchplane has stopped checking sites."
 RELEASE_CLOSED = "Release in progress."
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
 CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
@@ -112,6 +117,7 @@ class Door(StrEnum):
     FAILED = "failed"
     RELEASE = "release"
     NEEDS_PERSON = "needs-person"
+    CHECKS_STOPPED = "checks-stopped"
 
 
 def read_release_status(connection: HTTPConnection, host: str | None = None) -> Door:
@@ -145,7 +151,7 @@ def read_door(address: str) -> Door:
         if response.status == 303:
             redirect = urlsplit(urljoin(address, response.getheader("Location", "")))
             if (redirect.scheme, redirect.netloc, redirect.path) == ("https", url.netloc, "/authentik/login"):
-                return Door.ANSWERING
+                return Door.CHECKS_STOPPED if response.getheader(CHECKS_HEADER) == CHECKS_STOPPED else Door.ANSWERING
         if response.status == 503 and release is Door.RELEASE:
             return release
         return Door.FAILED
@@ -161,16 +167,25 @@ class Watch:
     notified: Outcome = Outcome.HEALTHY
     failed: bool = False
     release_since: float | None = None
+    checks_stopped_since: float | None = None
 
     def observe(self, door: Door, now: float) -> tuple[Watch, Outcome]:
-        release_since = None
+        release_since = checks_stopped_since = None
         if door is Door.RELEASE:
             release_since = now if self.release_since is None else self.release_since
-        quiet = release_since is not None and now - release_since < RELEASE_GRACE
+        if door is Door.CHECKS_STOPPED:
+            checks_stopped_since = now if self.checks_stopped_since is None else self.checks_stopped_since
+        elif door is Door.FAILED and not self.failed:
+            # One missed look says nothing about the checks.
+            checks_stopped_since = self.checks_stopped_since
+        quiet = (door is Door.RELEASE and now - (release_since or now) < RELEASE_GRACE) or (
+            door is Door.CHECKS_STOPPED and now - (checks_stopped_since or now) < CHECKS_GRACE
+        )
         sample = Outcome.STUCK if quiet else Outcome.HEALTHY if door is Door.ANSWERING else Outcome.DOWN
-        immediate = door in (Door.RELEASE, Door.NEEDS_PERSON)
+        immediate = door in (Door.RELEASE, Door.NEEDS_PERSON, Door.CHECKS_STOPPED)
         confirmed = confirm_outcome(self.confirmed, sample, self.failed, immediate=immediate)
-        return replace(self, confirmed=confirmed, failed=sample is Outcome.DOWN, release_since=release_since), sample
+        failed = sample is Outcome.DOWN
+        return Watch(confirmed, self.notified, failed, release_since, checks_stopped_since), sample
 
 
 def save_watch(path: Path, watch: Watch) -> None:
@@ -187,10 +202,13 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
             saved = replace(saved, confirmed=Outcome(saved.confirmed), notified=Outcome(saved.notified))
         else:
             saved = Watch()
-        watch, sample = saved.observe(read_door(address), time())
+        door = read_door(address)
+        watch, sample = saved.observe(door, time())
         save_watch(state_path, watch)
         if watch.confirmed == sample and watch.confirmed != watch.notified:
-            if not post_notice(webhook, "Launchplane", watch.confirmed, link=urljoin(address, CONTROL_PRODUCT_PAGE)):
+            message = STOPPED_NOTICE if door is Door.CHECKS_STOPPED else ""
+            link = urljoin(address, CONTROL_PRODUCT_PAGE)
+            if not post_notice(webhook, "Launchplane", watch.confirmed, link=link, message=message):
                 return False
             save_watch(state_path, replace(watch, notified=watch.confirmed))
         return True
