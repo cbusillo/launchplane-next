@@ -6,7 +6,13 @@ from typing import Final
 
 from pydantic import BaseModel
 
-from launchplane.control_roles import BACKGROUND_ROLES, ControlRoleScope, ControlScopes, control_background_name
+from launchplane.control_roles import (
+    BACKGROUND_ROLES,
+    ControlRoleScope,
+    ControlScopes,
+    control_background_name,
+    control_role_of,
+)
 from launchplane.data_set import DATA_PATH
 from launchplane.instance import (
     BACK_SOON,
@@ -220,9 +226,7 @@ class Judged:
     def control_scope(self, owner: RunningInstance, part: RunningInstance | RunningBackgroundService) -> ControlRoleScope | None:
         if self.control_roles is None or owner.is_update:
             return None
-        role = "odoo"
-        if isinstance(part, RunningBackgroundService):
-            role = "reader" if part.container == control_background_name(owner.container, "reader") else "worker"
+        role = control_role_of(owner.container, part.container) if isinstance(part, RunningBackgroundService) else "odoo"
         return self.control_roles.for_instance(role, owner.container, part.container, part.mounts, part.networks)
 
     def network_names(self, data_set: str | None) -> set[str]:

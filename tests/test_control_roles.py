@@ -83,6 +83,7 @@ def test_the_shared_move_preserves_the_installed_control_role_access(data_compos
     registry_value += "$fixture"
     profile.services.worker.environment["LAUNCHPLANE_REGISTRY_PASSWORD"] = registry_value.replace("$", "$$")
     host = ContainerHost(Mock(), "fixture", storage_root="")
+    host.system_information = Mock(return_value={"NCPU": 4, "MemTotal": 8 << 30, "MemoryLimit": True})
     host.control_roles = profile
     product = Product.model_validate(
         {
@@ -108,7 +109,11 @@ def test_the_shared_move_preserves_the_installed_control_role_access(data_compos
         host.start_background_service(target, instance, use, [])
 
     connect.assert_called_once_with(instance, "odoo")
-    web, worker, reader = (entry.args[0] for entry in start.call_args_list)
+    web, worker, reader, jobs = (entry.args[0] for entry in start.call_args_list)
+    assert "--workers=9" in web.command
+    assert jobs.container == control_background_name(instance, "jobs")
+    assert "--max-cron-threads=1" in jobs.command
+    assert jobs.scoped_mounts == web.scoped_mounts
     assert worker.container == control_background_name(instance, "worker")
     assert reader.container == control_background_name(instance, "reader")
     assert "lane_worker" in worker.command
@@ -116,7 +121,7 @@ def test_the_shared_move_preserves_the_installed_control_role_access(data_compos
     assert "lane_worker" in reader.command
     assert "--host-operations" in reader.command
     assert worker.restart == profile.services.worker.restart
-    for role in (web, worker, reader):
+    for role in (web, worker, reader, jobs):
         [data] = role.volumes.values()
         assert not any(Path(mount.path).is_relative_to(data) for mount in role.scoped_mounts)
         assert not any(mount.path.endswith("docker.sock") for mount in role.scoped_mounts)
@@ -137,7 +142,7 @@ def test_the_shared_move_preserves_the_installed_control_role_access(data_compos
     assert "LAUNCHPLANE_REGISTRY_PASSWORD" not in reader.environment
 
 
-def test_the_control_move_starts_a_missing_host_reader_even_when_its_worker_runs() -> None:
+def test_the_control_move_starts_a_missing_role_even_when_the_others_run() -> None:
     instance = "control-web"
     target = LaneBuild(product=PRODUCT, lane="production", build="control:fixture")
     worker = RunningBackgroundService(
@@ -150,14 +155,18 @@ def test_the_control_move_starts_a_missing_host_reader_even_when_its_worker_runs
         running_for_seconds=10,
         instance=instance,
     )
-    reader = worker.model_copy(update={"container": control_background_name(instance, "reader")})
+    reader, jobs = (worker.model_copy(update={"container": control_background_name(instance, role)}) for role in ("reader", "jobs"))
     lane = LaneReading(PRODUCT, "production", LaneRoute(None, None), background_services=(worker,))
     scope = ControlRoleScope(mounts=(), networks=())
-    judged = Judgement(lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=ControlScopes({"worker": scope, "reader": scope}))
+    judged = Judgement(
+        lane, Work.MOVE, Condition.UNDER_WAY, (), {}, control_roles=ControlScopes({"worker": scope, "reader": scope, "jobs": scope})
+    )
     start = StartBackgroundService(target, instance, None, (), None)
 
     assert background_service_step(judged, start, ()) == start
-    both = replace(judged, lane=replace(lane, background_services=(reader, worker)))
+    without_jobs = replace(judged, lane=replace(lane, background_services=(reader, worker)))
+    assert background_service_step(without_jobs, start, ()) == start
+    both = replace(judged, lane=replace(lane, background_services=(reader, worker, jobs)))
     assert background_service_step(both, start, ()) is None
     failure = BackgroundServiceRefused(reader.container, "The host reader could not start.")
     refused = background_service_step(both, start, (failure,))

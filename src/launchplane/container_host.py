@@ -146,7 +146,7 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import FOUND_EMPTY, SERVER
+from launchplane.odoo import FOUND_EMPTY, JOBS_COMMAND, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
@@ -174,6 +174,11 @@ def state_binding(private: dict[str, str]) -> str:
     return hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256").hex()
 
 
+CONTROL_COMMANDS: Final[Mapping[ControlRoleName, tuple[str, ...]]] = {
+    "worker": (SERVER, "lane_worker"),
+    "reader": (SERVER, "lane_worker", "--host-operations"),
+    "jobs": JOBS_COMMAND,
+}
 BOT_SETTINGS_LABEL: Final = "launchplane.bot-settings"
 BOT_INPUTS: Final = (
     "DISCORD_BLUE_GUILD_ID",
@@ -1260,7 +1265,13 @@ class ContainerHost:
         variable = "LAUNCHPLANE_REGISTRY_PASSWORD"
         private = {variable: environment[variable]} if environment.get(variable) else {}
         marked = with_private_variables(options, private)
-        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts)
+        command = self.control_web_command(marked) if name == "odoo" and marked.limit is None else marked.command
+        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts, command=command)
+
+    # As many processes as the installed web's own command starts.
+    def control_web_command(self, options: RunOptions) -> list[str]:
+        processors = HostCapacity.model_validate(self.system_information()).cpu_count
+        return [f"--workers={2 * processors + 1}" if word == "--workers=1" else word for word in options.command or []]
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
     # on the data set's network alone, where no visitor is sent. Once it has ended and answered, it is removed.
@@ -1486,16 +1497,13 @@ class ContainerHost:
                 name = control_background_name(instance, role)
                 if self.find_container(name) is not None:
                     continue
-                command = [SERVER, "lane_worker"]
-                if role == "reader":
-                    command.append("--host-operations")
                 shape = self.control_roles.role(role)
                 options = self.instance_options(target, name, use, generation, "background-service")
                 marked = replace(
                     options,
                     labels=options.labels | {INSTANCE_LABEL: instance},
                     networks={network: [] for network in (use.network, *shape.networks)},
-                    command=command,
+                    command=[*CONTROL_COMMANDS[role]],
                 )
                 self.run_part(self.with_control_role(marked, role), use, lambda _on: self.logins.given_to(instance), by)
 
@@ -1528,7 +1536,8 @@ class ContainerHost:
                 if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
                     reason = f"The control {role} has not joined the serving build."
                     raise ContainerHostRefused(reason)
-                self.await_control_role(name, role, check)
+                if role != "jobs":
+                    self.await_control_role(name, role, check)
             self.await_control_role(serving, "reader", self.control_roles.role("reader").healthcheck)
 
     def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
