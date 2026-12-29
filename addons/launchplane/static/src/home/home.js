@@ -469,11 +469,6 @@ class Home extends Component {
         window.sessionStorage.setItem(OPEN_ROWS, JSON.stringify(this.state.open));
     }
 
-    // An open row's form tells about the one piece of work it finds stuck on Testing or the live site.
-    isToldBelow(problems) {
-        return problems.length === 1 && problems[0].label === "Stuck" && problems[0].column !== "Preview";
-    }
-
     openSite(id) {
         return this.action.doAction("launchplane.action_products", { props: { resId: id }, viewType: "form" });
     }

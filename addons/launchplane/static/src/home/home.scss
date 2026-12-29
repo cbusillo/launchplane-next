@@ -98,7 +98,7 @@
         > .btn-link { padding-inline: 0; }
     }
 
-    .lp_home_product:has(.lp_home_look .o_form_view) :is(.lp_home_holds, .lp_home_told) { display: none; }
+    .lp_home_product:has(.lp_home_look .o_form_view) .lp_home_holds { display: none; }
 
     :is(button, a):focus-visible { outline: 2px solid var(--lp-link); outline-offset: -2px; }
     .lp_home_changed { display: flex; justify-content: center; color: var(--lp-link); }

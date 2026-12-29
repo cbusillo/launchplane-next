@@ -77,7 +77,7 @@
                 </div>
             </div>
             <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
-            <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request" t-att-class="{lp_home_told: this.isToldBelow(problems)}">
+            <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
                 <span t-if="cell.request.needs" class="lp_home_muted" t-out="cell.request.needs"/>
