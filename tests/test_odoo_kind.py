@@ -4,6 +4,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -166,10 +167,10 @@ def test_private_settings_stay_away_from_bots_odoo_and_the_process() -> None:
     website = Product(health_path="/health", production_settings={"MAIL_KEY": "mail"})
     assert website.settings_revision_for("testing") == plain.settings_revision_for("testing")
     assert website.settings_revision != plain.settings_revision
-    refusals: list[dict[str, object]] = [{"single_instance": True}, TK.model_dump(mode="json")]
+    refusals = [{"single_instance": True}, TK.model_dump(mode="json")]
     for name in ("PATH", "PGPASSWORD", SITE_LANE_VARIABLE):
-        settings: dict[str, object] = {"production_settings": {name: "mail"}}
-        refusals.extend((settings, {"background_service": {"command": ["work"], **settings}}))
+        settings: dict[str, Any] = {"production_settings": {name: "mail"}}
+        refusals += [settings, {"background_service": {"command": ["work"], **settings}}]
     for refused in refusals:
         with pytest.raises(ValidationError):
             Product.model_validate(website.model_dump() | refused)

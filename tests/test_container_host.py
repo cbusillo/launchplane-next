@@ -229,19 +229,19 @@ def test_each_part_of_a_website_with_a_database_gets_only_its_own_files_from_one
             (files / name).write_text(f"{words}-{name}")
     (tmp_path / "test" / TARGET.product / "testing" / "address").unlink()
 
-    def start(lane: str, version: str | None) -> tuple[dict[str, str], ...]:
+    def start(lane: str, bundle: str | None) -> tuple[dict[str, str], ...]:
         docker = RecordingDocker()
         host = database_made(docker)
         host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
         monkeypatch.setattr(host.images, "ensure", Mock())
-        run = website.model_copy(update={"odoo_bundle": version}).run_for(lane)
+        run = website.model_copy(update={"odoo_bundle": bundle}).run_for(lane)
         target = TARGET.model_copy(update={"lane": lane, "run": run})
         host.prepare_build(target)
         host.start_instance(target, WEB, LINK)
         host.start_background_service(target, WEB, LINK, ["work"], GENERATION)
         parts = [given_to(docker, part) for part in (WEB, BACKGROUND_SERVICE)]
         assert {part["KEY"] for part in parts if "KEY" in part} <= ContainerHost(docker.as_client(), "test").read_secrets()
-        return tuple({name: part[name] for name in ("KEY", "ADDRESS") if name in part} for part in parts)
+        return tuple({key: part[key] for key in ("KEY", "ADDRESS") if key in part} for part in parts)
 
     for version, words in ((None, "operator"), ("next", "saved")):
         web = {"KEY": f"{words}-site", "ADDRESS": f"{words}-address"}

@@ -422,7 +422,8 @@ class NotesSite:
         print(json.dumps({"lane": lane} | said), flush=True)  # noqa: T201
 
     def environments(self, lane: str) -> str:
-        found = self.host.client.containers.list(all=True, filters={"label": f"launchplane.product={self.product}"})
+        filters: dict[str, str | list[str] | bool] = {"label": f"launchplane.product={self.product}"}
+        found = self.host.client.containers.list(all=True, filters=filters)
         return json.dumps([part.attrs["Config"] for part in found if part.labels["launchplane.lane"] == lane])
 
     def remove(self) -> None:
@@ -434,7 +435,7 @@ class NotesSite:
                 by = Witness(generation=new_generation(), attempt=1)
                 lanes.retire(self.product, lane, delete_data_set=pair.data_set, witness=by)
             left = lanes.read(scope).lane(self.product, lane)
-            assert not (left.instances or left.background_services or left.data_sets or left.route.names)
+            assert not [*left.instances, *left.background_services, *left.data_sets, *left.route.names]
 
 
 def exercise_database_keys(base: str) -> None:
@@ -477,8 +478,8 @@ def exercise_database_keys(base: str) -> None:
 
 
 def exercise_notes(site: NotesSite, declared: Product) -> None:
-    def parts(word: str, *site_keys: str) -> tuple[dict[str, str], dict[str, str]]:
-        keys = keys_saying(word)
+    def parts(saying: str, *site_keys: str) -> tuple[dict[str, str], dict[str, str]]:
+        keys = keys_saying(saying)
         return {name: keys[name] for name in site_keys}, {"JOB_KEY": keys["JOB_KEY"]}
 
     notes: list[str] = []
