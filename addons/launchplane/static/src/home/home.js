@@ -1,6 +1,5 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { Component, onError, onMounted, onPatched, onWillDestroy, proxy, t, useListener, usePlugin, useProps } from "@odoo/owl";
-import { browser } from "@web/core/browser/browser";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
@@ -86,7 +85,7 @@ class Home extends Component {
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
             questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
-            open: JSON.parse(browser.sessionStorage.getItem(OPEN_ROWS) || "{}"),
+            open: JSON.parse(window.sessionStorage.getItem(OPEN_ROWS) || "{}"),
         });
         // The next tick refreshes, so a burst of progress costs one read.
         this.refreshSoon = () => { this.lastAttempt = -Infinity; };
@@ -467,7 +466,7 @@ class Home extends Component {
     // Kept for this tab, because the browser's Back button builds Home again.
     toggle(id) {
         this.state.open[id] = !this.state.watch && !this.state.open[id];
-        browser.sessionStorage.setItem(OPEN_ROWS, JSON.stringify(this.state.open));
+        window.sessionStorage.setItem(OPEN_ROWS, JSON.stringify(this.state.open));
     }
 
     // An open row's form tells about the one piece of work it finds stuck on Testing or the live site.

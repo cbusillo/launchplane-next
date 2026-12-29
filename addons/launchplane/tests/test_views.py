@@ -53,7 +53,7 @@ class TestObservationViews(TransactionCase):
 
     def test_the_quick_look_has_every_button_above_the_site_pages_tabs(self) -> None:
         site = cast(Any, self.env["launchplane.product"].with_user(self.env.ref("base.user_admin")))
-        look = etree.fromstring(site.with_context(form_view_ref="launchplane.product_quick_look").get_view(False, "form")["arch"])
+        look = etree.fromstring(site.with_context(form_view_ref="launchplane.product_quick_look").get_view(view_type="form")["arch"])
         page = etree.fromstring(site.get_view(self.env.ref("launchplane.product_form").id, "form")["arch"])
         above = [dict(button.attrib) for button in page.xpath("//button[not(ancestor::notebook)]")]
         self.assertTrue(above)
