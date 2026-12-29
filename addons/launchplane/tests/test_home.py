@@ -36,11 +36,13 @@ from launchplane.proxy import BACK_SOON_BODY, public_lane_url
 from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Result, public_url
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
+from launchplane.steps import Outcome as MoveOutcome
 
 from .. import (
     boundary,
     decisions,
     event_intake,
+    failed_releases,
     holds,
     home,
     inventory,
@@ -61,6 +63,7 @@ from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
+from ..reviews import ReleaseReview
 from ..store import RequestStore
 
 QUESTION = {
@@ -1105,6 +1108,71 @@ class TestHome(TransactionCase):
         self.assertIn("again", resumed)
         self.assertIn("again", resumed)
         self.assertNotIn("is back", resumed)
+
+    def test_every_failed_release_sends_one_message_that_says_what_runs(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        ended = now.replace(tzinfo=None) - timedelta(seconds=20)
+        failed: dict[str, Any] = {"stands": "failed", "ended_at": ended, "release_verdict": Verdict.NONE}
+
+        def site(name: str, outcome: Outcome | None = Outcome.HEALTHY, **values: Any) -> str:  # noqa: ANN401
+            product = self._product(name)
+            baseline, tested = self._move(product), self._move(product, lane="testing")
+            review = records(self.env, ReleaseReview).create(
+                {
+                    "product_id": product.id,
+                    "client_id": product["client_id"].id,
+                    "testing_id": tested.id,
+                    "baseline_id": baseline.id,
+                    "build": "fixture",
+                    "changes": "Faster search",
+                    "invited_at": ended,
+                }
+            )
+            self._move(product, **failed)["release_review_id"] = review
+            row = records(self.env, MoveRequest).search([("release_review_id", "=", review.id)])
+            row.write(values)
+            if outcome:
+                product.public_address = f"https://{name.lower().replace(' ', '-')}.example.com"
+                target = {product.ids[0]: home.production_targets(self.env)[product.ids[0]]}
+                home.save_public_checks(self.env, target, {product.ids[0]: Result(outcome, at=now)})
+            return str(product.display_name)
+
+        kept, unknown = site("Kept fixture"), site("Switched fixture", release_verdict="committed", release_switch_sent=True)
+        silent = site("Unchecked fixture", None)
+        site("Cancelled fixture", cancel_asked_at=ended)
+        site("Jobs fixture", answer={"outcome": MoveOutcome.BACKGROUND_SERVICE_FAILED})
+        site("Keys fixture", settings_source_id=self._move(self._product("Keys source")).id)
+        site("Queued again fixture", replaced_by_id=self._move(self._product("Queued source")).id)
+        down = site("Down fixture", Outcome.DOWN)
+        found = home.latest_public_checks(self.env, self.env["launchplane.product"].search([("name", "=", "Down fixture")]).ids)
+        next(iter(found.values())).notified_outcome = Outcome.DOWN.value
+        posted: list[str] = []
+
+        def deliver(*_args: object, message: str, **_kwargs: object) -> bool:
+            posted.append(message)
+            return len(posted) > 1
+
+        with (
+            patch.object(failed_releases, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "read_alert_webhook", return_value=""),
+            patch.object(failed_releases, "post_notice", side_effect=deliver),
+        ):
+            for _ in range(3):
+                self._checking_tick(now)
+            early = [message for message in posted if silent in message]
+            self._checking_tick(now + timedelta(minutes=4))
+            self._checking_tick(now + timedelta(minutes=5))
+        self.assertFalse(early, "The site's check hasn't had its say yet.")
+        self.assertEqual(posted[0], posted[2], "It tries again until Discord takes it.")
+        self.assertCountEqual(
+            posted[1:],
+            [
+                f"{kept}'s release failed. {failed_releases.EARLIER}",
+                f"{unknown}'s release failed. {failed_releases.UNKNOWN}",
+                f"{silent}'s release failed. {failed_releases.UNKNOWN}",
+            ],
+        )
+        self.assertFalse(any(down in message for message in posted), "The Down message is enough.")
 
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")
