@@ -25,6 +25,7 @@ from launchplane.instance import (
 from launchplane.job_egress import egress_name
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
 from launchplane.odoo import CHECK_WEBSITE_IMAGES, DestinationCheck, Odoo
+from launchplane.overlay_copy import uses_restore_receipt
 from launchplane.product import Database, Product
 from launchplane.sizing import Limit
 from launchplane.steps import (
@@ -863,6 +864,25 @@ def move_check(move: Move, candidate: RunningInstance) -> Check:
     return check
 
 
+def website_copy_step(move: Move, container: str, use: DataSetUse, stage: Literal["clean", "check"]) -> Update | Stop:
+    commands = move.product.database.testing if move.product.database else None
+    if commands is None:
+        return Stop("This product does not declare how to scrub a restored data set.")
+    command = commands.clean if stage == "clean" else commands.check
+    return Update(move.target, container, use, tuple(command), move.generation, website_copy=stage)
+
+
+# A website changes its data as it starts, so what people would open is checked, and not only what was restored.
+def recheck_website_copy(move: Move, candidate: RunningInstance) -> Action | Stop | None:
+    if move.product.odoo is not None or candidate.data_set is None or not uses_restore_receipt(candidate.data_set):
+        return None
+    use = prepared(move.judged, candidate.data_set, None, move.product, move.done)
+    if not isinstance(use, DataSetUse):
+        return use or Stop("The copy's database could not be identified for its check.")
+    step = website_copy_step(move, f"{candidate.container}-recheck", use, "check")
+    return None if step in move.done else step
+
+
 def switch_or_check(
     move: Move, candidate: RunningInstance, *, legacy: bool = False, merged_from: str | None = None
 ) -> Action | Stop:
@@ -887,6 +907,8 @@ def switch_or_check(
         pictures = Check(candidate.container, "/", command, port=move.product.port)
         if not is_checked(candidate, pictures, move.done):
             return pictures
+    if (step := recheck_website_copy(move, candidate)) is not None:
+        return step
     problems = problems_switching_to(move.judged, candidate, move.replacement_data_set)
     if problems:
         return Stop(

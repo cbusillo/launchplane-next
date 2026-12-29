@@ -18,6 +18,7 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 | --- | --- |
 | `health_path` | The path the check requests on the instance and through its routed address. Default `/`. |
 | `database` | The lane runs against a data set whose server is this PostgreSQL image. Leave it out for a product with no data. |
+| `database.testing` | For a website that isn't Odoo: the `clean` and `check` commands that let Testing use [a copy of its live data](#clean-a-copy-of-live-data). |
 | `production_settings` | For a website that isn't Odoo: the environment variables its web part gets, each naming [its private file](../README.md#move-production-settings). |
 | `background_service` | The `command` that runs the product's background service, from the same build as its web part. For a website that isn't Odoo, its own `production_settings` name what this part gets. Leave it out for a product with none. |
 
@@ -30,6 +31,38 @@ A website that isn't Odoo has to apply its own database changes when it starts. 
 The check gives the site 20 s to answer `health_path` steadily and serve its front page. A database change that keeps the site from answering for longer is refused.
 
 Going back starts the earlier version on a copy of today's data. Launchplane refuses if `health_path` or the front page fails its check. It checks no other page. If both hide a database error, going back can succeed while other pages fail. Make `health_path` fail when the site can't read the tables it needs.
+
+## Clean a copy of live data
+
+A website that isn't Odoo brings two commands in its own build. Without them, Testing never gets its live data, and a new version of a live site can't pass its check on fresh data. The site's page then says **Can't test the new version.**
+
+```json
+{
+  "database": {
+    "image": "postgres:18-alpine",
+    "testing": {"clean": ["node", "clean-copy.js"], "check": ["node", "check-copy.js"]}
+  }
+}
+```
+
+- **`clean`** removes or replaces private details: people, sign-in sessions, keys, payment records and anything waiting to be sent.
+- **`check`** is a separate program that looks for what is left, beyond the list `clean` works from. That includes any live outside service still switched on. It ends with 0 only when nothing is left. It prints each column that still holds something to its standard output, one `table.column` to a line, and puts no other column on a line of its own. A table outside `public` is `schema.table.column`. It changes nothing.
+
+A Testing refresh, and the check of a new version on fresh data, take these steps on a private copy:
+
+1. Run `clean`.
+2. Run `check`. Then Launchplane scans every column that can hold text with Gitleaks, for keys and tokens the website's own check doesn't know about.
+3. Start the site. It makes its own database changes, as on any lane.
+4. Run `check` and the scan again, on the data people would open.
+
+If anything is left, the copy never opens and Testing stays as it was. The request names the columns. Launchplane shows nothing else either program prints, because it could be someone's details.
+
+Both commands run through the image's entrypoint, in the version Testing is about to run. They get the [database variables](#the-product-description) and `PLATFORM_INSTANCE=testing`, none of the site's private settings, and no way out to the internet. Each has 15 minutes.
+
+- **They meet the live version's tables first.** If they need the new version's tables, make those changes at the start of `clean`.
+- **`check` runs again before each later version opens on that copy.** By then testers have made accounts and signed in, so look for what came from the live site, not for every account or session. The scan reads everything, so a real-looking key a tester entered is refused too. If a version is refused, Testing keeps the version it has. The new version may already have changed Testing's database. A refresh starts from a clean copy and replaces what testers entered.
+
+Previews of a website still start with an empty database.
 
 ## What is on the host
 
