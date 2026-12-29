@@ -27,7 +27,6 @@ from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import confirm_outcome, post_notice, production_notice
-from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, background_service_container_of, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
@@ -767,7 +766,7 @@ def move_surface(move: MoveRequest) -> Surface | None:
         return None
     if move.waiting_for == HOST_OPERATOR and executor_running():
         return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
-    if waits_for_room(move) and executor_running():
+    if (waits_for_room(move) and executor_running()) or (waits_for_other_backup(move) and not move.overdue):
         return Surface("Waiting", move.error or "", move.ids[0])
     if move.error == RELEASE_HELD:
         return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
@@ -777,8 +776,6 @@ def move_surface(move: MoveRequest) -> Surface | None:
         if not executor_running():
             return request_problem("Stuck", move)
         return Surface("Scheduled", move.client_progress or "", move.ids[0])
-    if waits_for_other_backup(move):
-        return Surface("Waiting", OTHER_BACKUP, move.ids[0])
     starting = is_unopened_release(move)
     if starting and (at := waits_until(move)):
         return Surface("Scheduled", f"Goes live {client_time(move['release_client_id'], at)}.", move.ids[0])
