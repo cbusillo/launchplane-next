@@ -357,7 +357,7 @@ def check_testing_update(
     ran = {
         (event.command, event.testing_endpoints)
         for event in steps.completed_updates(move.done)
-        if event.use == start.use or event.use.data_set == merged_from
+        if event.use == start.use or event.data_set == merged_from
     }
     pending = checks[1:] if merged_from is not None else checks
     return next((step for step in pending if (step.command, step.testing_endpoints) not in ran), start)

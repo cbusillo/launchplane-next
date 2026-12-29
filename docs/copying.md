@@ -210,7 +210,8 @@ A website that isn't Odoo moves by the adoption above, with these differences.
 - Only the database moves. A web or job container that keeps files in a writable mount is refused. Move what it needs out first.
 - The old web container's `DATABASE_URL` names the database to move. Launchplane never falls back to another one.
 - The new site finds its database through `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` and `PGPASSWORD`. Everything lands in the database `app`, in the schemas it had.
-- The adoption needs `production_settings` to be empty, because Launchplane refuses private settings for a website with a database. Its next release needs a Testing copy, which only Odoo has today. Move no real site before it has both.
+- Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files first.
+- Its next release needs a Testing copy, so declare [how to clean one](data-sets.md#clean-a-copy-of-live-data) first.
 
 #### Swap Swarm services for plain containers first
 

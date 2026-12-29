@@ -65,8 +65,7 @@ from launchplane.judge import (
     judge,
     web_addresses_judged,
 )
-from launchplane.odoo import DestinationCheck
-from launchplane.product import Product, ProductError
+from launchplane.product import DestinationChecks, Product, ProductError
 from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy, kind_check_failure
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
@@ -392,7 +391,7 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
         return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
     if action.website_copy:
         return refuse_what_was_left(host, action, host.run_once(action, by))
-    database = action.use.database_container
+    database = action.on_data.database_container
     saved = stored_fields(host, database, before=True) if action.keep_fields else None
     if saved == {}:
         return steps.StorageRefused(action.container, "Couldn't check what people saved before the update.")
@@ -929,7 +928,7 @@ class Lanes:
         public_address: str | None = None,
         previous_public_host: str | Literal[False] | None = False,
         check_website: bool = True,
-        destination_checks: dict[str, DestinationCheck] | None = None,
+        destination_checks: DestinationChecks | None = None,
         destination_refusal: str | None = None,
         settings_only: bool = False,
         requested_rollback: bool = False,

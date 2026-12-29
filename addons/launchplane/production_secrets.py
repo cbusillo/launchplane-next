@@ -254,7 +254,7 @@ def release_rows(product: Product) -> list[tuple[MoveRequest, str | None]]:
 def operator_files(row: MoveRequest) -> frozenset[str]:
     if not row or not row["accepted_description"]:
         return frozenset()
-    return frozenset(product_description(row["accepted_description"]).private_variables.values())
+    return product_description(row["accepted_description"]).operator_names
 
 
 def operator_baseline(product: Product, names: frozenset[str]) -> Version:

@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError, NotFound
+from docker.models.containers import Container
 from requests import ReadTimeout, Response
 
 from launchplane import container_host, job_egress, overlay_copy, storage
@@ -205,6 +206,89 @@ def test_only_a_plain_websites_production_gets_its_private_values(tmp_path: Path
         environment, secrets = start(lane, None)
         assert "MAIL_KEY" not in environment
         assert not secrets
+
+
+def test_each_part_of_a_website_with_a_database_gets_only_its_own_files_from_one_version_and_testing_never_a_live_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    website = Product.model_validate(
+        {
+            "database": {"image": "postgres:18"},
+            "production_settings": {"KEY": "site", "ADDRESS": "address"},
+            "background_service": {"command": ["work"], "production_settings": {"KEY": "job"}},
+        }
+    )
+    for setting, folder, words in (
+        ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", "production", "operator"),
+        ("LAUNCHPLANE_ODOO_SETTINGS_DIR", "next", "saved"),
+        ("LAUNCHPLANE_TEST_SETTINGS_DIR", "testing", "test"),
+    ):
+        monkeypatch.setenv(setting, str(tmp_path / words))
+        files = tmp_path / words / TARGET.product / folder
+        files.mkdir(parents=True)
+        for name in ("site", "job", "address"):
+            (files / name).write_text(f"{words}-{name}")
+    (tmp_path / "test" / TARGET.product / "testing" / "address").unlink()
+
+    def start(lane: str, bundle: str | None) -> tuple[dict[str, str], ...]:
+        docker = RecordingDocker()
+        host = database_made(docker)
+        host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+        monkeypatch.setattr(host.images, "ensure", Mock())
+        run = website.model_copy(update={"odoo_bundle": bundle}).run_for(lane)
+        target = TARGET.model_copy(update={"lane": lane, "run": run})
+        host.prepare_build(target)
+        host.start_instance(target, WEB, LINK)
+        host.start_background_service(target, WEB, LINK, ["work"], GENERATION)
+        parts = [given_to(docker, part) for part in (WEB, BACKGROUND_SERVICE)]
+        assert {part["KEY"] for part in parts if "KEY" in part} <= ContainerHost(docker.as_client(), "test").read_secrets()
+        return tuple({key: part[key] for key in ("KEY", "ADDRESS") if key in part} for part in parts)
+
+    for version, words in ((None, "operator"), ("next", "saved")):
+        web = {"KEY": f"{words}-site", "ADDRESS": f"{words}-address"}
+        assert start("production", version) == (web, {"KEY": f"{words}-job"})
+        assert start("testing", version) == ({"KEY": "test-site"}, {"KEY": "test-job"})
+        assert start("preview-1", version) == ({}, {})
+    (tmp_path / "saved" / TARGET.product / "next" / "job").unlink()
+    with pytest.raises(ContainerHostRefused, match="job"):
+        start("production", "next")
+
+
+@pytest.mark.parametrize("use", [None, LINK], ids=["no database", "database"])
+def test_a_websites_destination_check_gets_the_key_no_visitor_network_and_only_its_declared_way_out(
+    use: DataSetUse | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path))
+    files = tmp_path / TARGET.product / "next"
+    files.mkdir(parents=True)
+    (files / "job").write_text("fixture-job")
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="way-out"))
+    made: list[container_host.RunOptions] = []
+    create = host.create
+
+    def note_and_create(asked: container_host.RunOptions) -> Container:
+        made.append(asked)
+        return create(asked)
+
+    monkeypatch.setattr(host, "create", note_and_create)
+    run = replace(TARGET.run, odoo_bundle="next", private_variables={"JOB_KEY": "job"})
+    target = TARGET.model_copy(update={"lane": "production", "run": run})
+    endpoint = Endpoint(hostname="mail.example")
+    step = Update(target, f"{WEB}-destination-0", use, ("check",), GENERATION)
+    step = replace(step, testing_endpoints=(endpoint,), private_destination="job")
+
+    assert host.run_once(step).output == ""
+
+    [options] = made
+    assert options.environment["JOB_KEY"] == "fixture-job"
+    assert set(options.networks) == {*([use.network] if use else []), "way-out"}
+    assert options.command == ["check"]
+    assert "remove" in docker.containers.by_name[step.container].calls
+    host.run_once(replace(step, testing_endpoints=()))
+    assert set(made[-1].networks) == {use.network if use else container_host.NO_NETWORK}
 
 
 def test_a_missing_private_value_stops_a_plain_website_before_anything_starts(

@@ -4,6 +4,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -14,7 +15,7 @@ from launchplane.instance import SITE_LANE_VARIABLE, Mount, Run
 from launchplane.job_egress import egress_revision, routes_for
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
-from launchplane.product import Product
+from launchplane.product import BackgroundService, Product
 from launchplane.steps import Check, Outcome
 from launchplane.test_settings import TestEndpoint as Endpoint
 from launchplane.test_settings import TestingPolicy as Policy
@@ -161,20 +162,39 @@ def test_a_product_that_is_no_odoo_starts_as_its_build_says_and_is_checked_by_it
     assert (Product().run, WITH_DATA.check("web")) == (Run(), Check("web", "/health"))
 
 
-def test_production_settings_stay_out_of_testing_and_away_from_bots_databases_and_the_process() -> None:
+def test_private_settings_stay_away_from_bots_odoo_and_the_process() -> None:
     plain = Product(health_path="/health")
     website = Product(health_path="/health", production_settings={"MAIL_KEY": "mail"})
     assert website.settings_revision_for("testing") == plain.settings_revision_for("testing")
     assert website.settings_revision != plain.settings_revision
-    for refused in (
-        {"single_instance": True},
-        {"database": {"image": "postgres:18"}},
-        {"production_settings": {"PATH": "mail"}},
-        {"production_settings": {"PGPASSWORD": "mail"}},
-        {"production_settings": {SITE_LANE_VARIABLE: "mail"}},
-    ):
+    checked = Product.model_validate(website.model_dump() | {"production_destinations": {"mail": {"command": ["check-mail"]}}})
+    assert checked.settings_revision_for("testing") == plain.settings_revision_for("testing")
+    refusals = [{"single_instance": True}, TK.model_dump(mode="json"), {"production_destinations": {"undeclared": None}}]
+    for name in ("PATH", "PGPASSWORD", SITE_LANE_VARIABLE):
+        settings: dict[str, Any] = {"production_settings": {name: "mail"}}
+        refusals += [settings, {"background_service": {"command": ["work"], **settings}}]
+    for refused in refusals:
         with pytest.raises(ValidationError):
             Product.model_validate(website.model_dump() | refused)
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        {"production_settings": {"SITE_KEY": "site"}},
+        {"background_service": BackgroundService(command=["work"], production_settings={"JOB_KEY": "job"})},
+    ],
+)
+def test_the_same_build_on_testing_starts_again_for_a_newly_declared_value(declared: dict[str, object]) -> None:
+    after = WITH_DATA.model_copy(update=declared)
+    proxy = PretendProxy(PretendHost())
+    served: list[str | None] = []
+    for number, product in enumerate((WITH_DATA, after, after)):
+        lanes_on(proxy, product).move(WEBSITE_BUILD, f"{number}" * 32, 1)
+        served.append(proxy.written[WEB_ADDRESS])
+    first, second, third = served
+    assert first != second == third
+    assert after.settings_revision_for("preview-1") == WITH_DATA.settings_revision_for("preview-1")
 
 
 def test_odoo_looks_for_its_database_in_the_one_database_its_login_may_connect_to() -> None:
