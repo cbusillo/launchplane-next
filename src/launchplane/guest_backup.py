@@ -69,6 +69,12 @@ def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
         raise GuestArchiveDamaged("PBS ended the data-set tar before its closing blocks.")
 
 
+# https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/tasks
+def task_began(upid: str) -> datetime | None:
+    task = re.fullmatch(r"UPID:[^:]+:[0-9A-F]+:[0-9A-F]+:([0-9A-F]{8}):vzdump:[^:]*:[^:]+:", upid)
+    return datetime.fromtimestamp(int(task[1], 16), UTC) if task else None
+
+
 class GuestTask(BaseModel):
     upid: str | None = None
     status: str | None = None

@@ -102,6 +102,7 @@ def failure_report(why: str, log_tail: str) -> str:
 
 
 MOST_FIRST_INSTALLS: Final = 3
+DESTINATION_CHECK: Final = "-destination-"
 
 CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     StartProxy: lambda _step: "started the proxy",
@@ -776,7 +777,7 @@ def private_destination_step(move: Move, use: DataSetUse | None) -> Update | Non
             run, command = move.product.destination_check(move.target.run, name, check)
             return Update(
                 move.target.model_copy(update={"run": run}),
-                f"{move.fresh.container}-destination-{number}",
+                f"{move.fresh.container}{DESTINATION_CHECK}{number}",
                 use,
                 command,
                 move.generation,
