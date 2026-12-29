@@ -34,7 +34,7 @@ Going back starts the earlier version on a copy of today's data. Launchplane ref
 
 ## Clean a copy of live data
 
-A website that isn't Odoo brings two commands in its own build. Without them, Testing never gets its live data, and a new version of a live site can't pass its check on fresh data.
+A website that isn't Odoo brings two commands in its own build. Without them, Testing never gets its live data, and a new version of a live site can't pass its check on fresh data. The site's page then says **Can't test the new version.**
 
 ```json
 {
