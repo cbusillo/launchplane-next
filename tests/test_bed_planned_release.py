@@ -13,7 +13,6 @@ from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import web_address_of
 from tests.bed import (
     ask,
-    forget_site,
     hold,
     let_go,
     move_lane,
@@ -25,11 +24,13 @@ from tests.bed import (
     request_ended,
     request_loop,
     server_answering,
+    stopped_executor,
     wait_for,
 )
 from tests.test_bed_people import rpc, signed_in
 
-pytestmark = needs_test_bed
+# The live sites stay on the pair, which is thrown away.
+pytestmark = [needs_test_bed, pytest.mark.isolated_bed(shared_as="planned_releases")]
 # Two published versions of one website. The Server header says which one answers.
 OLD = "httpd@sha256:968c8b4098fcecb473762b45f6c541a3b2b2cfab2caccb1edbd2cece071ef160"
 NEW = "httpd@sha256:0136c2d4462f3b8ecc92bea70efdfef4d06523999ae8d7aa533969dea6db4576"
@@ -143,16 +144,14 @@ def bed_file(name: str) -> Generator[str]:
 
 
 @pytest.fixture(scope="module")
-def sites() -> Generator[tuple[Site, Site]]:
+def sites() -> tuple[Site, Site]:
     names = [f"planned-{uuid4().hex[:8]}" for _ in range(2)]
     on_scratch(f"docker pull --quiet {OLD} && docker pull --quiet {NEW}")
+    # The worker reads the stand-in for the server's backups when it starts.
+    with stopped_executor():
+        pass
     people = in_worker(SEED, names, OLD)
-    try:
-        yield Site(names[0], people[names[0]]), Site(names[1], people[names[1]])
-    finally:
-        for name in names:
-            on_scratch(f"docker rm --force $(docker ps --all --quiet --filter label=launchplane.product={name}) || true")
-            forget_site(name)
+    return Site(names[0], people[names[0]]), Site(names[1], people[names[1]])
 
 
 def test_two_sites_planned_for_the_same_time_both_go_live(sites: tuple[Site, Site]) -> None:
