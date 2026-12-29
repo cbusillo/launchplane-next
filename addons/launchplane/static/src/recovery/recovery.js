@@ -340,7 +340,7 @@ class WorkForm extends FormController {
                 const { data, resId } = record;
                 const site = record.resModel === "launchplane.product";
                 // An answer from a Client starts a request this page has not seen.
-                if (site && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]))) {
+                if (site && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]) || ids.includes(data["site_step_request"]))) {
                     void showRelease(resId).catch(() => {});
                 }
                 const current = site ? [...(data["site_updates"]?.resIds || []), data["site_release_request"]] : [resId];

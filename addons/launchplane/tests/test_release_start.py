@@ -767,26 +767,42 @@ class TestReleaseStart(HttpCase):
         self.assertIn(WHAT_CHANGED, going["site_release_changes"])
         self.assertFalse(going["site_release_kept"])
         release.stands = Stands.WORKING
-        steps = {"site_step": "backup", "site_step_request": release.id}
-        self.assertEqual(self._box(self.bot), going | steps)
-        closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=6)
-        release.release_pause_observed_at = closed
-        offline = self._box(self.bot)
-        self.assertEqual((offline["site_step"], offline["site_offline_since"]), ("update", str(closed)))
-        self.assertIn(eastern(closed, show_seconds=True), offline["site_step_times"])
-        release.write({"needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
-        stuck = self._box(self.bot)
-        self.assertEqual((stuck["site_step"], stuck["site_offline_since"]), (False, str(closed)))
-        release.write({"needs_operator": False, "waiting_for": False, "error": False})
-        release.write({"release_pause_observed_at": False, "release_pause_seconds": 72})
+        self.assertEqual(self._box(self.bot), going)
+        release.release_pause_seconds = 72
         ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
         release.record_end(Stands.DONE, {"release_verdict": "committed"}, at=ended)
         live = self._box(self.bot)
         self.assertIn(eastern(ended), live["site_release_line"])
         self.assertIn(minutes_and_seconds(72), live["site_release_line"])
-        self.assertFalse(live["site_release_busy"] or live["site_step"] or live["site_offline_since"])
+        self.assertFalse(live["site_release_busy"])
         release.ended_at = ended - timedelta(days=2)
         self.assertFalse(self._box(self.bot)["site_release"])
+
+    def test_the_steps_and_the_time_offline_belong_to_the_update_that_is_running(self) -> None:
+        self._request(
+            self.site,
+            "production",
+            release_pause_observed_at=datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None),
+            stands="failed",
+            attempt_ids=[fields.Command.create({})],
+        )
+        update = self._request(self.site, "production", stands="working", attempt_ids=[fields.Command.create({})])
+        self._request(self.site, "production", stands="waiting")
+        shown = self._box(self.site)
+        self.assertEqual((shown["site_step_request"], shown["site_offline_since"]), (update.id, False))
+        self.assertTrue(shown["site_step"])
+        closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=6)
+        update.release_pause_observed_at = closed
+        offline = self._box(self.site)
+        self.assertNotEqual(offline["site_step"], shown["site_step"])
+        self.assertEqual(offline["site_offline_since"], str(closed))
+        self.assertIn(eastern(closed, show_seconds=True), offline["site_step_times"])
+        update.write({"needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
+        stuck = self._box(self.site)
+        self.assertEqual((stuck["site_step"], stuck["site_offline_since"]), (False, str(closed)))
+        update.write({"release_pause_observed_at": False, "stands": "done", "ended_at": closed})
+        done = self._box(self.site)
+        self.assertFalse(done["site_step"] or done["site_offline_since"])
 
     def test_a_release_that_ends_early_leaves_naming_the_version_to_the_servers(self) -> None:
         with self._live(self.bot):

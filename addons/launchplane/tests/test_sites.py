@@ -290,7 +290,8 @@ class TestSites(TransactionCase):
             self.assertLessEqual({target.id, live.id}, set(site.site_updates.ids))
             self.assertEqual(site.site_return, target.id)
 
-    def test_a_resumed_update_cannot_show_an_earlier_or_unanswered_opening(self) -> None:
+    def test_a_step_is_finished_only_once_its_own_route_change_is_confirmed(self) -> None:
+        box = import_module("odoo.addons.launchplane.release_box")
         job: Any = self.env["launchplane.request"].create(
             {
                 "product_id": self.site.id,
@@ -299,41 +300,41 @@ class TestSites(TransactionCase):
                 "stands": "working",
                 "lane": "production",
                 "attempt_ids": [fields.Command.create({"ended_at": self.now}), fields.Command.create({})],
-                "release_switch_sent": True,
+                "release_original": "old",
             }
         )
         first, current = job.attempt_ids
 
-        def sent(attempt: models.BaseModel, destination: str, *, confirmed: bool) -> models.BaseModel:
-            return self.env["launchplane.event"].create(
-                [
-                    {
-                        "attempt_id": attempt.id,
-                        "did": "Route change",
-                        "action": {"web_address": "example", "to": destination},
-                        "outcome": {"made": True} if confirmed else {},
-                    }
-                ]
-            )
+        def sent(attempt: models.BaseModel, destination: str, minute: int | None) -> models.BaseModel:
+            answer = {"made": True, "at": (self.now + timedelta(minutes=minute)).isoformat()} if minute is not None else {}
+            values = {"attempt_id": attempt.id, "did": "Route", "action": {"web_address": "example", "to": destination}}
+            return self.env["launchplane.event"].create([values | {"outcome": answer}])
 
-        box = import_module("odoo.addons.launchplane.release_box")
-        sent(first, BACK_SOON, confirmed=True)
-        sent(first, "earlier", confirmed=True)
-        self.assertFalse(box.step_times(job))
-        sent(current, BACK_SOON, confirmed=False)
-        self.assertFalse(box.step_times(job))
-        sent(current, BACK_SOON, confirmed=True)
-        self.assertEqual(len(box.step_times(job)), 1)
-        opening = sent(current, "new", confirmed=False)
-        self.assertEqual(len(box.step_times(job)), 1)
-        opening.write({"outcome": {"made": True}})
-        self.assertEqual(len(box.step_times(job)), 2)
-        job.release_pause_observed_at = self.now
-        self.assertEqual(len(box.step_times(job)), 1)
-        job.release_pause_observed_at = False
-        sent(current, BACK_SOON, confirmed=True)
-        sent(current, "earlier", confirmed=True)
-        self.assertEqual(len(box.step_times(job)), 1)
+        def shown() -> tuple[str, list[int]]:
+            step, finished = box.release_steps(job)
+            clocks = {self.recovery.eastern(self.now + timedelta(minutes=n), show_seconds=True): n for n in range(9)}
+            return step, [n for part in finished.split(" · ") for clock, n in clocks.items() if part.endswith(clock)]
+
+        self.assertEqual(shown(), ("backup", []))
+        sent(first, BACK_SOON, 1)
+        sent(first, "old", 2)
+        self.assertEqual(shown(), ("backup", []), "The old version came back to wait for a new backup.")
+        closing = sent(first, BACK_SOON, None)
+        self.assertEqual(shown(), ("backup", []))
+        closing.write({"outcome": {"read_back_at": (self.now + timedelta(minutes=3)).isoformat()}})
+        self.assertEqual(shown(), ("update", [3]))
+        job.release_switch_sent = True
+        opening = sent(current, "new", None)
+        self.assertEqual(shown(), ("update", [3]))
+        opening.write({"outcome": {"made": True, "at": (self.now + timedelta(minutes=5)).isoformat()}})
+        self.assertEqual(shown(), ("reopen", [3, 5]))
+        job.write({"attempt_ids": [fields.Command.create({})]})
+        latest = job.attempt_ids[-1:]
+        self.assertEqual(shown(), ("reopen", [3, 5]), "A new attempt keeps what the last one finished.")
+        sent(latest, BACK_SOON, 6)
+        self.assertEqual(shown(), ("update", [3]), "The new version closed again.")
+        sent(latest, "old", 7)
+        self.assertEqual(shown(), ("update", []), "The old version is back, so the update never finished.")
 
     def _live_odoo_site(self) -> models.BaseModel:
         odoo = {
