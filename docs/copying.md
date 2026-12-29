@@ -219,70 +219,24 @@ window, the host operator swaps the web and database services for the same two c
 use the site while that runs.
 
 1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
-   server and check them. Name the parts for the commands below. The database's data folder must be on a named volume,
-   because Swarm deletes an unnamed one with its container.
+   server and check them. The old proxy must find the site by its service name, as a file route does.
+2. On that server, run the script with Python 3 and Docker's Compose plugin. It changes nothing if the data isn't on a named
+   volume or if a plain container would lack something the service has. If a later step fails, it puts the services back.
 
    ```sh
-   WEB=old-web DATABASE=old-db VOLUME=old-db-data
-   docker volume inspect --format '{{.Mountpoint}}' "$VOLUME"
+   python3 swap-swarm-pair.py swap WEB_SERVICE DATABASE_SERVICE
    ```
 
-2. Write the Compose project from the services themselves. It holds their passwords, so keep the file private and delete it with
-   the old site. Add any user, secret, config, limit or health check the services have. Their networks must be attachable.
+3. Open the site and compare its data. Then put [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site),
+   with the site's own `web_port` and `health` and `"events": false`, and rehearse. The project is `old-site`, and each
+   container has its service's name.
 
-   ```sh
-   umask 077
-   docker service inspect "$WEB" "$DATABASE" | jq '
-     def literal: gsub("\\$"; "$$");
-     map(.Spec | . + {run: .TaskTemplate.ContainerSpec, nets: (.TaskTemplate.Networks // .Networks // [])}) as $specs
-     | {
-         services: ($specs | map({
-           key: .Name,
-           value: ({
-             container_name: .Name,
-             image: .run.Image,
-             entrypoint: (.run.Command | if . then map(literal) else null end),
-             command: (.run.Args | if . then map(literal) else null end),
-             environment: ((.run.Env // []) | map(literal)),
-             volumes: ((.run.Mounts // []) | map({type: .Type, source: .Source, target: .Target, read_only: .ReadOnly} | del(.[] | nulls))),
-             networks: (.nets | map({key: .Target, value: {aliases: (.Aliases // [])}}) | from_entries),
-             restart: "always"
-           } | del(.[] | nulls))
-         }) | from_entries),
-         networks: ([$specs[].nets[].Target] | unique | map({key: ., value: {external: true, name: .}}) | from_entries),
-         volumes: ([$specs[].run.Mounts[]? | select(.Type == "volume").Source] | map({key: ., value: {external: true}}) | from_entries)
-       }' > old-site.json
-   docker compose -p old-site -f old-site.json config --quiet
-   ```
+The script is [scripts/swap-swarm-pair.py](../scripts/swap-swarm-pair.py). It holds both services with a rule that no server
+meets, so setting one back to 1 copy starts nothing. A new deploy from the old tool can remove that rule. Two PostgreSQL servers
+on one volume damage it.
 
-3. Stop the services, web first, and hold them. The rule matches no server, so setting a service back to 1 copy starts
-   nothing. A new deploy from the old tool can remove it.
-
-   ```sh
-   for service in "$WEB" "$DATABASE"; do
-     docker service update --detach --constraint-add 'node.labels.old-site==held' --replicas 0 "$service"
-     while [ -n "$(docker ps -q --filter "label=com.docker.swarm.service.name=$service")" ]; do sleep 1; done
-   done
-   ```
-
-4. Start the pair, but only if nothing runs on the database's volume. Two PostgreSQL servers on one volume damage it.
-
-   ```sh
-   running=$(docker ps -q --filter "volume=${VOLUME:?}") && test -z "$running" &&
-     docker compose -p old-site -f old-site.json up --detach
-   ```
-
-5. Open the site and compare its data. The containers keep the services' names, so the old proxy still finds them. Then put
-   [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site) and rehearse. The project is `old-site`.
-
-To undo the swap before the takeover starts, or after Launchplane has brought the old site back, stop the pair before the services return:
-
-```sh
-docker compose -p old-site down --timeout 60
-for service in "$DATABASE" "$WEB"; do
-  docker service update --detach --constraint-rm 'node.labels.old-site==held' --replicas 1 "$service"
-done
-```
+To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
+`swap`. Never run it while a takeover is under way or after one has finished.
 
 #### When going back stops being free
 

@@ -586,7 +586,6 @@ def exercise_takeover(base: str) -> None:
 
 DB, PROJECT, VOLUME, LOGIN, PASSWORD = "old-db", "old-site", "old-db-data", "shop_owner", "in$vented/1"
 ADDONS = "/odoo/addons,/opt/project/addons,/opt/launchplane/addons,/opt/extra_addons"
-HOLD = "node.labels.old-site==held"
 CLUSTER = "/var/lib/postgresql/18/docker"
 SHOP = """
 import os, signal, threading, time
@@ -661,57 +660,33 @@ def ask_database(container: str, login: str, database: str, statements: str) -> 
     return docker_command("exec", "-i", container, *psql, given=statements).splitlines()
 
 
-# The host operator's steps from the documentation.
+# The host operator's script, run as they run it.
 @dataclass
 class Pair:
     client: docker.DockerClient
+    script: str
 
     def tasks(self, service: str) -> list[Container]:
         return self.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
 
-    def swap(self) -> None:
-        services: dict[str, dict[str, Any]] = {}
-        for name in (OLD, DB):
-            service: dict[str, Any] = json.loads(docker_command("service", "inspect", name))[0]
-            spec = service["Spec"]["TaskTemplate"]["ContainerSpec"]
-            services[name] = {
-                "container_name": name,
-                "image": spec["Image"],
-                "environment": [value.replace("$", "$$") for value in spec["Env"]],
-                "volumes": [
-                    {"type": "volume", "source": each["Source"], "target": each["Target"]} for each in spec.get("Mounts", ())
-                ],
-                "networks": ["old"],
-                "restart": "always",
-            }
-        for name in (OLD, DB):
-            docker_command("service", "update", "--detach", "--constraint-add", HOLD, "--replicas", "0", name)
-            while self.tasks(name):
-                sleep(0.2)
-        assert not docker_command("ps", "--quiet", "--filter", f"volume={VOLUME}")
-        networks = {"old": {"external": True, "name": INGRESS}}
-        volumes = {VOLUME: {"external": True}}
-        project = {"services": services, "networks": networks, "volumes": volumes}
-        docker_command("compose", "-p", PROJECT, "-f", "-", "up", "--detach", given=json.dumps(project))
-
-    def undo(self) -> None:
-        docker_command("compose", "-p", PROJECT, "down", "--timeout", "60")
-        for name in (DB, OLD):
-            docker_command("service", "update", "--detach", "--constraint-rm", HOLD, "--replicas", "1", name)
+    def run(self, action: str) -> None:
+        subprocess.run([sys.executable, "-", action, OLD, DB], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
 
 
-def start_swarm_pair(site: Website, postgres: str) -> Pair:
+def start_swarm_pair(site: Website, postgres: str, script: str) -> Pair:
     client = site.host.client
     dnsrr = EndpointSpec(mode="dnsrr")
     address = f"DATABASE_URL=postgresql://{LOGIN}:{quote(PASSWORD, safe='')}@{DB}:5432/shop"
     settings = [f"POSTGRES_USER={LOGIN}", f"POSTGRES_PASSWORD={PASSWORD}", "POSTGRES_DB=unused"]
     mounts = [Mount(CLUSTER, VOLUME)]
     client.services.create(postgres, name=DB, networks=[INGRESS], env=settings, mounts=mounts, endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
-    pair = Pair(client)
+    pair = Pair(client, script)
     # While the image sets a new cluster up, its server answers on the socket only and then restarts.
-    while not (tasks := pair.tasks(DB)) or tasks[0].exec_run(["pg_isready", "-h", "127.0.0.1", "-U", LOGIN]).exit_code:
+    for _ in range(180):
+        if (tasks := pair.tasks(DB)) and not tasks[0].exec_run(["pg_isready", "-h", "127.0.0.1", "-U", LOGIN]).exit_code:
+            break
         sleep(0.5)
-    task = str(tasks[0].id)
+    task = str(pair.tasks(DB)[0].id)
     ask_database(task, LOGIN, "unused", "CREATE DATABASE shop;")
     ask_database(task, LOGIN, "shop", SEED)
     client.services.create(site.images["one"], name=OLD, networks=[INGRESS], env=[address], endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
@@ -719,9 +694,10 @@ def start_swarm_pair(site: Website, postgres: str) -> Pair:
 
 
 def entries_in(site: Website, container: str, login: str, database: str) -> list[str]:
-    latest = site.forms.send()
-    while latest not in site.forms.told_sent:
-        latest = site.forms.send()
+    for _ in range(60):
+        if site.forms.send() in site.forms.told_sent:
+            break
+        sleep(1)
     told = set(site.forms.told_sent)
     entries = ask_database(container, login, database, "SELECT body FROM entries ORDER BY id;")
     assert len(entries) == len(set(entries))
@@ -817,7 +793,7 @@ def read_old_database(client: docker.DockerClient, postgres: str) -> tuple[list[
         client.volumes.get(name).remove()
 
 
-def exercise_database(base: str, postgres: str) -> None:
+def exercise_database(base: str, postgres: str, script: str) -> None:
     sys.path.insert(0, "/odoo")
     import_module("odoo.tools").config.parse_config([f"--addons-path={ADDONS}"])
     import_module("odoo.modules.module").initialize_sys_path()
@@ -836,23 +812,23 @@ def exercise_database(base: str, postgres: str) -> None:
     ):
         site.description = Product(database=Database(image=postgres))
         publish(site)
-        pair = start_swarm_pair(site, postgres)
+        pair = start_swarm_pair(site, postgres, script)
         forms, pauses = site.forms, dict[str, float]()
         with forms.throughout():
             forms.wait_for_answer()
             [task] = pair.tasks(DB)
             before = ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS)
 
-            pauses["swap to plain containers"] = forms.pause_during(pair.swap)
+            pauses["swap to plain containers"] = forms.pause_during(lambda: pair.run("swap"))
             docker_command("service", "scale", "--detach", f"{DB}=1", f"{OLD}=1")
             sleep(5)
             assert not pair.tasks(DB) + pair.tasks(OLD), "Swarm started a second copy beside the plain pair."
             entries_in(site, DB, LOGIN, "shop")
-            pauses["undo the swap"] = forms.pause_during(pair.undo)
+            pauses["undo the swap"] = forms.pause_during(lambda: pair.run("undo"))
             [task] = pair.tasks(DB)
             entries_in(site, str(task.id), LOGIN, "shop")
             assert ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS) == before
-            pair.swap()
+            pair.run("swap")
 
             override, old = staged_site(site)
             staged = io.StringIO()
@@ -861,7 +837,9 @@ def exercise_database(base: str, postgres: str) -> None:
             tool.write(override, staged.getvalue())
             prepare(host, old, "https://127.0.0.1")
 
+            unsent = len(forms.told_failed) + len(forms.unanswered)
             pauses["practice"] = forms.pause_during(lambda: rehearse(site, postgres))
+            assert len(forms.told_failed) + len(forms.unanswered) == unsent, "The practice kept a visitor from sending a form."
             proof = rehearse(site, postgres)
             assert proof.keeps_files is False
             pauses["takeover cancelled before the switch"] = forms.pause_during(

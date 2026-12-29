@@ -1,3 +1,4 @@
+import shlex
 from pathlib import Path
 from subprocess import CalledProcessError
 
@@ -9,6 +10,7 @@ from tests.recorded_git_host import RUN, build_of
 
 pytestmark = needs_test_bed
 PROBE = Path(__file__).with_name("bed_website.py").read_text()
+SWAP = Path(__file__).parents[1] / "scripts/swap-swarm-pair.py"
 
 
 def test_a_websites_form_arrives_or_says_it_failed_while_its_private_values_and_build_change() -> None:
@@ -26,7 +28,7 @@ def take_over_on_control(exercise: str, *others: str, base: str = "") -> None:
     plugins = "/usr/libexec/docker/cli-plugins"
     tools = f"-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro -v {plugins}:{plugins}:ro"
     run = f"docker run --rm -i --user 0 --network host --add-host form.example.invalid:127.0.0.1 {tools}"
-    arguments = " ".join((exercise, base or image, *others))
+    arguments = shlex.join((exercise, base or image, *others))
     try:
         proof = on_control(f"{run} --entrypoint /venv/bin/python {image} - {arguments}", given=PROBE)
     except CalledProcessError as error:
@@ -41,4 +43,4 @@ def test_a_websites_form_keeps_arriving_while_its_old_container_is_taken_over_gi
 
 @pytest.mark.isolated_bed
 def test_a_websites_own_database_moves_whole_and_the_old_site_returns_until_the_switch() -> None:
-    take_over_on_control("database", TAKEOVER_DATABASE)
+    take_over_on_control("database", TAKEOVER_DATABASE, SWAP.read_text())

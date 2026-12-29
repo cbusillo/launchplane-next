@@ -6,7 +6,7 @@ from json import dumps
 from pathlib import PurePosixPath
 from time import monotonic
 from typing import Annotated, Final
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from docker.errors import NotFound
 from docker.models.containers import Container
@@ -267,6 +267,22 @@ def accepted_layout(parts: dict[str, dict[str, object]], proof: Adoption) -> Sto
     return source_layout(parts[proof.database.container], parts[proof.web.container], keeps_files=proof.keeps_files)
 
 
+def old_address(web: dict[str, object]) -> SplitResult:
+    return urlsplit(variable_value(environment(web), "DATABASE_URL") or "")
+
+
+def check_old_address(web: dict[str, object], database: dict[str, object]) -> None:
+    joined = OBJECT.validate_python(OBJECT.validate_python(database.get("NetworkSettings")).get("Networks") or {})
+    aliases = [
+        alias
+        for network in joined.values()
+        for alias in ENVIRONMENT.validate_python(OBJECT.validate_python(network).get("Aliases") or [])
+    ]
+    if old_address(web).hostname not in (str(database.get("Name")).removeprefix("/"), *aliases):
+        elsewhere = "The old site's DATABASE_URL leads to another server than the database container the profile names."
+        raise ContainerHostRefused(elsewhere)
+
+
 def source_layout(database: dict[str, object], web: dict[str, object], *, keeps_files: bool) -> StoppedPair:
     env, web_env = environment(database), environment(web)
     home = variable_value(env, "PGDATA")
@@ -274,9 +290,9 @@ def source_layout(database: dict[str, object], web: dict[str, object], *, keeps_
     if keeps_files:
         name = variable_value(web_env, "ODOO_DB_NAME") or variable_value(env, "POSTGRES_DB") or login
     else:
-        address = urlsplit(variable_value(web_env, "DATABASE_URL") or "")
+        address = old_address(web)
         name = unquote(address.path.removeprefix("/"))
-        if address.scheme not in ("postgres", "postgresql") or not name:
+        if address.scheme not in ("postgres", "postgresql") or "dbname=" in address.query or not name:
             unnamed = "The old site's DATABASE_URL does not name its database."
             raise ContainerHostRefused(unnamed)
     files = variable_value(web_env, "ODOO_DATA_DIR") or "/var/lib/odoo"
@@ -391,6 +407,7 @@ def prepare_rehearsal(
             raise ContainerHostRefused("The visitor route and verified build do not match the legacy site.")
         if not keeps_files:
             refuse_kept_files([parts[container] for container in (group.web, *group.jobs)])
+            check_old_address(web, parts[group.database])
     storage.overlay("adoption-reset", name, "record", owner, new_generation())
     try:
         copy = copy_serving_pair(host, source_layout(parts[group.database], web, keeps_files=keeps_files), group.database, work)
