@@ -6,6 +6,8 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable
+
+# noinspection PyProtectedMember
 from http.client import parse_headers
 from pathlib import Path
 from threading import Event

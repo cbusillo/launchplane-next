@@ -369,7 +369,7 @@ def test_a_failed_github_case_stops_running_groups_and_gives_their_pairs_back(
     def exercise(lease: Booking, *_args: object, **_options: object) -> int:
         all_running.wait()
         assert lease.cancelled.wait(5)
-        raise nightly_beds.BookingLost("The bed run stopped while this command was running.")
+        raise nightly_beds.BookingLost("studio stopped")
 
     def run_studio(cancelled: Event) -> bool:
         lease = Booking(Mock(spec=Popen), cancelled=cancelled)
@@ -378,7 +378,7 @@ def test_a_failed_github_case_stops_running_groups_and_gives_their_pairs_back(
     monkeypatch.setattr(nightly_beds, "exchange", exchange)
     monkeypatch.setattr(Allocation, "from_reply", pair)
     monkeypatch.setattr(nightly_beds, "exercise_allocation", exercise)
-    with pytest.raises(RuntimeError, match="test_planted"):
+    with pytest.raises(RuntimeError, match=r"studio stopped.*test_planted"):
         nightly_beds.run_beside_github(failing_github(all_running.wait), run_studio)
     assert sorted(commands) == ["allocate", "allocate", "retire 300 pair-1", "retire 300 pair-2"]
 
@@ -398,10 +398,10 @@ def test_a_failed_github_case_stops_the_template_and_ends_the_booking(tmp_path: 
         commands.append(command)
         return {}
 
-    def run_while_booked(*_args: object, cancelled: Event, **_options: object) -> int:
+    def seed(*_args: object, cancelled: Event, **_options: object) -> int:
         seeding.set()
         assert cancelled.wait(5)
-        raise nightly_beds.BookingLost("The bed run stopped while this command was running.")
+        raise nightly_beds.BookingLost("studio stopped")
 
     guest = Guest(300, "lp-tb300", "192.0.2.1", "key")
     monkeypatch.setattr(nightly_beds, "booking", booking)
@@ -409,8 +409,8 @@ def test_a_failed_github_case_stops_the_template_and_ends_the_booking(tmp_path: 
     monkeypatch.setattr(Allocation, "from_reply", Mock(return_value=Allocation("seed", guest, guest)))
     monkeypatch.setattr(nightly_beds, "make_bed", Mock(return_value=Mock(environment=Mock(return_value={}))))
     monkeypatch.setattr(nightly_beds, "wait_for_pair", Mock())
-    monkeypatch.setattr(nightly_beds, "run_while_booked", run_while_booked)
-    with pytest.raises(RuntimeError, match="test_planted"):
+    monkeypatch.setattr(nightly_beds, "run_while_booked", seed)
+    with pytest.raises(RuntimeError, match=r"studio stopped.*test_planted"):
         nightly_beds.run_beside_github(
             failing_github(lambda: seeding.wait(5)),
             lambda cancelled: nightly_beds.run_groups(

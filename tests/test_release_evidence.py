@@ -427,3 +427,11 @@ esac
         pytest.raises(ValueError, match="attempt 2"),
     ):
         release_evidence.workflow_results(client, SHA, HOSTED_WORKFLOW, expected, actions.half.collection)
+
+
+def test_a_failed_read_says_what_the_reader_said(tmp_path: Path) -> None:
+    reader = tmp_path / "reader"
+    reader.write_text("#!/bin/sh\necho 'no access for this app' >&2\nexit 1\n")
+    reader.chmod(0o755)
+    with pytest.raises(httpx2.ConnectError, match="no access for this app"):
+        SignedInReads(reader).handle_request(httpx2.Request("GET", "https://api.github.com/user"))
