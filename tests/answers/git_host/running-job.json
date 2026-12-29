@@ -1,0 +1,108 @@
+{
+  "id": 162636091280,
+  "run_id": 52563326576,
+  "workflow_name": "Hosted bed trial",
+  "head_branch": "main",
+  "run_url": "https://api.github.com/repos/cbusillo/launchplane-next/actions/runs/52563326576",
+  "run_attempt": 1,
+  "node_id": "CR_kwDOVsyRQc8AAAAl3d3PkA",
+  "head_sha": "39db916960161aca807926d6de18945905433587",
+  "url": "https://api.github.com/repos/cbusillo/launchplane-next/actions/jobs/162636091280",
+  "html_url": "https://github.com/cbusillo/launchplane-next/actions/runs/52563326576/job/162636091280",
+  "status": "in_progress",
+  "conclusion": null,
+  "created_at": "2026-12-29T16:25:27Z",
+  "started_at": "2026-12-29T16:25:28Z",
+  "completed_at": null,
+  "name": "hosted-bed-trial (ordinary-1)",
+  "steps": [
+    {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 1,
+      "started_at": "2026-12-29T16:25:29Z",
+      "completed_at": "2026-12-29T16:25:30Z"
+    },
+    {
+      "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 2,
+      "started_at": "2026-12-29T16:25:30Z",
+      "completed_at": "2026-12-29T16:25:32Z"
+    },
+    {
+      "name": "Run astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 3,
+      "started_at": "2026-12-29T16:25:32Z",
+      "completed_at": "2026-12-29T16:25:34Z"
+    },
+    {
+      "name": "Run uv sync --locked --python 3.14",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 4,
+      "started_at": "2026-12-29T16:25:34Z",
+      "completed_at": "2026-12-29T16:25:35Z"
+    },
+    {
+      "name": "Run the selected bed cases on hosted machines",
+      "status": "in_progress",
+      "conclusion": null,
+      "number": 5,
+      "started_at": "2026-12-29T16:25:35Z",
+      "completed_at": null
+    },
+    {
+      "name": "Summarize the bed result",
+      "status": "pending",
+      "conclusion": null,
+      "number": 6,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+      "status": "pending",
+      "conclusion": null,
+      "number": 7,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "name": "Bed report ${{ steps.report.outputs.artifact-id }}",
+      "status": "pending",
+      "conclusion": null,
+      "number": 8,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "name": "Post Run astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
+      "status": "pending",
+      "conclusion": null,
+      "number": 15,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "status": "pending",
+      "conclusion": null,
+      "number": 16,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "check_run_url": "https://api.github.com/repos/cbusillo/launchplane-next/check-runs/162636091280",
+  "labels": [
+    "ubuntu-24.04"
+  ],
+  "runner_id": 1000244468,
+  "runner_name": "GitHub Actions 1000244468",
+  "runner_group_id": 0,
+  "runner_group_name": "GitHub Actions"
+}

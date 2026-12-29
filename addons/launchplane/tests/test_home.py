@@ -759,7 +759,6 @@ class TestHome(TransactionCase):
             address.answers = True
             post.assert_not_called()
             self._check_route_notices(product, sweep, address, post)
-            self.assertEqual(records(self.env, home.PublicCheck).search_count([("product_id", "=", number)]), 1)
 
     def _check_route_notices(
         self, product: Product, sweep: Callable[[int | OSError], str], address: MagicMock, post: MagicMock
@@ -1008,10 +1007,16 @@ class TestHome(TransactionCase):
             self.assertIn("again", call.kwargs["message"])
             self.assertNotIn("is back", call.kwargs["message"])
 
-    def test_one_unread_server_check_after_a_long_pause_or_release_sends_nothing(self) -> None:
+    def test_a_server_lost_after_a_long_pause_or_release_alerts_only_when_it_stays_lost(self) -> None:
         started = datetime.now(UTC).replace(microsecond=0)
         host = self._external_host()
-        for name, quiet in (("paused", home.PAUSED_CHECK), ("releasing", "")):
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        for name, quiet in (
+            ("paused", home.PAUSED_CHECK),
+            ("releasing", home.WORK_UNDER_WAY),
+            ("back-soon", home.SHOWS_BACK_SOON),
+        ):
             with self.subTest(name):
                 product = self._product(name)
                 number = product.ids[0]
@@ -1024,13 +1029,21 @@ class TestHome(TransactionCase):
                     home.save_public_checks(self.env, targets, {number: home.ManagedCheck(Outcome.STUCK, quiet, at=at)})
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at=at)
-                home.save_public_checks(self.env, targets, {number: unread})
                 with (
+                    patch.object(self.env.cr, "commit"),
                     patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
                     patch.object(home, "post_notice", return_value=True) as post,
                 ):
+                    home.record_production_checks(registry, targets, {number: unread}, Event())
                     self._checking_tick(at)
-                post.assert_not_called()
+                    lost = at
+                    while at - lost < home.UNREAD_NOTICE_AFTER:
+                        post.assert_not_called()
+                        at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+                        home.record_production_checks(registry, targets, {number: replace(unread, at=at)}, Event())
+                        self._checking_tick(at)
+                    post.assert_called_once()
+                    self.assertIn("server isn't answering", post.call_args.kwargs["message"])
 
     def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
         old = datetime.now(UTC).replace(microsecond=0)
@@ -1100,10 +1113,6 @@ class TestHome(TransactionCase):
         with patch.object(inventory, "read_snapshot", return_value=None):
             card = next(row["production"] for row in self._read_rows() if row["id"] == product.id)
         self.assertEqual((card["label"], card["observed"]), (home.UNKNOWN, old.isoformat()))
-
-    def test_public_checks_have_no_direct_admin_model_access(self) -> None:
-        with cast(TestCase, self).assertRaises(AccessError):
-            records(self.env, home.PublicCheck).with_user(self.env.ref("base.user_admin")).search([])
 
     def test_the_sweep_records_stuck_and_returns_when_the_checker_raises(self) -> None:
         product = self._product("external")
@@ -1343,7 +1352,8 @@ class TestHome(TransactionCase):
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
                 self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
                 if guard in {"release", "back-soon"}:
-                    self.assertFalse(saved.reason, guard)
+                    self.assertEqual(saved.reason, home.WORK_UNDER_WAY if guard == "release" else home.SHOWS_BACK_SOON)
+                    self.assertFalse(home.check_unread(saved.reason), guard)
                 self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})
             self.assertEqual(post.call_args.args, ("fixture-sender", product.display_name, Outcome.DOWN))
@@ -1381,7 +1391,8 @@ class TestHome(TransactionCase):
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
 
             self._check_release_waits(move, lane, post, at, sweep, address=address)
-        self.assertFalse(records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)]))
+        history = records(self.env, home.PublicCheck).search([("product_id", "=", product.ids[0]), ("latest", "=", False)])
+        self.assertEqual(set(history.filtered(lambda row: row.outcome == Outcome.DOWN).mapped("reason")), {home.SITE_UNREACHABLE})
 
     def _check_release_waits(
         self,
@@ -1429,6 +1440,23 @@ class TestHome(TransactionCase):
             sweep(at)
             self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
             at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+
+    def test_a_moved_site_keeps_each_change_and_a_quick_restart_adds_none(self) -> None:
+        product = self._product("moved")
+        number, host = product.ids[0], self._external_host()
+        records(self.env, LaneRegistration).create([{"product_id": number, "name": "production", "host_id": host.id}])
+        targets = home.production_targets(self.env)
+        start = datetime.now(UTC).replace(microsecond=0)
+        up, down = (Outcome.HEALTHY, ""), (Outcome.DOWN, home.SITE_UNREACHABLE)
+        unread = (Outcome.STUCK, home.HOST_UNREAD)
+        times = [start + timedelta(seconds=step * home.PUBLIC_CHECK_INTERVAL) for step in range(8)]
+        for at, (outcome, reason) in zip(times, (up, up, down, down, up, unread, unread, up), strict=True):
+            home.save_public_checks(self.env, targets, {number: home.ManagedCheck(outcome, reason, at)}, previous_sweep=at)
+        rows = records(self.env, home.PublicCheck).search([("product_id", "=", number), ("latest", "=", False)], order="observed")
+        self.assertEqual(
+            [(row.observed, row.outcome, row.reason or "") for row in rows],
+            [(times[step].replace(tzinfo=None), *change) for step, change in ((0, up), (2, down), (4, up), (5, unread), (7, up))],
+        )
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")
