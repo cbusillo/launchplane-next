@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import re
+import socket
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -28,8 +29,8 @@ from launchplane.proxy import (
 REFERENCE: Final = "https://www.google.com/generate_204"
 SITE_UNREACHABLE: Final = "No answer"
 NO_CONNECTION_OPENED: Final = "Launchplane couldn't open a connection"
-# Raised before anything leaves this machine, so they say nothing about the site.
-LOCAL_FAILURES: Final = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.EADDRNOTAVAIL})
+# This machine ran out of something, which says nothing about the site.
+LOCAL_FAILURES: Final = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.EADDRNOTAVAIL, socket.EAI_MEMORY})
 CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8
