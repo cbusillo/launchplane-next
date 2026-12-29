@@ -62,7 +62,7 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import DestinationCheck, Odoo, ProductionJobs
 from launchplane.overlay_copy import FolderRead
 from launchplane.plan import FreshNames, Move, lane_data_set
-from launchplane.product import BackgroundService, Database, Product, WebsiteDestinationCheck
+from launchplane.product import BackgroundService, Database, DestinationChecks, Product, WebsiteDestinationCheck
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.sizing import MIB, Limit, WebSize
@@ -1269,6 +1269,7 @@ def test_a_websites_changed_key_serves_only_after_its_own_build_confirms_where_i
     lanes.read_product = Mock(return_value=changed)
     address = web_address_of(target.product, target.lane)
     ran: list[Update] = []
+    checks: DestinationChecks = {"job": WebsiteDestinationCheck(command=["check-job"])}
 
     def check(action: Update, _by: Witness) -> CommandResult:
         assert proxy.loaded_to(address) == (BACK_SOON if database else old)
@@ -1284,7 +1285,7 @@ def test_a_websites_changed_key_serves_only_after_its_own_build_confirms_where_i
         backup=(11, lambda _: None),
         original=website,
         original_instance=proxy.host.instances[old],
-        destination_checks={"job": WebsiteDestinationCheck(command=["check-job"])},
+        destination_checks=checks,
         settings_only=database is not None,
         writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
     )

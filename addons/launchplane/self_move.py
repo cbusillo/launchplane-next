@@ -1026,6 +1026,9 @@ class BedLanes(Lanes):
             old = {name: value for name, value in old.items() if previous.uses_of(name) == description.uses_of(name)}
         new = BedLanes.private_values(host, target, description, validate_empty=declared is not None)
         destinations = {**description.destinations, **(declared.destinations if declared else {})}
+        if description.odoo is None:
+            # A build's own check reads the settings that build uses. Today's stands in only where it has none.
+            destinations = {name: description.destinations.get(name) or check for name, check in destinations.items()}
         checks: DestinationChecks = {}
         for name, check in destinations.items():
             if name not in new or compare_digest(old.get(name, b""), new[name]):

@@ -15,7 +15,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict, WrittenRoute
 from launchplane.odoo import DestinationCheck, Odoo
-from launchplane.product import Product
+from launchplane.product import Product, WebsiteDestinationCheck
 from launchplane.record import Refused
 from launchplane.telling import Witness
 
@@ -95,7 +95,7 @@ class TestProductionSecrets(TransactionCase):
                 {"account": odoo.production_destinations["account"]},
             )
 
-    def _checked(self, selected: Product, previous: Product | None, declared: Product | None = None) -> set[str]:
+    def _checked(self, selected: Product, previous: Product | None, declared: Product | None = None) -> dict[str, list[str]]:
         target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
         store = Mock(product=Mock(return_value=declared or selected))
         lanes, route, witness = BedLanes(Mock(), Mock(), store), LaneRoute(None, None), Witness(generation="working")
@@ -103,7 +103,7 @@ class TestProductionSecrets(TransactionCase):
             ContainerHost(Mock(), "fixture"), target, selected, previous, route, Verdict.NONE, witness, settings_only=False
         )
         self.assertIsNone(refusal)
-        return set(proof)
+        return {name: check.command for name, check in proof.items() if isinstance(check, WebsiteDestinationCheck)}
 
     def test_a_website_checks_each_changed_destination_and_every_one_the_host_operator_can_still_edit(self) -> None:
         check = {"command": ["check-key"]}
@@ -131,14 +131,17 @@ class TestProductionSecrets(TransactionCase):
                 for database in ({}, {"database": {"image": "postgres:18"}}):
                     website = Product.model_validate(database | described)
                     same, moved, signed = (website.model_copy(update={"odoo_bundle": name}) for name in versions)
-                    self.assertEqual(self._checked(website, None), {"mail", "billing"})
-                    self.assertEqual(self._checked(website, website), {"mail", "billing"})
-                    self.assertEqual(self._checked(moved, same), {"billing"})
-                    self.assertEqual(self._checked(signed, same), set())
+                    for previous in (None, website):
+                        self.assertEqual(self._checked(website, previous).keys(), {"mail", "billing"})
+                    self.assertEqual(self._checked(moved, same).keys(), {"billing"})
+                    self.assertEqual(self._checked(signed, same), {})
                     swapped = same.model_copy(update={"production_settings": {"MAIL": "signing", "SIGNING": "mail"}})
-                    self.assertEqual(self._checked(swapped, same), {"mail"})
+                    self.assertEqual(self._checked(swapped, same).keys(), {"mail"})
                     earlier = moved.model_copy(update={"production_destinations": {}})
-                    self.assertEqual(self._checked(earlier, same, declared=website), {"billing"})
+                    self.assertEqual(self._checked(earlier, same, declared=website), {"billing": ["check-key"]})
+                    own = WebsiteDestinationCheck(command=["check-key-as-before"])
+                    earlier = moved.model_copy(update={"production_destinations": {"billing": own}})
+                    self.assertEqual(self._checked(earlier, same, declared=website), {"billing": ["check-key-as-before"]})
                     unchecked = moved.model_copy(update={"production_destinations": {"billing": None}})
                     with cast(TestCase, self).assertRaisesRegex(Stopped, "check for the production destination billing"):
                         self._checked(unchecked, same)

@@ -465,7 +465,7 @@ class PretendHost:
             self.change_login(by, "make", use.database_container, login_of(container))
         with self.command(by, "make", container), self.command(by, "start", container):
             self.place(target, container, use=use, generation=update.generation)
-            alone = {"is_update": True, "networks": (use.network if use else LANE_NETWORK,)}
+            alone = {"is_update": True, "networks": (use.network,) if use else ()}
             self.instances[container] = self.instances[container].model_copy(update=alone)
         self.record(f"update {container} with {' '.join(command)}")
         if target.build in self.updates_unanswered:

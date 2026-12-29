@@ -360,12 +360,12 @@ def check_wrong_key(refused: MoveResult, name: str, relay: Container, account: s
 
 
 def check_missing_check(move: Callable[[], object]) -> None:
+    refusal = ""
     try:
         move()
     except Stopped as error:
-        assert "read-only check for the production destination" in str(error), error
-    else:
-        raise AssertionError("A destination without a check was released.")
+        refusal = str(error)
+    assert "read-only check for the production destination" in refusal, refusal or "It was released without a check."
 
 
 def exercise_settings(base: str) -> None:
