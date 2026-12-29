@@ -32,11 +32,12 @@ from .recovery import (
     offline_line,
     open_form,
     opened_release,
+    rejection_line,
 )
 from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import MoveRequest, is_unopened_release, records
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance, was_told
+from .reviews import ReleaseReview, current_review, has_standing_acceptance, was_told
 from .store import (
     RequestStore,
     automatic_request,
@@ -191,9 +192,9 @@ def can_still_answer(review: ReleaseReview) -> bool:
     return was_told(review) and is_unchanged(review)
 
 
-def was_rejected(product: Product, build: str) -> bool:
+def rejection(product: Product, build: str) -> ReleaseReview:
     asked = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
-    return records(product.env(su=True), ReleaseReview).new(asked | {"build": build})._was_rejected()  # pyright: ignore[reportPrivateUsage]
+    return records(product.env(su=True), ReleaseReview).new(asked | {"build": build})._rejection()  # pyright: ignore[reportPrivateUsage]
 
 
 def client_answer(product: Product, build: str) -> dict[str, object]:
@@ -317,8 +318,8 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if not (first_live or (update.newer and update.build != live.build)):
         return {"blocked": "Up to date"}
-    if was_rejected(product, update.build):
-        return {"blocked": RELEASE_REJECTED}
+    if rejected := rejection(product, update.build):
+        return {"blocked": rejection_line(rejected)}
     if answered := client_answer(product, update.build):
         return answered
     check = read_lane(product, "testing")

@@ -157,10 +157,11 @@ from ..home import HomeProduct, LaneCheck, Observed, request_problem
 from ..hosts import Host
 from ..moves import can_park_held_release, cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
+from ..people import who_acts
 from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, maintenance_request, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
+from ..requests import BACKING_UP, AttemptRecord, EventRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, RELEASE_STARTED, RELEASE_SWITCHING, ReleaseReview, current_review
 from ..self_move import BedLanes, InvitationCheck, release_backup_check
 from ..snapshot_retention import prune_snapshots
@@ -4553,8 +4554,10 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_for_testing", return_value=self.production_source),
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
         ):
-            with cast(TestCase, self).assertRaises(RefreshWaiting):
+            with cast(TestCase, self).assertRaises(RefreshWaiting) as waiting:
                 lanes.backup_for_refresh(request, witness)
+            self.assertFalse(who_acts(waiting.exception.actor), "A backup that is on its way needs nobody.")
+            self.assertEqual(str(waiting.exception), BACKING_UP, "Another reason gets the short time limit.")
             [facts] = guest.start_backup.call_args.args
             taken = replace(self.snapshot, name="taken", guid="taken", created=datetime.now(UTC), facts=facts)
             guest.restorable_archives.return_value = [taken, stale]
