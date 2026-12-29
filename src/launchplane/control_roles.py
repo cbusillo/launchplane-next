@@ -8,14 +8,23 @@ from pydantic import BaseModel, Field
 from launchplane.instance import Mount, RunningInstance, background_service_container_of, odoo_private_mount
 from launchplane.odoo import FILES_PATH
 
-type ControlRoleName = Literal["odoo", "worker", "reader"]
+type ControlRoleName = Literal["odoo", "worker", "reader", "jobs"]
 
 REPLACED_MOUNTS: Final = {"/etc/odoo.conf", "/var/run/postgresql"}
-BACKGROUND_ROLES: Final[tuple[ControlRoleName, ...]] = ("worker", "reader")
+BACKGROUND_ROLES: Final[tuple[ControlRoleName, ...]] = ("worker", "reader", "jobs")
+BACKGROUND_SUFFIXES: Final[Mapping[ControlRoleName, str]] = {"reader": "-host-reader", "jobs": "-scheduled-jobs"}
 
 
 def control_background_name(instance: str, role: ControlRoleName) -> str:
-    return f"{instance}-host-reader" if role == "reader" else background_service_container_of(instance)
+    suffix = BACKGROUND_SUFFIXES.get(role)
+    return f"{instance}{suffix}" if suffix else background_service_container_of(instance)
+
+
+def control_role_of(instance: str, container: str) -> ControlRoleName:
+    for role in BACKGROUND_ROLES:
+        if container == control_background_name(instance, role):
+            return role
+    return "worker"
 
 
 class ComposeMount(BaseModel):
@@ -88,7 +97,9 @@ class ControlRoles(BaseModel):
     volumes: dict[str, ComposeName]
 
     def role(self, name: ControlRoleName) -> ControlRole:
-        service = {"odoo": self.services.odoo, "worker": self.services.worker, "reader": self.services.reader}[name]
+        # Odoo's scheduled jobs have the web's access and never the worker's keys, as in the installed web that ran them.
+        web = self.services.odoo
+        service = {"odoo": web, "jobs": web, "worker": self.services.worker, "reader": self.services.reader}[name]
         return ControlRole(
             environment={key: value.replace("$$", "$") for key, value in service.environment.items() if value is not None},
             mounts=tuple(

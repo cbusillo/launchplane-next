@@ -18,6 +18,7 @@ from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_p
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlBackupState, ControlResult
 from launchplane.control_release import PRODUCT, save_control_file
+from launchplane.control_roles import ControlRoles
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused
 from launchplane.guest_backup import GuestBackup, GuestBinding
 from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, new_generation, web_address_of
@@ -375,6 +376,7 @@ def main() -> None:
 
 
 def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
+    host.control_roles = ControlRoles.model_validate_json(sys.stdin.read())
     control = installed_control(host, resuming=args.action == "resume")
     if args.action == "resume":
         raise SystemExit(resume(control))
