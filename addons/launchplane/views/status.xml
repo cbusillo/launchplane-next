@@ -107,7 +107,7 @@
                     <field name="blocked_by_id" invisible="not blocked_by_id"/>
                     <field name="retry_at" invisible="not retry_at"/><field name="expected_by"/><field name="overdue"/>
                 </group>
-                <group invisible="not error"><field name="error"/></group>
+                <group invisible="not error or error == wait_reason"><field name="error"/></group>
                 <group><field name="cancel_asked_by" invisible="not cancel_asked_by"/>
                     <field name="replaced_by_id" invisible="not replaced_by_id"/></group>
                 <field name="attempt_ids" readonly="1"><list create="0" edit="0" delete="0">

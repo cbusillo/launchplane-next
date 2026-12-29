@@ -38,8 +38,8 @@ from .home import (
 from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
-from .requests import MoveRequest, records
-from .reviews import RELEASE_REJECTED
+from .requests import BACKING_UP, MoveRequest, records
+from .reviews import ReleaseReview
 from .rollback import signed_in_director
 from .store import RequestStore, set_testing_hold
 
@@ -238,12 +238,17 @@ def next_release_request(row: MoveRequest) -> MoveRequest:
     return records(row.env, MoveRequest).browse(step.get("request") or step.get("check") or []).exists() - row
 
 
+def rejection_line(review: ReleaseReview) -> str:
+    rejected = version(review["testing_id"], observed_build=str(review.build))
+    return f"{review['client_id'].display_name} rejected the {rejected}: “{review.reason}”"
+
+
 def release_step(row: MoveRequest) -> str:
     step = opened_release(row)
     if next_release_request(row):
         return "Continues in the next update."
     if step.get("decision") == "reject":
-        return RELEASE_REJECTED
+        return rejection_line(records(row.env(su=True), ReleaseReview).browse(step["review"]))
     if waiting := step.get("waiting"):
         needed = who_is_needed(row.env, step.get("next_actor"))
         return f"{waiting} {needed}." if needed else str(waiting)
@@ -266,7 +271,7 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         return f"Updating. “Back soon” since {eastern(row.release_pause_observed_at)}."
     if row.release_switch_sent:
         return "Checking the bot." if bot else "Checking the site."
-    return "Backing up." if row.release_backup_task else "Preparing."
+    return BACKING_UP if row.release_backup_task else "Preparing."
 
 
 RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")

@@ -285,7 +285,7 @@ A website with no database names its environment variables under `production_set
 
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
-When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
+When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. It says **Next release** until a version that takes it is live. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
 
 ## Request a release
 
