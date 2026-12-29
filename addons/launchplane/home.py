@@ -168,6 +168,13 @@ def check_unread(reason: str | bool | None) -> bool:
     return bool(reason and reason not in QUIET_CHECKS)
 
 
+def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
+    live = records(env, Product).sudo().search([("production_use", "=", LIVE)])
+    latest = latest_public_checks(env, live.ids).values()
+    finished = [row.checked if row.outcome == Outcome.STUCK and check_unread(row.reason) else row.observed for row in latest]
+    return bool(finished) and not any(at and fresh_observation(at, now) for at in finished)
+
+
 def is_change(row: PublicCheck, result: Result) -> bool:
     return row.outcome != result.outcome or (result.outcome is Outcome.STUCK and (row.reason or "") != result.reason)
 

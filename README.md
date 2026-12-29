@@ -208,7 +208,7 @@ Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-we
 
 The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`.
 
-The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
+The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. When the address answers but no live site has had a completed check for about five minutes, one notice says Launchplane has stopped checking sites, and one says it is back. A site known to be paused or in maintenance counts as checked. The sign-in redirect carries this in its `X-Launchplane-Checks` header, so the notice doesn't need the worker. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
 
 ## Odoo on bed 1
 

@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import MutableMapping
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
@@ -10,6 +11,8 @@ from odoo.addons.authentik_sso.controllers.oauth_login import AuthentikOAuthLogi
 from odoo.exceptions import AccessDenied
 from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
+
+from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
 
 from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
@@ -59,6 +62,8 @@ class ProductionLogin(AuthentikOAuthLogin):
 
     @http.route()
     def authentik_login(self, **kwargs: object) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]
+        from .home import checks_have_stopped
+
         if os.getenv("PLATFORM_INSTANCE") == "prod":
             signin = cast(SignInRequest, cast(object, request))
             if original := signin.httprequest.headers.get("X-Launchplane-Return-Path"):
@@ -67,7 +72,10 @@ class ProductionLogin(AuthentikOAuthLogin):
                     redirect = parse_qs(urlsplit(destination).query).get("redirect", ["/web"])[0]
                     destination = local_destination(redirect)
                 query = urlencode({"redirect": destination}, safe="/")
-                return http.Response(status=303, headers={"Location": f"/authentik/login?{query}"})
+                headers = {"Location": f"/authentik/login?{query}"}
+                if checks_have_stopped(current.env, datetime.now(UTC)):
+                    headers[CHECKS_HEADER] = CHECKS_STOPPED
+                return http.Response(status=303, headers=headers)
             signin.params["redirect"] = local_destination(signin.params.get("redirect"))
         return super().authentik_login(**kwargs)
 

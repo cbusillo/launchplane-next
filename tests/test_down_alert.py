@@ -10,6 +10,9 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from launchplane.down_alert import (
+    CHECKS_GRACE,
+    CHECKS_HEADER,
+    CHECKS_STOPPED,
     CONTROL_PRODUCT_PAGE,
     RELEASE_GRACE,
     Door,
@@ -139,6 +142,48 @@ def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_pat
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert watch_once(ADDRESS, state, WEBHOOK)
         post.assert_called_once_with(WEBHOOK, "Launchplane", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+
+
+def test_stopped_checks_alert_once_while_the_address_answers_and_once_when_they_return(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    state.write_text('{"confirmed": "Healthy", "notified": "Healthy", "failed": false, "release_since": null}')
+    headers = {"Location": "/authentik/login?redirect=/odoo", CHECKS_HEADER: CHECKS_STOPPED}
+    with (
+        patch("launchplane.down_alert.HTTPSConnection") as connection,
+        patch("launchplane.down_alert.post_notice", return_value=True) as post,
+        patch("launchplane.down_alert.time") as clock,
+    ):
+        answer = connection.return_value.getresponse.return_value
+        answer.read.return_value = b"No release needs attention."
+        answer.getheader.side_effect = headers.get
+        connection.return_value.request.side_effect = lambda _method, path, **_: setattr(
+            answer, "status", 303 if path == "/" else 200
+        )
+        for elapsed in range(0, 2 * CHECKS_GRACE, 30):
+            clock.return_value = 1000 + elapsed
+            assert watch_once(ADDRESS, state, WEBHOOK)
+            assert post.call_count == (elapsed >= CHECKS_GRACE)
+        assert post.call_args.args[-1] is Outcome.STUCK
+        del headers[CHECKS_HEADER]
+        for _ in range(2):
+            assert watch_once(ADDRESS, state, WEBHOOK)
+        assert [notice.args[-1] for notice in post.call_args_list] == [Outcome.STUCK, Outcome.HEALTHY]
+
+
+@pytest.mark.parametrize("before", [Door.RELEASE, Door.ANSWERING, Door.FAILED])
+def test_a_worker_still_starting_after_a_release_or_restart_stays_quiet(before: Door) -> None:
+    watch, _ = Watch().observe(Door.CHECKS_STOPPED, 0)
+    watch, _ = watch.observe(before, CHECKS_GRACE - 30)
+    for now in (CHECKS_GRACE, 2 * CHECKS_GRACE - 1):
+        watch, _ = watch.observe(Door.CHECKS_STOPPED, now)
+        assert watch.confirmed is Outcome.HEALTHY
+
+
+def test_an_address_that_goes_down_after_checks_stopped_still_pages() -> None:
+    watch = Watch(confirmed=Outcome.STUCK, notified=Outcome.STUCK)
+    for now in (0, 30):
+        watch, sample = watch.observe(Door.FAILED, now)
+    assert watch.confirmed is sample is Outcome.DOWN
 
 
 @pytest.mark.parametrize(

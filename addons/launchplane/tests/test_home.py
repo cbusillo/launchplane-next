@@ -1007,6 +1007,33 @@ class TestHome(TransactionCase):
             self.assertIn("again", call.kwargs["message"])
             self.assertNotIn("is back", call.kwargs["message"])
 
+    def test_checks_have_stopped_only_when_no_live_site_has_a_recent_verdict_or_a_known_pause(self) -> None:
+        records(self.env, Product).search([]).write({"production_use": "prelaunch"})
+        now = datetime.now(UTC).replace(microsecond=0)
+        self.assertFalse(home.checks_have_stopped(self.env, now))
+        first, second = self._product("first-site"), self._product("second-site")
+        for product in (first, second):
+            product.public_address = f"https://{product.name}.example.com"
+
+        def save(product: Product, outcome: Outcome, reason: str, at: datetime) -> None:
+            targets = home.production_targets(self.env)
+            home.save_public_checks(self.env, targets, {product.ids[0]: Result(outcome, reason, at=at)})
+
+        for product in (first, second):
+            save(product, Outcome.HEALTHY, "", now)
+        self.assertFalse(home.checks_have_stopped(self.env, now))
+        self.assertTrue(home.checks_have_stopped(self.env, now + home.CHECK_FRESHNESS))
+        later = now + 2 * home.CHECK_FRESHNESS
+        for product in (first, second):
+            save(product, Outcome.STUCK, "No public check", later)
+        self.assertTrue(home.checks_have_stopped(self.env, later))
+        for outcome, reason in ((Outcome.DOWN, "No answer"), (Outcome.STUCK, home.PAUSED_CHECK)):
+            later += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
+            save(second, outcome, reason, later)
+            self.assertFalse(home.checks_have_stopped(self.env, later))
+        records(self.env, Product).search([]).write({"production_use": "prelaunch"})
+        self.assertFalse(home.checks_have_stopped(self.env, later + home.CHECK_GAP_GRACE))
+
     def test_a_server_lost_after_a_long_pause_or_release_alerts_only_when_it_stays_lost(self) -> None:
         started = datetime.now(UTC).replace(microsecond=0)
         host = self._external_host()

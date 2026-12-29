@@ -17,6 +17,10 @@ EASTERN: Final = "America/New_York"
 NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
+# A restarted worker needs a moment for its first checks.
+CHECKS_GRACE = 4 * 60
+CHECKS_HEADER = "X-Launchplane-Checks"
+CHECKS_STOPPED = "stopped"
 RELEASE_CLOSED = "Release in progress."
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
 CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
@@ -91,7 +95,7 @@ def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str, mess
             or {
                 Outcome.DOWN: f"{subject} is down.",
                 Outcome.HEALTHY: f"{subject} is back.",
-                Outcome.STUCK: f"Can't check {subject}.",
+                Outcome.STUCK: f"{subject} has stopped checking sites.",
             }[outcome]
         )
         if link:
@@ -112,6 +116,7 @@ class Door(StrEnum):
     FAILED = "failed"
     RELEASE = "release"
     NEEDS_PERSON = "needs-person"
+    CHECKS_STOPPED = "checks-stopped"
 
 
 def read_release_status(connection: HTTPConnection, host: str | None = None) -> Door:
@@ -145,7 +150,7 @@ def read_door(address: str) -> Door:
         if response.status == 303:
             redirect = urlsplit(urljoin(address, response.getheader("Location", "")))
             if (redirect.scheme, redirect.netloc, redirect.path) == ("https", url.netloc, "/authentik/login"):
-                return Door.ANSWERING
+                return Door.CHECKS_STOPPED if response.getheader(CHECKS_HEADER) == CHECKS_STOPPED else Door.ANSWERING
         if response.status == 503 and release is Door.RELEASE:
             return release
         return Door.FAILED
@@ -161,8 +166,13 @@ class Watch:
     notified: Outcome = Outcome.HEALTHY
     failed: bool = False
     release_since: float | None = None
+    checks_stopped_since: float | None = None
 
     def observe(self, door: Door, now: float) -> tuple[Watch, Outcome]:
+        if door is Door.CHECKS_STOPPED:
+            since = now if self.checks_stopped_since is None else self.checks_stopped_since
+            confirmed = Outcome.STUCK if now - since >= CHECKS_GRACE else self.confirmed
+            return Watch(confirmed, self.notified, checks_stopped_since=since), Outcome.STUCK
         release_since = None
         if door is Door.RELEASE:
             release_since = now if self.release_since is None else self.release_since
@@ -170,7 +180,7 @@ class Watch:
         sample = Outcome.STUCK if quiet else Outcome.HEALTHY if door is Door.ANSWERING else Outcome.DOWN
         immediate = door in (Door.RELEASE, Door.NEEDS_PERSON)
         confirmed = confirm_outcome(self.confirmed, sample, self.failed, immediate=immediate)
-        return replace(self, confirmed=confirmed, failed=sample is Outcome.DOWN, release_since=release_since), sample
+        return Watch(confirmed, self.notified, failed=sample is Outcome.DOWN, release_since=release_since), sample
 
 
 def save_watch(path: Path, watch: Watch) -> None:
