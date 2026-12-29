@@ -192,7 +192,7 @@ def install() -> None:
     store.transaction = hold_transaction(store.transaction)
     proxy.switch = hold_switch(proxy.switch)
     container_host = import_module("launchplane.container_host")
-    container_host.ThreadPoolExecutor = LaneThreads
+    container_host.ThreadPoolExecutor = LaneThreads  # pyright: ignore[reportAttributeAccessIssue]
     host = container_host.ContainerHost
     host.run_in = delay_delivery(host.run_in)
     api = import_module("docker").APIClient
