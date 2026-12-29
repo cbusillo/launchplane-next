@@ -168,6 +168,29 @@ def check_unread(reason: str | bool | None) -> bool:
     return bool(reason and reason not in QUIET_CHECKS)
 
 
+def checked_live_sites(env: api.Environment) -> set[int]:
+    live = records(env, Product).sudo().search([("production_use", "=", LIVE), ("name", "!=", CONTROL_PRODUCT)])
+    lanes = records(env, LaneRegistration).sudo().search([("name", "=", "production"), ("product_id", "in", live.ids)])
+    return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
+
+
+# None for a planned pause or an update, which says nothing about the worker.
+def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
+    at = row.observed if row else None
+    if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
+        return False
+    if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
+        return True
+    return False if check_unread(row.reason) else None
+
+
+def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
+    sites = checked_live_sites(env)
+    latest = latest_public_checks(env, list(sites))
+    answers = {check_finished(latest.get(number), now) for number in sites}
+    return False in answers and True not in answers
+
+
 def is_change(row: PublicCheck, result: Result) -> bool:
     return row.outcome != result.outcome or (result.outcome is Outcome.STUCK and (row.reason or "") != result.reason)
 
