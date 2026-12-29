@@ -11,6 +11,8 @@ from launchplane.steps import Action, Command, Event, Sent, Verb
 type Tell = Callable[[str, str | None], None]
 CAPACITY_CHECK: Final = "check deployment capacity for "
 UPDATE_DATA_LINE: Final = "update the data of "
+WATCH_JOBS_LINE: Final = "watch the background service "
+COPY_DATA_LINE: Final = "copy the data set "
 BOT_RESTART_REFUSED: Final = "check the restarted bot "
 PREVIOUS_RESTART_FAILED: Final = "The previous version couldn't restart. You can try it again."
 PREVIOUS_RESTART_EXHAUSTED: Final = "The previous version couldn't restart after a retry."
@@ -100,7 +102,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.CreateDataSetNetwork: lambda step: f"make the network of the data set {step.data_set}",
     steps.CreateDataSetVolume: lambda step: f"make the {step.volume} of the data set {step.data_set}",
     steps.CreateDatabase: lambda step: f"make the database server of the data set {step.data_set}",
-    steps.CloneDataSet: lambda step: f"copy the data set {step.source} to {step.destination}",
+    steps.CloneDataSet: lambda step: f"{COPY_DATA_LINE}{step.source} to {step.destination}",
     steps.OverlayStep: lambda step: f"{step.operation} the overlay for {step.destination}",
     steps.VerifyReleaseBackup: lambda step: f"check the release PBS backup of {step.facts.data_set}",
     steps.VerifyRollback: lambda step: f"check for writes on {step.database} since the switch",
@@ -134,7 +136,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
         if step.use
         else f"check where {step.private_destination} leads in {step.container}"
     ),
-    steps.AwaitBackgroundService: lambda step: f"watch the background service {step.container} stay up",
+    steps.AwaitBackgroundService: lambda step: f"{WATCH_JOBS_LINE}{step.container} stay up",
     steps.StopPart: lambda step: f"stop {step.container}",
     steps.SetAside: lambda step: f"set aside the retired production data set {step.data_set}",
     steps.StopDatabase: lambda step: f"stop the database {step.container}",
