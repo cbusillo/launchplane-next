@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import socket
 import ssl
 from collections.abc import AsyncGenerator, Mapping
@@ -7,11 +8,18 @@ from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
-from aiohttp import ClientConnectorCertificateError, ClientResponse, ClientSession, ThreadedResolver
+from aiohttp import (
+    ClientConnectorCertificateError,
+    ClientConnectorDNSError,
+    ClientResponse,
+    ClientSession,
+    ThreadedResolver,
+)
 from aiohttp.abc import ResolveResult
 
 from launchplane.proxy import BACK_SOON_BODY
 from launchplane.public_check import (
+    NO_CONNECTION_OPENED,
     REFERENCE,
     SITE_UNREACHABLE,
     Outcome,
@@ -24,6 +32,7 @@ from launchplane.public_check import (
 
 SITE = "https://example.com"
 OTHER_SITE = "https://example.org"
+NO_OPEN_FILES = OSError(errno.EMFILE, "Too many open files")
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,13 @@ def test_transport_failure_uses_an_independent_reference_even_for_one_product(fa
     targets = {1: Target(SITE, "/")}
     assert run_checks({SITE: failure, REFERENCE: Page(204)}, targets) == {1: (Outcome.DOWN, SITE_UNREACHABLE)}
     assert run_checks({SITE: failure, REFERENCE: TimeoutError()}, targets) == {1: (Outcome.STUCK, "Internet check unavailable")}
+
+
+@pytest.mark.parametrize("failure", [NO_OPEN_FILES, ClientConnectorDNSError(MagicMock(), NO_OPEN_FILES)])
+def test_a_site_is_not_down_when_launchplane_has_no_open_files_left(failure: OSError) -> None:
+    pages = {SITE: failure, OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}
+    results = run_checks(pages, {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")})
+    assert results == {1: (Outcome.STUCK, NO_CONNECTION_OPENED), 2: (Outcome.DOWN, SITE_UNREACHABLE)}
 
 
 def test_an_invalid_site_certificate_is_down_even_if_the_name_resolves() -> None:
