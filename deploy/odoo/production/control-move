@@ -77,6 +77,13 @@ settle_files() {
     rm -rf "$files"
 }
 
+# Held while a release is prepared or driven. The emergency tool holds the same lock while it repairs the site.
+exec 8>private/control-move.lock
+if ! flock -w 10 8; then
+    echo 'Another release or an emergency repair is running. This one will wait its turn.' >&2
+    exit 75
+fi
+
 if [[ $# == 1 && $1 == --resume ]]; then
     result=0
     if [[ -f $state ]]; then
@@ -105,6 +112,7 @@ if [[ $(systemctl show --value --property=UnitFileState launchplane-control-move
 fi
 
 start_saved_release() {
+    flock -u 8
     systemctl start --no-block launchplane-control-move.service
     printf 'Follow the release with journalctl -u launchplane-control-move.service.\n'
 }

@@ -34,6 +34,7 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     *config*) cat > /dev/null < /dev/null ;;
 esac""",
     )
+    executable(tools / "flock", '[[ ! -e "$STATE.busy" ]]')
     for name in ("sync", "systemctl", "install"):
         executable(tools / name, "exit 0")
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
@@ -102,3 +103,12 @@ def test_a_half_made_copy_of_the_files_never_replaces_the_servers_own(server: Pa
     assert (server / "compose.yaml").read_text() == "old build"
     assert (server / "production/control-move").exists()
     assert not files.exists()
+
+
+def test_a_release_changes_nothing_while_an_emergency_repair_holds_the_site(server: Path) -> None:
+    files = replaced(server)
+    Path(f"{server}/private/control-release.json.busy").touch()
+
+    assert resume(server) == os.EX_TEMPFAIL
+    assert (server / "compose.yaml").read_text() == "new build"
+    assert files.exists()
