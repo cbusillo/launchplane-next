@@ -49,6 +49,7 @@ def test_adoption_never_touches_a_control_site_that_may_hold_new_writes(
     settings = os.environ | {"PATH": f"{tools}:{os.environ['PATH']}", "CALLED": str(called)}
     command = deploy / "production/adopt-control"
     shutil.copy2(ADOPT, command)
+    shutil.copy2(ADOPT.with_name("door.sh"), command.parent)
 
     result = subprocess.run([command, *arguments], capture_output=True, env=settings, text=True, check=False)  # noqa: S603
 

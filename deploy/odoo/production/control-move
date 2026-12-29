@@ -4,6 +4,9 @@ umask 077
 cd "$(dirname "$0")/.."
 deploy=$PWD
 state=$deploy/private/control-release.json
+files=$deploy/private/control-release-files
+# shellcheck source-path=SCRIPTDIR source=door.sh
+source production/door.sh
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 
@@ -20,11 +23,75 @@ run_driver() {
         --entrypoint /venv/bin/python "$image" -m launchplane.control_entry "$@"
 }
 
+serving_image() {
+    local web
+    web=$(docker ps -q --filter label=launchplane.product=launchplane --filter label=launchplane.lane=production \
+        --filter label=launchplane.part=web)
+    if [[ -z $web || $web == *$'\n'* ]]; then
+        echo 'The control administrator must confirm which adopted control instance serves.' >&2
+        return 1
+    fi
+    docker inspect --format '{{.Image}}' "$web"
+}
+
+revision_of() { docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1"; }
+
+# The new build's own scripts and settings, before its containers are made from them. "revision" is written last, so
+# without it nothing was replaced yet.
+install_files() {
+    rm -rf "$files"
+    install -d "$files/next" "$files/previous"
+    git -C "$source" archive "$1" deploy/odoo | tar -xp -C "$files/next" --strip-components=2
+    git -C "$source" archive "$1" src/launchplane/{__init__,host_tls}.py | tar -xp -C "$files/next" --strip-components=1
+    python3 production/host_files.py replace . "$files/previous"
+    sync -f "$files"
+    printf '%s\n' "$1" > "$files/revision"
+    sync -f "$files"
+    python3 "$files/next/production/host_files.py" replace "$files/next" "$deploy"
+}
+
+# After a release ends, the files follow the build that serves. Going back restarts containers and needs no other file.
+settle_files() {
+    local serving unit changed=false
+    if [[ ! -d $files || -f $state ]]; then return; fi
+    if [[ ! -f $files/revision ]]; then rm -rf "$files"; return; fi
+    serving=$(serving_image)
+    serving=$(revision_of "$serving")
+    if [[ $serving == "$(<"$files/revision")" ]]; then
+        render_control_door > "$files/door.conf"
+        if cmp -s "$files/door.conf" "$door"; then
+            docker compose up -d --no-deps --wait door
+        else
+            use_door "${files#"$deploy"/}/door.conf"
+        fi
+        for unit in production/launchplane-control-move.service launchplane-odoo.service launchplane-host-renewal.{service,timer}; do
+            if ! cmp -s "$unit" "/etc/systemd/system/${unit##*/}"; then
+                install -m 0644 "$unit" /etc/systemd/system/
+                changed=true
+            fi
+        done
+        if "$changed"; then systemctl daemon-reload; fi
+    else
+        python3 "$files/previous/production/host_files.py" replace "$files/previous" "$deploy"
+    fi
+    rm -rf "$files"
+}
+
+# Held while a release is prepared or driven. The emergency tool holds the same lock while it repairs the site.
+exec 8>private/control-move.lock
+if ! flock -w 10 8; then
+    echo 'Another release or an emergency repair is running. This one will wait its turn.' >&2
+    exit 75
+fi
+
 if [[ $# == 1 && $1 == --resume ]]; then
-    if [[ ! -f $state ]]; then exit 0; fi
-    driver=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["working_image"])' "$state")
-    run_driver "$driver" resume
-    exit $?
+    result=0
+    if [[ -f $state ]]; then
+        driver=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["working_image"])' "$state")
+        run_driver "$driver" resume || result=$?
+    fi
+    settle_files
+    exit "$result"
 fi
 
 if [[ $# != 1 || ! $1 =~ ^[0-9a-f]{40}$ ]]; then
@@ -45,6 +112,7 @@ if [[ $(systemctl show --value --property=UnitFileState launchplane-control-move
 fi
 
 start_saved_release() {
+    flock -u 8
     systemctl start --no-block launchplane-control-move.service
     printf 'Follow the release with journalctl -u launchplane-control-move.service.\n'
 }
@@ -55,14 +123,9 @@ if [[ -f $state ]]; then
     exit 0
 fi
 
-mapfile -t web < <(docker ps -q --filter label=launchplane.product=launchplane \
-    --filter label=launchplane.lane=production --filter label=launchplane.part=web)
-if (( ${#web[@]} != 1 )); then
-    echo 'The control administrator must confirm which adopted control instance serves before requesting a release.' >&2
-    exit 1
-fi
-driver=$(docker inspect --format '{{.Image}}' "${web[0]}")
-serving=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$driver")
+settle_files
+driver=$(serving_image)
+serving=$(revision_of "$driver")
 
 run_driver "$driver" recover "$serving"
 if [[ -f $state ]]; then
@@ -85,5 +148,9 @@ git -C "$source" fetch --no-tags "$origin" \
 qualified=$(python3 production/bed_pass.py --requested-build "$source" "$registry" "$1" "$serving")
 read -r revision run attempt image <<< "$qualified"
 docker pull "$image"
-run_driver "$driver" prepare "$serving" "$revision" "$run" "$attempt" "$image"
+install_files "$revision"
+if ! run_driver "$driver" prepare "$serving" "$revision" "$run" "$attempt" "$image"; then
+    settle_files
+    exit 1
+fi
 start_saved_release
