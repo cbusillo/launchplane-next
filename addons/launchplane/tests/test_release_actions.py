@@ -8,10 +8,11 @@ from odoo.tests import TransactionCase
 
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
+from launchplane.steps import Outcome
 from launchplane.telling import TO_PUT_BACK
 
 from ..recovery import eastern
-from ..release_actions import ReleaseReading
+from ..release_actions import RecordedRelease
 from ..release_history import tell_steps
 
 # The order one ordinary release of an Odoo site recorded, and the second of each.
@@ -84,7 +85,7 @@ class TestReleaseActions(TransactionCase):
 
     @staticmethod
     def now(job: Any) -> str:  # noqa: ANN401
-        return ReleaseReading(job).now
+        return RecordedRelease(job).now
 
     def test_the_line_changes_only_when_the_release_starts_something_else(self) -> None:
         job, line = self.release(), ""
@@ -241,13 +242,19 @@ class TestReleaseActions(TransactionCase):
         job.ended_at = self.began + timedelta(seconds=300)
         told = self.seconds_told(job)
         self.assertEqual(told["update"], [7, 17, 40, 207, 217, 238, 247, 262, 276, 278])
-        self.assertEqual([length for length, _ in tell_steps(job).values()], ["", "", "22 s"])
+        self.assertEqual([length for length, _ in tell_steps(job).values()], ["5 s", "", "22 s"])
 
     def test_what_the_records_do_not_say_is_left_out(self) -> None:
         job = self.finished("done")
         job.release_backup_task = False
         self.assertEqual(self.seconds_told(job)["backup"], [7])
         self.assertFalse(tell_steps(job)["backup"][0])
+        job.release_pause_observed_at = self.began
+        self.assertEqual(self.seconds_told(job)["update"], [7, 17, 38, 47, 62, 76, 90, 92], "Nobody saw it open.")
+        job.release_pause_observed_at = False
+        stopped = self.finished("failed", ORDINARY[:1])
+        stopped.release_backup_task = False
+        self.assertFalse(tell_steps(stopped), "Nothing says a backup began.")
         job.release_original = False
         self.assertFalse(tell_steps(job))
         self.assertTrue(job.page_name)
@@ -281,3 +288,54 @@ class TestReleaseActions(TransactionCase):
         }
         self.assertLessEqual(only_admin, shown(self.env.ref("base.user_admin")))
         self.assertFalse(only_admin & shown(client))
+
+    def person(self, name: str) -> Any:  # noqa: ANN401
+        return self.env["res.users"].create({"name": name, "login": name})
+
+    def accepted(self, job: Any, asker: Any, accepter: Any, **values: object) -> Any:  # noqa: ANN401
+        review = {"product_id": self.site.id, "client_id": accepter.partner_id.id, "testing_id": job.id, "build": "new"}
+        decision = {"decision": "accept", "decided_by_id": accepter.id, "asked_by_id": asker.id}
+        common = review | decision | {"changes": "Fixes an outage.", "invited_at": self.began} | values
+        job.write({"release_review_id": self.env["launchplane.release.review"].create([common]).id, "asked_by_id": accepter.id})
+        job.write({"asked_by": accepter.name})
+        return job
+
+    def test_each_release_names_who_really_released_it(self) -> None:
+        ann, bob = self.person("Ann"), self.person("Bob")
+        done = self.accepted(self.finished("done", release_verdict="committed"), ann, bob)
+        self.assertRegex(done.page_who, r"^Released by Bob .*\. Ann asked for it\.$")
+        failed = self.accepted(self.finished("failed"), ann, bob)
+        self.assertRegex(failed.page_who, "^Started by Bob")
+        failed["release_review_id"].asked_by_id = False
+        failed.write({"asked_by_id": False, "asked_by": "Bob"})
+        self.assertEqual(failed.page_who.count("Bob"), 1, "A saved name alone may be the same person.")
+        waiting = self.accepted(self.release(stands="waiting", attempt_ids=[]), ann, bob)
+        self.assertNotRegex(waiting.page_who, "Started|Released")
+        waiting.stands = "cancelled"
+        hotfix = self.accepted(self.finished("done", release_verdict="committed", asked_by="Ann"), ann, bob, temporary_hotfix=True)
+        hotfix.write({"asked_by_id": ann.id, "asked_by": "Ann"})
+        self.assertRegex(hotfix.page_who, "^Released by Ann")
+        self.assertNotIn("Bob", hotfix.page_who)
+        self.assertNotIn("outage", hotfix.page_changes or "")
+
+    def test_a_past_release_never_claims_to_be_live(self) -> None:
+        self.assertFalse(self.finished("done", release_verdict="committed").page_outcome)
+        jobs_off = self.finished("failed", release_verdict="committed", saved_answer={"outcome": Outcome.BACKGROUND_SERVICE_FAILED})
+        self.assertNotRegex(jobs_off.page_outcome, "(?i)live")
+        replaced = self.release(stands="replaced", attempt_ids=[])
+        self.assertTrue(replaced.page_outcome)
+
+    def test_the_notes_go_through_the_same_masking_as_everywhere_else(self) -> None:
+        job = self.finished("done", saved_release_changes="Client change: Bins sorted by shelf")
+        admin = job.with_user(self.env.ref("base.user_admin"))
+
+        def withhold(_row: object, body: dict[str, object], _checks: object) -> dict[str, object]:
+            return dict.fromkeys(body, False)
+
+        def keep(_row: object, body: dict[str, object], _checks: object) -> dict[str, object]:
+            return body
+
+        for mask, shown in ((withhold, False), (keep, True)):
+            admin.invalidate_recordset()
+            with patch("odoo.addons.launchplane.boundary.mask_history", side_effect=mask):
+                self.assertEqual("Bins" in (admin.page_changes or ""), shown)

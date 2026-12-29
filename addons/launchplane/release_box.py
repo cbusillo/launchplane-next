@@ -28,7 +28,7 @@ from .recovery import (
     version,
     work_line,
 )
-from .release_actions import ReleaseReading
+from .release_actions import RecordedRelease
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
 from .release_start import can_still_answer, waits_until
 from .release_state import UNDER_WAY, ReleaseState, Stage, closed_since, recorded_time, release_state, tell_release, waits_for_resume
@@ -158,7 +158,7 @@ def failed_build(product: Product) -> str:
 
 # The site closes only once its backup has passed, so a closed site is what confirms the backup.
 def release_steps(job: MoveRequest) -> tuple[str, str, str]:
-    reading = ReleaseReading(job)
+    reading = RecordedRelease(job)
     paused = recorded_time(job.release_pause_observed_at)
     closed = reading.closed or paused
     opened = None if paused else reading.opened

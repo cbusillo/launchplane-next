@@ -79,11 +79,11 @@
                     <button name="action_issues" string="Reports" type="object" invisible="not product_id"/>
                 </header>
                 <sheet>
-                <h1 groups="launchplane.group_client,!base.group_system">
+                <h1 groups="!base.group_system">
                     <field name="product_id" invisible="not product_id" options="{'no_open': True}"/>
                     <field name="product" invisible="product_id"/>
                 </h1>
-                <p groups="launchplane.group_client,!base.group_system"><field name="client_progress"/></p>
+                <p groups="!base.group_system"><field name="client_progress"/></p>
                 <field name="waiting_for" invisible="1"/>
                 <button name="action_review" type="object" string="Review" class="btn-primary" groups="launchplane.group_client"
                         invisible="next_actor != 'Client' and (next_actor or waiting_for != 'Client')"/>
@@ -94,15 +94,15 @@
                     <p role="status"><field name="page_who" class="w-auto"/> <field name="page_outcome" class="w-auto"/></p>
                     <details open="open" class="mb-2" invisible="not backup_length and not backup_lines">
                         <summary><strong>Backup</strong> <field name="backup_length" class="w-auto"/></summary>
-                        <div class="lp_moments ps-3"><field name="backup_lines"/></div>
+                        <div class="lp_changes ps-3"><field name="backup_lines"/></div>
                     </details>
                     <details open="open" class="mb-2" invisible="not update_lines">
                         <summary><strong>Update</strong> <field name="update_length" class="w-auto"/></summary>
-                        <div class="lp_moments ps-3"><field name="update_lines"/></div>
+                        <div class="lp_changes ps-3"><field name="update_lines"/></div>
                     </details>
                     <details open="open" class="mb-2" invisible="not checks_length and not checks_lines">
                         <summary><strong>Final checks</strong> <field name="checks_length" class="w-auto"/></summary>
-                        <div class="lp_moments ps-3"><field name="checks_lines"/></div>
+                        <div class="lp_changes ps-3"><field name="checks_lines"/></div>
                     </details>
                 </div>
                 <group groups="launchplane.group_staff,launchplane.group_director,launchplane.group_agent,!base.group_system"
@@ -129,7 +129,7 @@
                     <field name="create_date" string="Started"/><field name="ended_at" string="Finished"/><field name="ended" string="Result"/>
                 </list></field>
                 <field name="recorded_ids" groups="base.group_system" invisible="not recorded_ids"><list create="0" edit="0" delete="0" limit="200">
-                    <field name="create_date" string="Time" options="{'show_seconds': true}" width="190px"/><field name="did" string="Action"/>
+                    <field name="create_date" string="Time" options="{'show_seconds': true}" width="190px"/><field name="display_name" string="Action"/>
                     <field name="error" string="Problem" optional="show"/>
                 </list></field>
                 </details>

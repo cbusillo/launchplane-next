@@ -70,11 +70,11 @@ def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
 
 # https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/tasks
 def task_began(upid: str) -> datetime | None:
-    parts = upid.split(":")
-    try:
-        return datetime.fromtimestamp(int(parts[4], 16), UTC)
-    except IndexError, ValueError:
-        return None
+    match upid.split(":"):
+        case ["UPID", _node, _process, _started, began, _type, *_] if re.fullmatch("[0-9A-Fa-f]{8}", began):
+            return datetime.fromtimestamp(int(began, 16), UTC)
+        case _:
+            return None
 
 
 class GuestTask(BaseModel):
