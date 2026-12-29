@@ -146,9 +146,9 @@ def test_a_build_that_cannot_release_is_replaced_on_todays_data() -> None:
     release("steady")
     release("mute")
     write_today("written on the build that cannot release")
-    publish("before-switch")
+    publish("repaired")
     with pytest.raises(subprocess.CalledProcessError):
-        control_move("before-switch")
+        control_move("repaired")
     before = parts()
 
     assert emergency("steady").returncode == 0
@@ -156,6 +156,8 @@ def test_a_build_that_cannot_release_is_replaced_on_todays_data() -> None:
     assert serving() == revision_of("steady")
     assert read_today() == ["written on the build that cannot release"] * 2
     assert parts() == before
+    release("repaired")
+    assert read_today() == ["written on the build that cannot release"] * 2
 
 
 @pytest.mark.isolated_bed(shared_as="emergency")
@@ -163,13 +165,13 @@ def test_without_a_checked_backup_nothing_changes() -> None:
     before = containers()
     on_control(f"touch {FIXTURE}/backups/refuse")
     try:
-        refused = emergency("before-switch")
+        refused = emergency("steady")
     finally:
         on_control(f"rm {FIXTURE}/backups/refuse")
 
     assert NO_BACKUP in refused.stdout
     assert containers() == before
-    assert serving() == revision_of("steady")
+    assert serving() == revision_of("repaired")
 
 
 @pytest.mark.isolated_bed(shared_as="emergency")
@@ -181,20 +183,20 @@ def test_data_that_may_be_half_merged_is_left_alone() -> None:
     )
     on_control(f"mkdir -p {copy}/database {copy}/files; touch {copy}/sealed; {receipts}")
     try:
-        refused = emergency("before-switch")
+        refused = emergency("steady")
     finally:
         on_control(f"rm -r {copy}")
 
     assert HALF_MERGED in refused.stdout
     assert containers() == before
-    assert serving() == revision_of("steady")
+    assert serving() == revision_of("repaired")
 
 
 @pytest.mark.isolated_bed(shared_as="emergency")
 def test_a_second_run_changes_nothing() -> None:
     before = containers()
 
-    assert emergency("steady").returncode == 0
+    assert emergency("repaired").returncode == 0
 
     assert containers() == before
 
