@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,8 +15,8 @@ from tests.test_production_release_branch import PASSED, commit, git, qualify
 WEB = "launchplane-production-0123456789ab"
 
 
-def web(name: str, generation: str) -> emergency.Facts:
-    return {"Name": f"/{name}", "Config": {"Labels": {"launchplane.generation": generation}}}
+def web(name: str, generation: str, data: str = "main") -> emergency.Facts:
+    return {"Name": f"/{name}", "Config": {"Labels": {"launchplane.generation": generation, "launchplane.data-set": data}}}
 
 
 def test_the_next_release_recognises_the_route_the_tool_writes() -> None:
@@ -41,12 +42,13 @@ def test_the_tool_runs_the_same_background_parts_as_a_release() -> None:
     ],
 )
 def test_a_stuck_releases_own_web_is_used_only_when_no_earlier_one_is_left(webs: list[emergency.Facts], restored: str) -> None:
-    assert emergency.name_of(emergency.site_to_restore(webs, "# stuck 2\n{}")) == restored
+    assert emergency.name_of(emergency.site_to_restore(webs, "# stuck 2\n{}", [])) == restored
 
 
-def test_two_possible_sites_are_never_guessed_between() -> None:
-    with pytest.raises(emergency.EmergencyError, match="Nothing was replaced"):
-        emergency.site_to_restore([web("one", "a"), web("two", "b")], "# stuck 2\n{}")
+@pytest.mark.parametrize("webs", [[web("one", "a"), web("two", "b")], [web("candidate", "stuck", "copy")]])
+def test_a_site_that_cannot_be_told_for_sure_is_never_replaced(webs: list[emergency.Facts]) -> None:
+    with pytest.raises(emergency.EmergencyError):
+        emergency.site_to_restore(webs, "# stuck 2\n{}", ["launchplane-data-copy-database"])
 
 
 @pytest.mark.parametrize("finished", [(), (False, False), (True, False), (True, True)])
@@ -61,6 +63,17 @@ def test_data_that_may_be_half_merged_is_told_from_whole_data(tmp_path: Path, fi
         (copy / part / "merge.json").write_text(json.dumps({"snapshot": "snapshot", "expected": "", "finished": done}))
 
     assert emergency.may_be_half_merged(copy) == (copy_state(Overlay(tmp_path / "base", copy)) == "sealed")
+
+
+@pytest.mark.parametrize("receipt", [None, "", "{}", '{"finished": '])
+def test_merge_records_that_cannot_be_read_count_as_half_merged(tmp_path: Path, receipt: str | None) -> None:
+    (tmp_path / "sealed").touch()
+    for part, content in {"database": '{"finished": true}', "files": receipt}.items():
+        (tmp_path / part).mkdir()
+        if content is not None:
+            (tmp_path / part / "merge.json").write_text(content)
+
+    assert emergency.may_be_half_merged(tmp_path)
 
 
 def test_only_a_build_that_passed_the_full_suite_is_named_however_long_ago(tmp_path: Path) -> None:
@@ -83,40 +96,33 @@ def test_only_a_build_that_passed_the_full_suite_is_named_however_long_ago(tmp_p
         bed_pass.passed_build(tmp_path, registry, untested)
 
 
-@pytest.fixture
-def opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(emergency, "run", Mock(return_value=""))
-    emergency.CLOSED.parent.mkdir(parents=True)
-    emergency.CLOSED.write_text(emergency.OURS)
-    return emergency.CLOSED
+ORIGIN = "https://launchplane.example.com"
+SAFE = {"/web": f"303 {ORIGIN}/authentik/login?redirect=/web"}
 
 
 @pytest.mark.parametrize(
-    ("answers", "problem", "closed"),
+    ("answers", "opens", "closed"),
     [
-        ({}, None, False),
-        ({"/web/dataset/call_kw": "200 "}, "door was closed again", True),
-        ({"/running": "200 "}, "door was closed again", True),
-        ({"/running": "502 "}, "Check the site now", False),
-        ({"/web": "500 "}, "does not offer sign-in", False),
+        ({}, True, False),
+        ({"/web/dataset/call_kw": "200 "}, False, True),
+        ({"/web/dataset/call_kw": "no answer", "/json/2/res.users/create": "200 "}, False, True),
+        ({"/running": "502 "}, False, False),
+        ({"/web": "500 "}, False, False),
     ],
 )
-def test_the_door_closes_again_only_when_a_signed_out_person_gets_in(
-    opened: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], problem: str | None, *, closed: bool
+def test_the_door_closes_again_when_a_signed_out_person_gets_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], *, opens: bool, closed: bool
 ) -> None:
-    origin = "https://launchplane.example.com"
-    usual = {"/web": f"303 {origin}/authentik/login?redirect=/web"}
+    def status_of(_origin: str, path: str, *_options: str) -> str:
+        return (SAFE | answers).get(path, "401 ")
 
-    def answer(_origin: str, path: str, *_options: str) -> str:
-        return (usual | answers).get(path, "401 ")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(emergency, "run", Mock(return_value=""))
+    monkeypatch.setattr(emergency, "status_of", status_of)
+    emergency.CLOSED.parent.mkdir(parents=True)
+    emergency.CLOSED.touch()
 
-    monkeypatch.setattr(emergency, "answer", answer)
+    with nullcontext() if opens else pytest.raises(emergency.EmergencyError):
+        emergency.open_door(ORIGIN)
 
-    if problem is None:
-        emergency.open_door(origin)
-    else:
-        with pytest.raises(emergency.EmergencyError, match=problem):
-            emergency.open_door(origin)
-
-    assert opened.exists() == closed
+    assert emergency.CLOSED.exists() == closed

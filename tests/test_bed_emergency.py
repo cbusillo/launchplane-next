@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from deploy.odoo.production.emergency import HALF_MERGED, NO_BACKUP
 from tests.bed import on_control, optional_bed_fixture, wait_for
 
 pytestmark = optional_bed_fixture(
@@ -70,8 +71,9 @@ def leave_stuck(name: str) -> None:
     on_control(f"systemd-run --unit=drill-{name} --working-directory={FIXTURE}/source.git python3 -m tests.emergency_watch {name}")
     control_move(name)
     wait_for(lambda: "active" not in on_control(f"systemctl show -P ActiveState drill-{name}").replace("inactive", ""), 600)
-    assert on_control(f"cat {DEPLOY}/private/control-release.json")
-    assert serving() != revision_of("steady")
+    assert on_control(f"cat {DEPLOY}/private/control-release.json"), on_control(f"journalctl -u drill-{name} -o cat")
+    route = on_control("docker exec launchplane-proxy cat /etc/traefik/launchplane/routes/production.launchplane.test.yml")
+    assert ("http://launchplane-back-soon:" in route) == (name == "before-switch"), route
 
 
 def emergency(name: str, *, cut: str = "") -> subprocess.CompletedProcess[str]:
@@ -122,16 +124,18 @@ def parts() -> dict[str, Any]:
             "networks": sorted(part["NetworkSettings"]["Networks"]),
             "restart": part["HostConfig"]["RestartPolicy"],
             "user": part["Config"]["User"],
+            "running": part["State"]["Running"],
         }
         for part in found
     }
 
 
-def unfinished_requests() -> str:
-    return in_site(
-        'print("LEFT", env["launchplane.request"].search_count([("stands", "in", ("working", "waiting")), '
-        '("product", "=", "launchplane")]))'
-    )
+def containers() -> str:
+    return on_control(f"docker inspect --format '{{{{.Id}}}} {{{{.State.StartedAt}}}}' $(docker ps -aq {LANE})")
+
+
+def last_release() -> str:
+    return in_site('print(env["launchplane.request"].search([("product", "=", "launchplane")], order="id desc", limit=1).stands)')
 
 
 @pytest.mark.isolated_bed(shared_as="emergency")
@@ -153,31 +157,43 @@ def test_a_build_that_cannot_release_is_replaced_on_todays_data() -> None:
 
 @pytest.mark.isolated_bed(shared_as="emergency")
 def test_without_a_checked_backup_nothing_changes() -> None:
-    before = parts()
+    before = containers()
     on_control(f"touch {FIXTURE}/backups/refuse")
     try:
-        refused = emergency("steady")
+        refused = emergency("before-switch")
     finally:
         on_control(f"rm {FIXTURE}/backups/refuse")
 
-    assert refused.returncode == 1
-    assert "no checked outside backup" in refused.stdout
+    assert NO_BACKUP in refused.stdout
+    assert containers() == before
     assert serving() == revision_of("steady")
-    assert parts() == before
 
 
 @pytest.mark.isolated_bed(shared_as="emergency")
 def test_data_that_may_be_half_merged_is_left_alone() -> None:
+    before = containers()
     copy = "/srv/launchplane/data/drill"
-    on_control(f"mkdir {copy} && touch {copy}/sealed && : > {copy}/parts")
+    receipts = (
+        f"echo '{{\"finished\": true}}' > {copy}/database/merge.json; echo '{{\"finished\": false}}' > {copy}/files/merge.json"
+    )
+    on_control(f"mkdir -p {copy}/database {copy}/files; touch {copy}/sealed; {receipts}")
     try:
-        refused = emergency("steady")
+        refused = emergency("before-switch")
     finally:
         on_control(f"rm -r {copy}")
 
-    assert refused.returncode == 1
-    assert "Chris decides" in refused.stdout
+    assert HALF_MERGED in refused.stdout
+    assert containers() == before
     assert serving() == revision_of("steady")
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_a_second_run_changes_nothing() -> None:
+    before = containers()
+
+    assert emergency("steady").returncode == 0
+
+    assert containers() == before
 
 
 @pytest.mark.isolated_bed(shared_as="emergency")
@@ -192,7 +208,7 @@ def test_a_release_stuck_before_the_switch_is_ended_from_any_cut() -> None:
 
     assert serving() == revision_of("steady")
     assert read_today() == ["written before the stuck release"] * 2
-    assert unfinished_requests() == "LEFT 0"
+    assert last_release() == "failed"
     release("after-switch")
     assert read_today() == ["written before the stuck release"] * 2
 
@@ -206,7 +222,7 @@ def test_a_release_stuck_after_the_switch_is_ended() -> None:
 
     assert serving() == revision_of("steady")
     assert read_today() == ["written before the switched release"] * 2
-    assert unfinished_requests() == "LEFT 0"
+    assert last_release() == "failed"
     release("last")
 
 
@@ -221,8 +237,7 @@ def test_a_build_that_cannot_run_on_todays_data_leaves_back_soon_up() -> None:
 
     assert refused.returncode == 1
     assert "launchplane_request.waiting_for" in refused.stdout
-    assert "Chris decides" in refused.stdout
-    assert serving() == "Release in progress."
+    assert serving() not in (revision_of("steady"), revision_of("last"))
     on_control(f"docker start {database}; {rename} drill TO waiting_for'")
     assert emergency("last").returncode == 0
     assert read_today() == ["kept while Chris decides"] * 2

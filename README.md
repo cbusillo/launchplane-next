@@ -201,20 +201,23 @@ The command checks the publication, saves the Odoo request and starts `launchpla
 
 ### Put a good build back by hand
 
-Use this after the move, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself.
+Use this once the control site has moved, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself. The recovery steps for the installed layout above no longer apply after the move.
 
-From `/opt/launchplane-odoo/deploy/odoo`, name the full commit of a build that passed the full suite:
+From `/opt/launchplane-odoo/deploy/odoo`, list the builds that passed the full suite, then name the full commit of a good one from after the move:
 
 ```sh
+sudo git -C private/control-release-source.git log --format=%s --grep='^Bed suite passed' bed-suite-passed
 sudo python3 production/emergency.py GOOD_COMMIT
 ```
 
-The build must be from after the move. The tool first waits for a new checked PBS backup and snapshot, and refuses without them. Then people see Back soon while it stops the site, puts the build on today's data, checks it and opens the door. It works with the main data as it is, never puts old data back and runs no Odoo update.
+The tool waits for a new checked PBS backup and snapshot each time, and refuses without them. Then people see Back soon while it stops the site, puts the build on today's data and checks it. It never puts old data back and runs no Odoo update. A stuck release ends as Failed in Launchplane, and the next release starts with `control-move` as usual. If the command is cut off, run it again.
 
-A stuck release ends as Failed in Launchplane, and the next release starts with `control-move` as usual. If the command is cut off, run it again.
+If GitHub can't be reached, the tool uses the suite results and images already on the guest.
 
-- **Back soon stays up and it says Chris decides:** that build can't run on today's data, or a release was cut off while its changes were going into the main data. Don't restore a backup. Another good build may still work.
-- **It says the site is open but a check failed:** people can use the site now. Check it first, then run the command again if needed.
+- **The build can't run on today's data:** Back soon stays up. Another good build may still work. Otherwise Chris decides. Don't restore a backup.
+- **A release may have been cut off while its changes were going into the main data:** no build can mend this. The tool changes nothing and starts the release again so it can finish. Follow it with `journalctl -u launchplane-control-move.service`. If it can't finish, Chris decides.
+- **Someone who is not signed in could use the site:** the door is closed again. Find out why before you run the command again.
+- **Sign-in could not be checked:** the door is open. Check the site from outside right away.
 
 ### Send the release email
 
