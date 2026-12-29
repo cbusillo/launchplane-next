@@ -9,7 +9,7 @@ from launchplane.record import Stands
 
 from .controllers import has_browser_session
 from .recovery import open_form
-from .release_time import ReleaseTime, time_choice
+from .release_time import ReleaseTime, time_ahead, time_choice
 from .requests import MoveRequest, records
 from .reviews import has_standing_acceptance, review_lock
 from .rollback import signed_in_director
@@ -17,9 +17,8 @@ from .store import CLEAR_RELEASE_WINDOW, RequestStore, is_planned, lock_requests
 
 
 def waits_until(row: MoveRequest) -> datetime | None:
-    at = row.release_at
     waits = row.stands == Stands.WAITING and row.lane == "production" and not row["attempt_ids"]
-    return at if waits and isinstance(at, datetime) and at > datetime.now(UTC).replace(tzinfo=None) else None
+    return time_ahead(row) if waits else None
 
 
 def accepted_by_reader(row: MoveRequest) -> bool:

@@ -975,7 +975,7 @@ class TestReleaseStart(HttpCase):
     def test_a_release_that_started_is_never_cancelled_or_reported_so(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
-        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"waiting_for": False, "retry_at": False})
+        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"attempt_ids": [fields.Command.create({})]})
         for started in changes:
             with self.subTest(started=started):
                 self._check_it_goes_on(started)

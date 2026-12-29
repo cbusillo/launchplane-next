@@ -33,8 +33,8 @@ from .recovery import (
     opened_release,
     rejection_line,
 )
-from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired, still_ahead
-from .release_time import ReleaseTime, time_choice
+from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
+from .release_time import ReleaseTime, time_ahead, time_choice
 from .reports import FIRST_LIVE_RELEASE, LIVE, Product
 from .requests import MoveRequest, client_time, records
 from .reviews import ReleaseReview, current_review, has_standing_acceptance, was_told
@@ -134,7 +134,7 @@ def asks_client(product: Product, build: str) -> bool:
 
 def client_time_ahead(product: Product, build: str) -> datetime | None:
     answered = standing_answer(product, build)
-    return still_ahead(decision_request(answered)) if answered else None
+    return time_ahead(decision_request(answered)) if answered else None
 
 
 def describe_press(product: Product, build: str, *, running: bool) -> str:

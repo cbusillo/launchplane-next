@@ -196,12 +196,12 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
-# Accepted, and only its time or a pause holds it back. Nothing on the site has changed for it.
+# Accepted but not started, so nothing on the site has changed for it. A hotfix and going back start right away.
 def is_planned(row: MoveRequest) -> bool:
-    ordinary = row["release_review_id"] and not (row["release_review_id"].temporary_hotfix or row["rollback_of_id"])
-    if row.stands != Stands.WAITING or not ordinary or row["attempt_ids"]:
+    review = row["release_review_id"]
+    if not review or row.lane != "production" or row.stands != Stands.WAITING or row["attempt_ids"]:
         return False
-    return waits_for_release_window(row) or row.error == RELEASE_HELD
+    return not (review.temporary_hotfix or row["rollback_of_id"] or row["settings_source_id"])
 
 
 def was_review_testing_replaced(review: ReleaseReview) -> bool:

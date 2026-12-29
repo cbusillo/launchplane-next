@@ -847,6 +847,7 @@ class TestReleaseReviews(HttpCase):
             row = self._accept_scheduled_release()
         self.product.write({"releases_held": True})
         self.assertNotIn("error", self._change_time(start="now"))
+        self.assertTrue(self._record()["can_change_time"], "The worker hasn't looked at it yet.")
         self.env.invalidate_all()
         self.assertIsNone(self.store.take_up(row.ids[0]))
         self.assertEqual((row.stands, row.error), (Stands.WAITING, RELEASE_HELD))

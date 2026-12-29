@@ -6,7 +6,7 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 
 from .reports import PRELAUNCH
-from .requests import client_time, client_zone
+from .requests import MoveRequest, client_time, client_zone
 
 NIGHT = time(2)
 CLEARANCE = timedelta(hours=1)
@@ -41,6 +41,11 @@ def suggested_time(product: models.BaseModel, now: datetime) -> datetime | None:
     if product["production_use"] == PRELAUNCH or business_hours(client, now) not in ("during", "near"):
         return None
     return next_night(client, now).replace(tzinfo=None)
+
+
+def time_ahead(row: MoveRequest) -> datetime | None:
+    at = row.release_at
+    return at if at and at > datetime.now(UTC).replace(tzinfo=None) else None
 
 
 def time_choice(product: models.BaseModel) -> dict[str, Any]:
