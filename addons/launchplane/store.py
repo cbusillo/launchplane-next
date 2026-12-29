@@ -199,7 +199,9 @@ def waits_for_release_window(row: MoveRequest) -> bool:
 # Accepted but not started, so nothing on the site has changed for it. A hotfix and going back start right away.
 def is_planned(row: MoveRequest) -> bool:
     review = row["release_review_id"]
-    if not review or row.lane != "production" or row.stands != Stands.WAITING or row["attempt_ids"]:
+    if not review or row.lane != "production" or row.stands != Stands.WAITING:
+        return False
+    if row["attempt_ids"] or row.release_switch_sent:
         return False
     return not (review.temporary_hotfix or row["rollback_of_id"] or row["settings_source_id"])
 
