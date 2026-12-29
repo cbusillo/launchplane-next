@@ -15,7 +15,7 @@ STORAGE = "/nodes/drill/storage/pbs/content"
 
 
 class Backups(BaseHTTPRequestHandler):
-    config: dict[str, object]
+    config: dict[str, str]
     refuse: Path
     archives: ClassVar[list[dict[str, object]]] = []
     snapshots: ClassVar[dict[str, dict[str, object]]] = {}
@@ -41,7 +41,7 @@ class Backups(BaseHTTPRequestHandler):
         elif path == STORAGE:
             self.reply(self.archives)
         elif path.endswith("/extractconfig"):
-            self.reply(f"rootfs: {self.config['rootfs']}\n")
+            self.reply("".join(f"{key}: {value}\n" for key, value in self.config.items()))
         elif path.endswith("/status"):
             kind = path.split("/")[-2].split(":")[2]
             self.reply({"type": kind, "id": "104", "status": "stopped", "exitstatus": "OK"})
@@ -68,9 +68,10 @@ class Backups(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    address, folder, hostname, disk = sys.argv[1:]
-    name = disk.partition("[")[0].rsplit("/", 1)[-1]
-    Backups.config = {"hostname": hostname, "rootfs": f"drill:{name},size=8G"}
+    address, folder, hostname, *seen = sys.argv[1:]
+    disks = dict.fromkeys(disk.partition("[")[0].rsplit("/", 1)[-1] for disk in seen)
+    volumes = {key: f"drill:{disk},backup=1" for key, disk in zip(("rootfs", "mp0"), disks, strict=False)}
+    Backups.config = {"hostname": hostname} | volumes
     Backups.refuse = Path(folder) / "refuse"
     server = ThreadingHTTPServer((address, 8006), Backups)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -56,9 +56,12 @@ backups=$fixture/backups
 install -d "$backups"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$backups/key.pem" -out "$backups/ca.pem" \
     -subj "/CN=$ip" -addext "subjectAltName=IP:$ip" 2>/dev/null
+# A hosted server's disk can have another name inside a container, where the release driver looks.
 disk=$(findmnt -n -o SOURCE --target /srv/launchplane/data)
+inside=$(docker run --rm --entrypoint findmnt -v /srv/launchplane/data:/srv/launchplane/data "launchplane-control:$base" \
+    -n -o SOURCE --target /srv/launchplane/data)
 systemd-run --unit=drill-backups --working-directory="$source" /usr/bin/python3 -m tests.emergency_backups \
-    "$ip" "$backups" "$(hostname -s)" "$disk"
+    "$ip" "$backups" "$(hostname -s)" "$disk" "$inside"
 install -d "$deploy/executor-tls/control"
 printf '{"origin":"https://%s:8006","node":"drill","storage":"pbs","vmid":104,"hostname":"%s"}\n' \
     "$ip" "$(hostname -s)" > "$deploy/executor-tls/control/guest.json"
