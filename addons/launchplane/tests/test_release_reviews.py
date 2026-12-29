@@ -8250,6 +8250,60 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(new_review.decision, "reject")
         self.assertEqual(review.decision, "accept")
 
+    def _undo(self, fixture: RollbackFixture, serving: MoveRequest, director: models.BaseModel) -> MoveRequest:
+        active = fixture.active.model_copy(update={"generation": serving.generation})
+        with patch.object(rollback, "read_production", return_value=rollback.ProductionReading(active, checked=True)):
+            admitted = rollback.rollback_from_session(self.env(user=director.ids[0], su=False), self._rollback_args(serving))
+        self.assertEqual(admitted.status, 202, admitted.body)
+        return records(self.env, MoveRequest).search([("rollback_of_id", "=", serving.id)]).ensure_one()
+
+    def _check_new_review(self, fixture: RollbackFixture, undo: MoveRequest) -> None:
+        fixture.original.ended_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+        source = fixture.active.model_copy(update={"generation": undo.generation, "build": undo.build})
+        proof = self._rollback_proof(source, BASELINE, "asked-again")
+        again = self._testing_request(BASELINE)
+        self._finish_testing(again, replace(fixture.reading, proof=proof, baseline=BUILD, original=str(undo.generation)))
+        opened = records(self.env, ReleaseReview).browse(again["answer"]["release_review"]["review"])
+        self.assertNotEqual(opened, fixture.original["release_review_id"])
+        self.assertEqual((opened.build, opened.decision, opened["client_id"]), (BASELINE, False, self.product["client_id"]))
+        self.assertIsNone(opened._refusal(accepting=True))  # pyright: ignore[reportPrivateUsage]
+
+    def test_undoing_settings_changes_ends_the_acceptance_of_their_build(self) -> None:
+        self.product["description"] = ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"production_secrets": ["account"]}}
+        fixture = self._rollback_fixture()
+        review: ReleaseReview = fixture.original["release_review_id"]
+        director = self._director()
+        serving = fixture.original
+        for version in ("first", "second"):
+            changed = self.store.admit_private_settings(
+                str(self.product.name), serving.ids[0], version, f"{version}-settings", director.ids[0], key="odoo_bundle"
+            )
+            serving = records(self.env, MoveRequest).browse(changed.id)
+            self._finish_production(serving, data_set="changed-data")
+        undo = self._undo(fixture, serving, director)
+        self.assertFalse(review._superseded())  # pyright: ignore[reportPrivateUsage]
+        self._finish_production(undo, data_set="changed-data")
+        self.assertTrue(review._superseded())  # pyright: ignore[reportPrivateUsage]
+        self._check_new_review(fixture, undo)
+
+    def _fail_after_switching(self, undo: MoveRequest, outcome: Outcome) -> None:
+        taken = self.store.take_up(undo.ids[0])
+        if taken is None:
+            self.fail("The rollback did not start.")
+        answer = {"outcome": outcome, "build": undo.build, "data_set": "changed-data"}
+        self.store.end(taken.attempt, Stands.FAILED, answer, "Stopped", decided=Verdict.COMMITTED)
+
+    def test_an_undone_build_needs_a_new_decision_while_the_rollbacks_jobs_are_off(self) -> None:
+        fixture = self._rollback_fixture()
+        undo = self._undo(fixture, fixture.original, self._director())
+        self._fail_after_switching(undo, Outcome.BACKGROUND_SERVICE_FAILED)
+        self._check_new_review(fixture, undo)
+
+    def test_a_rollback_that_failed_in_public_keeps_the_acceptance_of_the_build_put_back(self) -> None:
+        fixture = self._rollback_fixture()
+        self._fail_after_switching(self._undo(fixture, fixture.original, self._director()), Outcome.PUBLIC_CHECK_FAILED)
+        self.assertFalse(fixture.original["release_review_id"]._superseded())
+
     def test_reassigned_client_blocks_a_rollback_but_not_its_cleanup(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()
