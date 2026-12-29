@@ -27,6 +27,7 @@ class Backups(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # noinspection PyPep8Naming
     def do_GET(self) -> None:
         path = unquote(urlsplit(self.path).path).removeprefix("/api2/json")
         if self.refuse.exists():
@@ -47,6 +48,7 @@ class Backups(BaseHTTPRequestHandler):
         else:
             self.reply([])
 
+    # noinspection PyPep8Naming
     def do_POST(self) -> None:
         path = unquote(urlsplit(self.path).path).removeprefix("/api2/json")
         sent = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
@@ -59,6 +61,7 @@ class Backups(BaseHTTPRequestHandler):
         self.archives.append({"vmid": 104, "volid": volume, "ctime": now, "size": 1, "notes": sent["notes-template"][0]})
         self.reply(f"UPID:drill:vzdump:{now}")
 
+    # noinspection PyPep8Naming
     def do_DELETE(self) -> None:
         self.snapshots.pop(unquote(urlsplit(self.path).path).rsplit("/", 1)[-1])
         self.reply(f"UPID:drill:vzdelsnapshot:{int(time.time())}")

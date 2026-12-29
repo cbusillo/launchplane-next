@@ -45,7 +45,7 @@ def test_a_stuck_releases_own_web_is_used_only_when_no_earlier_one_is_left(webs:
 
 
 def test_two_possible_sites_are_never_guessed_between() -> None:
-    with pytest.raises(emergency.Refused, match="Nothing was replaced"):
+    with pytest.raises(emergency.EmergencyError, match="Nothing was replaced"):
         emergency.site_to_restore([web("one", "a"), web("two", "b")], "# stuck 2\n{}")
 
 
@@ -116,7 +116,7 @@ def test_the_door_closes_again_only_when_a_signed_out_person_gets_in(
     if problem is None:
         emergency.open_door(origin)
     else:
-        with pytest.raises(emergency.Refused, match=problem):
+        with pytest.raises(emergency.EmergencyError, match=problem):
             emergency.open_door(origin)
 
     assert opened.exists() == closed

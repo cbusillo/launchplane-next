@@ -1,5 +1,8 @@
 #!/bin/bash
+# installed_site_setup sets the names this uses.
+# shellcheck disable=SC2154
 set -euo pipefail
+# shellcheck source=tests/installed_site_setup
 source "$(dirname "$0")/installed_site_setup"
 
 index=200

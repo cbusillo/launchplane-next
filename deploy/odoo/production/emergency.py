@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
 type Facts = dict[str, Any]
 
@@ -57,15 +57,19 @@ env.cr.commit()
 """
 
 
-class Refused(Exception):
+class EmergencyError(Exception):
     pass
+
+
+def refuse(reason: str) -> NoReturn:
+    raise EmergencyError(reason)
 
 
 def run(*command: str, given: str | None = None) -> str:
     result = subprocess.run(command, input=given, capture_output=True, text=True, check=False)  # noqa: S603
     if result.returncode:
         said = result.stderr.strip().splitlines()[-1:] or [f"exit {result.returncode}"]
-        raise Refused(f"{' '.join(command[:3])} failed: {said[0]}")
+        refuse(f"{' '.join(command[:3])} failed: {said[0]}")
     return result.stdout.strip()
 
 
@@ -79,10 +83,10 @@ def wait_for(what: str, ready: Callable[[], bool], seconds: int = 90) -> None:
         try:
             if ready():
                 return
-        except Refused:
+        except EmergencyError:
             pass
         if time.monotonic() > deadline:
-            raise Refused(f"Waited {seconds} seconds for {what}.")
+            refuse(f"Waited {seconds} seconds for {what}.")
         time.sleep(1)
 
 
@@ -107,7 +111,7 @@ def passed_build(revision: str) -> tuple[str, dict[str, str]]:
     marker = "refs/heads/bed-suite-passed"
     try:
         run("git", "-C", str(source), "fetch", "--no-tags", origin, f"+{marker}:{marker}")
-    except Refused as error:
+    except EmergencyError as error:
         sys.stderr.write(f"Using the suite results already on this server. {error}\n")
     said = run(sys.executable, "production/bed_pass.py", "--passed-build", str(source), registry, revision)
     run_number, attempt, image = said.split()
@@ -122,11 +126,11 @@ def passed_build(revision: str) -> tuple[str, dict[str, str]]:
 def fetch(image: str, labels: dict[str, str]) -> Facts:
     try:
         docker("image", "inspect", image)
-    except Refused:
+    except EmergencyError:
         docker("pull", "--quiet", image)
     [found] = json.loads(docker("image", "inspect", image))
     if not labels.items() <= (found["Config"]["Labels"] or {}).items():
-        raise Refused("The image does not match the build that passed the full suite.")
+        refuse("The image does not match the build that passed the full suite.")
     # A build from before the site moved can't start the release after this one.
     can_release = "from launchplane.control_entry import ControlRoles"
     docker("run", "--rm", "--network", "none", "--entrypoint", "/venv/bin/python", image, "-c", can_release)
@@ -162,7 +166,7 @@ def site_to_restore(webs: list[Facts], route: str) -> Facts:
     releasing = route.partition("\n")[0].removeprefix("# ").partition(" ")[0]
     found = [web for web in webs if label(web, "generation") != releasing] or webs
     if len(found) != 1:
-        raise Refused(f"Found {len(found)} web containers that could be the site. Nothing was replaced.")
+        refuse(f"Found {len(found)} web containers that could be the site. Nothing was replaced.")
     return found[0]
 
 
@@ -200,7 +204,7 @@ def stuck_release_stopped() -> Generator[None]:
 
 def refuse_half_merged_data() -> None:
     if any(may_be_half_merged(copy) for copy in DATA.iterdir() if copy.is_dir()):
-        raise Refused(
+        refuse(
             "A release may have been cut off while its changes were going into the main data, so nothing was changed. "
             "Leave Back soon up. If the release can't finish by itself, Chris decides what happens to the data."
         )
@@ -226,7 +230,7 @@ def back_up(image: str, image_id: str, serving: str) -> None:
         if result.returncode == 0:
             return
         if result.returncode != os.EX_TEMPFAIL:
-            raise Refused("There is no checked outside backup, so nothing was changed.")
+            refuse("There is no checked outside backup, so nothing was changed.")
         time.sleep(10)
 
 
@@ -238,8 +242,7 @@ def close_door() -> None:
 
 
 def stop_everything() -> None:
-    if parts := [part["Id"] for part in lane()]:
-        docker("stop", *parts)
+    docker("stop", *(part["Id"] for part in lane()))
     # A command the stuck release sent to the gate ends with the proxy it runs in.
     docker("restart", PROXY)
 
@@ -333,20 +336,23 @@ def start_web(site: Facts, image: str) -> Facts:
     # Kept until the site is open, so a run that was cut off starts again from the same container.
     if name == name_of(site):
         docker("rename", name, name + TEMPLATE)
-    if replaced := [part["Id"] for part in lane() if label(part, "part") != "database" and part["Id"] != site["Id"]]:
-        docker("rm", "--force", *replaced)
+    for part in lane():
+        if label(part, "part") != "database" and part["Id"] != site["Id"]:
+            docker("rm", "--force", part["Id"])
     start(name, body)
     try:
         health = f"http://127.0.0.1:{PORT}/web/health"
         wait_for("the build to answer", lambda: bool(docker("exec", name, "curl", "-fsS", health)))
         in_odoo(name, CHECK)
-    except Refused as error:
+    except EmergencyError as error:
         docker("stop", name)
-        raise Refused(
-            f"This build can't run on today's data, so Back soon stays up. {error} No old data was put back. "
-            "Chris decides what happens next. You can also run this command again with another build."
-        ) from None
-    return body
+        problem = error
+    else:
+        return body
+    refuse(
+        f"This build can't run on today's data, so Back soon stays up. {problem} No old data was put back. "
+        "Chris decides what happens next. You can also run this command again with another build."
+    )
 
 
 def start_roles(name: str, web: Facts) -> None:
@@ -372,6 +378,7 @@ def healthy(container: str, check: list[str]) -> Callable[[], bool]:
 
 
 # The file Launchplane writes for this web, under the first line of the release that closed the site.
+# noinspection HttpUrlsUsage
 def route_for(name: str, first_line: str, hostname: str) -> str:
     service = first_line.removeprefix("# ").partition(" ")[0]
     host = f"(Host(`{ADDRESS}`) || Host(`{hostname}`))"
@@ -386,6 +393,7 @@ def route_for(name: str, first_line: str, hostname: str) -> str:
     return f"{first_line}\n{json.dumps({'http': http}, indent=2)}"
 
 
+# noinspection HttpUrlsUsage
 def send_visitors_to(name: str, route: str, hostname: str, revision: str) -> None:
     if f"http://{name}:{PORT}" not in route:
         put = f"cat > {ROUTES}/gate/emergency && sync && mv {ROUTES}/gate/emergency {ROUTE} && sync"
@@ -415,11 +423,11 @@ def open_door(origin: str) -> None:
         status = answer(origin, path, *options).split()[0]
         if status[0] in "23":
             write(CLOSED, OURS, 0o644)
-            raise Refused(f"Someone who is not signed in could use {path}, so the door was closed again.")
+            refuse(f"Someone who is not signed in could use {path}, so the door was closed again.")
         if status != "401":
-            raise Refused(f"The site is open, but {path} answered {status} instead of asking for a sign-in. Check the site now.")
+            refuse(f"The site is open, but {path} answered {status} instead of asking for a sign-in. Check the site now.")
     if answer(origin, "/web", "-H", "Accept: text/html") != f"303 {origin}/authentik/login?redirect=/web":
-        raise Refused("The site is open, but it does not offer sign-in. Check the site now.")
+        refuse("The site is open, but it does not offer sign-in. Check the site now.")
 
 
 def restore(revision: str) -> None:
@@ -448,21 +456,21 @@ def restore(revision: str) -> None:
     sys.stdout.write(f"Launchplane is open again on {revision}, with today's data. Its next release starts with control-move.\n")
 
 
-def main() -> None:
+def main(arguments: list[str]) -> None:
     os.chdir(Path(__file__).resolve().parents[1])
     os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
     os.environ.pop("DOCKER_CONTEXT", None)
-    if len(sys.argv) != 2 or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[1]):
+    if not re.fullmatch(r"[0-9a-f]{40}", " ".join(arguments)):
         sys.exit("Supply the full commit of a build that passed the full suite.")
     if "production/adopted.yaml" not in Path(".env").read_text() or (CLOSED.exists() and CLOSED.read_text().strip() == "opening"):
         sys.exit("This site has not finished moving to its own release. Use upgrade-offline or adopt-control.")
     with Path("offline-backups/upgrade.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            restore(sys.argv[1])
-        except Refused as error:
+            restore(*arguments)
+        except EmergencyError as error:
             sys.exit(str(error))
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
