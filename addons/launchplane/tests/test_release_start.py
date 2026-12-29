@@ -37,6 +37,7 @@ from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..recovery import eastern, version
 from ..release_reviews import CHECKING_REVIEW
+from ..release_state import minutes_and_seconds
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..store import EVENT_ACTOR, RequestStore, build_due_for_check
@@ -724,6 +725,10 @@ class TestReleaseStart(HttpCase):
             "site_release_time",
             "site_release_state",
             "site_release_busy",
+            "site_step",
+            "site_step_times",
+            "site_step_request",
+            "site_offline_since",
         ]
         params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -742,13 +747,35 @@ class TestReleaseStart(HttpCase):
         self.assertFalse(going["site_release_kept"])
         release.stands = Stands.WORKING
         self.assertEqual(self._box(self.bot), going)
+        release.release_pause_seconds = 72
         ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
         release.record_end(Stands.DONE, {"release_verdict": "committed"}, at=ended)
         live = self._box(self.bot)
         self.assertIn(eastern(ended), live["site_release_line"])
+        self.assertIn(minutes_and_seconds(72), live["site_release_line"])
         self.assertFalse(live["site_release_busy"])
         release.ended_at = ended - timedelta(days=2)
         self.assertFalse(self._box(self.bot)["site_release"])
+
+    def test_the_steps_and_the_time_offline_belong_to_the_update_that_is_running(self) -> None:
+        closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=6)
+        started = {"attempt_ids": [fields.Command.create({})], "release_original": "old"}
+        update = self._request(self.site, "production", stands="working", **started)
+        self._request(self.site, "production", stands="failed", release_pause_observed_at=closed, **started)
+        self._request(self.site, "production", stands="waiting")
+        shown = self._box(self.site)
+        self.assertEqual((shown["site_step_request"], shown["site_offline_since"]), (update.id, False))
+        self.assertTrue(shown["site_step"])
+        update.release_original = False
+        self.assertFalse(self._box(self.site)["site_step"], "A first release closes nothing.")
+        update.write({"release_original": "old", "release_pause_observed_at": closed})
+        offline = self._box(self.site)
+        self.assertNotEqual(offline["site_step"], shown["site_step"])
+        self.assertEqual(offline["site_offline_since"], str(closed))
+        self.assertRegex(offline["site_step_times"], rf"\d:\d\d:{closed.second:02d} ")
+        update.write({"needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
+        stuck = self._box(self.site)
+        self.assertEqual((stuck["site_step"], stuck["site_offline_since"]), (False, str(closed)))
 
     def test_a_release_that_ends_early_leaves_naming_the_version_to_the_servers(self) -> None:
         with self._live(self.bot):

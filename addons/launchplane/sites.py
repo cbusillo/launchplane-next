@@ -10,7 +10,6 @@ from odoo.http import request
 
 from launchplane.down_alert import Outcome
 from launchplane.guest_backup import GuestBackupError
-from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 from launchplane.record import Asked, Stands
 from launchplane.restart import Restart
@@ -107,31 +106,6 @@ def describe_update(release: dict[str, Any]) -> str:
     return bullets(str(release["changes"]))
 
 
-def steps(job: MoveRequest) -> str:
-    if not recovery.planned(job):
-        return ""
-    attempts = job["attempt_ids"]
-    start = attempts[:1]
-    change = job.release_pause_observed_at
-    opening = None
-    for event in attempts[-1:]["event_ids"]:
-        action: dict[str, Any] = event["saved_action"] or {}
-        reply: dict[str, Any] = event["saved_outcome"] or {}
-        if "web_address" not in action or not (reply.get("made") or reply.get("already") or reply.get("read_back_at")):
-            continue
-        if action["to"] == BACK_SOON:
-            change, opening = job.release_pause_observed_at or event["create_date"], None
-        elif change and action["to"] and job.release_switch_sent and not job.release_pause_observed_at:
-            opening = event["create_date"]
-    return "\n".join(
-        (
-            f"1   Backup · {recovery.eastern(start['create_date'])}" if start else "1   Backup",
-            f"2   Update · {recovery.eastern(change)}" if isinstance(change, datetime) else "2   Update",
-            f"3   Reopen · {recovery.eastern(opening)}" if isinstance(opening, datetime) else "3   Reopen",
-        )
-    )
-
-
 def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
     live, job = reading.live, reading.latest
     # A server read just before the site closed still found the old version running.
@@ -146,7 +120,6 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
         "site_running": live.id if confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
-        "site_steps": steps(job),
         "site_hotfix": bool(reading.hotfix),
         "site_testing": reading.open_testing
         or (recovery.check_failed(job) and not job["rollback_to_id"] and not reading.maintenance),
@@ -184,7 +157,6 @@ class Site(models.Model):
     site_decide = fields.Boolean(compute="_compute_site")
     site_live = fields.Char(compute="_compute_site")
     site_progress = fields.Char(compute="_compute_site")
-    site_steps = fields.Text(compute="_compute_site")
     site_running = fields.Integer(compute="_compute_site")
     site_return = fields.Integer(compute="_compute_site")
     site_details = fields.Many2one("launchplane.request", compute="_compute_site")
@@ -308,7 +280,7 @@ class Site(models.Model):
         result = recovery_values(reading)
         if reading.maintenance or reading.down:
             result["site_now"] = "Back soon" if reading.maintenance else "Not answering"
-        elif reading.should_refresh and result["site_steps"]:
+        elif recovery.planned(reading.latest):
             result["site_now"] = "Updating"
         if recovery.is_bot(product):
             result["site_progress"] = result["site_progress"].replace(recovery.SITE_OFFLINE, recovery.BOT_OFFLINE)

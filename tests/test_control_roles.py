@@ -290,3 +290,22 @@ def test_a_control_return_restarts_its_existing_roles_after_the_profile_changes(
     step = resume_jobs(judged, product, ())
     assert isinstance(step, StartStopped)
     assert step.container in {role.container for role in roles}
+
+
+def test_an_earlier_build_is_checked_as_it_was_installed_when_a_release_goes_back() -> None:
+    def roles(check: str) -> Mock:
+        role = Mock(networks=(), healthcheck=ComposeHealth(test=["CMD", check], interval="1s", timeout="1s", retries=1))
+        return Mock(role=Mock(return_value=role))
+
+    client = Mock()
+    client.containers.get.return_value.attrs = {"Image": "earlier", "NetworkSettings": {"Networks": {}}}
+    host = ContainerHost(client, "fixture", storage_root="")
+    host.control_roles, host.earlier_control_roles = roles("only-in-the-new-build"), roles("installed")
+    part = Mock(status="running", attrs={"Image": "earlier"})
+    earlier = Mock(container="earlier-web", networks=())
+    with patch.object(host, "find_container", return_value=part), patch.object(host, "run_in") as run_in:
+        host.prove_control_roles("earlier-web", earlier=earlier)
+        assert {call.args[1][-1] for call in run_in.call_args_list} == {"installed"}
+        run_in.reset_mock()
+        host.prove_control_roles("new-web", earlier=earlier)
+        assert {call.args[1][-1] for call in run_in.call_args_list} == {"only-in-the-new-build"}
