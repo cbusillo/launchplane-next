@@ -118,6 +118,8 @@ For a website import, set `odoo.testing.image_detail` to a local detail path or 
 
 ## Prepare a serving Odoo site for adoption
 
+A [website with its own database](#take-over-a-website-with-its-own-database) follows the same steps.
+
 Use invented data on the throwaway guest. The testing import command only
 packages a copy for Testing. For production, use the serving site directly.
 
@@ -200,3 +202,82 @@ the gate commits a switch, Launchplane preserves the new data if the public
 check fails. The old writer stays fenced. A successful public check establishes
 the first managed release. After the next accepted and verified release,
 ordinary rollback runs the adopted build on current data.
+
+### Take over a website with its own database
+
+A website that isn't Odoo moves by the adoption above, with these differences.
+
+- Only the database moves. A web or job container that keeps files in a writable mount is refused. Move what it needs out first.
+- The old web container's `DATABASE_URL` names the database to move. Launchplane never falls back to another one.
+- The new site finds its database through `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` and `PGPASSWORD`. Everything lands in the database `app`, in the schemas it had.
+- The adoption needs `production_settings` to be empty, because Launchplane refuses private settings for a website with a database. Its next release needs a Testing copy, which only Odoo has today. Move no real site before it has both.
+
+#### Swap Swarm services for plain containers first
+
+Swarm restarts a container that Launchplane stops, so the adoption refuses a Swarm service. In the Director's
+window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
+use the site while that runs.
+
+1. Turn off deploys and scheduled jobs for both services in the tool that made them. Check that the database's data
+   folder is on a named volume. Swarm deletes an unnamed one with its container.
+2. Write the Compose project from the services themselves. It holds their passwords, so keep the file private. Add any user,
+   secret, config, limit or health check the services have. `NETWORK` is the overlay they share.
+
+   ```sh
+   umask 077
+   docker service inspect "$WEB" "$DATABASE" | jq --arg network "$NETWORK" '
+     (map(.Spec.TaskTemplate.ContainerSpec.Mounts // [] | .[]) | map(select(.Type == "volume"))) as $volumes
+     | {
+         services: (map(.Spec as $spec | $spec.TaskTemplate.ContainerSpec as $run | {
+           key: $spec.Name,
+           value: ({
+             container_name: $spec.Name,
+             image: $run.Image,
+             environment: (($run.Env // []) | map(gsub("\\$"; "$$"))),
+             volumes: (($run.Mounts // []) | map({type: .Type, source: .Source, target: .Target, read_only: (.ReadOnly // false)})),
+             networks: ["old"],
+             restart: "always"
+           }
+           + (if $run.Command then {entrypoint: ($run.Command | map(gsub("\\$"; "$$")))} else {} end)
+           + (if $run.Args then {command: ($run.Args | map(gsub("\\$"; "$$")))} else {} end))
+         }) | from_entries),
+         networks: {old: {external: true, name: $network}},
+         volumes: ($volumes | map({key: .Source, value: {external: true}}) | from_entries)
+       }' > old-site.json
+   docker compose -p old-site -f old-site.json config --quiet
+   ```
+
+3. Stop the services, web first, and hold them. The rule matches no server, so setting a service back to 1 copy starts
+   nothing. A new deploy from the old tool can remove it.
+
+   ```sh
+   for service in "$WEB" "$DATABASE"; do
+     docker service update --detach --constraint-add 'node.labels.old-site==held' --replicas 0 "$service"
+     while [ -n "$(docker ps -aq --filter "label=com.docker.swarm.service.name=$service")" ]; do sleep 1; done
+   done
+   ```
+
+4. Check that nothing runs on the database's volume, then start the pair. Two PostgreSQL servers on one volume damage it.
+
+   ```sh
+   test -z "$(docker ps -q --filter "volume=$VOLUME")" && docker compose -p old-site -f old-site.json up --detach
+   ```
+
+5. Open the site and compare its data. The containers keep the services' names, so the old proxy still finds them. Then put
+   [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site) and rehearse. The project is `old-site`.
+
+To undo the swap before the takeover starts, or after Launchplane has brought the old site back, stop the pair before the services return:
+
+```sh
+docker compose -p old-site down --timeout 60
+for service in "$DATABASE" "$WEB"; do
+  docker service update --detach --constraint-rm 'node.labels.old-site==held' --replicas 1 "$service"
+done
+```
+
+#### When going back stops being free
+
+Until the switch, going back loses nothing. Launchplane does it when a check fails or the release is cancelled, and the
+old site still has every write visitors were told it saved. Count the switch as the first new write. From then on the old
+database lacks whatever visitors and the site itself wrote after it, so Launchplane keeps the new data and never starts the old
+site. Keep the old volume and the held services until the Director says otherwise.
