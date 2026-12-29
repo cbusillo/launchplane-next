@@ -99,6 +99,8 @@ class Pause:
     from_nothing: bool = False
     # A hold reached first, at which the lane's background service is stopped by hand, so that it is watched after.
     service_stopped_at: str | None = None
+    # A call whose reply is lost once before the rename, so that a second attempt first removes what the first one left.
+    reply_lost: str | None = None
     # At the hold, the candidate's routes file is staged and armed as the gate does just before it renames.
     staged: bool = False
     # The one interruption this pause is proven with on the bed. A pause with none stands for its row and has all four.
@@ -122,6 +124,9 @@ SITE_PAUSES = {
     "M5, proxy on B, the reply to the rename not yet had": Pause(f"after.{THE_RENAME}", renamed=True, proxy_on_b=True, once=CANCEL),
     "M5, proxy on B, old instance still up": Pause("before.host.retire_instance", renamed=True),
     "M6, old instance gone": Pause("after.host.retire_instance", renamed=True),
+    "M6, old instance gone, on a second attempt": Pause(
+        "after.host.retire_instance", renamed=True, reply_lost="lose.host.start_instance", once=CANCEL
+    ),
     "Z, before its result is saved": Pause("before.record.end", renamed=True),
     "Z, result saved": Pause("after.record.end", renamed=True, saved=True),
 }
@@ -303,6 +308,8 @@ class Held:
         if self.pause.proxy_held:
             hold("proxy-delivery")
         hold(self.pause.hold)
+        if self.pause.reply_lost:
+            hold(self.pause.reply_lost)
         if self.pause.service_stopped_at:
             hold(self.pause.service_stopped_at)
         with request_loop(lambda: answering(self.lane)) as loop, request_loop(lambda: answering(untouched)) as beside:
