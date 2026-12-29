@@ -35,6 +35,7 @@ HEAVY_TASKS: Final = frozenset(
 )
 RELEASE_NOTES: Final = "Launchplane release "
 REQUEST_TIMEOUT: Final = 15
+OTHER_BACKUP: Final = "Waiting for other backup work on this server to finish."
 
 
 class GuestBackupError(RuntimeError):
@@ -356,7 +357,7 @@ class GuestBackup:
             self.check_snapshot(name, facts)
             return None
         if wait_for_storage and self.storage_busy():
-            raise GuestSnapshotPending("Launchplane is waiting for storage jobs before taking the release snapshot.")
+            raise GuestSnapshotPending(OTHER_BACKUP)
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
 

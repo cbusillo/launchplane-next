@@ -23,6 +23,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.git_host import GitHostError, linked_change_body
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Work, serving_data_set
 from launchplane.odoo import Odoo
@@ -82,6 +83,7 @@ from .requests import (
     records,
     release_check,
     wait_fingerprint,
+    waits_for_other_backup,
 )
 from .reviews import (
     COUNTED,
@@ -1770,6 +1772,8 @@ def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
         return f"Goes live {client_time(review['client_id'], move.retry_at)}." if on_time else "Waiting for us."
     if move["blocked_by_id"]:
         return "Waiting its turn."
+    if waits_for_other_backup(move):
+        return OTHER_BACKUP
     now = "Waiting for us." if waits_for_us(move) else "Going back now." if review.decision == "reject" else "Going live now."
     return f"{now} {closed_since(review, move)}".strip()
 

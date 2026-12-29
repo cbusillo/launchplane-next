@@ -14,6 +14,7 @@ import launchplane.git_host as git_host
 from launchplane.act import Status
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import (
     InstanceState,
     LoadedRoute,
@@ -956,6 +957,22 @@ class TestReleaseStart(HttpCase):
         self.assertEqual((newer.release_at, newer.release_replaces), (planned.release_at, planned.id))
         self.assertEqual(planned.stands, Stands.WAITING, "It goes live as planned if the newer one can't be accepted.")
         self.assertEqual(self._box(self.bot)["site_release_request"], newer.id)
+
+    def test_the_page_and_home_say_when_another_backup_is_in_the_way(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+            release = self._scheduled()
+        now = datetime.now(UTC).replace(tzinfo=None)
+        release.write(
+            {"stands": "working", "error": OTHER_BACKUP, "waiting_for": "Launchplane", "waiting_since": now - timedelta(hours=1)}
+        )
+        release.retry_at = now + timedelta(seconds=30)
+        with patch.object(requests, "executor_running", return_value=True):
+            self.assertEqual(self._box(self.bot)["site_release_line"], OTHER_BACKUP)
+            surface = home.move_surface(release)
+            self.assertEqual(surface and (surface.label, surface.reason), ("Waiting", OTHER_BACKUP))
+            release.write({"release_pause_observed_at": now, "retry_at": False})
+            self.assertNotIn(OTHER_BACKUP, self._box(self.bot)["site_release_line"])
 
     def test_the_director_cancels_but_never_moves_a_release_the_client_accepted(self) -> None:
         with self._live(self.site):

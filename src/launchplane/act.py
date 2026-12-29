@@ -21,6 +21,7 @@ from launchplane.docker_answers import CommandResult, ContainerHostError, Contai
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import (
+    OTHER_BACKUP,
     GuestBackup,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
@@ -602,16 +603,17 @@ def check_guest_release_backup(
     result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
     if isinstance(result, str):
         record_task(result)
+    if result is None and not task:
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
     if not isinstance(result, Snapshot):
         reason = f"The release is waiting for its PBS backup. {site_state}"
         raise RefreshWaiting(reason, "Launchplane")
     return result
 
 
-def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool) -> None:
     if facts.data_set and not in_maintenance and guest.storage_busy():
-        reason = f"The release is waiting for storage jobs. {site_state}"
-        raise RefreshWaiting(reason, "Launchplane")
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
     if not facts.data_set:
         name = facts.snapshot_name
         try:

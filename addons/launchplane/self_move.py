@@ -58,6 +58,7 @@ from launchplane.docker_answers import (
 )
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import (
+    OTHER_BACKUP,
     REQUEST_TIMEOUT,
     GuestArchiveDamaged,
     GuestBackup,
@@ -757,7 +758,7 @@ class BedLanes(Lanes):
             guest = self.bind_legacy_storage(source, accepted_layout(parts, proof))
             guest.snapshot_volumes()
             if not paused and guest.storage_busy():
-                raise RefreshWaiting("The release is waiting for storage jobs. The legacy site still serves.", "Launchplane")
+                raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         self.check_release_backup(
@@ -1136,7 +1137,7 @@ class BedLanes(Lanes):
                 site_state,
             )
             if snapshot or facts.data_set:
-                check_release_storage(guest, facts, in_maintenance=in_maintenance, site_state=site_state)
+                check_release_storage(guest, facts, in_maintenance=in_maintenance)
         except GuestBackupTaskFailed:
             raise
         except (GuestBackupError, OSError) as error:

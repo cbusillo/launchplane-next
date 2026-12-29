@@ -12,6 +12,7 @@ from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
 from launchplane.down_alert import EASTERN
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
@@ -63,6 +64,8 @@ EXPECTED_WORK_SECONDS = 60
 BACKING_UP = "Backing up."
 # A normal backup takes a few minutes. One that hangs must still read as stuck.
 EXPECTED_BACKUP_SECONDS = 600
+# The server backs up every guest in one job. By now a person should look at why it hasn't ended.
+EXPECTED_OTHER_BACKUP_SECONDS = 2 * 60 * 60
 KEEPS_CRASHING = "The worker keeps stopping during this request. It tries again, with longer pauses. Check the worker's log."
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
@@ -405,6 +408,8 @@ class MoveRequest(models.Model):
                         deadline = row.retry_at
                     elif reason == BACKING_UP:
                         deadline = since + max(window, timedelta(seconds=EXPECTED_BACKUP_SECONDS))
+                    elif reason == OTHER_BACKUP:
+                        deadline = since + max(window, timedelta(seconds=EXPECTED_OTHER_BACKUP_SECONDS))
                     elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
@@ -601,6 +606,13 @@ def invitation_check(row: MoveRequest) -> MoveRequest:
     answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
     opening: dict[str, Any] = answer.get("release_review") or {}
     return row.sudo().browse(opening.get("check") or []).exists()
+
+
+# The last attempt met other backup work. The words stay on the record, so they count only while nothing has changed yet.
+def waits_for_other_backup(row: MoveRequest) -> bool:
+    asked = row.sudo()
+    changed = asked.release_pause_observed_at or asked.release_switch_sent
+    return bool(asked.stands == Stands.WORKING and asked["saved_error"] == OTHER_BACKUP and not changed)
 
 
 def release_check(row: MoveRequest) -> MoveRequest:
