@@ -28,9 +28,9 @@ from tests.bed import (
     register_bed_website,
     request_ended,
     request_loop,
-    request_timeline,
     retire,
     scratch_connection,
+    unfinished_requests,
     wait_for,
     wait_until_stopped_at,
 )
@@ -260,8 +260,14 @@ class Held:
             only = "?only=" + quote(f"(('{serving['container']}")
         hold(self.pause.hold + only)
 
-    def is_renamed(self) -> bool:
-        return verdict_of(self.lane, self.asked["generation"]).verdict is Verdict.COMMITTED
+    # With no other release at work on the bed, only this one can have reached the hold.
+    def prove_the_pause(self) -> None:
+        verdict = verdict_of(self.lane, self.asked["generation"]).verdict
+        at_work = [each["id"] for each in unfinished_requests()]
+        assert (verdict, at_work) == (
+            Verdict.COMMITTED if self.pause.renamed else Verdict.NONE,
+            [] if self.pause.saved else [self.asked["id"]],
+        ), f"{self.pause.hold} was not reached by this release at its moment"
 
     # What the host shows at the pause: the gate says committed, and the proxy still sends visitors to A.
     def look_while_the_proxy_is_held(self, loop: RequestLoop) -> None:
@@ -331,9 +337,7 @@ class Held:
                 stop_background_services_of(self.lane)
                 let_go(self.pause.service_stopped_at)
             wait_until_stopped_at(self.pause.hold, seconds=120, request=self.asked["id"])
-            assert self.is_renamed() == self.pause.renamed, (
-                f"{self.pause.hold} was reached at another moment of the release.\n{request_timeline(self.asked['id'])}"
-            )
+            self.prove_the_pause()
             if self.pause.staged:
                 interrupt_armed_switch(self.lane, self.asked)
             if self.pause.proxy_held:
@@ -466,6 +470,8 @@ def test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_r
     assert [(status, TOO_LATE in body["error"]) for status, body in run.cancel_answers] == [(409, True)] * len(run.cancel_answers)
     assert (again_status, TOO_LATE in again["error"]) == (409, True)
     assert committed_to_the_one_instance_of(lane, run.asked["generation"], lane.builds[1])
+    if pause.reply_lost:
+        assert run.ended["attempts"][0]["ended"] == "unfinished"
     if lane.has_data:
         assert "written before the release" in rows_of(lane)
 
