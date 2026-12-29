@@ -1,6 +1,6 @@
 # A lane with a database
 
-A product that says it has a database runs each lane against a data set: a PostgreSQL server on its own quiet network, with its data on a Docker volume. A release that does not change the data's structure starts the new instance on the same data set. A product of [the Odoo kind](odoo.md#the-data-set) has a files volume in its data set too. A release that updates the data is made on [a copy taken inside the release](odoo.md#a-release-that-updates), and a lane's data is also [copied by a call of its own](copying.md).
+A product that says it has a database runs each lane against a data set: a PostgreSQL server on its own quiet network, with its data on a Docker volume. Outside production, a release that does not change the data's structure starts the new instance on the same data set. A product of [the Odoo kind](odoo.md#the-data-set) has a files volume in its data set too. An Odoo release that updates the data is made on [a copy taken inside the release](odoo.md#a-release-that-updates), and a lane's data is also [copied by a call of its own](copying.md).
 
 ## The product description
 
@@ -22,6 +22,14 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 | `background_service` | The command that runs the product's background service, from the same build as its web part. Leave it out for a product with none. |
 
 The web part and the background service reach their database through libpq's own variables: `PGHOST=database`, `PGPORT=5432`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`. The login is the instance's own: see [logins](#logins).
+
+## A website that changes its own database
+
+A website that isn't Odoo has to apply its own database changes when it starts. After its first production release, each new version starts on a copy of the live data. If it fails its check there, Launchplane discards the copy, then checks the old version on its unchanged data and opens it again. On Testing, a new version starts straight on Testing's own data, so a failed change can leave that data half changed.
+
+The check gives the site 20 s to answer `health_path` steadily and serve its front page. A database change that keeps the site from answering for longer is refused.
+
+Going back starts the earlier version on a copy of today's data. Launchplane refuses if `health_path` or the front page fails its check. It checks no other page. If both hide a database error, going back can succeed while other pages fail. Make `health_path` fail when the site can't read the tables it needs.
 
 ## What is on the host
 

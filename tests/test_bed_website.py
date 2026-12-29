@@ -6,16 +6,27 @@ import pytest
 
 from tests.bed import needs_test_bed, odoo_compose, odoo_exec, on_control
 from tests.bed_website import TAKEOVER_BASE, TAKEOVER_DATABASE
+from tests.odoo_product import TK
 from tests.recorded_git_host import RUN, build_of
 
 pytestmark = needs_test_bed
 PROBE = Path(__file__).with_name("bed_website.py").read_text()
 SWAP = Path(__file__).parents[1] / "scripts/swap-swarm-pair.py"
+DATABASE_PROBE = Path(__file__).with_name("bed_site_database.py").read_text()
 
 
 def test_a_websites_form_arrives_or_says_it_failed_while_its_private_values_and_build_change() -> None:
     try:
         proof = odoo_exec("worker", "/venv/bin/python", "-", "settings", build_of(RUN), given=PROBE)
+    except CalledProcessError as error:
+        pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
+    print(proof, end="")  # noqa: T201
+
+
+def test_a_websites_own_database_change_reaches_live_data_only_after_it_worked_on_a_copy() -> None:
+    assert TK.database is not None
+    try:
+        proof = odoo_exec("worker", "/venv/bin/python", "-", build_of(RUN), TK.database.image, given=DATABASE_PROBE)
     except CalledProcessError as error:
         pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
     print(proof, end="")  # noqa: T201
