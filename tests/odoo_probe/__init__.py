@@ -12,7 +12,7 @@ from typing import Any, override
 
 from githubkit import GitHub
 
-from launchplane import container_host, git_host, worker
+from launchplane import git_host, worker
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_logins import HostLogins
@@ -191,6 +191,7 @@ def install() -> None:
     store.admit = track_lane(store.admit, admitting)
     store.transaction = hold_transaction(store.transaction)
     proxy.switch = hold_switch(proxy.switch)
+    container_host = import_module("launchplane.container_host")
     container_host.ThreadPoolExecutor = LaneThreads
     host = container_host.ContainerHost
     host.run_in = delay_delivery(host.run_in)
