@@ -40,9 +40,12 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("requires Docker to run the sign-in door")
-    marker = tmp_path / "closed"
+    # Its own folder, because nginx answers as a user who can't look into the test's.
+    status = tmp_path / "release-status"
+    status.mkdir()
+    status.chmod(0o755)
     if session is None:
-        marker.touch()
+        (status / "closed").touch()
     settings = tmp_path / "settings.json"
     settings.write_text(
         json.dumps(
@@ -73,15 +76,15 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
             *(docker, "run", "--rm", "--network", "none", "--entrypoint", "sh"),
             *("-v", f"{config}:/etc/nginx/conf.d/default.conf:ro"),
             *("-v", f"{DEPLOY}/production/session-headers.conf:/etc/nginx/launchplane-session-headers.conf:ro"),
-            *("-v", f"{tmp_path}:/run/launchplane-release:ro"),
+            *("-v", f"{status}:/run/launchplane-release:ro"),
             *("nginx:stable-alpine", "-ec", ask),
         ],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    body, _, status = said.rpartition("\n")
+    body, _, code = said.rpartition("\n")
     expected, _, words = answer.partition(" ")
-    assert status == expected
+    assert code == expected
     assert words in body
     assert words == "Back soon" or "Back soon" not in body
