@@ -66,8 +66,8 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
-WORK_UNDER_WAY = "Update or restart in progress."
-SHOWS_BACK_SOON = "The site shows Back soon."
+WORK_UNDER_WAY = "Update or restart."
+SHOWS_BACK_SOON = "Back soon page."
 QUIET_CHECKS = {PAUSED_CHECK, WORK_UNDER_WAY, SHOWS_BACK_SOON}
 HOST_UNREAD = "Server didn't answer."
 REASON_UNKNOWN = "Reason unknown."

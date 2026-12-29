@@ -32,6 +32,7 @@ class Site extends models.Model {
     site_live = fields.Char();
     site_state = fields.Char();
     site_release_busy = fields.Boolean();
+    site_uptime = fields.Many2many({ relation: "launchplane.product" });
     _records = [{ id: 1, site_check: "Up · Checked 3:00 PM ET", site_unread: false, site_update: "Checking", site_update_seen: false, site_running: 7, site_now: "Not answering", site_work: "7/done", site_update_request: 0, site_update_check: false }];
 }
 
@@ -322,4 +323,29 @@ test("open changes arrive after the page, outlast its refreshes and give way to 
     expect(asked).toBe(2);
     expect(".o_field_widget[name=site_changes_note]").toHaveText("GitHub did not answer.");
     expect(".o_field_widget[name=site_changes]").toHaveCount(0);
+});
+
+test("a refresh keeps the page of older uptime rows someone is reading", async () => {
+    let refreshed = 0;
+    answerReads({
+        check: () => {
+            refreshed++;
+            return "Up · Checked 3:00 PM ET";
+        },
+        update: () => ({ site_update: "Up to date", site_update_seen: false, site_update_request: 0 }),
+    });
+    Site._records = [{ ...Site._records[0], site_uptime: [2, 3] }, { id: 2, site_state: "Newest" }, { id: 3, site_state: "Older" }];
+    await mountView({
+        type: "form", resModel: "launchplane.product", resId: 1,
+        arch: arch.replace("</form>", `<field name="site_uptime"><list limit="1"><field name="site_state"/></list></field></form>`),
+    });
+    await advanceTime(1_000);
+    await click(".o_field_widget[name=site_uptime] .o_pager_next");
+    await animationFrame();
+    expect(queryAllTexts(".o_data_cell")).toEqual(["Older"]);
+    const before = refreshed;
+    await advanceTime(31_000);
+    await animationFrame();
+    expect(refreshed).toBeGreaterThan(before);
+    expect(queryAllTexts(".o_data_cell")).toEqual(["Older"]);
 });
