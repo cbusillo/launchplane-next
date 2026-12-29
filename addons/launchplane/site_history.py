@@ -17,7 +17,7 @@ from .release_actions import RecordedRelease
 from .release_box import followed_state, records_steps, what_waits
 from .release_reviews import bullets
 from .release_state import Stage, minutes_and_seconds, recorded_time, tell_offline, tell_release
-from .requests import LATE, EventRecord, MoveRequest, why_not_started
+from .requests import LATE, EventRecord, MoveRequest, waits_for_other_backup, why_not_started
 
 CLOSED_AND_OPENED = 2
 CONTINUES_LATE = f"{LATE} Continues in the next update."
@@ -116,7 +116,9 @@ def tell_lines(lines: list[tuple[datetime, str]], *, days: bool) -> str:
 # A length needs one start and one end. A release that went back or opened twice has none for its update.
 def tell_length(job: MoveRequest, reading: RecordedRelease, step: str, began: datetime | None) -> str:
     if step == reading.step and job.stands != Stands.DONE:
-        return "Stopped here" if job.stands not in ACTIVE else "Under way" if planned(job) else "Waiting"
+        if job.stands not in ACTIVE:
+            return "Stopped here"
+        return "Under way" if planned(job) and not waits_for_other_backup(job) else "Waiting"
     ended = recorded_time(job.ended_at)
     backups = [at for at, _ in reading.lines["backup"]]
     once = reading.switches == CLOSED_AND_OPENED

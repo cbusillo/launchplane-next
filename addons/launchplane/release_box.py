@@ -34,7 +34,7 @@ from .release_schedule import can_change_time, has_open_time, late_line, open_sc
 from .release_start import can_still_answer
 from .release_state import UNDER_WAY, ReleaseState, Stage, closed_since, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
-from .requests import MoveRequest, is_unopened_release, records
+from .requests import MoveRequest, is_unopened_release, records, waits_for_other_backup
 from .reviews import ReleaseReview
 from .rollback import signed_in_director
 from .store import is_planned
@@ -169,7 +169,7 @@ def release_steps(job: MoveRequest) -> tuple[str, str, str]:
     step = "checks" if opened else "update" if closed or job.release_switch_sent else "backup"
     finished = (("Backup", closed), ("Update", opened))
     times = " · ".join(f"{name} finished {eastern(at, show_seconds=True)}" for name, at in finished if at)
-    return step, reading.now or work_line(job), times
+    return step, work_line(job) if waits_for_other_backup(job) else reading.now or work_line(job), times
 
 
 # Only a site with a database closes its running version's address first. Without that, the records can't say which step it is.
