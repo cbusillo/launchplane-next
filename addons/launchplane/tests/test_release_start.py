@@ -941,8 +941,12 @@ class TestReleaseStart(HttpCase):
             self._press(self._open(self.bot))
             planned = self._scheduled()
             self.assertFalse(self._top_line(self.bot)["site_update_seen"], "The planned version itself is offered again.")
-            newest.return_value = replace(UPDATE, run=RUN + 1, build="fixture@sha256:" + "d" * 64)
-            with patch.object(release_start, "passed_on_testing", return_value=True):
+            build = "fixture@sha256:" + "d" * 64
+            newest.return_value = replace(UPDATE, run=RUN + 1, build=build)
+            with (
+                patch.object(release_start, "passed_on_testing", return_value=True),
+                patch.object(git_host, "published_build", return_value=build),
+            ):
                 dialog = self._open(self.bot)
                 self.assertFalse(dialog["blocked"])
                 self.assertEqual((dialog["start"], dialog["pick_at"]), ("pick", planned.release_at))

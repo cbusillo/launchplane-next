@@ -172,7 +172,8 @@ def names_build(build: str | None, run: int | None) -> bool:
 # Nobody picked a time through the API, so a busy site's release waits for the night.
 def unpicked_time(env: api.Environment, name: str) -> datetime | None:
     product = product_named(env(su=True), name)
-    return suggested_time(product, datetime.now(UTC)) if product else None
+    at = suggested_time(product, datetime.now(UTC)) if product else None
+    return at.replace(tzinfo=UTC) if at else None
 
 
 def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Response | None:
@@ -350,7 +351,7 @@ def admit_accepted(
 
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
-    planned = pending.filtered(lambda row: is_planned(row) and row.id == replaces and bool(replaces))
+    planned = (pending & pending.browse(replaces or ())).filtered(is_planned)
     if release_blocker(blockers - parked - planned, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     pending.record_end(Stands.REPLACED)

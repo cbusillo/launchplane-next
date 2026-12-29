@@ -33,10 +33,10 @@ from .recovery import (
     opened_release,
     rejection_line,
 )
-from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
+from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired, still_ahead
 from .release_time import ReleaseTime, planned_release, replacing_line, time_choice
 from .reports import FIRST_LIVE_RELEASE, LIVE, Product
-from .requests import MoveRequest, records
+from .requests import MoveRequest, client_time, records
 from .reviews import ReleaseReview, current_review, has_standing_acceptance, was_told
 from .store import (
     RequestStore,
@@ -133,10 +133,18 @@ def asks_client(product: Product, build: str) -> bool:
     return not has_standing_acceptance(product) and not standing_answer(product, build)
 
 
+def client_time_ahead(product: Product, build: str) -> datetime | None:
+    answered = standing_answer(product, build)
+    return still_ahead(decision_request(answered)) if answered else None
+
+
 def describe_press(product: Product, build: str, *, running: bool) -> str:
+    client = product["client_id"]
     if asks_client(product, build):
-        return f"Asks {product['client_id'].name} to accept it."
-    return " ".join(filter(None, (offline_line(product) if running else "", replacing_line(product))))
+        return f"Asks {client.name} to accept it."
+    at = client_time_ahead(product, build)
+    kept = f"Goes live {client_time(client, at)}, as {client.name} chose." if at else ""
+    return " ".join(filter(None, (kept, offline_line(product) if running else "", replacing_line(product))))
 
 
 def is_unchanged(review: ReleaseReview) -> bool:
@@ -315,7 +323,8 @@ class ReleaseProduct(models.Model):
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
         asks = asks_client(product, str(release.get("build") or ""))
-        dialog = dialogs.create([{**time_choice(product), **shown, "asks_client": asks}])
+        picked = client_time_ahead(product, str(release.get("build") or ""))
+        dialog = dialogs.create([{**time_choice(product), **shown, "asks_client": asks, "client_picked": picked}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
 
@@ -331,6 +340,7 @@ class ReleaseStart(models.TransientModel):
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
     asks_client = fields.Boolean(readonly=True)
+    client_picked = fields.Datetime(readonly=True)
     key = fields.Char(readonly=True)
 
     def action_start(self) -> dict[str, Any]:
@@ -338,12 +348,12 @@ class ReleaseStart(models.TransientModel):
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
-        at = None if self.asks_client else cast(ReleaseTime, self)._release_at()  # pyright: ignore[reportPrivateUsage]
+        at = self.client_picked or (None if self.asks_client else cast(ReleaseTime, self)._release_at())  # pyright: ignore[reportPrivateUsage]
         replaces = None if self.asks_client else cast(ReleaseTime, self)._replaces()  # pyright: ignore[reportPrivateUsage]
         if product.releases_held:
             raise UserError(self.env._("Updates are paused."))  # pyright: ignore[reportUnknownMemberType]
-        asks = asks_client(product, str(self.build))
-        if self.asks_client != asks:
+        seen = (self.asks_client, self.client_picked or None)
+        if seen != (asks_client(product, str(self.build)), client_time_ahead(product, str(self.build))):
             raise UserError(self.env._("This changed while the window was open. Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         try:
             check, live = read_lane(product, "testing"), read_live(product)
@@ -358,12 +368,15 @@ class ReleaseStart(models.TransientModel):
             work=Work.MOVE,
             run=int(self.run),
             release_changes=self.changes or "",
-            release_at=at,
+            release_at=at.replace(tzinfo=UTC) if at else None,
             release_replaces=replaces,
         )
-        reply = admit_request(self.env, asked, f"{self.key}:{at or 'now'}", shown_build=str(self.build))
+        reply = admit_request(self.env, asked, self.key, shown_build=str(self.build))
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
             raise UserError(json.loads(reply.get_data())["error"])  # pyright: ignore[reportUnknownMemberType]
+        # Another window on the same offer got there first, with its own time.
+        if json.loads(reply.get_data()).get("release_at") != asked.model_dump(mode="json").get("release_at"):  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("Already released from another window. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         return {"type": "ir.actions.act_window_close"}
 
 

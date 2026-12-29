@@ -128,6 +128,7 @@ from .. import (
     production_secrets,
     recovery,
     release_reviews,
+    release_schedule,
     release_start,
     requests,
     rollback,
@@ -849,6 +850,87 @@ class TestReleaseReviews(HttpCase):
         self.env.invalidate_all()
         self.assertIsNone(self.store.take_up(row.ids[0]))
         self.assertEqual((row.stands, row.error), (Stands.WAITING, RELEASE_HELD))
+        self.assertTrue(self._record()["can_change_time"], "It hasn't started, so its time can still change.")
+        later = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=5)
+        self.assertNotIn("error", self._change_time(start="pick", pick_at=str(later)))
+        self.env.invalidate_all()
+        self.assertEqual((row.release_at, row.retry_at), (later, later))
+
+    def test_an_older_window_never_undoes_a_newer_choice_of_time(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        older = [self._press("action_change_time")["result"]["res_id"]]
+        later = cast(datetime, row.release_at) + timedelta(days=1)
+        self.assertNotIn("error", self._change_time(start="pick", pick_at=str(later)))
+        self._call("launchplane.release.schedule", "write", older, {"start": "now"})
+        self.assertIn("error", self._call("launchplane.release.schedule", "action_save", older))
+        self.env.invalidate_all()
+        self.assertEqual(row.release_at, later)
+
+    def test_a_key_cannot_change_when_a_release_goes_live(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        window = [self._press("action_change_time")["result"]["res_id"]]
+        with patch.object(release_schedule, "has_browser_session", return_value=False):
+            self.assertIn("error", self._press("action_change_time"))
+            self.assertIn("error", self._call("launchplane.release.schedule", "action_save", window))
+        self.assertTrue(row.release_at)
+
+    def test_a_client_cannot_read_another_sites_hours_through_the_window(self) -> None:
+        self._sign_in(self.client)
+        hidden = self.product.copy({"name": "someone-elses", "client_id": self.other["partner_id"].id})
+        created = self._call("launchplane.client.answer", "create", [{"question": 1, "decision": "accept", "product_id": hidden.id}])
+        read = self._call("launchplane.client.answer", "read", created["result"], ["starts", "hours"])
+        self.assertIn("error", read)
+
+    def test_asking_again_keeps_the_time_the_client_picked_while_it_is_ahead(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        review: ReleaseReview = row["release_review_id"]
+        self.store.cancel(row.ids[0], self.env.uid)
+        row.ended_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1)
+        for picked, expected in (
+            (row.release_at, row.release_at),
+            (datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1), False),
+        ):
+            row.release_at = picked
+            intent = self._testing_request(BUILD)
+            intent.record_end(Stands.DONE)
+            with self.subTest(expected=expected):
+                release_reviews.retry_accepted_release(self.store, review, intent)
+                again = review._request()  # pyright: ignore[reportPrivateUsage]
+                self.assertNotEqual(again, row)
+                self.assertEqual(again.release_at, expected)
+            again.write({"stands": Stands.REPLACED, "release_review_id": False})
+
+    def test_asking_twice_for_the_same_time_is_one_release(self) -> None:
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        at = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        asked = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=BUILD,
+            release_changes="New invoice layout",
+            release_at=at,
+        )
+        scope = (self.product.ids[0], director["partner_id"].id)
+        first = self.store.admit(asked, director.ids[0], "first", release_scope=scope)
+        self.assertEqual(first.release_at, at)
+        self.assertEqual(self.store.admit(asked, director.ids[0], "second", release_scope=scope).id, first.id)
+        self.assertEqual(self.store.admit(asked, director.ids[0], "first", release_scope=scope).id, first.id)
+        other = asked.model_copy(update={"release_at": at + timedelta(hours=1)})
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(other, director.ids[0], "third", release_scope=scope)
+
+    def test_a_picked_time_never_holds_up_testing(self) -> None:
+        intent = self._testing_request(BUILD)
+        intent.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        self.assertIsNotNone(self.store.take_up(intent.ids[0]))
 
     def _kept_acceptance(self, review: ReleaseReview) -> ReleaseReview:
         return records(self.env, ReleaseReview).search([("reopened_review_id", "=", review.id)]).ensure_one()
@@ -1527,7 +1609,8 @@ class TestReleaseReviews(HttpCase):
         return row
 
     def test_a_planned_release_keeps_its_place_until_the_newer_one_is_accepted(self) -> None:
-        self.product.write({"client_id": self._director()["partner_id"].id})
+        admin = self._director()
+        self.product.write({"client_id": admin["partner_id"].id})
         first = self._request_release_again("planned")
         first.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
         self._open_release(first, self.reading)
@@ -1539,9 +1622,9 @@ class TestReleaseReviews(HttpCase):
             work=Work.MOVE,
             build=build,
             release_changes="Newer",
-            release_at=first.release_at,
+            release_at=cast(datetime, first.release_at).replace(tzinfo=UTC),
         )
-        director, scope = self._director().ids[0], (self.product.ids[0], self.product["client_id"].id)
+        director, scope = admin.ids[0], (self.product.ids[0], self.product["client_id"].id)
         with cast(TestCase, self).assertRaises(Refused):
             self.store.admit(asked, director, "unasked", release_scope=scope)
         agreed = asked.model_copy(update={"release_replaces": first.id})
@@ -1550,6 +1633,10 @@ class TestReleaseReviews(HttpCase):
         tested = self._testing_request(build, requested=False)
         tested.write({"stands": Stands.DONE, "release_verdict": "committed", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
         reading = replace(self.reading, proof=replace(self.proof, build=build), testing=str(tested.generation))
+        self._open_release(newer, reading)
+        self.assertEqual((newer.stands, first.stands), (Stands.FAILED, Stands.WAITING), "The newer one never passed on fresh data.")
+        self._passed(self.backup, build)
+        newer = records(self.env, MoveRequest).browse(self.store.admit(agreed, director, "again", release_scope=scope).id)
         self._open_release(newer, reading)
         self.assertEqual((first.stands, first["replaced_by_id"]), (Stands.REPLACED, newer), newer["saved_error"])
         self.assertEqual((newer.stands, newer.retry_at), (Stands.WAITING, first.release_at))

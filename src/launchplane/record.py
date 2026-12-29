@@ -7,7 +7,7 @@ from typing import Any, Final, NamedTuple, Protocol
 
 import psycopg
 from psycopg.rows import scalar_row
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from launchplane.data_set import login_of
 from launchplane.instance import LaneRoute, Verdict
@@ -102,8 +102,8 @@ class Asked(BaseModel, frozen=True):
     run: int | None = None
     release_changes: str | None = Field(default=None, exclude_if=lambda value: value is None)
     release_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    # In UTC. A release without one starts as soon as it can.
-    release_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    # A release without one starts as soon as it can.
+    release_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
     # The planned release whose place this one takes, as the person who asked saw it.
     release_replaces: int | None = Field(default=None, exclude_if=lambda value: value is None)
     release_asked_by_id: int | None = Field(default=None, exclude_if=lambda value: value is None)

@@ -196,9 +196,12 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
-# Accepted, and only its time holds it back. Nothing on the site has changed for it.
+# Accepted, and only its time or a pause holds it back. Nothing on the site has changed for it.
 def is_planned(row: MoveRequest) -> bool:
-    return bool(row.stands == Stands.WAITING and waits_for_release_window(row) and not row["attempt_ids"])
+    ordinary = row["release_review_id"] and not (row["release_review_id"].temporary_hotfix or row["rollback_of_id"])
+    if row.stands != Stands.WAITING or not ordinary or row["attempt_ids"]:
+        return False
+    return waits_for_release_window(row) or row.error == RELEASE_HELD
 
 
 def was_review_testing_replaced(review: ReleaseReview) -> bool:
@@ -1447,7 +1450,7 @@ class RequestStore:
                 "asked_by_id": by,
                 "release_client_id": product["client_id"].id,
                 "run": str(asked.run) if asked.run is not None else False,
-                "release_at": asked.release_at,
+                "release_at": asked.release_at and asked.release_at.replace(tzinfo=None),
                 "asked_by": self.gate.clean(actor_label(env, by)),
                 "release_production_use": product.production_use,
                 "product_id": product.id,
@@ -1949,7 +1952,7 @@ class RequestStore:
             | {
                 "build": build,
                 "run": str(asked.run) if asked.run is not None else False,
-                "release_at": asked.release_at,
+                "release_at": asked.release_at and asked.release_at.replace(tzinfo=None),
                 "asked_by_id": by if not event else False,
                 "agent_move": agent_move,
                 "asked_by": self.gate.clean(actor_label(env, by)) if not event else EVENT_ACTOR,
@@ -2192,7 +2195,7 @@ class RequestStore:
     @staticmethod
     def wait_for_release_time(row: MoveRequest, now: datetime) -> bool:
         at = row.release_at
-        if not at or at <= now:
+        if row.lane != "production" or not at or at <= now:
             return False
         row.write(
             {
@@ -2598,7 +2601,7 @@ class RequestStore:
             if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
-            waits = row.stands == Stands.WAITING and (row.lane == "testing" or waits_for_release_window(row))
+            waits = row.stands == Stands.WAITING and (row.lane == "testing" or is_planned(row))
             if not unless_started or waits or is_unopened_release(row):
                 self.cancel_locked(row, by)
             return as_request(row)

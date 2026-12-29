@@ -50,9 +50,14 @@ def time_choice(product: models.BaseModel) -> dict[str, Any]:
     night = next_night(product["client_id"], now).replace(tzinfo=None)
     choice = {"product_id": product.id, "night_at": night, "start": "night" if suggested_time(product, now) else "now"}
     planned = planned_release(product)
-    if not planned:
-        return choice
-    return choice | {"replaces": planned.id, "start": "pick", "pick_at": planned.release_at}
+    if at := time_ahead(planned):
+        choice |= {"start": "pick", "pick_at": at}
+    return choice | {"replaces": planned.id}
+
+
+def time_ahead(planned: MoveRequest) -> datetime | None:
+    at = planned.release_at or None
+    return at if at and at > datetime.now(UTC).replace(tzinfo=None) else None
 
 
 def planned_release(product: models.BaseModel) -> MoveRequest:
@@ -64,8 +69,10 @@ def planned_release(product: models.BaseModel) -> MoveRequest:
 
 def replacing_line(product: models.BaseModel) -> str:
     planned = planned_release(product)
-    at = planned.release_at
-    return f"It replaces the version waiting for {client_time(product['client_id'], at)}." if at else ""
+    if not planned:
+        return ""
+    at = time_ahead(planned)
+    return f"It replaces the version waiting{f' for {client_time(product["client_id"], at)}' if at else ''}."
 
 
 class ReleaseTime(models.AbstractModel):
@@ -87,7 +94,7 @@ class ReleaseTime(models.AbstractModel):
     @api.depends("start", "night_at", "pick_at", "product_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_starts(self) -> None:
         for window in self:
-            client, picked = window["product_id"].sudo()["client_id"], window._picked()
+            client, picked = window["product_id"]["client_id"], window._picked()
             at = datetime.now(UTC) if window.start == "now" else picked.replace(tzinfo=UTC) if picked else None
             window.hours = window.starts = False
             if not client or at is None:
