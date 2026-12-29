@@ -18,7 +18,6 @@ from launchplane.judge import Work
 from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
-from .client import is_client
 from .executor import executor_running
 
 
@@ -428,13 +427,6 @@ class MoveRequest(models.Model):
             and self.with_user(recipient["uid"]).has_access("read")
             and message.with_user(recipient["uid"]).has_access("read")
         ]
-
-    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
-        if is_client(self.env):
-            # noinspection PyUnnecessaryCast
-            return {cast(int, record.id): [] for record in self}
-        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
-        return cast(dict[int, list[dict[str, Any]]], super()._message_get_suggested_recipients_batch(*args, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
     def _compute_display_name(self) -> None:
         for row in self:

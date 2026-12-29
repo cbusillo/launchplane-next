@@ -94,7 +94,7 @@ class TestReports(HttpCase):
         self.assertEqual(retry.url, response.url)
         report: Any = self.env["helpdesk.ticket"].search([("team_id", "=", product["team_id"].id)])
         self.assertEqual(len(report), 1)
-        self.assertIn(f"/my/ticket/{report.id}", response.url)
+        self.assertEqual(urlsplit(response.url).path, f"/odoo/helpdesk.ticket/{report.id}")
         self.assertEqual(report.partner_id, product["client_id"])
         self.assertEqual(report.activity_ids.user_id, self.staff)
         self.assertEqual(bytes(report.attachment_ids.raw), screenshot)
@@ -262,7 +262,10 @@ class TestReports(HttpCase):
         response.raise_for_status()
         ticket = self.env["helpdesk.ticket"].search([("launchplane_request_id", "=", row.id)])
         self.assertEqual(ticket["launchplane_product_id"], product)
-        self.assertIn(f'href="/odoo/launchplane-requests/{row.id}"', response.text)
+        self._sign_in(self.staff)
+        page = self._open(f"/my/ticket/{ticket['id']}")
+        self.assertIn(f'href="/odoo/launchplane-requests/{row.id}"', page.text)
+        self._sign_in(client)
         related = self._rpc("launchplane.request", "action_issues", [row.ids])["result"]
         listing = self._open(related["url"])
         listing.raise_for_status()
@@ -505,10 +508,6 @@ class TestReports(HttpCase):
             data = self._json("/mail/store", pane_args)["result"]
             return [record["id"] for record in data.get("ir.attachment", [])]
 
-        portal = self._open(f"/my/ticket/{task.id}")
-        portal.raise_for_status()
-        self.assertIn("screenshot.png", portal.text)
-        self.assertNotIn(file.name, portal.text)
         visible = pane_files()
         self.assertIn((task.attachment_ids - file).id, visible)
         self.assertNotIn(file.id, visible)
