@@ -936,6 +936,23 @@ class TestReleaseStart(HttpCase):
             self.assertEqual((release.release_at, release.retry_at), (later, later))
             self.assertNotEqual(self._box(self.bot)["site_release_line"], shown["site_release_line"])
 
+    def test_a_newer_version_is_offered_the_time_of_a_planned_one(self) -> None:
+        with self._live(self.bot) as newest:
+            self._press(self._open(self.bot))
+            planned = self._scheduled()
+            self.assertFalse(self._top_line(self.bot)["site_update_seen"], "The planned version itself is offered again.")
+            newest.return_value = replace(UPDATE, run=RUN + 1, build="fixture@sha256:" + "d" * 64)
+            with patch.object(release_start, "passed_on_testing", return_value=True):
+                dialog = self._open(self.bot)
+                self.assertFalse(dialog["blocked"])
+                self.assertEqual((dialog["start"], dialog["pick_at"]), ("pick", planned.release_at))
+                self.assertIn("replaces", dialog["next_step"])
+                self.assertNotIn("error", self._press(dialog))
+        newer = records(self.env, MoveRequest).search([("run", "=", str(RUN + 1))]).ensure_one()
+        self.assertEqual((newer.release_at, newer.release_replaces), (planned.release_at, planned.id))
+        self.assertEqual(planned.stands, Stands.WAITING, "It goes live as planned if the newer one can't be accepted.")
+        self.assertEqual(self._box(self.bot)["site_release_request"], newer.id)
+
     def test_the_director_cancels_but_never_moves_a_release_the_client_accepted(self) -> None:
         with self._live(self.site):
             review = self._review(decision="accept", decided_by_id=self.people["client"].id)

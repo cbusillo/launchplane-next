@@ -5,8 +5,10 @@ from zoneinfo import ZoneInfo
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
+from launchplane.record import Stands
+
 from .reports import PRELAUNCH
-from .requests import client_time, client_zone
+from .requests import MoveRequest, client_time, client_zone, records
 
 NIGHT = time(2)
 CLEARANCE = timedelta(hours=1)
@@ -46,7 +48,24 @@ def suggested_time(product: models.BaseModel, now: datetime) -> datetime | None:
 def time_choice(product: models.BaseModel) -> dict[str, Any]:
     now = datetime.now(UTC)
     night = next_night(product["client_id"], now).replace(tzinfo=None)
-    return {"product_id": product.id, "night_at": night, "start": "night" if suggested_time(product, now) else "now"}
+    choice = {"product_id": product.id, "night_at": night, "start": "night" if suggested_time(product, now) else "now"}
+    planned = planned_release(product)
+    if not planned:
+        return choice
+    return choice | {"replaces": planned.id, "start": "pick", "pick_at": planned.release_at}
+
+
+def planned_release(product: models.BaseModel) -> MoveRequest:
+    from .store import is_planned
+
+    waiting = [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "=", Stands.WAITING)]
+    return records(product.env(su=True), MoveRequest).search(waiting, order="id").filtered(is_planned)[:1]
+
+
+def replacing_line(product: models.BaseModel) -> str:
+    planned = planned_release(product)
+    at = planned.release_at
+    return f"It replaces the version waiting for {client_time(product['client_id'], at)}." if at else ""
 
 
 class ReleaseTime(models.AbstractModel):
@@ -59,6 +78,7 @@ class ReleaseTime(models.AbstractModel):
     night_at = fields.Datetime(readonly=True)
     pick_at = fields.Datetime(string="Time")
     starts = fields.Char(compute="_compute_starts")
+    replaces = fields.Integer(readonly=True)
     hours = fields.Selection(HOURS, compute="_compute_starts")  # pyright: ignore[reportArgumentType]
 
     def _picked(self) -> datetime | None:
@@ -74,6 +94,13 @@ class ReleaseTime(models.AbstractModel):
                 continue
             window.hours = business_hours(client, at) or False
             window.starts = f"Goes live {'right away' if window.start == 'now' else client_time(client, at)}."
+
+    # Nothing is replaced that the window didn't name.
+    def _replaces(self) -> int | None:
+        planned = planned_release(self["product_id"])
+        if (planned.id or 0) != self.replaces:
+            raise UserError(self.env._("This changed while the window was open. Try again."))  # pyright: ignore[reportUnknownMemberType]
+        return self.replaces or None
 
     def _release_at(self) -> datetime | None:
         self.ensure_one()

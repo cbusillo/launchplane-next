@@ -284,9 +284,13 @@ class ClientQuestion(models.Model):
             "target": "new",
         }
 
-    def _answer(self, decision: str, reason: str = "", release_at: datetime | None = None) -> dict[str, Any]:
+    def _answer(
+        self, decision: str, reason: str = "", release_at: datetime | None = None, replaces: int | None = None
+    ) -> dict[str, Any]:
         change = cast(MergeReceipt, self.sudo()["change_id"])
-        answered = self._answer_change(change, decision, reason) if change else self._answer_release(decision, reason, release_at)
+        answered = (
+            self._answer_change(change, decision, reason) if change else self._answer_release(decision, reason, release_at, replaces)
+        )
         # A question they took an answer back on is asked again, as a new one that this transaction can't read yet.
         if answered and answered not in self.ids:
             return leave_for(question_path(self["product_id"], answered))
@@ -305,10 +309,10 @@ class ClientQuestion(models.Model):
             raise UserError(client_answer(result))
         return 2 * (result.review or number)
 
-    def _answer_release(self, decision: str, reason: str, release_at: datetime | None) -> int:
+    def _answer_release(self, decision: str, reason: str, release_at: datetime | None, replaces: int | None) -> int:
         release = cast(ReleaseReview, self.sudo()["release_id"])
         values: dict[str, JsonValue] = {"number": release.ids[0], "decision": "undo_rejection" if decision == "undo" else decision}
-        said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or "")}
+        said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or ""), "replaces": replaces}
         reply = send_decision(self.env, values | {name: value for name, value in said.items() if value})
         body = reply.body if isinstance(reply.body, dict) else {}
         if reply.status < HTTPStatus.BAD_REQUEST:

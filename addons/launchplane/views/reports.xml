@@ -72,7 +72,7 @@
                                     <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
                                             context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>
-                            <div invisible="not site_update_seen or site_release_busy">
+                            <div invisible="not site_update_seen or (site_release_busy and site_release != 'scheduled')">
                                 <strong invisible="site_update_left">New version ready</strong>
                                 <strong invisible="not site_update_left">You went back from this version</strong>
                                 <field name="site_update" class="mb-2"/>

@@ -34,7 +34,7 @@ from .recovery import (
     rejection_line,
 )
 from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
-from .release_time import ReleaseTime, time_choice
+from .release_time import ReleaseTime, planned_release, replacing_line, time_choice
 from .reports import FIRST_LIVE_RELEASE, LIVE, Product
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, current_review, has_standing_acceptance, was_told
@@ -43,6 +43,7 @@ from .store import (
     automatic_request,
     build_due_for_check,
     checks_of,
+    is_planned,
     is_testing_held,
     last_testing_move,
     passed_check,
@@ -135,7 +136,7 @@ def asks_client(product: Product, build: str) -> bool:
 def describe_press(product: Product, build: str, *, running: bool) -> str:
     if asks_client(product, build):
         return f"Asks {product['client_id'].name} to accept it."
-    return offline_line(product) if running else ""
+    return " ".join(filter(None, (offline_line(product) if running else "", replacing_line(product))))
 
 
 def is_unchanged(review: ReleaseReview) -> bool:
@@ -258,7 +259,8 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
 
 def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
-    if pending := records(product.env, MoveRequest).search(unfinished, order="lane, id desc", limit=1):
+    busy = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
+    if pending := busy.filtered(lambda row: not is_planned(row.sudo()))[:1]:
         return {"blocked": moving_line(pending), "request_id": pending.id}
     return {}
 
@@ -275,6 +277,8 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if not (first_live or (update.newer and update.build != live.build)):
         return {"blocked": "Up to date"}
+    if planned_release(product).build == update.build:
+        return {"blocked": "Already planned."}
     if rejected := rejection(product, update.build):
         return {"blocked": rejection_line(rejected)}
     if answered := client_answer(product, update.build):
@@ -335,6 +339,7 @@ class ReleaseStart(models.TransientModel):
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
         at = None if self.asks_client else cast(ReleaseTime, self)._release_at()  # pyright: ignore[reportPrivateUsage]
+        replaces = None if self.asks_client else cast(ReleaseTime, self)._replaces()  # pyright: ignore[reportPrivateUsage]
         if product.releases_held:
             raise UserError(self.env._("Updates are paused."))  # pyright: ignore[reportUnknownMemberType]
         asks = asks_client(product, str(self.build))
@@ -354,6 +359,7 @@ class ReleaseStart(models.TransientModel):
             run=int(self.run),
             release_changes=self.changes or "",
             release_at=at,
+            release_replaces=replaces,
         )
         reply = admit_request(self.env, asked, f"{self.key}:{at or 'now'}", shown_build=str(self.build))
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]

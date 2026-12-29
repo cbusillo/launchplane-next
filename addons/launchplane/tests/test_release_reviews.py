@@ -355,7 +355,7 @@ class TestReleaseReviews(HttpCase):
     def _window(self, answer: str, number: int | None = None) -> dict[str, Any]:
         button = {"accept": "action_agree", "reject": "action_refuse"}[answer]
         opened = self._press(button, number)["result"]
-        shown = ["means", "start", "starts", "hours", "night_at"]
+        shown = ["means", "start", "starts", "hours", "night_at", "pick_at", "replaces"]
         return self._call("launchplane.client.answer", "read", [opened["res_id"]], shown)["result"][0]
 
     def _send(self, window: dict[str, Any], reason: str = "") -> dict[str, Any]:
@@ -974,6 +974,49 @@ class TestReleaseReviews(HttpCase):
             self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
             refused()
 
+    def _newer_review(self) -> tuple[ReleaseReview, ReleaseReading]:
+        build = f"fixture@sha256:{'d' * 64}"
+        tested = self._testing_request(build, requested=False)
+        tested.write({"stands": Stands.DONE, "release_verdict": "committed", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+        self._passed(self.backup, build)
+        reading = replace(self.reading, proof=replace(self.proof, build=build), testing=str(tested.generation))
+        with patch.object(release_reviews, "observe", return_value=reading):
+            number = release_reviews.prepare_review(self.env, self.product, build, "Newer version")
+        review = records(self.env, ReleaseReview).browse(number)
+        review.emailed_at = datetime.now(UTC).replace(tzinfo=None)
+        return review, reading
+
+    def test_a_newer_version_takes_a_planned_releases_time_when_the_client_says_yes(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            planned = self._accept_scheduled_release()
+            newer, reading = self._newer_review()
+            with patch.object(release_reviews, "observe", return_value=reading):
+                self.assertEqual(self._post("accept", number=newer.ids[0]).status_code, 409, "Nobody agreed to replace it.")
+                self.assertEqual(planned.stands, Stands.WAITING)
+                window = self._window("accept", newer.ids[0])
+                self.assertEqual((window["start"], window["pick_at"]), ("pick", str(planned.release_at)))
+                self.assertIn(client_time(self.client["partner_id"], cast(datetime, planned.release_at)), window["means"])
+                self.assertNotIn("error", self._send(window))
+        self.env.invalidate_all()
+        row = newer._request()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((row.stands, row.release_at, row.retry_at), (Stands.WAITING, planned.release_at, planned.release_at))
+        self.assertEqual((planned.stands, planned["replaced_by_id"]), (Stands.REPLACED, row))
+        self.assertIsNone(self.store.take_up(planned.ids[0]))
+
+    def test_a_planned_release_that_changed_behind_the_window_is_never_replaced(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            planned = self._accept_scheduled_release()
+            newer, reading = self._newer_review()
+            with patch.object(release_reviews, "observe", return_value=reading):
+                window = self._window("accept", newer.ids[0])
+                planned.write({"release_at": False, "retry_at": False})
+                self.assertIsNotNone(self.store.take_up(planned.ids[0]))
+                self.assertIn("error", self._send(window))
+        self.env.invalidate_all()
+        self.assertEqual((planned.stands, newer.decision), (Stands.WORKING, False))
+
     def test_nobody_else_can_change_when_a_clients_release_goes_live(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
@@ -1482,6 +1525,34 @@ class TestReleaseReviews(HttpCase):
         row = self._testing_request(BUILD, lane="production")
         self.assertTrue(requests.is_unopened_release(row))
         return row
+
+    def test_a_planned_release_keeps_its_place_until_the_newer_one_is_accepted(self) -> None:
+        self.product.write({"client_id": self._director()["partner_id"].id})
+        first = self._request_release_again("planned")
+        first.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        self._open_release(first, self.reading)
+        self.assertEqual(first.waiting_for, "Release window")
+        build = f"fixture@sha256:{'d' * 64}"
+        asked = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=build,
+            release_changes="Newer",
+            release_at=first.release_at,
+        )
+        director, scope = self._director().ids[0], (self.product.ids[0], self.product["client_id"].id)
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(asked, director, "unasked", release_scope=scope)
+        agreed = asked.model_copy(update={"release_replaces": first.id})
+        newer = records(self.env, MoveRequest).browse(self.store.admit(agreed, director, "agreed", release_scope=scope).id)
+        self.assertEqual((first.stands, newer.release_replaces), (Stands.WAITING, first.id))
+        tested = self._testing_request(build, requested=False)
+        tested.write({"stands": Stands.DONE, "release_verdict": "committed", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+        reading = replace(self.reading, proof=replace(self.proof, build=build), testing=str(tested.generation))
+        self._open_release(newer, reading)
+        self.assertEqual((first.stands, first["replaced_by_id"]), (Stands.REPLACED, newer), newer["saved_error"])
+        self.assertEqual((newer.stands, newer.retry_at), (Stands.WAITING, first.release_at))
 
     def test_a_hotfix_goes_ahead_of_a_release_that_has_not_opened(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))

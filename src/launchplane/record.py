@@ -104,6 +104,8 @@ class Asked(BaseModel, frozen=True):
     release_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # In UTC. A release without one starts as soon as it can.
     release_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The planned release whose place this one takes, as the person who asked saw it.
+    release_replaces: int | None = Field(default=None, exclude_if=lambda value: value is None)
     release_asked_by_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     legacy_import: str | None = Field(default=None, pattern=f"^{DIGEST}$", exclude_if=lambda value: value is None)
 

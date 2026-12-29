@@ -71,6 +71,7 @@ from .merges import ReleaseChange, client_note, note_title, read_changes, withou
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
+from .release_time import replacing_line
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import (
     AttemptRecord,
@@ -106,6 +107,7 @@ from .store import (
     CLEAR_RELEASE_WINDOW,
     KEEPS_HOTFIX,
     RequestStore,
+    is_planned,
     lock_lane,
     lock_requests,
     try_lane_turn,
@@ -974,7 +976,7 @@ def release_with_standing_acceptance(store: RequestStore, row: MoveRequest, read
         raise ReviewNotReady(refusal, refusal_actor(refusal))
     proof = match_review(review, reading)
     review._save_decision(actor, "accept", "Director's standing acceptance.")  # pyright: ignore[reportPrivateUsage]
-    admit_accepted(store, review, proof, actor, asked=row)
+    admit_accepted(store, review, proof, actor, asked=row, replaces=row.release_replaces or None)
 
 
 def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonValue]:
@@ -1101,7 +1103,14 @@ def is_decided(review: ReleaseReview, actor: int, decision: str, reason: str, re
     return True
 
 
-def decide(env: api.Environment, number: int, decision: str, reason: str, release_at: datetime | None = None) -> Reply:
+def decide(
+    env: api.Environment,
+    number: int,
+    decision: str,
+    reason: str,
+    release_at: datetime | None = None,
+    replaces: int | None = None,
+) -> Reply:
     review = review_for(env, number)
     actor = env.uid
     if review.temporary_hotfix:
@@ -1113,7 +1122,7 @@ def decide(env: api.Environment, number: int, decision: str, reason: str, releas
     if decision == "accept":
         check_review_age(review)
         reading = observe_review(review)
-        return save_decision(reading.store, actor, number, decision, reason, reading, release_at)
+        return save_decision(reading.store, actor, number, decision, reason, reading, release_at, replaces)
     return save_decision(decision_reason_store(env, review), actor, number, decision, reason)
 
 
@@ -1293,6 +1302,7 @@ def save_decision(
     reason: str,
     reading: ReleaseReading | None = None,
     release_at: datetime | None = None,
+    replaces: int | None = None,
 ) -> Reply:
     if (decision == "accept") != (reading is not None):
         raise Refused("Acceptance needs a verified release reading.")
@@ -1316,7 +1326,7 @@ def save_decision(
             lock_lane(env, reading.proof.product, "production")
             proof = match_review(review, reading)
             review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
-            admit_accepted(store, review, proof, actor, release_at=release_at)
+            admit_accepted(store, review, proof, actor, release_at=release_at, replaces=replaces)
         else:
             review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review, admitted=reading is not None)
@@ -1407,7 +1417,9 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if review.temporary_hotfix:
         return None
-    if include_lane_work and (blocker := release_blocker(review_work(review), str(review.build))):
+    # Accepting offers to take a planned release's place.
+    in_the_way = review_work(review).filtered(lambda row: not is_planned(row))
+    if include_lane_work and (blocker := release_blocker(in_the_way, str(review.build))):
         wait = lane_work_wait(blocker, env)
         return {"error": str(wait), "next_actor": wait.actor}
     return None
@@ -1554,15 +1566,16 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
 
 def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
     number, decision, reason = values.get("number"), values.get("decision"), values.get("reason", "")
-    picked = values.get("release_at", "")
+    picked, replaces = values.get("release_at", ""), values.get("replaces")
     if (
         not isinstance(number, int)
         or not isinstance(decision, str)
         or not isinstance(reason, str)
         or not ((decision in ("accept", "undo_rejection") and not reason) or (decision == "reject" and valid_text(reason)))
         or not isinstance(picked, str)
-        or (picked and decision != "accept")
-        or values.keys() - {"number", "decision", "reason", "release_at"}
+        or not (replaces is None or type(replaces) is int)
+        or ((picked or replaces) and decision != "accept")
+        or values.keys() - {"number", "decision", "reason", "release_at", "replaces"}
     ):
         return Reply(status=422, body={"error": RELEASE_INPUT})
     try:
@@ -1572,7 +1585,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
     try:
         if decision == "undo_rejection":
             return undo_rejection(env, number)
-        return decide(env, number, decision, reason, release_at)
+        return decide(env, number, decision, reason, release_at, replaces)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
     except (ReviewNotReady, RefreshWaiting) as error:
@@ -1628,7 +1641,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
             "Testing operator": recheck,
             "Release requester": recheck,
             "Lane worker": "Another update is finishing. Try again in a few minutes.",
-            "Release window": "Another release is scheduled first.",
+            "Release window": "Another release is planned. Reload the page.",
             "Launchplane": "Still being checked.",
         }.get(actor, "Waiting for us.")
     if decision_status is not None:
@@ -1830,7 +1843,9 @@ def offline_note(review: ReleaseReview) -> str:
 
 # Accepting sends this exact build to production, and this is where the Client is told.
 def accepting_means(review: ReleaseReview) -> str:
-    return "" if review.temporary_hotfix else f"Exactly this version goes live.{offline_note(review)}"
+    if review.temporary_hotfix:
+        return ""
+    return f"Exactly this version goes live. {replacing_line(review['product_id'])}".strip() + offline_note(review)
 
 
 def rejecting_means(review: ReleaseReview) -> str:

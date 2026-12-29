@@ -196,6 +196,11 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
+# Accepted, and only its time holds it back. Nothing on the site has changed for it.
+def is_planned(row: MoveRequest) -> bool:
+    return bool(row.stands == Stands.WAITING and waits_for_release_window(row) and not row["attempt_ids"])
+
+
 def was_review_testing_replaced(review: ReleaseReview) -> bool:
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
@@ -1430,6 +1435,7 @@ class RequestStore:
         )
         if same:
             return same
+        pending = pending.filtered(lambda row: not (is_planned(row) and row.id == asked.release_replaces))
         waiting = unopened or pending.filtered(lambda row: row.stands == Stands.WAITING)
         blocker = waiting[:1] or release_blocker(pending, str(build))
         if blocker:
