@@ -34,7 +34,7 @@ def version_names(job: MoveRequest) -> tuple[str, str]:
 
 
 # What a release has done and is doing, told only from what it recorded.
-class ReleaseReading:
+class RecordedRelease:
     def __init__(self, job: MoveRequest) -> None:
         self.original = str(job.release_original)
         self.coming, self.leaving = version_names(job)

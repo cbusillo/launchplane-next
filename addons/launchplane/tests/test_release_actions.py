@@ -9,7 +9,7 @@ from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 from launchplane.telling import TO_PUT_BACK
 
-from ..release_actions import ReleaseReading
+from ..release_actions import RecordedRelease
 
 # The order one ordinary release of an Odoo site recorded, and the second of each.
 ORDINARY = (
@@ -81,7 +81,7 @@ class TestReleaseActions(TransactionCase):
 
     @staticmethod
     def now(job: Any) -> str:  # noqa: ANN401
-        return ReleaseReading(job).now
+        return RecordedRelease(job).now
 
     def test_the_line_changes_only_when_the_release_starts_something_else(self) -> None:
         job, line = self.release(), ""
