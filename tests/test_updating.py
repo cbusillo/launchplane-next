@@ -2403,13 +2403,16 @@ def restored_lane(monkeypatch: pytest.MonkeyPatch, lane: str = "testing") -> tup
 
 
 @pytest.mark.parametrize(
-    ("product", "updated"), [("launchplane", ("launchplane",)), ("another-site", ("document_knowledge", "launchplane"))]
+    ("product", "updated"),
+    [
+        ("launchplane", ("external_ids", "launchplane")),
+        ("another-site", ("document_knowledge", "external_ids", "launchplane")),
+    ],
 )
-def test_launchplane_never_updates_an_addon_that_its_own_access_rules_break(product: str, updated: tuple[str, ...]) -> None:
+def test_launchplane_skips_only_the_addon_that_its_own_access_rules_break(product: str, updated: tuple[str, ...]) -> None:
     target = LaneBuild(product=product, lane="production", build="fixture")
     move = Mock(target=target, requested_rollback=True)
-    move.product.odoo.modules = ["authentik_sso", "launchplane"]
-    move.done = (steps.ReadOdooUpdate(target, "database", ("document_knowledge", "launchplane"), "copy"),)
+    move.done = (steps.ReadOdooUpdate(target, "database", ("document_knowledge", "external_ids", "launchplane"), "copy"),)
 
     assert updating.update_scope(move, "database") == updated
 

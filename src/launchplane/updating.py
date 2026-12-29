@@ -42,12 +42,12 @@ def update_scope(move: Move, database: str, *, live: bool = False) -> tuple[str,
     return read
 
 
-# Launchplane's saved access rules name its own fields. Odoo reads them while it updates an addon that loads before
-# Launchplane, and stops there. So its own site updates only the addons it declares.
+# Launchplane's saved access rules name its own fields. This addon loads before Launchplane and Odoo reads those rules
+# while it updates it, so on Launchplane's own site the update would stop there.
 def updated_modules(move: Move, installed: tuple[str, ...]) -> tuple[str, ...]:
-    if move.target.product != CONTROL_PRODUCT or move.product.odoo is None:
+    if move.target.product != CONTROL_PRODUCT:
         return installed
-    return tuple(name for name in installed if name in move.product.odoo.modules)
+    return tuple(name for name in installed if name != "document_knowledge")
 
 
 def given_up(move: Move) -> str | None:
