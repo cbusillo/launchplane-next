@@ -73,7 +73,7 @@ class ProductionLogin(AuthentikOAuthLogin):
                     destination = local_destination(redirect)
                 query = urlencode({"redirect": destination}, safe="/")
                 headers = {"Location": f"/authentik/login?{query}"}
-                if checks_have_stopped(current.env, datetime.now(UTC)):
+                if original == "/" and checks_have_stopped(current.env, datetime.now(UTC)):
                     headers[CHECKS_HEADER] = CHECKS_STOPPED
                 return http.Response(status=303, headers=headers)
             signin.params["redirect"] = local_destination(signin.params.get("redirect"))

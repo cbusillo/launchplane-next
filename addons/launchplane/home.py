@@ -31,7 +31,15 @@ from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, background_service_container_of, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
-from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
+from launchplane.public_check import (
+    INTERNET_UNAVAILABLE,
+    NO_CONNECTION_OPENED,
+    SITE_UNREACHABLE,
+    Outcome,
+    Result,
+    Target,
+    check_products,
+)
 from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, RELEASE_HELD, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
@@ -71,6 +79,8 @@ SHOWS_BACK_SOON = "Back soon page."
 QUIET_CHECKS = {PAUSED_CHECK, WORK_UNDER_WAY, SHOWS_BACK_SOON}
 HOST_UNREAD = "Server didn't answer."
 REASON_UNKNOWN = "Reason unknown."
+NO_PUBLIC_CHECK = "No public check"
+CHECK_FAILURES = {HOST_UNREAD, NO_PUBLIC_CHECK, INTERNET_UNAVAILABLE, NO_CONNECTION_OPENED}
 JOBS_OFF = "Up, but scheduled jobs are off."
 LANE_UNVERIFIED = "Live site not confirmed."
 UNKNOWN = "Unknown"
@@ -168,11 +178,25 @@ def check_unread(reason: str | bool | None) -> bool:
     return bool(reason and reason not in QUIET_CHECKS)
 
 
+def checked_live_sites(env: api.Environment) -> set[int]:
+    live = records(env, Product).sudo().search([("production_use", "=", LIVE), ("name", "!=", CONTROL_PRODUCT)])
+    lanes = records(env, LaneRegistration).sudo().search([("name", "=", "production"), ("product_id", "in", live.ids)])
+    return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
+
+
+# None when the row says nothing about the worker, such as a planned pause.
+def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
+    at = row.observed if row else None
+    if row is None or not isinstance(at, datetime) or not fresh_observation(at, now) or row.reason in CHECK_FAILURES:
+        return False
+    return True if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF else None
+
+
 def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
-    live = records(env, Product).sudo().search([("production_use", "=", LIVE)])
-    latest = latest_public_checks(env, live.ids).values()
-    finished = [row.checked if row.outcome == Outcome.STUCK and check_unread(row.reason) else row.observed for row in latest]
-    return bool(finished) and not any(isinstance(at, datetime) and fresh_observation(at, now) for at in finished)
+    sites = checked_live_sites(env)
+    latest = latest_public_checks(env, list(sites))
+    answers = {check_finished(latest.get(number), now) for number in sites}
+    return False in answers and True not in answers
 
 
 def is_change(row: PublicCheck, result: Result) -> bool:
@@ -452,7 +476,7 @@ def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck
     if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
         return managed
     if not public or not fresh_observation(public.at, datetime.now(UTC)):
-        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "No public check")
+        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or NO_PUBLIC_CHECK)
     if public.outcome == Outcome.DOWN or managed.outcome == Outcome.HEALTHY:
         return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at))
     return managed
@@ -478,7 +502,7 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
             return asyncio.run(check_products({number: public[number] for number in order}))
         except Exception:
             _logger.exception("The public production sweep failed.")
-            return {number: Result(Outcome.STUCK, "No public check") for number in numbers}
+            return {number: Result(Outcome.STUCK, NO_PUBLIC_CHECK) for number in numbers}
 
     external = [n for n in public if not isinstance(targets[n], ManagedTarget)]
     record_production_checks(registry, public, probe(external), stopped)
@@ -854,7 +878,7 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     card = {**card, "url": "" if target.address.startswith("host:") else target.address}
     if not check or not same_target(check, target):
         if card["label"] == Outcome.HEALTHY:
-            return card | {"label": UNKNOWN, "reason": "No public check"}
+            return card | {"label": UNKNOWN, "reason": NO_PUBLIC_CHECK}
         return card
     surface = check_surface(check)
     return card | {

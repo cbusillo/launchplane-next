@@ -17,10 +17,11 @@ EASTERN: Final = "America/New_York"
 NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
-# A restarted worker needs a moment for its first checks.
-CHECKS_GRACE = 4 * 60
-CHECKS_HEADER = "X-Launchplane-Checks"
-CHECKS_STOPPED = "stopped"
+# After an update or restart the worker needs a moment for its first checks.
+CHECKS_GRACE: Final = 4 * 60
+CHECKS_HEADER: Final = "X-Launchplane-Checks"
+CHECKS_STOPPED: Final = "stopped"
+STOPPED_NOTICE: Final = "Launchplane has stopped checking sites."
 RELEASE_CLOSED = "Release in progress."
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
 CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
@@ -95,7 +96,7 @@ def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str, mess
             or {
                 Outcome.DOWN: f"{subject} is down.",
                 Outcome.HEALTHY: f"{subject} is back.",
-                Outcome.STUCK: f"{subject} has stopped checking sites.",
+                Outcome.STUCK: f"Can't check {subject}.",
             }[outcome]
         )
         if link:
@@ -169,18 +170,19 @@ class Watch:
     checks_stopped_since: float | None = None
 
     def observe(self, door: Door, now: float) -> tuple[Watch, Outcome]:
-        if door is Door.CHECKS_STOPPED:
-            since = now if self.checks_stopped_since is None else self.checks_stopped_since
-            confirmed = Outcome.STUCK if now - since >= CHECKS_GRACE else self.confirmed
-            return Watch(confirmed, self.notified, checks_stopped_since=since), Outcome.STUCK
-        release_since = None
+        release_since = checks_stopped_since = None
         if door is Door.RELEASE:
             release_since = now if self.release_since is None else self.release_since
-        quiet = release_since is not None and now - release_since < RELEASE_GRACE
+        if door is Door.CHECKS_STOPPED:
+            checks_stopped_since = now if self.checks_stopped_since is None else self.checks_stopped_since
+        quiet = (release_since is not None and now - release_since < RELEASE_GRACE) or (
+            checks_stopped_since is not None and now - checks_stopped_since < CHECKS_GRACE
+        )
         sample = Outcome.STUCK if quiet else Outcome.HEALTHY if door is Door.ANSWERING else Outcome.DOWN
-        immediate = door in (Door.RELEASE, Door.NEEDS_PERSON)
+        immediate = door in (Door.RELEASE, Door.NEEDS_PERSON, Door.CHECKS_STOPPED)
         confirmed = confirm_outcome(self.confirmed, sample, self.failed, immediate=immediate)
-        return Watch(confirmed, self.notified, failed=sample is Outcome.DOWN, release_since=release_since), sample
+        watch = replace(self, confirmed=confirmed, failed=sample is Outcome.DOWN, release_since=release_since)
+        return replace(watch, checks_stopped_since=checks_stopped_since), sample
 
 
 def save_watch(path: Path, watch: Watch) -> None:
@@ -197,10 +199,13 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
             saved = replace(saved, confirmed=Outcome(saved.confirmed), notified=Outcome(saved.notified))
         else:
             saved = Watch()
-        watch, sample = saved.observe(read_door(address), time())
+        door = read_door(address)
+        watch, sample = saved.observe(door, time())
         save_watch(state_path, watch)
         if watch.confirmed == sample and watch.confirmed != watch.notified:
-            if not post_notice(webhook, "Launchplane", watch.confirmed, link=urljoin(address, CONTROL_PRODUCT_PAGE)):
+            message = STOPPED_NOTICE if door is Door.CHECKS_STOPPED else ""
+            link = urljoin(address, CONTROL_PRODUCT_PAGE)
+            if not post_notice(webhook, "Launchplane", watch.confirmed, link=link, message=message):
                 return False
             save_watch(state_path, replace(watch, notified=watch.confirmed))
         return True
