@@ -1191,7 +1191,7 @@ def test_a_backup_that_begins_while_the_build_is_prepared_never_closes_the_site(
     idle = Mock(side_effect=[RefreshWaiting(OTHER_BACKUP, "Launchplane"), None])
     writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
     release = partial(
-        lanes.move_with_backup, target, GENERATION, backup=(1, Mock()), original=original, writes=writes, require_idle_storage=idle
+        lanes.move_with_backup, target, GENERATION, backup=(1, Mock()), original=original, writes=writes, check_idle=idle
     )
 
     with pytest.raises(RefreshWaiting, match=OTHER_BACKUP):
