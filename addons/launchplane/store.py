@@ -198,9 +198,10 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
-# At most it took a backup that nothing uses.
+# At most it took a backup that nothing uses. Every line but a look is something the release made or moved.
 def has_changed_nothing(row: MoveRequest) -> bool:
-    return not row.release_switch_sent and not row.sudo()["attempt_ids"]["event_ids"].filtered("saved_action")
+    did = row.sudo()["attempt_ids"]["event_ids"]
+    return not row.release_switch_sent and all(str(event["saved_did"]).startswith(("check ", "read ")) for event in did)
 
 
 # Only a release that has done no work of its own. One that has begun finishes, however late it is.

@@ -44,4 +44,5 @@ def set_aside_late_releases(registry: Registry, now: datetime) -> None:
             if was_set_aside(row) or not is_late(row, at):
                 continue
             waits = {"error": f"{LATE} {why_late(row)}".strip(), "waiting_for": "Release window", "waiting_since": at}
-            without_tries(row).write(CLEAR_RELEASE_WINDOW | {"retry_at": False} | waits)
+            row.write(CLEAR_RELEASE_WINDOW | {"retry_at": False} | waits)
+            without_tries(row).write(waits)

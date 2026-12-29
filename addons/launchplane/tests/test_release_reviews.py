@@ -3763,11 +3763,11 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row.stands, "working", "Its own backup is its own work.")
         row.write({"error": OTHER_BACKUP})
         begun = records(self.env, EventRecord).create(
-            {"attempt_id": taken.attempt, "saved_did": "Prepared the new version", "saved_action": {"kind": "fixture"}}
+            {"attempt_id": taken.attempt, "saved_did": "make the database volume of the data set copy"}
         )
         self._set_aside_late()
         self.assertEqual(row.stands, "working", "It has begun, so it finishes.")
-        begun.saved_action = False
+        begun.saved_did = "check deployment capacity for small"
         self._set_aside_late()
         waiting = row["replaced_by_id"]
         self.assertEqual((row.stands, waiting.stands), ("replaced", "waiting"))
