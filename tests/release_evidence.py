@@ -200,7 +200,7 @@ def check_progress(
         if conclusion in {None, "success", "skipped"}:
             continue
         if name in expected:
-            with suppress(ValidationError):
+            with suppress(ValidationError, GitHubException):
                 check_job(client, run_artifacts(client, run), run, Job.model_validate(job), expected[name], collection)
         raise ValueError(f"{name}, run {run.id}, attempt {job['run_attempt']}: The job ended with {conclusion}.")
     completed_attempt(run, workflow, revision)

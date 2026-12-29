@@ -361,25 +361,30 @@ def test_the_watch_waits_out_work_that_can_still_pass(actions: Actions, problem:
 
 
 def test_the_watch_reads_past_a_job_that_is_still_running_to_one_that_failed(actions: Actions) -> None:
-    running = json.loads((Path(__file__).parent / "answers/git_host/running-job.json").read_text())
+    recorded = json.loads((Path(__file__).parent / "answers/git_host/running-job.json").read_text())
+    assigned = actions.jobs[1][0]
+    actions.jobs[1][0] = recorded | {field: assigned[field] for field in ("name", "run_id", "head_sha", "head_branch")}
     actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
-    actions.jobs[1].insert(0, running)
     with pytest.raises(InterruptedError):
         actions.half.watch(Mock(spec=Event, wait=Mock(side_effect=InterruptedError)))
-    actions.jobs[1].remove(running)
-    node = fail_case(actions, HOSTED_WORKFLOW)
-    actions.jobs[1].insert(0, running)
-    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    node = fail_case(actions, CI_WORKFLOW)
     with pytest.raises(ValueError, match="'failed'") as refused:
         actions.half.watch(later(lambda: pytest.fail("The failure was already there.")))
     assert repr(node) in str(refused.value)
 
 
-def test_a_failed_job_with_steps_left_pending_still_ends_the_watch(actions: Actions) -> None:
+@pytest.mark.parametrize("problem", ["steps left pending", "report unreachable"])
+def test_a_failed_job_ends_the_watch_when_its_report_cannot_be_read(actions: Actions, problem: str) -> None:
     job = actions.jobs[1][0]
-    job.update(conclusion="failure", steps=[job["steps"][0] | {"status": "pending", "conclusion": None}])
-    with pytest.raises(ValueError, match=r"hosted-bed-trial.*failure"):
+    job["conclusion"] = "failure"
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    if problem == "steps left pending":
+        job["steps"] = [job["steps"][0] | {"status": "pending", "conclusion": None}]
+    else:
+        actions.download = Mock(side_effect=httpx2.ConnectError("no route"))
+    with pytest.raises(ValueError) as refused:
         actions.half.watch(later(lambda: pytest.fail("The failure was already there.")))
+    assert job["name"] in str(refused.value)
 
 
 def test_the_watch_gives_up_at_its_deadline_and_says_what_was_unfinished(actions: Actions) -> None:
