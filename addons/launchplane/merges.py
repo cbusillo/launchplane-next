@@ -37,7 +37,7 @@ from launchplane.git_host import (
 )
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import REQUEST_CONTAINS_PRIVATE_VALUE, Asked, CarriesASecret, Gate, Refused, Stands
+from launchplane.record import REQUEST_CONTAINS_PRIVATE_VALUE, SITE_ARCHIVED, Asked, CarriesASecret, Gate, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.workflow import Publisher
 
@@ -200,6 +200,8 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
     row = RequestStore.registration(env, product)
     description = RequestStore.description(row)
     source = description.publishing_source
+    if not row["active"]:
+        raise MergeRefused(SITE_ARCHIVED)
     if product == CONTROL_PRODUCT:
         raise MergeRefused("Launchplane doesn't merge its own changes.")
     if source is None:
