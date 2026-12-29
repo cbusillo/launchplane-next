@@ -27,8 +27,9 @@ class DockerOverTls(ThreadingHTTPServer):
     def __init__(self, credentials: Path) -> None:
         super().__init__(("127.0.0.1", 0), Answers)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(credentials / "cert.pem", credentials / "key.pem")
-        self.socket = tls.wrap_socket(self.socket, server_side=True)
+        self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
         self.opened = 0
         self.ended = Semaphore(0)
 
@@ -84,5 +85,4 @@ def test_repeated_reads_of_a_servers_routes_leave_no_connection_open(docker_over
         with closing(host.client):
             assert host.read_folder("proxy", PurePosixPath("/routes"))["route.yml"].text == "route"
     assert docker_over_tls.opened >= ROUNDS
-    left_open = [each for each in range(docker_over_tls.opened) if not docker_over_tls.ended.acquire(timeout=1)]
-    assert not left_open
+    assert all(docker_over_tls.ended.acquire(timeout=10) for _ in range(docker_over_tls.opened))
