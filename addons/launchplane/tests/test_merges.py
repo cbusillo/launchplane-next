@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
 from runpy import run_path
+from threading import Timer
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase
@@ -313,6 +314,16 @@ class TestMerges(MergeFixture):
             held = self._run_before_launch()
         self.assertEqual((held.status, held.next_actor), (HTTPStatus.CONFLICT, "Launchplane"))
         self.host.submit_merge.assert_not_called()
+
+    def test_the_databases_own_cleanup_does_not_hold_the_merge(self) -> None:
+        with closing(db_connect(self.env.cr.dbname).cursor()) as cleanup:
+            cleanup.execute("LOCK TABLE launchplane_product IN SHARE UPDATE EXCLUSIVE MODE")  # pyright: ignore[reportUnknownMemberType]
+            # PostgreSQL cancels a cleanup that something has waited for this long.
+            cancel = Timer(1, cleanup.rollback)
+            cancel.start()
+            merged = self._run_before_launch()
+            cancel.join()
+        self.assertEqual(merged.landed, LANDED)
 
     def test_a_behind_change_is_asked_about_only_when_its_own_repositorys_checks_can_be_read(self) -> None:
         self._assign_client()
