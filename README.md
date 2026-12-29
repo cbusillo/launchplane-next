@@ -289,7 +289,7 @@ A key that leads somewhere, such as a mail service, a payment account or another
 {"mail-key": {"command": ["node", "check-mail.js"], "endpoint": {"hostname": "api.mail.example"}}}
 ```
 
-The check is a command in the website's own build, started through the image's entrypoint. It must only read, and it ends with 0 only when it has confirmed that the key leads where the site means it to. It gets the private values of the part that names the file, and reaches only the database copy and its `endpoint`. Launchplane runs it before visitors reach the site when the key has changed or is new. Until the first change saved on **Keys**, it runs at every release, because the host operator can still edit those files. If it fails, the earlier keys keep serving. Launchplane never shows what the check prints.
+The check is a command in the website's own build, started through the image's entrypoint. It must only read, and it ends with 0 only when it has confirmed that the key leads where the site means it to. It gets the private values of the part that names the file, or the web part's when both do. It reaches only the database copy and its `endpoint`. Launchplane runs it before visitors reach the site when the key is new, has changed, or fills a different setting. Until the first change saved on **Keys**, it runs at every release, because the host operator can still edit those files. If it fails, the earlier keys keep serving. Launchplane never shows what the check prints.
 
 Whoever writes the product description decides which keys are destinations. A key that leads nowhere, such as a signing key, needs no check. When unsure, list it. A listed key with `null` instead of a check is refused.
 

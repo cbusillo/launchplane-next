@@ -62,6 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Relay(BaseHTTPRequestHandler):
     def do_GET(self):
         account = KEYS.get(self.headers["X-Key"], "").encode()
+        print("asked for", account.decode(), file=sys.stderr, flush=True)
         self.send_response(200 if account else 401)
         self.send_header("Content-Length", str(len(account)))
         self.end_headers()
@@ -92,9 +93,7 @@ def end_as_check(key, *meant):
         sys.exit(0 if account in meant else 1)
 
 """
-SITE = (
-    CHECK
-    + """
+SITE = """
 end_as_check("MAIL_KEY", "operator", "saved")
 import os, signal, sys, threading, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -131,7 +130,6 @@ signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown
 server.serve_forever()
 server.server_close()
 """
-)
 
 
 def accounts_check(address: str) -> dict[str, Any]:
@@ -140,6 +138,8 @@ def accounts_check(address: str) -> dict[str, Any]:
 
 
 def release_worker() -> Any:  # noqa: ANN401
+    if "/odoo" not in sys.path:
+        sys.path.insert(0, "/odoo")
     import_module("odoo.tools").config.parse_config([f"--addons-path={ADDONS}"])
     import_module("odoo.modules.module").initialize_sys_path()
     return import_module("odoo.addons.launchplane.self_move").BedLanes
@@ -312,7 +312,7 @@ def website(
     origin: str,
     address: str = "",
     *,
-    page: str = SITE,
+    page: str = CHECK + SITE,
     python: str = "python3",
 ) -> Generator[Website]:
     urllib3.disable_warnings()
@@ -352,8 +352,9 @@ def keep_out_of_sight(site: Website, *shown: str) -> None:
     assert not [key for key in KEYS.values() if any(key in text for text in shown)]
 
 
-def check_wrong_key(refused: MoveResult, name: str) -> None:
+def check_wrong_key(refused: MoveResult, name: str, relay: Container, account: str) -> None:
     assert refused.outcome is Outcome.NOT_UPDATED, refused
+    assert relay.logs(stdout=False).decode().splitlines()[-1:] == [f"asked for {account}"]
     assert f"The private check for {name} did not confirm the production destination." in str(refused.error), refused
     assert not [value for value in (*KEYS.values(), *keys_saying("wrong").values()) if value in str(refused)]
 
@@ -401,7 +402,7 @@ def exercise_settings(base: str) -> None:
 
         with site.forms.throughout():
             wrong = saved.model_copy(update={"odoo_bundle": "wrong"})
-            check_wrong_key(site.move("one", wrong), "mail-key")
+            check_wrong_key(site.move("one", wrong), "mail-key", site.relay, "stranger")
             check_missing_check(lambda: site.move("one", wrong.model_copy(update={"production_destinations": {"mail-key": None}})))
         site.check_forms("one", "saved")
 
@@ -421,9 +422,7 @@ def exercise_settings(base: str) -> None:
 
 
 # A website that keeps notes and a job that signs one note a second, each saying which private values its process has.
-NOTES = (
-    CHECK
-    + """
+NOTES = """
 end_as_check("JOB_KEY", "shop")
 import json, os, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -467,7 +466,6 @@ run("CREATE TABLE IF NOT EXISTS notes (id serial PRIMARY KEY, body text NOT NULL
 run("CREATE TABLE IF NOT EXISTS jobs (id serial PRIMARY KEY, has text NOT NULL)")
 ThreadingHTTPServer(("", 80), Notes).serve_forever()
 """
-)
 KEY_FILES = {"SITE_KEY": "site-key", "ADDRESS": "address", "JOB_KEY": "job-key"}
 
 
@@ -560,7 +558,7 @@ def exercise_database_keys(base: str) -> None:
     assert origin
     product = f"notes-proof-{uuid4().hex[:10]}"
     image = f"launchplane-test-{product}:one"
-    command = ["python3", "-u", "-c", NOTES]
+    command = ["python3", "-u", "-c", CHECK + NOTES]
     declared = Product.model_validate(
         {
             "database": {"image": "postgres:18-alpine"},
@@ -597,14 +595,14 @@ def exercise_database_keys(base: str) -> None:
             detach=True,
         )
         try:
-            exercise_notes(site, declared)
+            exercise_notes(site, declared, relay)
         finally:
             relay.remove(force=True)
             site.remove()
             host.client.images.remove(image, force=True)
 
 
-def exercise_notes(site: NotesSite, declared: Product) -> None:
+def exercise_notes(site: NotesSite, declared: Product, relay: Container) -> None:
     def parts(saying: str, *site_keys: str) -> tuple[dict[str, str], dict[str, str]]:
         keys = keys_saying(saying)
         return {name: keys[name] for name in site_keys}, {"JOB_KEY": keys["JOB_KEY"]}
@@ -623,7 +621,7 @@ def exercise_notes(site: NotesSite, declared: Product) -> None:
         notes.append(f"written while the keys were {version or 'the first ones'}")
         site.ask("production", notes[-1])
     wrong = declared.model_copy(update={"odoo_bundle": "wrong"})
-    check_wrong_key(site.move("production", wrong), "job-key")
+    check_wrong_key(site.move("production", wrong), "job-key", relay, "other")
     check_missing_check(lambda: site.move("production", wrong.model_copy(update={"production_destinations": {"job-key": None}})))
     site.check("production", *parts("first", "SITE_KEY", "ADDRESS"), notes)
     assert len(site.data_sets) == 1, site.data_sets
@@ -1078,7 +1076,6 @@ def read_old_database(client: docker.DockerClient, postgres: str) -> tuple[list[
 
 
 def exercise_database(base: str, postgres: str, script: str) -> None:
-    sys.path.insert(0, "/odoo")
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
     host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))
     for image in TAKEOVER_IMAGES:

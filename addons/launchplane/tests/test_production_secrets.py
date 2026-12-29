@@ -95,9 +95,10 @@ class TestProductionSecrets(TransactionCase):
                 {"account": odoo.production_destinations["account"]},
             )
 
-    def _checked(self, selected: Product, previous: Product | None) -> set[str]:
+    def _checked(self, selected: Product, previous: Product | None, declared: Product | None = None) -> set[str]:
         target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
-        lanes, route, witness = BedLanes(Mock(), Mock(), Mock()), LaneRoute(None, None), Witness(generation="working")
+        store = Mock(product=Mock(return_value=declared or selected))
+        lanes, route, witness = BedLanes(Mock(), Mock(), store), LaneRoute(None, None), Witness(generation="working")
         proof, refusal = lanes.private_destination_proof(
             ContainerHost(Mock(), "fixture"), target, selected, previous, route, Verdict.NONE, witness, settings_only=False
         )
@@ -134,6 +135,10 @@ class TestProductionSecrets(TransactionCase):
                     self.assertEqual(self._checked(website, website), {"mail", "billing"})
                     self.assertEqual(self._checked(moved, same), {"billing"})
                     self.assertEqual(self._checked(signed, same), set())
+                    swapped = same.model_copy(update={"production_settings": {"MAIL": "signing", "SIGNING": "mail"}})
+                    self.assertEqual(self._checked(swapped, same), {"mail"})
+                    earlier = moved.model_copy(update={"production_destinations": {}})
+                    self.assertEqual(self._checked(earlier, same, declared=website), {"billing"})
                     unchecked = moved.model_copy(update={"production_destinations": {"billing": None}})
                     with cast(TestCase, self).assertRaisesRegex(Stopped, "check for the production destination billing"):
                         self._checked(unchecked, same)

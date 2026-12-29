@@ -154,6 +154,11 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def destinations(self) -> Mapping[str, DestinationCheck | WebsiteDestinationCheck | None]:
         return self.odoo.production_destinations if self.odoo else self.production_destinations
 
+    # The part and variable of a website that each private file fills.
+    def uses_of(self, name: str) -> frozenset[tuple[str, str]]:
+        parts = {"web": self.production_settings, "background": self.background_settings}
+        return frozenset((part, variable) for part, held in parts.items() for variable, file in held.items() if file == name)
+
     # How the build checks the key in the private file `name`, and the private values that run gets.
     def destination_check(
         self, run: Run, name: str, check: DestinationCheck | WebsiteDestinationCheck

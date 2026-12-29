@@ -992,7 +992,8 @@ class BedLanes(Lanes):
         if unread or verdict is not Verdict.NONE or witness.cancel_asked():
             return {}, None
         try:
-            declared = self.store.product(target.product) if settings_only else None
+            # An earlier build of a website may not name a destination that the site names today.
+            declared = self.store.product(target.product) if settings_only or description.odoo is None else None
             return self.changed_destinations(host, target, description, original, declared=declared), None
         except (Stopped, ContainerHostRefused, ProductError) as error:
             if not owns_maintenance(route, witness):
@@ -1021,6 +1022,8 @@ class BedLanes(Lanes):
         # The host operator can edit a website's first files in place, so only a saved version shows what it served with.
         known = previous is not None and (previous.odoo is not None or previous.odoo_bundle is not None)
         old = BedLanes.private_values(host, target, previous) if previous and known else {}
+        if previous is not None:
+            old = {name: value for name, value in old.items() if previous.uses_of(name) == description.uses_of(name)}
         new = BedLanes.private_values(host, target, description, validate_empty=declared is not None)
         destinations = {**description.destinations, **(declared.destinations if declared else {})}
         checks: DestinationChecks = {}

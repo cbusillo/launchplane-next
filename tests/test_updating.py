@@ -2640,7 +2640,7 @@ def test_a_same_build_settings_deploy_checks_a_private_copy_and_can_be_reversed(
     run_once = proxy.host.run_once
 
     def check(update: Update, by: Witness) -> CommandResult:
-        assert update.data_set != source
+        assert update.on_data.data_set != source
         assert not update.container.endswith(updating.MODULE_UPDATE_SUFFIX)
         if update.testing_endpoints and not account_matches:
             return CommandResult(exit_code=1, output="Wrong test account")

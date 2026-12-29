@@ -284,9 +284,11 @@ def test_a_websites_destination_check_gets_the_key_no_visitor_network_and_only_i
 
     [options] = made
     assert options.environment["JOB_KEY"] == "fixture-job"
-    assert set(options.networks) == {use.network if use else LANE_NETWORK, "way-out"}
+    assert set(options.networks) == {*([use.network] if use else []), "way-out"}
     assert options.command == ["check"]
     assert "remove" in docker.containers.by_name[step.container].calls
+    host.run_once(replace(step, testing_endpoints=()))
+    assert set(made[-1].networks) == {use.network if use else container_host.NO_NETWORK}
 
 
 def test_a_missing_private_value_stops_a_plain_website_before_anything_starts(

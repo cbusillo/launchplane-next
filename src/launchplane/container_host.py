@@ -369,6 +369,8 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
+# Docker's own name for being on no network at all.
+NO_NETWORK: Final = "none"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -1274,8 +1276,8 @@ class ContainerHost:
             if update.private_destination:
                 private = self.read_private_variables(target, target.run.private_variables)
                 as_instance = with_private_variables(as_instance, private)
-            network = LANE_NETWORK if use is None else use.network
-            once = replace(as_instance, networks={network: []}, command=[*update.command], restart=RUNS_ONCE)
+            networks: dict[str, list[str]] = {} if use is None else {use.network: []}
+            once = replace(as_instance, networks=networks or {NO_NETWORK: []}, command=[*update.command], restart=RUNS_ONCE)
             if update.testing_endpoints and target.lane != "testing" and not update.private_destination:
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
             if update.secret_scan and update.testing_endpoints:
@@ -1283,7 +1285,7 @@ class ContainerHost:
             try:
                 if update.testing_endpoints:
                     outside = self.ensure_egress(container, update.testing_endpoints)
-                    once = replace(once, networks=once.networks | {outside: []})
+                    once = replace(once, networks=networks | {outside: []})
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
