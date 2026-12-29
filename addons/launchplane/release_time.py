@@ -67,7 +67,8 @@ class ReleaseTime(models.AbstractModel):
     hours = fields.Selection(HOURS, compute="_compute_starts")  # pyright: ignore[reportArgumentType]
 
     def _picked(self) -> datetime | None:
-        return {"night": self.night_at, "pick": self.pick_at}.get(str(self.start)) or None
+        picked = {"night": self.night_at, "pick": self.pick_at}.get(str(self.start))
+        return None if isinstance(picked, bool) else picked
 
     @api.depends("start", "night_at", "pick_at", "product_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_starts(self) -> None:
