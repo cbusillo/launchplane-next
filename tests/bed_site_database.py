@@ -92,7 +92,7 @@ ThreadingHTTPServer(("", 80), Site).serve_forever()
 
 @dataclass(frozen=True)
 class Start:
-    on_live_data: bool
+    on: str
     changes_there: str
 
 
@@ -105,7 +105,7 @@ class WatchedLanes(Lanes):
             asked = "SELECT string_agg(change, ' ' ORDER BY change COLLATE \"C\") FROM applied"
             had = self.host.run_in(action.use.database_container, ["psql", "-XAt", "-U", "postgres", "-d", "app", "-c", asked])
             assert had.succeeded, had.output
-            self.starts += (Start(action.use.data_set == self.live, had.output.strip()),)
+            self.starts += (Start("live data" if action.use.data_set == self.live else "copy", had.output.strip()),)
         return super().take(action, witness, behind_back_soon=behind_back_soon)
 
 
@@ -127,9 +127,10 @@ class DatabaseSite:
         return self.lanes.read(Scope(lane=(self.product, "production"))).lane(self.product, "production")
 
     def move(self, build: str, *, rollback: bool = False) -> MoveResult:
-        lane, by, asked_at = self.lane(), Witness(generation=new_generation(), attempt=1), monotonic()
+        active, by, asked_at = self.lane().active, Witness(generation=new_generation(), attempt=1), monotonic()
         lanes = self.lanes
-        lanes.live = lane.active.data_set if lane.active else None
+        if active is not None:
+            lanes.live = active.data_set
         result = lanes.move_with_backup(
             LaneBuild(
                 product=self.product,
@@ -140,11 +141,11 @@ class DatabaseSite:
             by.generation,
             by.attempt,
             by,
-            first_production=lane.active is None,
+            first_production=active is None,
             backup=(1, lambda _step: None),
             check_host_backup=lambda: None,
-            original=self.description if lane.active else None,
-            original_instance=lane.active,
+            original=None if active is None else self.description,
+            original_instance=active,
             requested_rollback=rollback,
             replacing_unhealthy=rollback,
             writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
@@ -163,8 +164,9 @@ class DatabaseSite:
     # Every table, row, sequence and right of the database visitors' data is in, and which data set that is.
     def live_data(self) -> tuple[str, list[str]]:
         lane = self.lane()
-        assert lane.active is not None
-        data = lane.data_set(lane.active.data_set)
+        active = lane.active
+        assert active is not None
+        data = lane.data_set(active.data_set)
         assert data is not None
         [database] = data.databases
         dump = self.host.run_in(database.container, ["pg_dump", "--username=postgres", "--dbname=app"])
@@ -221,31 +223,31 @@ def exercise(site: DatabaseSite) -> None:
     assert site.page("Ada") == "one: Ada"
 
     assert site.move("two").outcome is Outcome.SWITCHED
-    assert site.starts == (Start(False, "accounts"), Start(True, "accounts plans"))
+    assert site.starts == (Start("copy", "accounts"), Start("live data", "accounts plans"))
     assert site.page() == "two: Ada"
     assert site.page("Grace") == "two: Grace"
 
     before = site.live_data()
     refused = site.move("broken")
     assert refused.outcome is Outcome.CHECK_FAILED, refused
-    assert site.starts == (Start(False, "accounts plans"),)
+    assert site.starts == (Start("copy", "accounts plans"),)
     assert "halfway: ALTER TABLE accounts DROP COLUMN" in str(refused.error)
     assert "long_name" in str(refused.error)
     assert site.page() == "two: Ada, Grace"
     assert site.live_data() == before
 
     assert site.move("one", rollback=True).outcome is Outcome.SWITCHED
-    assert site.starts == (Start(False, "accounts plans"), Start(True, "accounts plans"))
+    assert site.starts == (Start("copy", "accounts plans"), Start("live data", "accounts plans"))
     assert site.page() == "one: Ada, Grace"
     assert site.page("Edsger") == "one: Edsger"
 
     assert site.move("three").outcome is Outcome.SWITCHED
-    assert site.starts == (Start(False, "accounts plans"), Start(True, "accounts full-names plans"))
+    assert site.starts == (Start("copy", "accounts plans"), Start("live data", "accounts full-names plans"))
     assert site.page("Barbara") == "three: Barbara"
     before = site.live_data()
     refused = site.move("two", rollback=True)
     assert refused.outcome is Outcome.CHECK_FAILED, refused
-    assert site.starts == (Start(False, "accounts full-names plans"),)
+    assert site.starts == (Start("copy", "accounts full-names plans"),)
     assert "HTTP 500" in str(refused.error)
     assert site.page() == "three: Ada, Grace, Edsger, Barbara"
     assert site.live_data() == before
