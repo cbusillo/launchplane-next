@@ -48,7 +48,7 @@ from launchplane.product import Database, Product
 from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
-from launchplane.storage import DATA
+from launchplane.storage import DATA, OVERLAY_IMAGE
 from launchplane.telling import Witness
 
 RELAY_PORT = 8025
@@ -355,7 +355,8 @@ ADDRESS = "form.example.invalid"
 OLD, FRONT, INGRESS = "old-web", "old-front", "old-ingress"
 REGISTRY_IMAGE = "registry:2"
 TAKEOVER_BASE = "python:3.14-alpine"
-TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
+TAKEOVER_DATABASE = "postgres:18-alpine"
+TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image, OVERLAY_IMAGE, TAKEOVER_DATABASE)
 OLD_ROUTES = f"""
 tls: {{stores: {{default: {{defaultCertificate: {{certFile: /old/cert.pem, keyFile: /old/key.pem}}}}}}}}
 http:

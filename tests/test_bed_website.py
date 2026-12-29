@@ -4,7 +4,7 @@ from subprocess import CalledProcessError
 import pytest
 
 from tests.bed import needs_test_bed, odoo_compose, odoo_exec, on_control
-from tests.bed_website import TAKEOVER_BASE
+from tests.bed_website import TAKEOVER_BASE, TAKEOVER_DATABASE
 from tests.recorded_git_host import RUN, build_of
 
 pytestmark = needs_test_bed
@@ -44,4 +44,4 @@ def test_a_websites_form_keeps_arriving_while_its_old_container_is_taken_over_gi
 
 @pytest.mark.isolated_bed
 def test_a_websites_own_database_moves_whole_and_the_old_site_returns_until_the_switch() -> None:
-    take_over_on_control("database", "postgres:18-alpine")
+    take_over_on_control("database", TAKEOVER_DATABASE)
