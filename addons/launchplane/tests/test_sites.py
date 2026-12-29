@@ -327,10 +327,10 @@ class TestSites(TransactionCase):
         opening = sent(current, "new", None)
         self.assertEqual(shown(), ("update", [3]))
         opening.write({"outcome": {"made": True, "at": (self.now + timedelta(minutes=5)).isoformat()}})
-        self.assertEqual(shown(), ("reopen", [3, 5]))
+        self.assertEqual(shown(), ("checks", [3, 5]))
         job.write({"attempt_ids": [fields.Command.create({})]})
         latest = job.attempt_ids[-1:]
-        self.assertEqual(shown(), ("reopen", [3, 5]), "A new attempt keeps what the last one finished.")
+        self.assertEqual(shown(), ("checks", [3, 5]), "A new attempt keeps what the last one finished.")
         sent(latest, BACK_SOON, 6)
         self.assertEqual(shown(), ("update", [3]), "The new version closed again.")
         sent(latest, "old", 7)

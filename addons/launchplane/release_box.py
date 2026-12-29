@@ -40,7 +40,7 @@ from .store import waits_for_release_window
 
 RESULT_KEPT = timedelta(days=1)
 UNSOLVED = (Stage.FAILED, Stage.JOBS_OFF)
-STEPS = [("backup", "Backup"), ("update", "Update"), ("reopen", "Reopen")]
+STEPS = [("backup", "Backup"), ("update", "Update"), ("checks", "Final checks")]
 
 
 @dataclass(frozen=True)
@@ -180,7 +180,7 @@ def release_steps(job: MoveRequest) -> tuple[str, str]:
     paused = recorded_time(job.release_pause_observed_at)
     closed = closed or paused
     opened = None if paused else opened
-    step = "reopen" if opened else "update" if closed or job.release_switch_sent else "backup"
+    step = "checks" if opened else "update" if closed or job.release_switch_sent else "backup"
     finished = (("Backup", closed), ("Update", opened))
     return step, " · ".join(f"{name} finished {eastern(at, show_seconds=True)}" for name, at in finished if at)
 
