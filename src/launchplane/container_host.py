@@ -1277,7 +1277,9 @@ class ContainerHost:
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-                output = "" if update.private_destination else visible_log_tail(ran).strip()
+                # A website's check names what is left on its standard output, and none of it may be cut off.
+                every_line = ran.logs(stderr=False).decode(errors="replace") if update.website_copy else visible_log_tail(ran)
+                output = "" if update.private_destination else every_line.strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
@@ -2153,18 +2155,19 @@ class ContainerHost:
             return self.command_result_in(container, command)
 
     # Each of the `columns` by name, with the query that reads it. The values pass through the scanner and are kept nowhere.
-    def columns_with_keys(self, database: str, columns: dict[str, str]) -> list[str]:
+    def columns_with_keys(self, database: str, columns: list[tuple[str, str]]) -> list[str]:
         def read(query: str, scanner: LineCounter) -> None:
             made = self.client.api.exec_create(database, psql_command(Ask(query)))  # pyright: ignore[reportUnknownMemberType]
             asked = made["Id"]
             for output, _ in self.client.api.exec_start(asked, stream=True, demux=True):
                 scanner.write(output or b"")
             if self.client.api.exec_inspect(asked)["ExitCode"] != 0:
-                raise SecretScanUnavailable("A column of the copy could not be read.")
+                unread = "A column of the copy could not be read."
+                raise SecretScanUnavailable(unread)
 
         with attempting(f"Scanning the copy in {database} for keys", self.address):
             try:
-                found = scan_fields(columns.items(), read, binary=GITLEAKS, config=SCANNER_CONFIG, timeout=RUN_ONCE_DEADLINE_SECONDS)
+                found = scan_fields(columns, read, binary=GITLEAKS, config=SCANNER_CONFIG, timeout=RUN_ONCE_DEADLINE_SECONDS)
             except SecretScanUnavailable as error:
                 raise ContainerHostRefused(str(error)) from None
         return sorted({finding.field for finding in found})

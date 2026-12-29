@@ -49,7 +49,7 @@ def ask(statement, *values):
     connection.autocommit = True
     try:
         with connection.cursor() as cursor:
-            cursor.execute(statement, values)
+            cursor.execute(statement, values or None)
             return cursor.fetchall() if cursor.description else []
     finally:
         connection.close()
@@ -68,7 +68,7 @@ if sys.argv[1:] == ["check"]:
         "provider_keys.value": "SELECT 1 FROM provider_keys",
         "billing.card": "SELECT 1 FROM billing",
     }.items() if ask(wrong)]
-    print("\\n".join(left), ask("SELECT email FROM accounts"), sep="\\n", flush=True)
+    print("\\n".join(left), *range(50), ask("SELECT email FROM accounts"), sep="\\n", flush=True)
     sys.exit(1 if left else 0)
 
 for statement in TABLES:
@@ -161,14 +161,16 @@ class Shop:
         )
         assert released.outcome is Outcome.SWITCHED, released
 
-    def test(self, build: str) -> MoveResult:
+    def deploy(self, build: str) -> MoveResult:
         by = Witness(generation=new_generation(), attempt=1)
         return self.lanes.move(self.target("testing", build), by.generation, by.attempt, by)
 
     # What the backup server would send of the live site's data: the same tree of files, in the same form.
     def archive(self) -> tuple[Snapshot, bytes]:
         live = self.active("production")
-        assert live.data_set and live.build and live.settings_revision
+        assert live.data_set
+        assert live.build
+        assert live.settings_revision
         assert self.host.run_in(self.database("production"), ["psql", "-U", "postgres", "-c", "CHECKPOINT"]).succeeded
         folder = str(DATA / live.data_set)
         packed = self.host.client.containers.run(
@@ -213,7 +215,7 @@ class Shop:
             move = lanes.release(judged, done, target, self.description, by.generation, 1, by, fresh=fresh)
             step = decide(move, cancel, snapshot, private=private)
             if isinstance(step, Stop):
-                raise Refused(step.reason)
+                raise RefusedError(step.reason)
             return step
 
         def take(action: Action, witness: Witness) -> Event:
@@ -225,7 +227,7 @@ class Shop:
         said: MoveResult | str
         try:
             said = settle(*lanes.judging(self.product, "testing", self.description, Work.REFRESH), next_step, take, by)
-        except Refused as refused:
+        except RefusedError as refused:
             said = str(refused)
         if private or isinstance(said, str):
             lanes.clean_up(self.product, "testing", by.generation, 1, by, logins=False)
@@ -246,7 +248,7 @@ class Shop:
             assert not final.data_sets
 
 
-class Refused(Exception):
+class RefusedError(Exception):
     pass
 
 
@@ -287,7 +289,7 @@ def exercise(site: Shop) -> None:
     )
     assert seeded.succeeded, seeded.output
     assert private_details_in(site.dump("production")) == list(PRIVATE)
-    assert site.test("one").outcome is Outcome.SWITCHED
+    assert site.deploy("one").outcome is Outcome.SWITCHED
     empty = site.page("testing")
 
     left = {"sloppy": "sessions.token", "blind": "notes.body", "relapse": "sessions.token"}
@@ -305,7 +307,7 @@ def exercise(site: Shop) -> None:
     assert not private_details_in(site.dump("testing"))
 
     for build in ("two", "three"):
-        assert site.test(build).outcome is Outcome.SWITCHED
+        assert site.deploy(build).outcome is Outcome.SWITCHED
         checked = site.refresh(build, private=True)
         assert isinstance(checked, MoveResult)
         assert checked.outcome is Outcome.CHECKED
@@ -314,7 +316,7 @@ def exercise(site: Shop) -> None:
         assert private_details_in(site.dump("production")) == list(PRIVATE)
 
     before = site.page("testing")
-    refused = site.test("relapse")
+    refused = site.deploy("relapse")
     assert refused.outcome is Outcome.NOT_UPDATED
     assert "sessions.token" in str(refused.error)
     assert site.page("testing") == before

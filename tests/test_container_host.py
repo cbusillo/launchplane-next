@@ -561,6 +561,24 @@ def test_private_scan_installs_its_binary_and_shared_rules_before_start_and_remo
     assert installed.removed
 
 
+def test_a_websites_check_is_read_to_its_first_line_and_without_its_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    printed = ["accounts.email", *map(str, range(100))]
+
+    def logs(_container: object, *, stderr: bool = True, tail: int = 0) -> bytes:
+        return "\n".join([*printed, *(["a warning"] if stderr else [])][-tail:]).encode()
+
+    monkeypatch.setattr(RecordingContainer, "logs", logs)
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [
+        ExecResult(0, json.dumps(RULES_AS_READ).encode()),
+        ExecResult(0, b"[]"),
+        ExecResult(0),
+    ]
+    check = Update(TARGET, f"{WEB}-check", LINK, ("check",), GENERATION, website_copy="check")
+    assert host.run_once(check).output.splitlines() == printed
+
+
 def given_to(docker: RecordingDocker, holder: str) -> dict[str, str]:
     return dict(entry.split("=", 1) for entry in docker.containers.by_name[holder].environment)
 

@@ -181,7 +181,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
             if self.database is None:
                 raise ValueError("Declare the database image for the Odoo product.")
             if self.database.testing is not None:
-                raise ValueError("Odoo cleans its own copies. Leave testing out of database.")
+                reason = "Odoo cleans its own copies. Leave testing out of database."
+                raise ValueError(reason)
             if self.odoo.production_jobs is not None and self.background_service is not None:
                 raise ValueError("Declare one production background service. Use production_jobs for Odoo.")
         return self.check_size()

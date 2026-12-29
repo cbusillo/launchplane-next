@@ -26,17 +26,19 @@ The web part and the background service reach their database through libpq's own
 
 ## Clean a copy of live data
 
-A website that isn't Odoo brings two commands in its own build. Without them, Testing never gets its live data, and no new version can be released.
+A website that isn't Odoo brings two commands in its own build. Without them, Testing never gets its live data, and a new version of a live site can't pass its check on fresh data.
 
 ```json
-"database": {
-  "image": "postgres:18-alpine",
-  "testing": {"clean": ["node", "clean-copy.js"], "check": ["node", "check-copy.js"]}
+{
+  "database": {
+    "image": "postgres:18-alpine",
+    "testing": {"clean": ["node", "clean-copy.js"], "check": ["node", "check-copy.js"]}
+  }
 }
 ```
 
 - **`clean`** removes or replaces private details: people, sign-in sessions, keys, payment records and anything waiting to be sent.
-- **`check`** is a separate program that looks for what is left. It ends with 0 only when nothing is. It prints each column that still holds something, one `table.column` to a line, and names no other column. It changes nothing.
+- **`check`** is a separate program that looks for what is left, beyond the list `clean` works from. That includes any live outside service still switched on. It ends with 0 only when nothing is left. It prints each column that still holds something to its standard output, one `table.column` to a line, and puts no other column on a line of its own. A table outside `public` is `schema.table.column`. It changes nothing.
 
 A Testing refresh, and the check of a new version on fresh data, take these steps on a private copy:
 

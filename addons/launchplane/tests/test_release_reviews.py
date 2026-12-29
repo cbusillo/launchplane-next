@@ -3205,6 +3205,47 @@ class TestReleaseReviews(HttpCase):
         proxy.switch.assert_not_called()
         self.assertFalse(row.displaced_data_set)
 
+    def test_two_release_requests_of_a_website_with_its_own_database_each_pass_on_fresh_data(self) -> None:
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        self.product.description = {"database": cleaned}
+        host, proxy = Mock(), Mock()
+        host.discard_restores.return_value = set()
+        proxy.gate.fence.return_value.verdict = proxy.gate.verdict.return_value.verdict = Verdict.NONE
+        lanes, name = BedLanes(host, proxy, self.store), str(self.product.name)
+        live, taken = self.production_source, datetime.now(UTC).replace(microsecond=0)
+        for number, build in enumerate((BUILD, f"fixture@sha256:{'c' * 64}")):
+            move = self._testing_request(build, requested=False)
+            move.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
+            active = live.model_copy(update={"lane": "testing", "build": build, "generation": str(move.generation)})
+            route = LaneRoute(LoadedRoute(active.container, RouteStatus.ENABLED), None)
+            testing = LaneReading(name, "testing", route, instances=(active,))
+            facts = self.snapshot.facts.model_copy(update={"build": live.build, "generation": f"live-{number}", "files": False})
+            backup = replace(self.snapshot, name=f"live-{number}", guid=f"live-{number}", created=taken, facts=facts)
+            self.store.record_replica(self.product.ids[0], backup)
+            checked = self_move.unmoved(testing).model_copy(update={"outcome": Outcome.CHECKED})
+            with (
+                patch.object(self_move, "serving_data_set", return_value="what-testers-entered"),
+                patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=testing))),
+                patch.object(lanes, "production_for_testing", return_value=live),
+                patch.object(lanes, "empty_prelaunch_source", return_value=False),
+                patch.object(lanes, "refresh_backup", return_value=backup),
+                patch.object(lanes, "clean_up"),
+                patch.object(lanes, "restore_copy", return_value=checked),
+            ):
+                asked = partial(
+                    lanes.invitation_backup, name, build, datetime.now(UTC), defer=True, testing=testing, production=live
+                )
+                with cast(TestCase, self).assertRaises(InvitationCheck) as needed:
+                    asked()
+                check = self.store.invitation_check(self.env, needed.exception.asked, self.product.ids[0])
+                row = records(self.env, MoveRequest).browse(cast(int, check["check"]))
+                self.assertEqual(lanes.refresh(requests.as_request(row), 1).outcome, Outcome.CHECKED)
+                row.record_end(Stands.DONE)
+                self.assertEqual((asked().build, asked().snapshot), (build, backup))
+            released = self._testing_request(build, requested=False, lane="production")
+            released.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
+            live = live.model_copy(update={"build": build, "generation": str(released.generation)})
+
     def test_unconfirmed_candidate_retirement_cannot_be_replaced_or_cancelled_as_waiting(self) -> None:
         row = self._testing_request(BUILD, refresh=True)
         attempt = self.store.take_up(row.ids[0])

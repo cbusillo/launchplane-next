@@ -624,16 +624,14 @@ class TestReleaseStart(HttpCase):
             self.env.flush_all()
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 
-    def test_a_website_with_its_own_database_is_offered_a_version_only_once_it_passed_on_fresh_live_data(self) -> None:
-        database: dict[str, object] = {"image": "postgres:18"}
-        for cleaning in ({}, {"testing": {"clean": ["clean"], "check": ["check"]}}):
-            with cast(TestCase, self).subTest(cleaning=cleaning):
-                self.site.sudo().description = {"database": database | cleaning, "publisher": BOT_DESCRIPTION["publisher"]}
-                with self._live(self.site, checked=False):
-                    self.assertTrue(self._not_ready(self.site)["site_update"])
-                    self._passed(self.site)
-                    self.env.flush_all()
-                    self.assertFalse(self._open(self.site)["blocked"])
+    def test_a_website_that_cleans_its_copies_is_offered_a_version_only_once_it_passed_on_fresh_live_data(self) -> None:
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        self.site.sudo().description = {"database": cleaned, "publisher": BOT_DESCRIPTION["publisher"]}
+        with self._live(self.site, checked=False):
+            self._not_ready(self.site)
+            self._passed(self.site)
+            self.env.flush_all()
+            self.assertFalse(self._open(self.site)["blocked"])
 
     def test_each_new_version_of_a_website_that_cleans_its_copies_is_due_a_check_and_no_other_website_is(self) -> None:
         cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}

@@ -33,18 +33,24 @@ class ShopHost(PretendHost):
         self.answers: dict[str, CommandResult] = {}
         self.with_keys: list[str] = []
         self.ran: list[str] = []
+        self.commands: list[tuple[str, ...]] = []
 
-    def run_in(self, _container: str, _command: list[str]) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
-        return CommandResult(0, "\n".join(json.dumps([name, "COPY"]) for name in ("accounts.email", "sessions.token")))
+    @staticmethod
+    def run_in(_container: str, command: list[str]) -> CommandResult:
+        assert "psql" in command
+        columns = [("accounts.email", "COPY"), ("sessions.token", "COPY"), ("billing.amount due", None)]
+        return CommandResult(0, "\n".join(map(json.dumps, columns)))
 
     def run_once(self, update: Update, by: Witness = NOBODY) -> CommandResult:
         ran = super().run_once(update, by)
         self.ran.append(update.container.rpartition("-")[2])
+        self.commands.append(update.command)
         return self.answers.get(self.ran[-1], ran)
 
-    def columns_with_keys(self, database: str, columns: dict[str, str]) -> list[str]:
+    def columns_with_keys(self, database: str, columns: list[tuple[str, str]]) -> list[str]:
+        assert database
         self.ran.append("scan")
-        return [name for name in columns if name in self.with_keys]
+        return [name for name, _query in columns if name in self.with_keys]
 
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
@@ -93,6 +99,7 @@ def test_a_copy_is_cleaned_and_checked_before_the_site_starts_and_again_before_p
     host, proxy, old = serving()
     assert refresh(proxy).outcome is Outcome.SWITCHED
     assert host.ran == ["clean", "check", "scan", "start", "recheck", "scan"]
+    assert host.commands == [("clean",), ("check",), ("check",)]
     assert proxy.loaded_to(ADDRESS) != old
 
 
@@ -109,6 +116,8 @@ def test_a_check_on_fresh_data_proves_the_copy_and_leaves_testing_alone() -> Non
         ("clean", CommandResult(3, f"accounts.email {PERSON}"), False, "cleaning step ended with code 3"),
         ("check", CommandResult(1, f"accounts.email\n{PERSON}\nmade.up"), False, "Private details are still in accounts.email."),
         ("check", CommandResult(0, "sessions.token"), False, "Private details are still in sessions.token."),
+        ("check", CommandResult(0, "billing.amount due"), False, "Private details are still in billing.amount due."),
+        ("check", CommandResult(1, f"accounts.email is {PERSON}"), False, "ended with code 1 and named no column"),
         ("check", CommandResult(1, f"found {PERSON}"), False, "ended with code 1 and named no column"),
         ("check", CommandResult(127, "check: not found"), False, "ended with code 127 and named no column"),
         ("recheck", CommandResult(1, "sessions.token"), True, "Private details are still in sessions.token."),
