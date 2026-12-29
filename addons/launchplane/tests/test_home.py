@@ -1279,7 +1279,7 @@ class TestHome(TransactionCase):
                 saved = home.latest_public_checks(self.env, [product.ids[0]])[product.ids[0]]
                 self.assertEqual(saved.outcome, Outcome.STUCK if guard else Outcome.DOWN, guard)
                 if guard in {"release", "back-soon"}:
-                    self.assertTrue(saved.reason, guard)
+                    self.assertEqual(saved.reason, home.WORK_UNDER_WAY if guard == "release" else home.SHOWS_BACK_SOON)
                     self.assertFalse(home.check_unread(saved.reason), guard)
                 self.assertEqual(post.call_count, int(step == 6), guard)
             self.assertEqual(read.call_args.args[1], {product.ids[0]})

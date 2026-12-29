@@ -326,12 +326,8 @@ test("open changes arrive after the page, outlast its refreshes and give way to 
 });
 
 test("a refresh keeps the page of older uptime rows someone is reading", async () => {
-    let refreshed = 0;
     answerReads({
-        check: () => {
-            refreshed++;
-            return "Up · Checked 3:00 PM ET";
-        },
+        check: () => "Up · Checked 3:00 PM ET",
         update: () => ({ site_update: "Up to date", site_update_seen: false, site_update_request: 0 }),
     });
     Site._records = [{ ...Site._records[0], site_uptime: [2, 3] }, { id: 2, site_state: "Newest" }, { id: 3, site_state: "Older" }];
@@ -343,9 +339,8 @@ test("a refresh keeps the page of older uptime rows someone is reading", async (
     await click(".o_field_widget[name=site_uptime] .o_pager_next");
     await animationFrame();
     expect(queryAllTexts(".o_data_cell")).toEqual(["Older"]);
-    const before = refreshed;
+    MockServer.env["launchplane.product"].write([3], { site_state: "Older, read again" });
     await advanceTime(31_000);
     await animationFrame();
-    expect(refreshed).toBeGreaterThan(before);
-    expect(queryAllTexts(".o_data_cell")).toEqual(["Older"]);
+    expect(queryAllTexts(".o_data_cell")).toEqual(["Older, read again"]);
 });

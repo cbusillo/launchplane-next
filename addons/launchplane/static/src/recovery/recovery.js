@@ -273,7 +273,7 @@ class WorkForm extends FormController {
         // A reload would send someone reading older rows back to the first page.
         const keepUptimePage = async (shown) => {
             if (shown?.offset || shown?.orderBy.length) {
-                await this.model.root.data.site_uptime.load({ offset: shown.offset, orderBy: shown.orderBy });
+                await this.model.root.data["site_uptime"].load({ offset: shown.offset, orderBy: shown.orderBy });
             }
         };
         const refreshSite = async (id) => {
@@ -293,7 +293,7 @@ class WorkForm extends FormController {
                 }
                 const reading = ++releaseReads;
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
-                await keepUptimePage(asked.data.site_uptime);
+                await keepUptimePage(asked.data["site_uptime"]);
                 if (reading !== releaseReads) {
                     void showRelease(id).catch(() => {});
                 }

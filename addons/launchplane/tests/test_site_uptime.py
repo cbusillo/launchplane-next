@@ -11,7 +11,6 @@ from launchplane.down_alert import Outcome
 
 from .. import home
 from ..requests import LaneRegistration, records
-from ..site_uptime import how_long
 
 UP, DOWN, UNCHECKED = "up", "down", "unchecked"
 
@@ -76,27 +75,37 @@ class TestSiteUptime(TransactionCase):
         self._check(0, Outcome.STUCK, home.JOBS_OFF)
         self.assertEqual(self._shown(), [(UP, home.JOBS_OFF)])
 
-    def test_each_row_lasts_until_the_next_change_but_not_through_time_nobody_checked(self) -> None:
-        interval = home.PUBLIC_CHECK_INTERVAL
-        for seconds in range(0, 5 * 60, interval):
-            self._check(seconds, Outcome.HEALTHY)
-        self._check(5 * 60, Outcome.DOWN, "No answer")
-        self._check(5 * 60 + interval, Outcome.HEALTHY)
-        after_two_hours = 2 * 60 * 60
-        self._check(after_two_hours, Outcome.HEALTHY)
-        self._check(after_two_hours + interval, Outcome.HEALTHY)
-        self.assertEqual(
-            [(row.state, row.lasted) for row in self.site.with_user(self.admin).site_uptime],
-            [(UP, "Under a minute"), (UP, "Under a minute"), (DOWN, "Under a minute"), (UP, "5 min")],
-        )
+    def _checks(self, start: int, minutes: int, outcome: Outcome, reason: str = "") -> None:
+        for seconds in range(start * 60, (start + minutes) * 60, home.PUBLIC_CHECK_INTERVAL):
+            self._check(seconds, outcome, reason)
 
-    def test_long_times_read_in_two_units(self) -> None:
-        for span, text in (
-            (timedelta(minutes=75), "1 hr 15 min"),
-            (timedelta(days=1, hours=3, minutes=9), "1 day 3 hr"),
-            (timedelta(days=12), "12 days"),
+    def _lasted(self) -> list[tuple[str, str]]:
+        return [(row.state, row.lasted) for row in reversed(self.site.with_user(self.admin).site_uptime)]
+
+    def test_each_row_lasts_until_the_next_change(self) -> None:
+        self._checks(0, 75, Outcome.HEALTHY)
+        self._checks(75, 4, Outcome.DOWN, "No answer")
+        self._checks(79, 3, Outcome.HEALTHY)
+        self._check(82 * 60, Outcome.HEALTHY)
+        self.assertEqual(self._lasted(), [(UP, "1 hr 15 min"), (DOWN, "4 min"), (UP, "3 min")])
+
+    def test_time_nobody_checked_is_never_part_of_how_long_something_lasted(self) -> None:
+        address = self.site.public_address
+        for outcome, reason, state in (
+            (Outcome.HEALTHY, "", UP),
+            (Outcome.DOWN, "No answer", DOWN),
+            (Outcome.STUCK, home.JOBS_OFF, UP),
+            (Outcome.STUCK, home.HOST_UNREAD, UNCHECKED),
         ):
-            self.assertEqual(how_long(span), text)
+            for moved in (False, True):
+                with self.subTest(state=state, reason=reason, moved=moved):
+                    self.site.public_address = address
+                    self.env["launchplane.public.check"].search([("product_id", "=", self.site.id)]).unlink()
+                    self._checks(0, 3, outcome, reason)
+                    if moved:
+                        self.site.public_address = "https://moved.example.com"
+                    self._checks(120, 2, outcome, reason)
+                    self.assertEqual(self._lasted(), [(state, "2 min"), (state, "1 min")])
 
     def test_an_administrator_reads_the_history_and_nobody_changes_it(self) -> None:
         self._check(0, Outcome.HEALTHY)

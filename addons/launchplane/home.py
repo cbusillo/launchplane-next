@@ -66,7 +66,7 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
-WORK_UNDER_WAY = "Update or restart."
+WORK_UNDER_WAY = "Update or maintenance."
 SHOWS_BACK_SOON = "Back soon page."
 QUIET_CHECKS = {PAUSED_CHECK, WORK_UNDER_WAY, SHOWS_BACK_SOON}
 HOST_UNREAD = "Server didn't answer."
@@ -226,8 +226,8 @@ def save_public_checks(
             if isinstance(target, ManagedTarget) and previous_sweep is not None
             else late
         )
-        if not row or not same or is_change(row, result) or (late and row.outcome != Outcome.STUCK):
-            new.append(values | {"previous_observed": previous if same else False})
+        if not row or not same or is_change(row, result) or late:
+            new.append(values | {"previous_observed": previous})
         if (
             row
             and same
