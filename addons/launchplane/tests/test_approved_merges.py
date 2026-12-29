@@ -202,7 +202,7 @@ class TestApprovedMerges(MergeFixture):
     def test_after_an_undone_decline_the_one_who_asked_first_asks_again(self) -> None:
         client = self._assign_client()
         self._decide(client, review := self._open_review(), approve=False)
-        merges.undo_decline(self.env(user=client, su=False), review.ids[0])
+        merges.undo_answer(self.env(user=client, su=False), review.ids[0])
         reopened = merges.current_review(self.env, self.product, CHANGE.number)
         self.assertEqual(reopened["actor_id"].id, client)
         self.assertEqual(client_asks.last_asker(reopened), self.admin)
@@ -210,6 +210,22 @@ class TestApprovedMerges(MergeFixture):
         reopened["actor_id"] = left
         left["active"] = False
         self.assertEqual(client_asks.last_asker(reopened), self.admin)
+
+    def test_the_seat_sees_why_a_newer_version_was_not_asked_about_and_not_the_older_approval(self) -> None:
+        review = self._approved()
+        wait = merges.waiting("Waiting for a verified build of this change.", "CI")
+        client_asks.keep_ask(self.product, self.product["client_id"], CHANGE.number, UPDATED, 0, wait)
+        ask = records(self.env, client_asks.ClientAsk).search([]).ensure_one()
+        ask.write({"stopped": True})
+        shown = client_asks.describe_question(self.product, CHANGE.number)
+        self.assertEqual((shown["did"], shown["waiting"], shown["head"]), ("Not asked", wait.reason, UPDATED))
+        seat = self.env(user=self._seat(self.product.ids).ids[0], su=False)
+        client_asks.ask_from_seat(seat, PRODUCT, CHANGE.number, HEAD)
+        self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["did"], "The Client approved it")
+        client_asks.keep_ask(self.product, self.product["client_id"], CHANGE.number, UPDATED, 0, wait)
+        records(self.env, client_asks.ClientAsk).search([]).write({"stopped": True})
+        self._decide(review["approved_by_id"].id, review, approve=False)
+        self.assertEqual(client_asks.describe_question(self.product, CHANGE.number)["did"], "The Client said it isn't right")
 
     def test_a_push_after_the_approval_is_neither_updated_nor_merged(self) -> None:
         self._approved()
@@ -299,13 +315,50 @@ class TestApprovedMerges(MergeFixture):
         self.assertTrue(self._open_review())
         self.host.submit_merge.assert_not_called()
 
+    def test_an_undone_approval_asks_again_and_merges_nothing(self) -> None:
+        review = self._approved()
+        client = review["approved_by_id"].id
+
+        def undo(_change: Change) -> None:
+            self.request.session.uid = client
+            undone = merges.undo_answer(self.env(user=client, su=False), review.ids[0])
+            self.assertEqual((undone.outcome, bool(undone.review)), ("review_reopened", True))
+
+        self.host.confirm_change.side_effect = undo
+        self._work()
+        self.host.confirm_change.side_effect = None
+        self._work()
+        self.host.submit_merge.assert_not_called()
+        reopened = merges.current_review(self.env, self.product, CHANGE.number)
+        self.assertEqual(merges.client_says(reopened), merges.Said.ASKED)
+        self.assertFalse(merges.can_undo_answer(review, client))
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
+            self._decide(client, reopened)
+        self.now[CHANGE.number] = replace(CHANGE, merged=True, state="closed", candidate=LANDED)
+        late = merges.undo_answer(self.env(user=client, su=False), reopened.ids[0])
+        self.assertEqual(late.reason, merges.ALREADY_MERGING)
+
+    def test_an_undo_of_looks_right_never_takes_back_a_later_not_right(self) -> None:
+        review = self._approved()
+        client = review["approved_by_id"].id
+
+        def decline_meanwhile(number: int) -> Change:
+            self.host.change.side_effect = self._read_change
+            self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
+            return self._read_change(number)
+
+        self.host.change.side_effect = decline_meanwhile
+        self.request.session.uid = client
+        self.assertEqual(merges.undo_answer(self.env(user=client, su=False), review.ids[0]).status, HTTPStatus.CONFLICT)
+        self.assertEqual(merges.client_says(review), merges.Said.DECLINED)
+
     def test_a_decline_undone_after_an_update_asks_again_about_the_updated_version(self) -> None:
         client = self._assign_client()
         review = self._open_review()
         self._decide(client, review, approve=False)
         self.now[CHANGE.number] = replace(CHANGE, base=TREE, head=UPDATED)
         self.request.session.uid = client
-        undone = merges.undo_decline(self.env(user=client, su=False), review.ids[0])
+        undone = merges.undo_answer(self.env(user=client, su=False), review.ids[0])
         self.assertEqual((undone.outcome, undone.next_actor), ("review_reopened", "Launchplane"))
         self.assertIsNone(merges.standing_decline(self.env, self.host, self.product, self.now[CHANGE.number]))
         ask = records(self.env, client_asks.ClientAsk).search([]).ensure_one()
