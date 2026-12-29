@@ -1,6 +1,7 @@
 [Unit]
 Description=Resume the saved Launchplane control release
-ConditionPathExists=/opt/launchplane-odoo/deploy/odoo/private/control-release.json
+ConditionPathExists=|/opt/launchplane-odoo/deploy/odoo/private/control-release.json
+ConditionPathExists=|/opt/launchplane-odoo/deploy/odoo/private/control-release-files
 Requires=docker.service
 Wants=network-online.target
 After=docker.service network-online.target

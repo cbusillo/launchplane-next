@@ -113,6 +113,7 @@ def test_control_release_requires_boot_recovery_and_resumes_saved_work(
         (private / "control-release.json").touch()
     command = production / "control-move"
     shutil.copy2(RELEASE.with_name("control-move"), command)
+    shutil.copy2(RELEASE.with_name("door.sh"), production)
     tools = tmp_path / "tools"
     tools.mkdir()
     docker_called = tmp_path / "docker-called"
