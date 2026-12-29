@@ -48,7 +48,14 @@ from launchplane.adoption import (
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, can_reopen_database
 from launchplane.control_release import RELEASES_ITSELF, is_control
-from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
+from launchplane.docker_answers import (
+    NO_REPLY,
+    ContainerHostError,
+    ContainerHostRefused,
+    LoginRemovalRefused,
+    ReplicaDamaged,
+    attempting,
+)
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import (
     REQUEST_TIMEOUT,
@@ -105,6 +112,7 @@ from launchplane.steps import (
     RetireResult,
     SavePreviewSource,
     SetAside,
+    StartInstance,
     Switch,
     Update,
     UpdateRefused,
@@ -122,6 +130,7 @@ from .backups import (
     RollbackProof,
     WebsiteInvitation,
 )
+from .preview_idle import takes_its_place
 from .reports import PRELAUNCH
 from .requests import BACKING_UP, PREVIEW, MoveRequest, records
 from .store import RequestStore, check_retirement
@@ -1372,11 +1381,38 @@ class BedLanes(Lanes):
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
                     return result
             return super().move(target, generation, attempt, witness, recover_first=target.published)
+        except LoginRemovalRefused as error:
+            problems = self.start_old_copy(target.product, target.lane, witness)
+            raise LoginRemovalRefused(" ".join((str(error), *problems))) from error
         except (Cancelled, CouldNotPutBack) as error:
             removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
             if isinstance(error, Cancelled):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
+            if problems := self.start_old_copy(target.product, target.lane, witness):
+                raise CouldNotPutBack(" ".join((str(error), *problems))) from error
             raise
+
+    def take(self, action: Action, witness: Witness, *, behind_back_soon: bool = False) -> HostEvent:
+        if isinstance(action, StartInstance) and PREVIEW.fullmatch(action.target.lane):
+            old = self.routed_copy(action.target.product, action.target.lane)
+            if old and old.state == InstanceState.RUNNING and takes_its_place(self.store, self.scratch, witness.generation):
+                self.scratch.stop_part(old.container, witness)
+        return super().take(action, witness, behind_back_soon=behind_back_soon)
+
+    def routed_copy(self, product: str, name: str) -> RunningInstance | None:
+        lane = self.read(Scope(lane=(product, name), storage=False)).lane(product, name)
+        return next((part for part in lane.instances if part.container == lane.route.written), None)
+
+    # An old copy that stopped for a new one serves again when the new one did not take its place.
+    def start_old_copy(self, product: str, lane: str, witness: Witness) -> list[str]:
+        try:
+            old = self.routed_copy(product, lane)
+            if old and old.state == InstanceState.STOPPED:
+                witness.hold()
+                self.scratch.start_part(old.container, witness)
+        except ContainerHostRefused as error:
+            return [f"Launchplane couldn't start the previous version again. {error}"]
+        return []
 
     def discard_preview_restores(
         self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False
@@ -1885,10 +1921,15 @@ class BedLanes(Lanes):
                 ):
                     left.append(problem)
                 return left
-        left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
+        try:
+            left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
+        except LoginRemovalRefused:
+            if PREVIEW.fullmatch(lane):
+                self.start_old_copy(product, lane, by)
+            raise
         if PREVIEW.fullmatch(lane):
             _, refusals = self.discard_preview_restores(product, lane, generation, by)
-            left.extend(refusals)
+            left.extend([*refusals, *self.start_old_copy(product, lane, by)])
         return left
 
     def restore_stopped_bot(
