@@ -314,7 +314,7 @@ class TestPreviewIdle(TransactionCase):
             lanes.move(target, "generation", 1)
         self.assertEqual(opened.call_args.args[0].public_host, "pr-7.idle-preview.example")
 
-    def test_closing_a_change_deletes_only_data_this_product_made(self) -> None:
+    def test_closing_a_change_deletes_all_data_but_what_another_product_made(self) -> None:
         product = str(self.product.name)
         requests = records(self.env, MoveRequest)
         base = {"product": product, "product_id": self.product.id, "lane": self.lane}
@@ -331,7 +331,10 @@ class TestPreviewIdle(TransactionCase):
             return bool(retire.call_args.kwargs["delete_all_data"])
 
         self.assertTrue(deletes(closed, str(moved.generation)))
-        self.assertFalse(deletes(closed, "made-by-another-registration"))
+        self.assertTrue(deletes(closed, "made-by-nobody-on-record"))
+        other = self.product.copy({"name": "earlier-owner"})
+        made = requests.create(base | {"product_id": other.id, "work": Work.MOVE, "stands": Stands.DONE})
+        self.assertFalse(deletes(closed, str(made.generation)))
         self.assertFalse(deletes(asked, str(moved.generation)), "A retire someone asks for keeps the data.")
 
     def test_a_preview_that_cannot_be_put_to_sleep_does_not_stand_in_the_way(self) -> None:

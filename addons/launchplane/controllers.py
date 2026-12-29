@@ -20,6 +20,7 @@ from .boundary import HistoryChecks, history_for_request, process_secrets
 from .client import is_client
 from .inventory import InventoryUnavailable, read_running
 from .people import is_director, is_watch_viewer
+from .reports import product_named
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
 RELEASE_REVISION = Path("/opt/project/revision")
@@ -140,7 +141,7 @@ class Launchplane(http.Controller):
         products = env["launchplane.product"]
         if not products.has_access("read"):
             raise NotFound()
-        product = products.search([("name", "=", CONTROL_PRODUCT)], limit=1)
+        product = product_named(env, CONTROL_PRODUCT)
         if not product:
             raise NotFound()
         return http.Response(status=303, headers={"Location": product_form_path(env, product.ids[0])})

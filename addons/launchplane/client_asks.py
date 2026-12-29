@@ -113,6 +113,8 @@ def is_answered(product: Product, review: MergeReceipt, head: str, *, same_conte
 
 def continue_ask(ask: ClientAsk) -> None:
     product = cast(Product, ask["product_id"])
+    if not product["active"]:
+        return
     if is_answered(product, current_review(ask.env, product, int(ask.change)), str(ask.head)):
         ask.unlink()
         return

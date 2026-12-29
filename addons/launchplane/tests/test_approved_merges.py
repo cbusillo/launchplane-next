@@ -17,7 +17,7 @@ from launchplane.host_secrets import HostSecrets
 from launchplane.instance import ProxySeen
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import Gate, Stands
+from launchplane.record import SITE_ARCHIVED, Gate, Stands
 
 from .. import approved_merges, client_asks, event_intake, merges, preview_idle
 from ..people import SEAT
@@ -316,6 +316,69 @@ class TestApprovedMerges(MergeFixture):
         ):
             client_asks.continue_asks(self.env.registry, Event())
         self.assertEqual(merges.client_says(merges.current_review(self.env, self.product, CHANGE.number)), merges.Said.ASKED)
+
+    def test_nothing_is_merged_updated_or_asked_while_a_site_is_archived_and_its_approval_goes_on_afterward(self) -> None:
+        review = self._approved()
+        seat = self.env(user=self._seat(self.product.ids).ids[0], su=False)
+        self.product["active"] = False
+        self._work()
+        self.host.open_changes.assert_not_called()
+        self.assertEqual(self._merge().reason, SITE_ARCHIVED)
+        asked = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number)
+        self.assertEqual((asked.review, asked.reason), (None, SITE_ARCHIVED))
+        answer = client_asks.ask_from_seat(seat, PRODUCT, CHANGE.number, UPDATED)
+        self.assertEqual((answer.status_code, SITE_ARCHIVED in answer.get_data(as_text=True)), (HTTPStatus.CONFLICT, True))
+        self.host.submit_merge.assert_not_called()
+        self.product["active"] = True
+        self._work()
+        self.host.submit_merge.assert_called_once_with(CHANGE)
+        self.assertEqual(review.landed, LANDED)
+
+    def test_archiving_a_site_stops_a_merge_that_is_already_being_prepared(self) -> None:
+        self._approved()
+
+        def archive(*_change: object) -> None:
+            self.product["active"] = False
+
+        self.host.confirm_change.side_effect = archive
+        self._work()
+        self.host.submit_merge.assert_not_called()
+        self.product["active"] = True
+        self.now[CHANGE.number] = BEHIND
+
+        def archive_and_list() -> list[OpenChange]:
+            archive()
+            return self._open_changes()
+
+        self.host.open_changes.side_effect = archive_and_list
+        self._work()
+        self.host.update_branch.assert_not_called()
+
+    def test_an_approval_that_no_longer_fits_asks_again_once_the_site_is_back_and_not_before(self) -> None:
+        self._approved()
+        self.now[CHANGE.number] = replace(CHANGE, head=UPDATED)
+        self.host.commit.return_value = Commit(CHANGE.candidate, TREE, (BASE, UPDATED))
+        self.host.same_change.return_value = False
+        self.host.was_only_updated.return_value = True
+        asks = records(self.env, client_asks.ClientAsk)
+        self.product["active"] = False
+        self._work()
+        self.assertFalse(asks.search_count([]))
+        self.product["active"] = True
+        self._work()
+        ask = asks.search([]).ensure_one()
+        self.assertEqual(ask.head, UPDATED)
+        # A question that waits for its preview rests with its site, and goes on with it.
+        for active in (False, True):
+            self.product["active"] = active
+            with (
+                patch.object(merges, "http", SimpleNamespace(request=None)),
+                patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
+            ):
+                client_asks.continue_asks(self.env.registry, Event())
+            self.assertEqual(bool(ask.exists()), not active)
+        self.assertEqual(merges.client_says(merges.current_review(self.env, self.product, CHANGE.number)), merges.Said.ASKED)
+        self.host.submit_merge.assert_not_called()
 
     def test_a_comparison_that_cannot_be_made_never_lifts_a_decline(self) -> None:
         client = self._assign_client()

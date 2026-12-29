@@ -36,7 +36,7 @@ from .boundary import process_secrets
 from .controllers import browser_problem, client_home, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
-from .reports import Product
+from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, automatic_request, lock_lane, reserved_previews, waits_for_room
 
@@ -147,7 +147,7 @@ def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]
     groups: dict[str, tuple[Host, set[tuple[str, str]]]] = {}
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%")])
+        registrations = records(env, LaneRegistration).search([("name", "=like", "preview-%"), ("product_id.active", "=", True)])
         owners = {row["product_id"].ids[0] for row in registrations if row["product_id"]}
         reserved = {owner: reserved_previews(env, owner) for owner in owners}
         for registration in registrations:
@@ -403,7 +403,7 @@ def preview_part(env: api.Environment, product: int, lane: LaneReading) -> Runni
 
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
-    row = rows.search([("name", "=", product)], limit=1)
+    row = product_named(env, product)
     if not row or not records(env, LaneRegistration).sudo().search_count(
         [("product_id", "=", row.id), ("name", "=", lane)], limit=1
     ):
@@ -469,14 +469,11 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
-        try:
-            preview = describe_preview(current.env, row, lane, inventory.read_snapshot(current.env))
-        except inventory.InventoryUnavailable:
-            preview = PreviewReading(None)
+        from .merges import client_review, note_title, read_preview, review_note
+
+        preview = read_preview(current.env, row, number)
         if preview.build:
             return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
-        from .merges import client_review, note_title, review_note
-
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
         pending = pending_preview_move(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
@@ -498,10 +495,17 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
+        from .merges import read_preview
+
         try:
-            if describe_preview(current.env, row, lane, inventory.read_snapshot(current.env)).paused:
+            preview = read_preview(current.env, row, number)
+            if preview.build is None:
+                raise ContainerHostError(
+                    "The preview's server could not be read." if preview.has_server else "The preview needs a server."
+                )
+            if preview.paused:
                 queue_wake(current.env, row, lane)
-        except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
+        except (Refused, ContainerHostError) as error:
             return preview_problem(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"waiting": str(error), "next_actor": "Control administrator"},
