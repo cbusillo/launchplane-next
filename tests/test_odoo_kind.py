@@ -175,16 +175,23 @@ def test_private_settings_stay_away_from_bots_odoo_and_the_process() -> None:
             Product.model_validate(website.model_dump() | refused)
 
 
-def test_testing_restarts_for_a_newly_declared_value_and_a_preview_does_not() -> None:
-    before = WITH_DATA.model_copy(update={"background_service": BackgroundService(command=["work"])})
-    service = BackgroundService(command=["work"], production_settings={"JOB_KEY": "job"})
-    for after in (
-        before.model_copy(update={"production_settings": {"SITE_KEY": "site"}}),
-        before.model_copy(update={"background_service": service}),
-    ):
-        for lane in ("production", "testing"):
-            assert after.settings_revision_for(lane) != before.settings_revision_for(lane)
-        assert after.settings_revision_for("preview-1") == before.settings_revision_for("preview-1")
+@pytest.mark.parametrize(
+    "declared",
+    [
+        {"production_settings": {"SITE_KEY": "site"}},
+        {"background_service": BackgroundService(command=["work"], production_settings={"JOB_KEY": "job"})},
+    ],
+)
+def test_the_same_build_on_testing_starts_again_for_a_newly_declared_value(declared: dict[str, object]) -> None:
+    after = WITH_DATA.model_copy(update=declared)
+    proxy = PretendProxy(PretendHost())
+    served: list[str | None] = []
+    for number, product in enumerate((WITH_DATA, after, after)):
+        lanes_on(proxy, product).move(WEBSITE_BUILD, f"{number}" * 32, 1)
+        served.append(proxy.written[WEB_ADDRESS])
+    first, second, third = served
+    assert first != second == third
+    assert after.settings_revision_for("preview-1") == WITH_DATA.settings_revision_for("preview-1")
 
 
 def test_odoo_looks_for_its_database_in_the_one_database_its_login_may_connect_to() -> None:
