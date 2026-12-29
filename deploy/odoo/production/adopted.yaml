@@ -1,0 +1,10 @@
+# Set in COMPOSE_FILE by adopt-control. The installed site keeps its old data, and nothing may start it beside the managed one.
+services:
+  db:
+    profiles: &before [before-adoption]
+  odoo:
+    profiles: *before
+  worker:
+    profiles: *before
+  reader:
+    profiles: *before

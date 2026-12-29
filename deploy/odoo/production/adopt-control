@@ -1,0 +1,123 @@
+#!/bin/bash
+# Run once, by hand, to put the installed control site on the layout control-move releases.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+deploy=$PWD
+closed=private/release-status/closed
+door=private/production-door.conf
+before=private/adoption-before
+fence=production/adopted.yaml
+port=19443
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+
+refuse() { printf '%s\n' "$1" >&2; exit 1; }
+enter() { printf '%s\n' "$1" > "$closed.new"; chmod 0644 "$closed.new"; mv "$closed.new" "$closed"; sync -f "$closed"; }
+set_variable() {
+    sed "/^$1=/d" .env > .env.adopting
+    printf '%s=%s\n' "$1" "$2" >> .env.adopting
+    mv .env.adopting .env
+    sync -f .env
+}
+driver() {
+    docker compose -f compose.yaml -f production/compose.yaml config --format json |
+        docker run --rm --init --interactive --pull never --name launchplane-adopt-control --network host --user root \
+            --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
+            --entrypoint /venv/bin/python "$image" -m launchplane.control_adopt "$@"
+}
+use_door() {
+    local digest
+    docker compose run --rm --no-deps -v "$deploy/$1:/etc/nginx/conf.d/default.conf:ro" --entrypoint nginx door -t -q
+    digest=$(sha256sum "$1")
+    cp "$1" "$door.new"
+    mv "$door.new" "$door"
+    set_variable LAUNCHPLANE_DOOR_CONFIG "${digest%% *}"
+    docker compose up -d --no-deps --force-recreate --wait door
+}
+answers_with_revision() {
+    [[ $(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$@") == "$revision" ]]
+}
+
+exec 9>offline-backups/upgrade.lock
+# The certificate check holds it for a moment every minute.
+flock -w 60 9 || refuse 'Another control data operation is running. Try again when it ends.'
+now=
+if [[ -e $closed ]]; then
+    now=$(cat "$closed")
+    if [[ $now != copying && $now != opening ]]; then refuse 'A release or an update holds the sign-in door. Finish it first.'; fi
+elif grep -q "^COMPOSE_FILE=.*$fence" .env; then
+    refuse 'The control site is already adopted. Nothing was changed.'
+fi
+
+if [[ ${1:-} == --undo ]]; then
+    if [[ $now == opening ]]; then
+        refuse 'The adopted worker may have started and written. Keep the new data and run adopt-control again to finish.'
+    fi
+    if [[ $now != copying ]]; then refuse 'No unfinished adoption to undo.'; fi
+    image=$(cat "$before/image")
+    driver clear
+    set_variable COMPOSE_FILE "$(cat "$before/compose-file")"
+    docker compose up -d --no-build --pull never --wait db odoo worker reader
+    use_door "$before/door.conf"
+    rm "$closed"
+    printf 'The installed control site is back on its own data.\n'
+    exit 0
+fi
+if (( $# )); then refuse 'Run adopt-control without arguments, or with --undo.'; fi
+
+if [[ -z $now ]]; then
+    timer=$(systemctl show --value --property=ActiveState launchplane-production-release.timer)
+    timer_install=$(systemctl show --value --property=UnitFileState launchplane-production-release.timer)
+    service=$(systemctl show --value --property=ActiveState launchplane-production-release.service)
+    if [[ $timer != inactive || $timer_install == enabled* || ( $service != inactive && $service != failed ) ||
+          -e offline-backups/pending || -e offline-backups/activating ]]; then
+        refuse 'Finish any recorded upgrade and disable launchplane-production-release.timer first.'
+    fi
+    if [[ -e private/release-status/needs-person ]]; then
+        refuse 'The last update still needs a person. Finish it and clear /launchplane/release-status first.'
+    fi
+    managed=$(docker ps -aq --filter label=launchplane.product=launchplane --filter label=launchplane.lane=production)
+    proxy=$(docker ps -aq --filter name=^/launchplane-proxy$)
+    volumes=$(docker volume ls -q)
+    if [[ -n $managed$proxy || $volumes == *launchplane-data-adopted-control-* || $volumes == *launchplane-proxy-routes* ||
+          -e /srv/launchplane/data/adopted-control ]]; then
+        refuse 'This guest already holds a managed control site. Find out whose it is before adopting another.'
+    fi
+    install -d -m 0700 "$before" /srv/launchplane/data
+    web=$(docker compose ps -q odoo)
+    docker inspect --format '{{.Image}}' "$web" > "$before/image"
+    sed -n 's/^COMPOSE_FILE=//p' .env > "$before/compose-file"
+    cp "$door" "$before/door.conf"
+fi
+image=$(cat "$before/image")
+build=$(docker image inspect --format '{{join .RepoDigests " "}}' "$image")
+build=${build%% *}
+if [[ -z $build ]]; then refuse 'The serving image was not published, so no release could name it. Release a published build first.'; fi
+revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+hostname=$(python3 -c 'import json; print(json.load(open("private/production-sign-in.json"))["web_base_url"].removeprefix("https://"))')
+
+if [[ $now != opening ]]; then
+    if [[ -z $now ]]; then driver fetch; fi
+    enter copying
+    docker compose stop worker reader odoo
+    docker compose stop db
+    driver copy "$port" "$build" "$hostname" "$(docker compose ps -aq db)" "$(docker compose ps -aq odoo)"
+    set_variable COMPOSE_FILE "$(cat "$before/compose-file"):$fence"
+    enter opening
+fi
+driver open "$build"
+answers_with_revision --insecure --resolve "$hostname:$port:127.0.0.1" "https://$hostname:$port/launchplane/release-status?revision=1" ||
+    refuse "The private route does not answer for $revision. The site stays on Back soon."
+python3 production/settings.py --render-control-door private/production-sign-in.json "$port" > "$before/adopted-door.conf"
+use_door "$before/adopted-door.conf"
+install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable launchplane-control-move.service
+rm -f private/release-status/bed-pass-refused
+rm "$closed"
+if ! answers_with_revision -H "Host: $hostname" 'http://127.0.0.1:8780/launchplane/release-status?revision=1'; then
+    enter opening
+    refuse "The sign-in door does not answer for $revision, so it was closed again."
+fi
+printf 'The control site is adopted and serves %s. Its old data is unchanged in the stopped installed containers.\n' "$revision"
