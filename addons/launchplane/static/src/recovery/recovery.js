@@ -127,7 +127,7 @@ const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
 // Just under four refreshes, so the fourth one reads again.
 const READ_CHANGES_EVERY = 3.5 * REFRESH_EVERY;
-const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy", "site_step", "site_step_times", "site_step_request", "site_offline_since"];
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy", "site_step", "site_step_times", "site_step_now", "site_step_request", "site_offline_since"];
 
 function siteState({ site_running, site_review, site_work }) {
     return [site_running, site_review, site_work].join();
@@ -326,7 +326,14 @@ class WorkForm extends FormController {
         }, 150);
         this.reloadSite = refresh;
         useListener(document, "visibilitychange", refresh);
-        let timer, unsubscribe;
+        // An answer from a Client starts a request this page has not seen.
+        const followRelease = (ids) => {
+            const { data, resId, resModel } = this.model.root;
+            if (resModel === "launchplane.product" && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]) || ids.includes(data["site_step_request"]))) {
+                void showRelease(resId).catch(() => {});
+            }
+        };
+        let timer, unsubscribe, unsubscribeSteps;
         onMounted(() => {
             const { data, resId, resModel } = this.model.root;
             if (resModel === "launchplane.product") {
@@ -335,14 +342,12 @@ class WorkForm extends FormController {
                 }
                 refresh();
             }
+            unsubscribeSteps = bus.subscribe("launchplane.step", followRelease);
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
                 const { data, resId } = record;
                 const site = record.resModel === "launchplane.product";
-                // An answer from a Client starts a request this page has not seen.
-                if (site && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]) || ids.includes(data["site_step_request"]))) {
-                    void showRelease(resId).catch(() => {});
-                }
+                followRelease(ids);
                 const current = site ? [...(data["site_updates"]?.resIds || []), data["site_release_request"]] : [resId];
                 if (current.some((id) => ids.includes(id))) {
                     refresh();
@@ -353,6 +358,7 @@ class WorkForm extends FormController {
         });
         onWillDestroy(() => {
             unsubscribe?.();
+            unsubscribeSteps?.();
             clearTimeout(closing);
             clearInterval(timer);
         });

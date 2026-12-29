@@ -9,7 +9,7 @@ from odoo.http import request
 
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
-from launchplane.record import Reply, Stands
+from launchplane.record import Stands
 
 from .description import product_description, site_or_bot
 from .home import REASON_UNKNOWN, recovery_failure_reason
@@ -29,6 +29,7 @@ from .recovery import (
     version,
     work_line,
 )
+from .release_actions import confirmed_at, under_way
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
 from .release_start import can_still_answer, waits_until
 from .release_state import UNDER_WAY, ReleaseState, Stage, closed_since, recorded_time, release_state, tell_release, waits_for_resume
@@ -161,10 +162,8 @@ def route_times(job: MoveRequest) -> tuple[datetime | None, datetime | None]:
     closed = opened = None
     for event in job["attempt_ids"]["event_ids"]:
         action: dict[str, Any] = event["saved_action"] or {}
-        reply = Reply.model_validate(event["saved_outcome"] or {})
-        if "web_address" not in action or not (reply.made or reply.already or reply.read_back_at):
+        if "web_address" not in action or not (at := confirmed_at(event)):
             continue
-        at = reply.read_back_at or reply.at
         if action["to"] == BACK_SOON:
             closed, opened = closed or at, None
         elif action["to"] == job.release_original:
@@ -211,6 +210,7 @@ class ReleasedProduct(models.Model):
     site_release_busy = fields.Boolean(compute="_compute_release")
     site_step = fields.Selection(STEPS, compute="_compute_release", groups="base.group_system")  # pyright: ignore[reportArgumentType]
     site_step_times = fields.Char(compute="_compute_release", groups="base.group_system")
+    site_step_now = fields.Char(compute="_compute_release", groups="base.group_system")
     site_step_request = fields.Integer(compute="_compute_release", groups="base.group_system")
     site_offline_since = fields.Datetime(compute="_compute_release", groups="base.group_system")
 
@@ -233,6 +233,7 @@ class ReleasedProduct(models.Model):
             )
             steps = release_steps(job.sudo()) if records_steps(job) else (False, False)
             site.site_step, site.site_step_times = steps
+            site.site_step_now = (under_way(job.sudo()) or work_line(job)) if site.site_step else False
             site.site_offline_since = closed_since(job["release_review_id"], job.sudo()) if job else False
             site.site_step_request = job.id if site.site_step or site.site_offline_since else False
 

@@ -249,8 +249,6 @@ A clone with its network and no database server can still be prepared. The worke
 
 **While the original cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, and it is taken up again every 5 s. Docker's refusal of any step behind the back soon page does the same.
 
-**On the page,** a move that put its lane behind the back soon page shows one short paragraph in place of its lines. It says what is so, never what comes next. Before the switch it is told from what the release has on the host and from what its lines say has ended: a copy is being made; the data is copied and not updated; the update's container runs; that container is there and does not run, with how it ended not yet recorded; the update ended well and no web part is started; the new build runs and has not passed its check; it has passed. From the switch on: the route is written and the proxy is not yet seen to send visitors there; then, once the request has the line of the proxy loading that route, that the proxy sends visitors to the new build. Or what failed and that the original is coming back, or how it ended. Every line is in `GET /requests/<id>`.
-
 ## The data set
 
 The data set of an Odoo lane has a files volume beside the database's: `launchplane-data-<data set>-files`, labelled like the database volume and with `launchplane.part=files`. It is made after the database volume and before the server, shows in `GET /running` as the data set's `files`, and is deleted with the data set. An instance that does not have it mounted shows as wrong.
