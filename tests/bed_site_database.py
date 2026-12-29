@@ -3,7 +3,7 @@ import json
 import sys
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,7 +16,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.instance import LaneBuild, LaneReading, new_generation, web_address_of
 from launchplane.product import Database, Product
 from launchplane.proxy import TraefikProxy, public_ingress
-from launchplane.steps import MoveResult, Outcome
+from launchplane.steps import Action, Event, MoveResult, Outcome, StartInstance
 from launchplane.telling import Witness
 
 # Each statement commits by itself, so a change that fails halfway leaves its first half behind. Docker starts a failed
@@ -90,6 +90,25 @@ ThreadingHTTPServer(("", 80), Site).serve_forever()
 """
 
 
+@dataclass(frozen=True)
+class Start:
+    on_live_data: bool
+    changes_there: str
+
+
+class WatchedLanes(Lanes):
+    live: str | None = None
+    starts: tuple[Start, ...] = ()
+
+    def take(self, action: Action, witness: Witness, *, behind_back_soon: bool = False) -> Event:
+        if self.live and isinstance(action, StartInstance) and action.use:
+            asked = "SELECT string_agg(change, ' ' ORDER BY change COLLATE \"C\") FROM applied"
+            had = self.host.run_in(action.use.database_container, ["psql", "-XAt", "-U", "postgres", "-d", "app", "-c", asked])
+            assert had.succeeded, had.output
+            self.starts += (Start(action.use.data_set == self.live, had.output.strip()),)
+        return super().take(action, witness, behind_back_soon=behind_back_soon)
+
+
 @dataclass
 class DatabaseSite:
     host: ContainerHost
@@ -98,17 +117,20 @@ class DatabaseSite:
     product: str
     images: dict[str, str]
     description: Product
+    starts: tuple[Start, ...] = ()
 
     @property
-    def lanes(self) -> Lanes:
-        return Lanes(self.host, self.proxy, lambda _name: self.description)
+    def lanes(self) -> WatchedLanes:
+        return WatchedLanes(self.host, self.proxy, lambda _name: self.description)
 
     def lane(self) -> LaneReading:
         return self.lanes.read(Scope(lane=(self.product, "production"))).lane(self.product, "production")
 
     def move(self, build: str, *, rollback: bool = False) -> MoveResult:
-        lane, by, started = self.lane(), Witness(generation=new_generation(), attempt=1), monotonic()
-        result = self.lanes.move_with_backup(
+        lane, by, asked_at = self.lane(), Witness(generation=new_generation(), attempt=1), monotonic()
+        lanes = self.lanes
+        lanes.live = lane.active.data_set if lane.active else None
+        result = lanes.move_with_backup(
             LaneBuild(
                 product=self.product,
                 lane="production",
@@ -127,8 +149,10 @@ class DatabaseSite:
             replacing_unhealthy=rollback,
             writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
         )
-        report = {"asked": build, "rollback": rollback, "outcome": result.outcome, "error": result.error, "page": self.page()}
-        print(json.dumps(report | {"seconds": round(monotonic() - started, 1)}), flush=True)  # noqa: T201
+        self.starts = lanes.starts
+        started = [asdict(start) for start in self.starts]
+        report = {"asked": build, "rollback": rollback, "outcome": result.outcome, "error": result.error, "starts": started}
+        print(json.dumps(report | {"page": self.page(), "seconds": round(monotonic() - asked_at, 1)}), flush=True)  # noqa: T201
         return result
 
     def page(self, new_account: str | None = None) -> str:
@@ -139,9 +163,9 @@ class DatabaseSite:
     # Every table, row, sequence and right of the database visitors' data is in, and which data set that is.
     def live_data(self) -> tuple[str, list[str]]:
         lane = self.lane()
-        assert lane.active and lane.active.data_set
+        assert lane.active is not None
         data = lane.data_set(lane.active.data_set)
-        assert data
+        assert data is not None
         [database] = data.databases
         dump = self.host.run_in(database.container, ["pg_dump", "--username=postgres", "--dbname=app"])
         assert dump.succeeded, dump.output
@@ -155,7 +179,9 @@ class DatabaseSite:
         for data in sorted(self.lane().data_sets, key=lambda each: each.copy_of is None):
             self.lanes.retire(self.product, "production", data.data_set, by)
         final = self.lane()
-        assert not (final.instances or final.data_sets or final.route.names)
+        assert not final.instances
+        assert not final.data_sets
+        assert not final.route.names
 
 
 @contextmanager
@@ -166,9 +192,10 @@ def database_site(base: str, database: str) -> Generator[DatabaseSite]:
     assert origin
     product = f"database-proof-{uuid4().hex[:10]}"
     description = Product(database=Database(image=database), health_path="/alive")
-    images = {build: f"launchplane-test-{product}:{build}" for build in BUILDS}
+    images: dict[str, str] = {}
     site = DatabaseSite(host, TraefikProxy(host, attached_address=host.address), origin, product, images, description)
-    # The bed has no Proxmox to snapshot, so only that read is stood in for. The copy, its merge and its discard are real.
+    # No person asked for these releases and the bed has no Proxmox. Acceptance, the backup, its snapshot and the saved
+    # write position are stood in for. The copy, its merge, its discard and the routes are real.
     with closing(host.client), patch.object(host, "require_merge_snapshot"):
         host.images.ensure(base, published=True)
         try:
@@ -176,7 +203,9 @@ def database_site(base: str, database: str) -> Generator[DatabaseSite]:
                 carried = [(change, CHANGES[change]) for change in changes]
                 code = f"BUILD, NAME, CHANGES = {build!r}, {name!r}, {carried!r}\n{SITE}"
                 recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps(['python3', '-u', '-c', code])}\nCMD []\n"
-                host.client.images.build(fileobj=io.BytesIO(recipe.encode()), tag=images[build], network_mode="none", rm=True)
+                tag = f"launchplane-test-{product}:{build}"
+                host.client.images.build(fileobj=io.BytesIO(recipe.encode()), tag=tag, network_mode="none", rm=True)
+                images[build] = tag
             try:
                 yield site
             finally:
@@ -186,32 +215,37 @@ def database_site(base: str, database: str) -> Generator[DatabaseSite]:
                 host.client.images.remove(image, force=True)
 
 
+# A release that goes live starts the new site on a copy, then on the live data once the checked copy is merged into it.
 def exercise(site: DatabaseSite) -> None:
     assert site.move("one").outcome is Outcome.SWITCHED
     assert site.page("Ada") == "one: Ada"
 
     assert site.move("two").outcome is Outcome.SWITCHED
+    assert site.starts == (Start(False, "accounts"), Start(True, "accounts plans"))
     assert site.page() == "two: Ada"
     assert site.page("Grace") == "two: Grace"
 
     before = site.live_data()
     refused = site.move("broken")
     assert refused.outcome is Outcome.CHECK_FAILED, refused
-    # The change deleted a row and a column before it failed, so an unchanged database below proves it had a copy.
+    assert site.starts == (Start(False, "accounts plans"),)
     assert "halfway: ALTER TABLE accounts DROP COLUMN" in str(refused.error)
     assert "long_name" in str(refused.error)
     assert site.page() == "two: Ada, Grace"
     assert site.live_data() == before
 
     assert site.move("one", rollback=True).outcome is Outcome.SWITCHED
+    assert site.starts == (Start(False, "accounts plans"), Start(True, "accounts plans"))
     assert site.page() == "one: Ada, Grace"
     assert site.page("Edsger") == "one: Edsger"
 
     assert site.move("three").outcome is Outcome.SWITCHED
+    assert site.starts == (Start(False, "accounts plans"), Start(True, "accounts full-names plans"))
     assert site.page("Barbara") == "three: Barbara"
     before = site.live_data()
     refused = site.move("two", rollback=True)
     assert refused.outcome is Outcome.CHECK_FAILED, refused
+    assert site.starts == (Start(False, "accounts full-names plans"),)
     assert "HTTP 500" in str(refused.error)
     assert site.page() == "three: Ada, Grace, Edsger, Barbara"
     assert site.live_data() == before
