@@ -475,6 +475,10 @@ class PretendHost:
         failed = target.build in self.updates_that_fail
         return CommandResult(exit_code=1, output="module not found") if failed else CommandResult(0, "")
 
+    def columns_with_keys(self, database: str, columns: dict[str, str]) -> list[str]:
+        self.record(f"scan {database} for {', '.join(columns)}")
+        return []
+
     def site_lane_said_by(self, container: str) -> str | None:
         self.lane_reads.append(container)
         lane = self.instances[container].lane

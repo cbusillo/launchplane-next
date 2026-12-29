@@ -41,7 +41,7 @@ from ..release_reviews import CHECKING_REVIEW
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
-from ..store import EVENT_ACTOR, RequestStore
+from ..store import EVENT_ACTOR, RequestStore, build_due_for_check
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
 BOT_DESCRIPTION = {
@@ -623,6 +623,29 @@ class TestReleaseStart(HttpCase):
             passed.record_end(Stands.DONE)
             self.env.flush_all()
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
+
+    def test_a_website_with_its_own_database_is_offered_a_version_only_once_it_passed_on_fresh_live_data(self) -> None:
+        database: dict[str, object] = {"image": "postgres:18"}
+        for cleaning in ({}, {"testing": {"clean": ["clean"], "check": ["check"]}}):
+            with cast(TestCase, self).subTest(cleaning=cleaning):
+                self.site.sudo().description = {"database": database | cleaning, "publisher": BOT_DESCRIPTION["publisher"]}
+                with self._live(self.site, checked=False):
+                    self.assertTrue(self._not_ready(self.site)["site_update"])
+                    self._passed(self.site)
+                    self.env.flush_all()
+                    self.assertFalse(self._open(self.site)["blocked"])
+
+    def test_each_new_version_of_a_website_that_cleans_its_copies_is_due_a_check_and_no_other_website_is(self) -> None:
+        cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
+        for description, due in (({}, False), ({"database": {"image": "postgres:18"}}, False), (cleaned, True)):
+            self.site.sudo().description = description
+            with cast(TestCase, self).subTest(description=description):
+                for released, tested in ((BASELINE, BUILD), (BUILD, f"fixture@sha256:{'c' * 64}")):
+                    ended = datetime.now(UTC).replace(tzinfo=None)
+                    self._request(self.site, "production", build=released, release_verdict="committed", ended_at=ended)
+                    self._request(self.site, "testing", build=tested, release_verdict="committed", ended_at=ended)
+                    asked = build_due_for_check(self.site, RequestStore.description(self.site))
+                    self.assertEqual(asked, tested if due else None)
 
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()

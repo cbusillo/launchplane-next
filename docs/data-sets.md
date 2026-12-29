@@ -18,10 +18,41 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 | --- | --- |
 | `health_path` | The path the check requests on the instance and through its routed address. Default `/`. |
 | `database` | The lane runs against a data set whose server is this PostgreSQL image. Leave it out for a product with no data. |
+| `database.testing` | For a website that isn't Odoo: the `clean` and `check` commands that let Testing use [a copy of its live data](#clean-a-copy-of-live-data). |
 | `production_settings` | For a website with no database: the environment variables production gets, each naming [its private file](../README.md#move-production-settings). |
 | `background_service` | The command that runs the product's background service, from the same build as its web part. Leave it out for a product with none. |
 
 The web part and the background service reach their database through libpq's own variables: `PGHOST=database`, `PGPORT=5432`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`. The login is the instance's own: see [logins](#logins).
+
+## Clean a copy of live data
+
+A website that isn't Odoo brings two commands in its own build. Without them, Testing never gets its live data, and no new version can be released.
+
+```json
+"database": {
+  "image": "postgres:18-alpine",
+  "testing": {"clean": ["node", "clean-copy.js"], "check": ["node", "check-copy.js"]}
+}
+```
+
+- **`clean`** removes or replaces private details: people, sign-in sessions, keys, payment records and anything waiting to be sent.
+- **`check`** is a separate program that looks for what is left. It ends with 0 only when nothing is, and prints each column that still holds something, one `table.column` to a line. It changes nothing.
+
+A Testing refresh, and the check of a new version on fresh data, take these steps on a private copy:
+
+1. Run `clean`.
+2. Run `check`. Then Launchplane scans every column that can hold text with Gitleaks, for keys and tokens the website's own check doesn't know about.
+3. Start the site. It makes its own database changes, as on any lane.
+4. Run `check` and the scan again, on the data people would open.
+
+If anything is left, the copy never opens and Testing stays as it was. The request names the columns. Launchplane shows nothing else either program prints, because it could be someone's details.
+
+Both commands run through the image's entrypoint, in the version Testing is about to run. They get the [database variables](#the-product-description) and `PLATFORM_INSTANCE=testing`, none of the site's private settings, and no way out to the internet. Each has 15 minutes.
+
+- **They meet the live version's tables first.** If they need the new version's tables, make those changes at the start of `clean`.
+- **`check` runs again before each later version opens on that copy.** By then testers have made accounts and signed in, so look for what came from the live site, not for every account or session. If it does refuse a version, Testing keeps the version it has. A refresh starts from a clean copy and replaces what testers entered.
+
+Previews of a website still start with an empty database.
 
 ## What is on the host
 

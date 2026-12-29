@@ -56,7 +56,7 @@ Launchplane selects the newest PBS archive of the serving production build and d
 
 A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
 
-Before scrubbing, Launchplane compares the restored Odoo database and filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
+Before scrubbing, Launchplane compares the restored database and any filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
 
 ## Standalone copies
 

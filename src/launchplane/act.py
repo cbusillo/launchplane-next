@@ -102,6 +102,7 @@ from launchplane.telling import (
     told,
 )
 from launchplane.test_settings import TestEndpoint
+from launchplane.website_copy import refuse_what_was_left
 
 HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
@@ -118,6 +119,7 @@ class InstanceHost(Protocol):
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read_odoo_update(self, action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate: ...
     def run_in(self, container: str, command: list[str], /) -> CommandResult: ...
+    def columns_with_keys(self, database: str, columns: dict[str, str], /) -> list[str]: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
     def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
@@ -388,6 +390,8 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
         except ContainerHostRefused:
             confirmed = False
         return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
+    if action.website_copy:
+        return refuse_what_was_left(host, action, host.run_once(action, by))
     database = action.use.database_container
     saved = stored_fields(host, database, before=True) if action.keep_fields else None
     if saved == {}:

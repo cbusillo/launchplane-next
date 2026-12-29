@@ -249,7 +249,7 @@ def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck 
     description = RequestStore.description(product)
     requests = records(env, MoveRequest)
     nothing_live = live.known and not live.build
-    if description.odoo is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
+    if description.database is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
         return {}
     serving = observed_move(requests, product, "testing", check)
     testing = testing_description(description, serving)

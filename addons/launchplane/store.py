@@ -462,14 +462,14 @@ def testing_switch(product: ProductRecord) -> MoveRequest:
     return last if last.work == Work.MOVE else requests
 
 
-# Only an Odoo product with an earlier release has live data to check a version on.
+# Only a product that cleans its copies and has an earlier release has live data to check a version on.
 def version_to_check(product: ProductRecord, description: Product) -> tuple[str, datetime] | None:
     from .release_reviews import last_switch
 
     tested = testing_switch(product)
     released = tested.browse(last_switch(product) or ())
     unreleased = tested.build != released.build or product.production_use == FIRST_LIVE_RELEASE
-    if description.odoo is None or not tested or released.work != Work.MOVE or not unreleased:
+    if not description.cleans_copies or not tested or released.work != Work.MOVE or not unreleased:
         return None
     switches = [row.ended_at for row in (tested, released) if isinstance(row.ended_at, datetime)]
     return (str(tested.build), max(switches)) if switches else None

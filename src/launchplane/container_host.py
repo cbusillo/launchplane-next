@@ -42,6 +42,7 @@ from launchplane.data_set import (
     SET_UP_PATH,
     SET_UP_SCRIPT,
     THROWAWAY_PASSWORD_VARIABLE,
+    Ask,
     login_of,
     psql_command,
     server_environment,
@@ -147,7 +148,7 @@ from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import FOUND_EMPTY, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
-from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
+from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
@@ -2150,6 +2151,23 @@ class ContainerHost:
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         with attempting(f"Running {command[0]} in {container}", self.address):
             return self.command_result_in(container, command)
+
+    # Each of the `columns` by name, with the query that reads it. The values pass through the scanner and are kept nowhere.
+    def columns_with_keys(self, database: str, columns: dict[str, str]) -> list[str]:
+        def read(query: str, scanner: LineCounter) -> None:
+            made = self.client.api.exec_create(database, psql_command(Ask(query)))  # pyright: ignore[reportUnknownMemberType]
+            asked = made["Id"]
+            for output, _ in self.client.api.exec_start(asked, stream=True, demux=True):
+                scanner.write(output or b"")
+            if self.client.api.exec_inspect(asked)["ExitCode"] != 0:
+                raise SecretScanUnavailable("A column of the copy could not be read.")
+
+        with attempting(f"Scanning the copy in {database} for keys", self.address):
+            try:
+                found = scan_fields(columns.items(), read, binary=GITLEAKS, config=SCANNER_CONFIG, timeout=RUN_ONCE_DEADLINE_SECONDS)
+            except SecretScanUnavailable as error:
+                raise ContainerHostRefused(str(error)) from None
+        return sorted({finding.field for finding in found})
 
     def command_result_in(self, container: str, command: list[str]) -> CommandResult:
         if self.restricted:
