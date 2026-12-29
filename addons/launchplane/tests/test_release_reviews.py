@@ -3070,6 +3070,11 @@ class TestReleaseReviews(HttpCase):
 
         self._sign_in(self.client)
         self.assertIn("Tested on a copy of your data", self._record(current_review.ids[0])["details"])
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        for database, told in (({"image": "postgres:18"}, False), (cleaned, True)):
+            self.product.sudo().description = {"database": database}
+            self.env.flush_all()
+            self.assertEqual("Tested on a copy of your data" in self._record(current_review.ids[0])["details"], told)
 
     def test_a_failed_or_waiting_check_never_opens_the_review(self) -> None:
         self.product.description = ODOO_DESCRIPTION

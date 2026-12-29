@@ -36,7 +36,7 @@ A website that isn't Odoo brings two commands in its own build. Without them, Te
 ```
 
 - **`clean`** removes or replaces private details: people, sign-in sessions, keys, payment records and anything waiting to be sent.
-- **`check`** is a separate program that looks for what is left. It ends with 0 only when nothing is, and prints each column that still holds something, one `table.column` to a line. It changes nothing.
+- **`check`** is a separate program that looks for what is left. It ends with 0 only when nothing is. It prints each column that still holds something, one `table.column` to a line, and names no other column. It changes nothing.
 
 A Testing refresh, and the check of a new version on fresh data, take these steps on a private copy:
 
@@ -50,7 +50,7 @@ If anything is left, the copy never opens and Testing stays as it was. The reque
 Both commands run through the image's entrypoint, in the version Testing is about to run. They get the [database variables](#the-product-description) and `PLATFORM_INSTANCE=testing`, none of the site's private settings, and no way out to the internet. Each has 15 minutes.
 
 - **They meet the live version's tables first.** If they need the new version's tables, make those changes at the start of `clean`.
-- **`check` runs again before each later version opens on that copy.** By then testers have made accounts and signed in, so look for what came from the live site, not for every account or session. If it does refuse a version, Testing keeps the version it has. A refresh starts from a clean copy and replaces what testers entered.
+- **`check` runs again before each later version opens on that copy.** By then testers have made accounts and signed in, so look for what came from the live site, not for every account or session. The scan reads everything, so a real-looking key a tester entered is refused too. If a version is refused, Testing keeps the version it has. The new version may already have changed Testing's database. A refresh starts from a clean copy and replaces what testers entered.
 
 Previews of a website still start with an empty database.
 

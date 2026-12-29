@@ -108,6 +108,7 @@ def test_a_check_on_fresh_data_proves_the_copy_and_leaves_testing_alone() -> Non
     [
         ("clean", CommandResult(3, f"accounts.email {PERSON}"), False, "cleaning step ended with code 3"),
         ("check", CommandResult(1, f"accounts.email\n{PERSON}\nmade.up"), False, "Private details are still in accounts.email."),
+        ("check", CommandResult(0, "sessions.token"), False, "Private details are still in sessions.token."),
         ("check", CommandResult(1, f"found {PERSON}"), False, "ended with code 1 and named no column"),
         ("check", CommandResult(127, "check: not found"), False, "ended with code 127 and named no column"),
         ("recheck", CommandResult(1, "sessions.token"), True, "Private details are still in sessions.token."),

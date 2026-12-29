@@ -40,13 +40,10 @@ def refuse_what_was_left(host: CopyHost, action: Update, ran: CommandResult) -> 
         return None if ran.succeeded else UpdateRefused(action.container, why)
     database = action.use.database_container
     columns = read_columns(host, database)
-    if ran.succeeded:
-        left = host.columns_with_keys(database, columns)
-        what = "Something that looks like a key or token is"
-    else:
-        left = sorted(set(ran.output.split()) & columns.keys())
-        what = "Private details are"
-        if not left:
-            why = f"The website's check of its cleaned copy ended with code {ran.exit_code} and named no column. {HIDDEN}"
-            return UpdateRefused(action.container, why)
+    left, what = sorted(set(ran.output.split()) & columns.keys()), "Private details are"
+    if not left and not ran.succeeded:
+        why = f"The website's check of its cleaned copy ended with code {ran.exit_code} and named no column. {HIDDEN}"
+        return UpdateRefused(action.container, why)
+    if not left:
+        left, what = host.columns_with_keys(database, columns), "Something that looks like a key or token is"
     return UpdateRefused(action.container, f"{what} still in {', '.join(left)}. The copy stays closed.") if left else None
