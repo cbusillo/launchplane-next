@@ -311,7 +311,7 @@ class TestSites(TransactionCase):
             return self.env["launchplane.event"].create([values | {"outcome": answer}])
 
         def shown() -> tuple[str, list[int]]:
-            step, finished = box.release_steps(job)
+            step, _, finished = box.release_steps(job)
             clocks = {self.recovery.eastern(self.now + timedelta(minutes=n), show_seconds=True): n for n in range(9)}
             return step, [n for part in finished.split(" · ") for clock, n in clocks.items() if part.endswith(clock)]
 

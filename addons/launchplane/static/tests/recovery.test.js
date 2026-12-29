@@ -35,6 +35,7 @@ class Site extends models.Model {
     site_release_busy = fields.Boolean();
     site_step = fields.Char();
     site_step_times = fields.Char();
+    site_step_now = fields.Char();
     site_step_request = fields.Integer();
     site_offline_since = fields.Datetime();
     site_uptime = fields.Many2many({ relation: "launchplane.product" });
@@ -51,8 +52,8 @@ const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
     <field name="site_update_seen" invisible="1"/><field name="site_update_again" invisible="1"/><field name="site_update_left" invisible="1"/>
 </form>`;
 
-const steps = /* language=XML */ `<field name="site_step"/><field name="site_step_times"/><field name="site_step_request"/><field name="site_offline_since" widget="launchplane_time_since"/>`;
-const noSteps = { site_step: "backup", site_step_times: "", site_step_request: 2, site_offline_since: false };
+const steps = /* language=XML */ `<field name="site_step"/><field name="site_step_times"/><field name="site_step_now"/><field name="site_step_request"/><field name="site_offline_since" widget="launchplane_time_since"/>`;
+const noSteps = { site_step: "backup", site_step_times: "", site_step_now: "Backing up.", site_step_request: 2, site_offline_since: false };
 
 function answerReads(answer) {
     onRpc("launchplane.product", "read", async ({ args }) => args[1].includes("site_check")
@@ -290,6 +291,9 @@ test("a new step clears Running now in the same moment, before the servers answe
     await animationFrame();
     expect(queryAllTexts(".o_data_row .o_data_cell[name=site_state]")).toEqual(["Working", ""]);
     expect(".o_field_widget[name=site_live]").toHaveText("");
+    step = { ...step, site_step_now: "Copying the data." };
+    MockServer.env["bus.bus"]._sendone("broadcast", "launchplane.step", [2]);
+    await waitFor(".o_field_widget[name=site_step_now]:contains(Copying)");
 });
 
 test("the time offline counts on between two readings of the page", async () => {

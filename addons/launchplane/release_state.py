@@ -135,10 +135,14 @@ def minutes_and_seconds(seconds: int) -> str:
     return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
 
 
+def tell_offline(state: ReleaseState, thing: str) -> str:
+    reopened = state.offline_seconds and not state.offline_since
+    return f"The {thing} was offline for {minutes_and_seconds(state.offline_seconds)}." if reopened else ""
+
+
 def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
     since = eastern(state.at) if state.at else ""
-    reopened = state.offline_seconds and not state.offline_since
-    offline = f"The {thing} was offline for {minutes_and_seconds(state.offline_seconds)}." if reopened else ""
+    offline = tell_offline(state, thing)
     line = {
         Stage.ASKING: waiting,
         Stage.REJECTED: waiting,
