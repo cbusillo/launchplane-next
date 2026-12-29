@@ -1,0 +1,227 @@
+import json
+import os
+import subprocess
+from typing import Any
+
+import pytest
+
+from tests.bed import on_control, optional_bed_fixture, wait_for
+
+pytestmark = optional_bed_fixture(
+    not os.getenv("LAUNCHPLANE_EMERGENCY_WATCH"), reason="needs a moved Launchplane site on a throwaway server"
+)
+DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
+FIXTURE = "/opt/step43"
+SITE = "https://release-proof.test"
+SERVICE = "launchplane-control-move.service"
+SETTINGS = (
+    f"export LAUNCHPLANE_RELEASE_GIT={FIXTURE}/source.git LAUNCHPLANE_RELEASE_IMAGE=127.0.0.1:5000/launchplane "
+    f"CURL_CA_BUNDLE={FIXTURE}/ca.pem"
+)
+LANE = "--filter label=launchplane.product=launchplane --filter label=launchplane.lane=production"
+# One point after each step that changes something, in the order the tool takes them.
+CUTS = (
+    "^docker run .*PROXMOX",
+    "^docker compose up",
+    "^docker stop ",
+    "^docker restart ",
+    "^docker exec .* psql ",
+    "^docker rename ",
+    "^curl .*name=launchplane-production-[^-]*-?[^-]*$",
+    "^docker exec .* shell ",
+    "^curl .*-host-reader$",
+    "^docker rm launchplane-production-",
+    "^curl .*/running$",
+)
+
+
+def revision_of(name: str) -> str:
+    return on_control(f"cut -d' ' -f1 {FIXTURE}/{name}").strip()
+
+
+def serving() -> str:
+    return on_control(f"curl -sS --max-time 10 --cacert {FIXTURE}/ca.pem '{SITE}/launchplane/release-status?revision=1'").strip()
+
+
+def publish(name: str) -> str:
+    revision, receipt = on_control(f"cat {FIXTURE}/{name}").split()
+    updates = f"update refs/heads/main {revision}\\nupdate refs/heads/bed-suite-passed {receipt}\\n"
+    on_control(f"printf '{updates}' | git -C {FIXTURE}/source.git update-ref --stdin")
+    return revision
+
+
+def control_move(name: str) -> str:
+    revision = publish(name)
+    on_control(f"{SETTINGS}; {DEPLOY}/production/control-move {revision}", timeout=300)
+    return revision
+
+
+def release(name: str) -> None:
+    revision = control_move(name)
+
+    def ended() -> bool:
+        return not on_control(f"cat {DEPLOY}/private/control-release.json 2>/dev/null || true")
+
+    wait_for(ended, 600)
+    assert serving() == revision, on_control(f"journalctl -u {SERVICE} -n 40 -o cat")
+
+
+def leave_stuck(name: str) -> None:
+    on_control(f"systemd-run --unit=drill-{name} --working-directory={FIXTURE}/source.git python3 -m tests.emergency_watch {name}")
+    control_move(name)
+    wait_for(lambda: "active" not in on_control(f"systemctl show -P ActiveState drill-{name}").replace("inactive", ""), 600)
+    assert on_control(f"cat {DEPLOY}/private/control-release.json")
+    assert serving() != revision_of("steady")
+
+
+def emergency(name: str, *, cut: str = "") -> subprocess.CompletedProcess[str]:
+    if cut:
+        on_control(f"cat > {FIXTURE}/cut", given=cut)
+    path = f"PATH={FIXTURE}/cut-bin:$PATH"
+    command = f'{SETTINGS}; {path} python3 {DEPLOY}/production/emergency.py {revision_of(name)} 2>&1; echo "exit $?"'
+    said, _, status = on_control(command, timeout=600).rstrip().rpartition("exit ")
+    print(said)  # noqa: T201 the drill's own record of what a person reads
+    return subprocess.CompletedProcess(command, int(status), said)
+
+
+def in_site(script: str) -> str:
+    web = on_control(f"docker ps -q {LANE} --filter label=launchplane.part=web").strip()
+    return on_control(f"docker exec -i {web} /odoo/odoo-bin shell --no-http --log-level=error", given=script).strip()
+
+
+def write_today(words: str) -> None:
+    in_site(
+        f"""
+env["ir.config_parameter"].set_str("launchplane.drill", {words!r})
+file = env["ir.attachment"].search([("name", "=", "drill")]) or env["ir.attachment"].create({{"name": "drill"}})
+file.raw = {words.encode()!r}
+env.cr.commit()
+"""
+    )
+
+
+def read_today() -> list[str]:
+    said = in_site(
+        """
+print("DRILL", env["ir.config_parameter"].get_str("launchplane.drill"), sep="|")
+print("DRILL", bytes(env["ir.attachment"].search([("name", "=", "drill")]).raw).decode(), sep="|")
+"""
+    )
+    return [line.partition("|")[2] for line in said.splitlines() if line.startswith("DRILL|")]
+
+
+def parts() -> dict[str, Any]:
+    found = json.loads(on_control(f"docker inspect $(docker ps -aq {LANE})"))
+    changed = ("launchplane.build", "launchplane.run-id", "org.opencontainers.image.revision")
+    return {
+        part["Name"]: {
+            "command": part["Config"]["Cmd"],
+            "settings": sorted(part["Config"]["Env"]),
+            "labels": {key: value for key, value in part["Config"]["Labels"].items() if key not in changed},
+            "mounts": sorted((mount["Destination"], mount["Source"], mount["RW"]) for mount in part["Mounts"]),
+            "networks": sorted(part["NetworkSettings"]["Networks"]),
+            "restart": part["HostConfig"]["RestartPolicy"],
+            "user": part["Config"]["User"],
+        }
+        for part in found
+    }
+
+
+def unfinished_requests() -> str:
+    return in_site(
+        'print("LEFT", env["launchplane.request"].search_count([("stands", "in", ("working", "waiting")), '
+        '("product", "=", "launchplane")]))'
+    )
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_a_build_that_cannot_release_is_replaced_on_todays_data() -> None:
+    release("steady")
+    release("mute")
+    write_today("written on the build that cannot release")
+    publish("before-switch")
+    with pytest.raises(subprocess.CalledProcessError):
+        control_move("before-switch")
+    before = parts()
+
+    assert emergency("steady").returncode == 0
+
+    assert serving() == revision_of("steady")
+    assert read_today() == ["written on the build that cannot release"] * 2
+    assert parts() == before
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_without_a_checked_backup_nothing_changes() -> None:
+    before = parts()
+    on_control(f"touch {FIXTURE}/backups/refuse")
+    try:
+        refused = emergency("steady")
+    finally:
+        on_control(f"rm {FIXTURE}/backups/refuse")
+
+    assert refused.returncode == 1
+    assert "no checked outside backup" in refused.stdout
+    assert serving() == revision_of("steady")
+    assert parts() == before
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_data_that_may_be_half_merged_is_left_alone() -> None:
+    copy = "/srv/launchplane/data/drill"
+    on_control(f"mkdir {copy} && touch {copy}/sealed && : > {copy}/parts")
+    try:
+        refused = emergency("steady")
+    finally:
+        on_control(f"rm -r {copy}")
+
+    assert refused.returncode == 1
+    assert "Chris decides" in refused.stdout
+    assert serving() == revision_of("steady")
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_a_release_stuck_before_the_switch_is_ended_from_any_cut() -> None:
+    write_today("written before the stuck release")
+    leave_stuck("before-switch")
+
+    for cut in CUTS:
+        assert emergency("steady", cut=cut).returncode != 0, cut
+        assert not on_control(f"cat {FIXTURE}/cut 2>/dev/null || true"), f"Nothing was cut at {cut}"
+    assert emergency("steady").returncode == 0
+
+    assert serving() == revision_of("steady")
+    assert read_today() == ["written before the stuck release"] * 2
+    assert unfinished_requests() == "LEFT 0"
+    release("after-switch")
+    assert read_today() == ["written before the stuck release"] * 2
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_a_release_stuck_after_the_switch_is_ended() -> None:
+    write_today("written before the switched release")
+    leave_stuck("later")
+
+    assert emergency("steady").returncode == 0
+
+    assert serving() == revision_of("steady")
+    assert read_today() == ["written before the switched release"] * 2
+    assert unfinished_requests() == "LEFT 0"
+    release("last")
+
+
+@pytest.mark.isolated_bed(shared_as="emergency")
+def test_a_build_that_cannot_run_on_todays_data_leaves_back_soon_up() -> None:
+    write_today("kept while Chris decides")
+    database = on_control(f"docker ps -q {LANE} --filter label=launchplane.part=database").strip()
+    rename = f"docker exec {database} psql -U postgres -d app -c 'ALTER TABLE launchplane_request RENAME COLUMN"
+    on_control(f"{rename} waiting_for TO drill'")
+
+    refused = emergency("steady")
+
+    assert refused.returncode == 1
+    assert "Chris decides" in refused.stdout
+    assert serving() == "Release in progress."
+    on_control(f"docker start {database}; {rename} drill TO waiting_for'")
+    assert emergency("last").returncode == 0
+    assert read_today() == ["kept while Chris decides"] * 2

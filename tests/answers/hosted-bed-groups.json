@@ -267,5 +267,13 @@
     "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[after-cancel]",
     "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[postgres]",
     "tests/test_bed_odoo.py::test_first_start_replaces_a_cluster_restarted_during_postgres_setup[rules]"
+  ],
+  "production-release-emergency": [
+    "tests/test_bed_emergency.py::test_a_build_that_cannot_release_is_replaced_on_todays_data",
+    "tests/test_bed_emergency.py::test_without_a_checked_backup_nothing_changes",
+    "tests/test_bed_emergency.py::test_data_that_may_be_half_merged_is_left_alone",
+    "tests/test_bed_emergency.py::test_a_release_stuck_before_the_switch_is_ended_from_any_cut",
+    "tests/test_bed_emergency.py::test_a_release_stuck_after_the_switch_is_ended",
+    "tests/test_bed_emergency.py::test_a_build_that_cannot_run_on_todays_data_leaves_back_soon_up"
   ]
 }
