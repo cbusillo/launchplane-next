@@ -11,7 +11,8 @@ run_driver() {
     local image=$1
     shift
     [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
-    docker run --rm --init --pull never --name launchplane-control-move --network host --user root \
+    docker compose -f compose.yaml -f production/compose.yaml config --format json |
+        docker run --rm --init --interactive --pull never --name launchplane-control-move --network host --user root \
         --hostname "$(hostname -s)" \
         --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
         --mount "type=bind,source=$deploy,target=/control" \
