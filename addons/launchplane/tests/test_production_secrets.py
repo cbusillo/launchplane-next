@@ -1,6 +1,7 @@
 import asyncio
 import os
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -95,12 +96,14 @@ class TestProductionSecrets(TransactionCase):
                 {"account": odoo.production_destinations["account"]},
             )
 
-    def _checked(self, selected: Product, previous: Product | None, declared: Product | None = None) -> dict[str, list[str]]:
+    def _checked(
+        self, selected: Product, previous: Product | None, declared: Product | None = None, *, settings_only: bool = False
+    ) -> dict[str, list[str]]:
         target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
         store = Mock(product=Mock(return_value=declared or selected))
         lanes, route, witness = BedLanes(Mock(), Mock(), store), LaneRoute(None, None), Witness(generation="working")
         proof, refusal = lanes.private_destination_proof(
-            ContainerHost(Mock(), "fixture"), target, selected, previous, route, Verdict.NONE, witness, settings_only=False
+            ContainerHost(Mock(), "fixture"), target, selected, previous, route, Verdict.NONE, witness, settings_only=settings_only
         )
         self.assertIsNone(refusal)
         return {name: check.command for name, check in proof.items() if isinstance(check, WebsiteDestinationCheck)}
@@ -142,6 +145,14 @@ class TestProductionSecrets(TransactionCase):
                     own = WebsiteDestinationCheck(command=["check-key-as-before"])
                     earlier = moved.model_copy(update={"production_destinations": {"billing": own}})
                     self.assertEqual(self._checked(earlier, same, declared=website), {"billing": ["check-key-as-before"]})
+
+                    on_keys = partial(self._checked, earlier, same, settings_only=True)
+                    self.assertEqual(on_keys(website), {"billing": ["check-key"]})
+                    service = {"command": ["work"], "production_settings": {"BILLING_NEXT": "billing"}}
+                    renamed = Product.model_validate(database | described | {"background_service": service})
+                    self.assertEqual(on_keys(renamed), {"billing": ["check-key-as-before"]})
+                    with cast(TestCase, self).assertRaisesRegex(Stopped, "check for the production destination billing"):
+                        on_keys(website.model_copy(update={"production_destinations": {"billing": None}}))
                     unchecked = moved.model_copy(update={"production_destinations": {"billing": None}})
                     with cast(TestCase, self).assertRaisesRegex(Stopped, "check for the production destination billing"):
                         self._checked(unchecked, same)
@@ -173,7 +184,7 @@ class TestProductionSecrets(TransactionCase):
         host = Mock(spec=ContainerHost)
         host.odoo_private_values.side_effect = [{"account": b"prior"}, {"account": b"next"}]
         self.assertEqual(
-            BedLanes.changed_destinations(host, target, selected, previous, declared=product),
+            BedLanes.changed_destinations(host, target, selected, previous, declared=product, settings_only=True),
             {"account": odoo.production_destinations["account"]},
         )
 

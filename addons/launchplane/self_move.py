@@ -994,7 +994,8 @@ class BedLanes(Lanes):
         try:
             # An earlier build of a website may not name a destination that the site names today.
             declared = self.store.product(target.product) if settings_only or description.odoo is None else None
-            return self.changed_destinations(host, target, description, original, declared=declared), None
+            checks = self.changed_destinations(host, target, description, original, declared=declared, settings_only=settings_only)
+            return checks, None
         except (Stopped, ContainerHostRefused, ProductError) as error:
             if not owns_maintenance(route, witness):
                 raise
@@ -1018,17 +1019,21 @@ class BedLanes(Lanes):
         previous: Product | None,
         *,
         declared: Product | None = None,
+        settings_only: bool = False,
     ) -> DestinationChecks:
         # The host operator can edit a website's first files in place, so only a saved version shows what it served with.
         known = previous is not None and (previous.odoo is not None or previous.odoo_bundle is not None)
         old = BedLanes.private_values(host, target, previous) if previous and known else {}
         if previous is not None:
             old = {name: value for name, value in old.items() if previous.uses_of(name) == description.uses_of(name)}
-        new = BedLanes.private_values(host, target, description, validate_empty=declared is not None)
-        destinations = {**description.destinations, **(declared.destinations if declared else {})}
-        if description.odoo is None:
-            # A build's own check reads the settings that build uses. Today's stands in only where it has none.
-            destinations = {name: description.destinations.get(name) or check for name, check in destinations.items()}
+        new = BedLanes.private_values(host, target, description, validate_empty=settings_only)
+        destinations = dict(description.destinations)
+        if declared is not None:
+            # A check reads the settings its own build uses. On Keys, today's decides wherever it reads the same ones.
+            for name, check in declared.destinations.items():
+                same_use = settings_only and declared.uses_of(name) == description.uses_of(name)
+                if same_use or destinations.get(name) is None:
+                    destinations[name] = check
         checks: DestinationChecks = {}
         for name, check in destinations.items():
             if name not in new or compare_digest(old.get(name, b""), new[name]):
