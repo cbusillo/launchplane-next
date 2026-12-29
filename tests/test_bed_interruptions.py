@@ -28,6 +28,7 @@ from tests.bed import (
     register_bed_website,
     request_ended,
     request_loop,
+    request_timeline,
     retire,
     scratch_connection,
     wait_for,
@@ -251,9 +252,19 @@ class Held:
     def cancel_is_answered_or_has_won_at_the_gate(self) -> bool:
         return bool(self.cancel_answers) or verdict_of(self.lane, self.asked["generation"]) == ABANDONED
 
+    # A second attempt also retires what the first one left, so a retire is held only for the instance serving before the release.
+    def hold_the_pause(self) -> None:
+        only = ""
+        if self.pause.hold.endswith(".retire_instance"):
+            [serving] = instances_of(self.lane)
+            only = "?only=" + quote(f"(('{serving['container']}")
+        hold(self.pause.hold + only)
+
+    def is_renamed(self) -> bool:
+        return verdict_of(self.lane, self.asked["generation"]).verdict is Verdict.COMMITTED
+
     # What the host shows at the pause: the gate says committed, and the proxy still sends visitors to A.
     def look_while_the_proxy_is_held(self, loop: RequestLoop) -> None:
-        assert verdict_of(self.lane, self.asked["generation"]).verdict is Verdict.COMMITTED
         [receiving] = [each for each in instances_of(self.lane) if each["receives_visitors_for"]]
         assert (receiving["build"], loop.answers[-1]) == (self.lane.builds[0], self.lane.answers[0])
 
@@ -307,7 +318,7 @@ class Held:
         untouched = self.lane.beside(UNTOUCHED)
         if self.pause.proxy_held:
             hold("proxy-delivery")
-        hold(self.pause.hold)
+        self.hold_the_pause()
         if self.pause.reply_lost:
             hold(self.pause.reply_lost)
         if self.pause.service_stopped_at:
@@ -319,7 +330,10 @@ class Held:
                 wait_until_stopped_at(self.pause.service_stopped_at, seconds=120)
                 stop_background_services_of(self.lane)
                 let_go(self.pause.service_stopped_at)
-            wait_until_stopped_at(self.pause.hold, seconds=120)
+            wait_until_stopped_at(self.pause.hold, seconds=120, request=self.asked["id"])
+            assert self.is_renamed() == self.pause.renamed, (
+                f"{self.pause.hold} was reached at another moment of the release.\n{request_timeline(self.asked['id'])}"
+            )
             if self.pause.staged:
                 interrupt_armed_switch(self.lane, self.asked)
             if self.pause.proxy_held:
