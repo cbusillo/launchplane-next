@@ -1264,7 +1264,6 @@ class BedLanes(Lanes):
             and (serving is None or not invitation.snapshot.is_from_production(serving))
         ):
             raise Stopped("Production changed after this version was checked on its data. Request the release again.")
-        self.require_release_window(generation)
         check_host_backup()
         proof = invitation
         if isinstance(invitation, InvitationBackup) and (invitation.snapshot is not None or untested):
@@ -1274,17 +1273,7 @@ class BedLanes(Lanes):
             )
             if serving is None or proof.snapshot is None or not proof.snapshot.is_from_production(serving):
                 raise Stopped("Production changed after this version was checked on its data. Request the release again.")
-        self.require_release_window(generation)
         return proof
-
-    def require_release_window(self, generation: str) -> None:
-        now = datetime.now(UTC)
-        try:
-            opening = self.store.release_window(generation, now)
-        except Refused as error:
-            raise RefreshWaiting(str(error), "Control administrator") from error
-        if opening > now:
-            raise RefreshWaiting(f"After hours release waits until {opening.strftime('%Y-%m-%d %H:%M UTC')}.", "Release window")
 
     def require_tested_release(
         self,

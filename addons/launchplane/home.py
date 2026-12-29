@@ -759,7 +759,7 @@ def request_problem(
 
 
 def move_surface(move: MoveRequest) -> Surface | None:
-    from .release_start import waits_until
+    from .release_schedule import waits_until
     from .store import waits_for_release_window, waits_for_room
 
     if not move:
@@ -777,7 +777,7 @@ def move_surface(move: MoveRequest) -> Surface | None:
             return request_problem("Stuck", move)
         return Surface("Scheduled", move.client_progress or "", move.ids[0])
     starting = is_unopened_release(move)
-    if starting and (at := waits_until(move["product_id"], move)):
+    if starting and (at := waits_until(move)):
         return Surface("Scheduled", f"Goes live {client_time(move['release_client_id'], at)}.", move.ids[0])
     if starting or (move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH)):
         return Surface("Deploying")

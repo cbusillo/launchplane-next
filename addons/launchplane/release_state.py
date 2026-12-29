@@ -132,7 +132,7 @@ def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
         Stage.ASKING: waiting,
         Stage.REJECTED: waiting,
         Stage.UNANSWERED: waiting,
-        Stage.SCHEDULED: f"Waiting for after hours. Goes live {eastern(state.at, show_date=True)}." if state.at else "",
+        Stage.SCHEDULED: f"Goes live {eastern(state.at, show_date=True)}." if state.at else "",
         Stage.QUEUED: "Waiting its turn.",
         Stage.WAITING: f"{waiting} {offline}",
         Stage.GOING: f"{'Going back now' if state.going_back else 'Going live now'}. {offline}",

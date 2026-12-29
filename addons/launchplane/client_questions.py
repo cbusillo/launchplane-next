@@ -1,3 +1,4 @@
+from datetime import datetime
 from http import HTTPStatus
 from typing import Any, ClassVar, cast
 
@@ -38,7 +39,6 @@ from .release_reviews import (
     can_undo_rejection,
     client_release_message,
     decision_request,
-    goes_live,
     listed_changes,
     open_answers,
     rejecting_means,
@@ -47,7 +47,9 @@ from .release_reviews import (
     review_expired,
     send_decision,
 )
+from .release_schedule import can_change_time, open_schedule
 from .release_state import ReleaseState, Stage, release_state
+from .release_time import time_choice
 from .report_links import product_report_link
 from .requests import MoveRequest, records
 from .reviews import ReleaseReview, client_reviews
@@ -57,7 +59,6 @@ from .sites import actionable
 TITLES = {
     "accept": {"change": "Looks right?", "release": "Accept this version?", "urgent": "Keep this version?"},
     "reject": {"change": "What's wrong?", "release": "What's wrong?", "urgent": "What's wrong?"},
-    "release_now": {"release": "Why now?"},
 }
 STILL_GOING = "We can't reach your site. Your answer was not saved, so this release still goes ahead."
 KINDS = [("change", "Change"), ("release", "New version"), ("urgent", "Urgent fix")]
@@ -149,7 +150,7 @@ class ClientQuestion(models.Model):
     source_link = fields.Char(compute="_compute_form")
     can_agree = fields.Boolean(compute="_compute_form")
     can_refuse = fields.Boolean(compute="_compute_form")
-    can_release_now = fields.Boolean(compute="_compute_form")
+    can_change_time = fields.Boolean(compute="_compute_form")
     can_retry = fields.Boolean(compute="_compute_form")
     can_report = fields.Boolean(compute="_compute_form")
     # The site page's form reads itself again while this is set.
@@ -208,7 +209,7 @@ class ClientQuestion(models.Model):
             "source_link": False,
             "can_agree": active,
             "can_refuse": active,
-            "can_release_now": False,
+            "can_change_time": False,
             "can_retry": False,
             "can_report": False,
             # An approved change goes in by itself, and Undo goes with it.
@@ -226,7 +227,7 @@ class ClientQuestion(models.Model):
             "source_link": release.source_link,
             "can_agree": still.accept and is_waiting(release),
             "can_refuse": still.reject,
-            "can_release_now": bool(still.sooner_at),
+            "can_change_time": can_change_time(move.with_env(self.env)),
             "can_retry": can_retry_rejection(release, self.env.uid),
             "can_report": bool(release._request()),  # pyright: ignore[reportPrivateUsage]
             # A finished release still says Going live until the public check has seen it.
@@ -241,8 +242,11 @@ class ClientQuestion(models.Model):
     def action_refuse(self) -> dict[str, Any]:
         return self._ask("reject")
 
-    def action_release_now(self) -> dict[str, Any]:
-        return self._ask("release_now")
+    def action_change_time(self) -> dict[str, Any]:
+        self.ensure_one()
+        self.check_access("read")
+        release = cast(ReleaseReview, self.sudo()["release_id"])
+        return open_schedule(decision_request(release).with_env(self.env))
 
     def action_retry(self) -> dict[str, Any]:
         self.ensure_one()
@@ -268,19 +272,9 @@ class ClientQuestion(models.Model):
         release = cast(ReleaseReview, self.sudo()["release_id"])
         if self.kind not in TITLES[decision]:
             raise UserError(REPLACED)
-        means, possible, waits, scheduled = "", True, False, 0
-        if release and decision == "accept":
-            consequence = accepting_means(release)
-            means, possible, waits = consequence.says, consequence.possible, consequence.waits
-        elif release and decision == "reject":
-            means = rejecting_means(release)
-        elif release:
-            scheduled = decision_request(release).id if release.decision else 0
-            means = goes_live(release)
-        asked = {"question": self.ids[0], "kind": self.kind, "decision": decision, "means": means}
-        window = self.env["launchplane.client.answer"].create(
-            [asked | {"possible": possible, "can_release_now": waits, "scheduled": scheduled}]
-        )
+        tell = accepting_means if decision == "accept" else rejecting_means
+        asked = {"question": self.ids[0], "kind": self.kind, "decision": decision, "means": tell(release) if release else ""}
+        window = self.env["launchplane.client.answer"].create([time_choice(self.sudo()["product_id"]) | asked])
         return {
             "type": "ir.actions.act_window",
             "name": TITLES[decision][str(self.kind)],
@@ -290,9 +284,9 @@ class ClientQuestion(models.Model):
             "target": "new",
         }
 
-    def _answer(self, decision: str, reason: str = "", scheduled: str = "") -> dict[str, Any]:
+    def _answer(self, decision: str, reason: str = "", release_at: datetime | None = None) -> dict[str, Any]:
         change = cast(MergeReceipt, self.sudo()["change_id"])
-        answered = self._answer_change(change, decision, reason) if change else self._answer_release(decision, reason, scheduled)
+        answered = self._answer_change(change, decision, reason) if change else self._answer_release(decision, reason, release_at)
         # A question they took an answer back on is asked again, as a new one that this transaction can't read yet.
         if answered and answered not in self.ids:
             return leave_for(question_path(self["product_id"], answered))
@@ -311,10 +305,10 @@ class ClientQuestion(models.Model):
             raise UserError(client_answer(result))
         return 2 * (result.review or number)
 
-    def _answer_release(self, decision: str, reason: str, scheduled: str) -> int:
+    def _answer_release(self, decision: str, reason: str, release_at: datetime | None) -> int:
         release = cast(ReleaseReview, self.sudo()["release_id"])
         values: dict[str, JsonValue] = {"number": release.ids[0], "decision": "undo_rejection" if decision == "undo" else decision}
-        said: dict[str, JsonValue] = {"reason": reason, "scheduled": scheduled}
+        said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or "")}
         reply = send_decision(self.env, values | {name: value for name, value in said.items() if value})
         body = reply.body if isinstance(reply.body, dict) else {}
         if reply.status < HTTPStatus.BAD_REQUEST:

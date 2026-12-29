@@ -6,14 +6,44 @@
             <form>
                 <p invisible="blocked or not next_step"><field name="next_step"/></p>
                 <p role="status" invisible="not blocked"><field name="blocked"/></p>
-                <p invisible="blocked or not lacks_hours">No release hours are set, so it goes live right away.
-                    <button name="action_hours" type="object" string="Set hours" class="btn-link p-0"/></p>
                 <field name="asks_client" invisible="1"/>
+                <div invisible="blocked or asks_client">
+                    <field name="start" widget="radio" nolabel="1"/>
+                    <field name="night_at" invisible="1"/>
+                    <field name="product_id" invisible="1"/>
+                    <div class="mt-2" invisible="start != 'pick'"><field name="pick_at" required="not blocked and not asks_client and start == 'pick'"/></div>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mt-2" role="status">
+                        <field name="starts" class="w-auto"/>
+                        <field name="hours" widget="badge" decoration-danger="hours == 'during'" decoration-warning="hours == 'near'" decoration-success="hours == 'outside'" invisible="not hours"/>
+                    </div>
+                </div>
                 <footer>
                     <button name="action_start" type="object" string="Release" class="btn-primary" invisible="blocked or asks_client"/>
                     <button name="action_start" type="object" string="Ask" class="btn-primary" invisible="blocked or not asks_client"/>
                     <button special="cancel" string="Cancel" class="btn-secondary" invisible="blocked"/>
                     <button special="cancel" string="Close" class="btn-secondary" invisible="not blocked"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+    <record id="release_schedule_form" model="ir.ui.view">
+        <field name="name">launchplane.release.schedule.form</field>
+        <field name="model">launchplane.release.schedule</field>
+        <field name="arch" type="xml">
+            <form>
+                <div>
+                    <field name="start" widget="radio" nolabel="1"/>
+                    <field name="night_at" invisible="1"/>
+                    <field name="product_id" invisible="1"/>
+                    <div class="mt-2" invisible="start != 'pick'"><field name="pick_at" required="start == 'pick'"/></div>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mt-2" role="status">
+                        <field name="starts" class="w-auto"/>
+                        <field name="hours" widget="badge" decoration-danger="hours == 'during'" decoration-warning="hours == 'near'" decoration-success="hours == 'outside'" invisible="not hours"/>
+                    </div>
+                </div>
+                <footer>
+                    <button name="action_save" type="object" string="Save" class="btn-primary"/>
+                    <button special="cancel" string="Close" class="btn-secondary"/>
                 </footer>
             </form>
         </field>

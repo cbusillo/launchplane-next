@@ -44,7 +44,6 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
-from . import store as request_store
 from .backup_work import (
     ProductionStorage,
     can_replace_with,
@@ -124,11 +123,10 @@ RELEASE_UNAVAILABLE = "Could not confirm the release."
 DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
 RELEASE_UNDO_ENDED = "This can't be undone anymore."
 REJECTION_OUTAGE_MESSAGE = "We can't reach your site and we've been alerted. Your answer was not saved."
-RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."
+RELEASE_INPUT = "Choose Accept or Reject. Enter a reason for Reject."
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 ASK_AGAIN = "Launchplane was updated while this release waited. Request it again."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
-HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
 HOTFIX_WITHOUT_FALLBACK = "There's no earlier version to go back to, so this fix stays live. We'll read your answer."
 _logger = logging.getLogger(__name__)
 
@@ -956,7 +954,8 @@ def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: M
     if blocker := review_work(review, lock=True)[:1]:
         raise lane_work_wait(blocker, review.env)
     row = store.replace_release(previous)
-    store.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
+    row.release_at = intent.release_at
+    store.wait_for_release_time(row, datetime.now(UTC).replace(tzinfo=None))
 
 
 def release_with_standing_acceptance(store: RequestStore, row: MoveRequest, reading: ReleaseReading) -> None:
@@ -1063,10 +1062,13 @@ def decision_progress(review: ReleaseReview, move: MoveRequest, row: MoveRequest
     return {"waiting": row.wait_reason or None, "next_actor": row.next_actor or None}
 
 
+def utc_text(at: object) -> str | None:
+    return at.replace(tzinfo=UTC).isoformat() if isinstance(at, datetime) else None
+
+
 def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
     move = decision_request(review)
     row = visible_request(move, review.env(su=False))
-    decided = review["decided_at"]
     number = row.ids[0] if row else None
     return Reply(
         status=202 if admitted else 200,
@@ -1075,9 +1077,9 @@ def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
             "review": review.ids[0],
             "decision": review.decision,
             "decided_by": review["decided_by_id"]["name"],
-            "decided_at": decided.replace(tzinfo=UTC).isoformat() if isinstance(decided, datetime) else None,
+            "decided_at": utc_text(review["decided_at"]),
             "reason": review.reason or "",
-            "release_now": bool(review.release_now),
+            "release_at": utc_text(move.release_at),
             "request": number,
             **decision_progress(review, move, row),
         },
@@ -1091,29 +1093,31 @@ def review_for(env: api.Environment, number: int) -> ReleaseReview:
     return review
 
 
-def decide(
-    env: api.Environment, number: int, decision: str, reason: str, *, release_now: bool = False, scheduled: str = ""
-) -> Reply:
+def is_decided(review: ReleaseReview, actor: int, decision: str, reason: str, release_at: datetime | None) -> bool:
+    if not existing_decision(review, actor, decision, reason):
+        return False
+    if decision == "accept" and (decision_request(review).release_at or None) != release_at:
+        raise Refused(RELEASE_ALREADY_DECIDED)
+    return True
+
+
+def decide(env: api.Environment, number: int, decision: str, reason: str, release_at: datetime | None = None) -> Reply:
     review = review_for(env, number)
     actor = env.uid
     if review.temporary_hotfix:
-        return decide_hotfix_review(env, review, decision, reason, release_now=release_now)
-    if release_now and review.decision == "accept":
-        return bring_release_forward(env, review, reason, scheduled)
-    if not takes_back_acceptance(review, actor, decision) and existing_decision(
-        review, actor, decision, reason, release_now=release_now
-    ):
+        return decide_hotfix_review(env, review, decision, reason)
+    if not takes_back_acceptance(review, actor, decision) and is_decided(review, actor, decision, reason, release_at):
         return reply_for(review)
     if refusal := decision_refusal(review, actor, decision):
         raise Refused(refusal)
     if decision == "accept":
         check_review_age(review)
         reading = observe_review(review)
-        return save_decision(reading.store, actor, number, decision, reason, reading, release_now=release_now)
+        return save_decision(reading.store, actor, number, decision, reason, reading, release_at)
     return save_decision(decision_reason_store(env, review), actor, number, decision, reason)
 
 
-def decide_hotfix_review(env: api.Environment, review: ReleaseReview, decision: str, reason: str, *, release_now: bool) -> Reply:
+def decide_hotfix_review(env: api.Environment, review: ReleaseReview, decision: str, reason: str) -> Reply:
     from .hotfix import decide_hotfix
     from .rollback import can_retry_rejection
 
@@ -1121,11 +1125,8 @@ def decide_hotfix_review(env: api.Environment, review: ReleaseReview, decision: 
         saved = review.reason or ""
         if reason.replace("\r\n", "\n") == saved.replace("\r\n", "\n"):
             reason = saved
-    if existing_decision(review, env.uid, decision, reason, release_now=release_now):
-        if decision != "reject" or not can_retry_rejection(review, env.uid):
-            return reply_for(review)
-    elif release_now:
-        raise Refused(HOTFIX_LIVE)
+    if existing_decision(review, env.uid, decision, reason) and (decision != "reject" or not can_retry_rejection(review, env.uid)):
+        return reply_for(review)
     return decide_hotfix(env, review, decision, reason)
 
 
@@ -1265,7 +1266,7 @@ def copy_review(review: ReleaseReview, changed: dict[str, object]) -> ReleaseRev
 
 def take_back_acceptance(store: RequestStore, review: ReleaseReview, actor: int) -> None:
     store.cancel_locked(decision_request(review), actor)
-    copy_review(review, {"release_now": review.release_now, "reopened_review_id": review.id})
+    copy_review(review, {"reopened_review_id": review.id})
 
 
 def undo_rejection(env: api.Environment, number: int) -> Reply:
@@ -1291,8 +1292,7 @@ def save_decision(
     decision: str,
     reason: str,
     reading: ReleaseReading | None = None,
-    *,
-    release_now: bool = False,
+    release_at: datetime | None = None,
 ) -> Reply:
     if (decision == "accept") != (reading is not None):
         raise Refused("Acceptance needs a verified release reading.")
@@ -1303,7 +1303,7 @@ def save_decision(
         taking_back = takes_back_acceptance(review, actor, decision)
         if taking_back:
             lock_requests(decision_request(review))
-        elif existing_decision(review, actor, decision, reason, release_now=release_now):
+        elif is_decided(review, actor, decision, reason, release_at):
             return reply_for(review)
         if refusal := decision_refusal(review, actor, decision):
             raise Refused(refusal)
@@ -1315,8 +1315,8 @@ def save_decision(
             lock_lane(env, reading.proof.product, "testing")
             lock_lane(env, reading.proof.product, "production")
             proof = match_review(review, reading)
-            review._save_decision(actor, decision, reason, release_now=release_now)  # pyright: ignore[reportPrivateUsage]
-            admit_accepted(store, review, proof, actor)
+            review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
+            admit_accepted(store, review, proof, actor, release_at=release_at)
         else:
             review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review, admitted=reading is not None)
@@ -1554,25 +1554,25 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
 
 def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
     number, decision, reason = values.get("number"), values.get("decision"), values.get("reason", "")
-    scheduled = values.get("scheduled", "")
+    picked = values.get("release_at", "")
     if (
         not isinstance(number, int)
         or not isinstance(decision, str)
         or not isinstance(reason, str)
-        or not (
-            (decision in ("accept", "undo_rejection") and not reason)
-            or (decision in ("release_now", "reject") and valid_text(reason))
-        )
-        or not isinstance(scheduled, str)
-        or (scheduled and decision != "release_now")
-        or values.keys() - {"number", "decision", "reason", "scheduled"}
+        or not ((decision in ("accept", "undo_rejection") and not reason) or (decision == "reject" and valid_text(reason)))
+        or not isinstance(picked, str)
+        or (picked and decision != "accept")
+        or values.keys() - {"number", "decision", "reason", "release_at"}
     ):
+        return Reply(status=422, body={"error": RELEASE_INPUT})
+    try:
+        release_at = fields.Datetime.to_datetime(picked) or None  # pyright: ignore[reportUnknownMemberType]
+    except ValueError:
         return Reply(status=422, body={"error": RELEASE_INPUT})
     try:
         if decision == "undo_rejection":
             return undo_rejection(env, number)
-        release_now = decision == "release_now"
-        return decide(env, number, "accept" if release_now else decision, reason, release_now=release_now, scheduled=scheduled)
+        return decide(env, number, decision, reason, release_at)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
     except (ReviewNotReady, RefreshWaiting) as error:
@@ -1590,66 +1590,6 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
 def browser_session() -> None:
     if not has_browser_session():
         raise Forbidden("A signed-in Client session is required.")
-
-
-RELEASE_NOW_ENDED = "It can't start sooner now."
-RELEASE_RESCHEDULED = "The time changed. Check it and try again."
-
-
-def release_now_refusal(review: ReleaseReview, row: MoveRequest, actor: int, now: datetime) -> str | None:
-    if (
-        review.decision != "accept"
-        or review["decided_by_id"].id != actor
-        or review.temporary_hotfix
-        or review.release_now
-        or not row
-        or row.stands != Stands.WAITING
-        or not request_store.waits_for_release_window(row)
-        or not row.retry_at
-        or row.retry_at <= now
-        or row["attempt_ids"]
-    ):
-        return RELEASE_NOW_ENDED
-    return RequestStore.release_refusal(review["product_id"], review)
-
-
-def bring_release_forward(env: api.Environment, review: ReleaseReview, reason: str, scheduled: str) -> Reply:
-    actor, number = env.uid, review.ids[0]
-    if review.release_now and existing_decision(review, actor, "accept", reason, release_now=True):
-        return reply_for(review)
-    row = decision_request(review)
-    if refusal := release_now_refusal(review, row, actor, datetime.now(UTC).replace(tzinfo=None)):
-        raise Refused(refusal)
-    if (scheduled or row.release_retry) and scheduled != str(row.id):
-        raise Refused(RELEASE_RESCHEDULED)
-    store = decision_reason_store(env, review)
-    store.gate.refuse(reason)
-    return save_release_now(store, actor, number, reason, row.ids[0])
-
-
-def save_release_now(store: RequestStore, actor: int, number: int, reason: str, scheduled: int) -> Reply:
-    with store.transaction() as env:
-        client_env = env(user=actor, su=False)
-        review_lock(review_for(client_env, number)["product_id"])
-        review = review_for(client_env, number)
-        if review.release_now and existing_decision(review, actor, "accept", reason, release_now=True):
-            return reply_for(review)
-        row = decision_request(review)
-        lock_requests(row)
-        if row.id != scheduled:
-            raise Refused(RELEASE_RESCHEDULED)
-        if refusal := release_now_refusal(review, row, actor, datetime.now(UTC).replace(tzinfo=None)):
-            raise Refused(refusal)
-        review.write({"release_now": True, "reason": reason})
-        row.write(request_store.CLEAR_RELEASE_WINDOW | {"retry_at": False})
-        return reply_for(review)
-
-
-def release_schedule(review: ReleaseReview, now: datetime) -> datetime | None:
-    try:
-        return review._release_at(now)  # pyright: ignore[reportPrivateUsage]
-    except Refused:
-        return None
 
 
 def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_status: int | None = None) -> str:
@@ -1673,10 +1613,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
         RELEASE_UNDO_ENDED: RELEASE_UNDO_ENDED,
         RELEASE_INPUT: f"Give a reason of up to {REVIEW_LIMIT:,} characters.",
         "Production changed. Check the current release and retry.": "Your site changed. Reload the page.",
-        HOTFIX_LIVE: "This fix is already live. Keep it or reject it.",
         KEEPS_HOTFIX: "There is no earlier version to go back to.",
-        RELEASE_NOW_ENDED: RELEASE_NOW_ENDED,
-        RELEASE_RESCHEDULED: RELEASE_RESCHEDULED,
         "This temporary hotfix has already been reviewed or replaced.": "Already decided or replaced.",
     }.get(reason)
     if message:
@@ -1851,22 +1788,6 @@ def human_name(user: models.BaseModel) -> str:
     return str(user["name"] or "")
 
 
-def releases_to_bring_forward(reviews: ReleaseReview, actor: int, now: datetime) -> dict[int, datetime]:
-    waiting = records(reviews.env, MoveRequest).search(
-        [("release_review_id", "in", reviews.ids), ("stands", "=", Stands.WAITING), ("retry_at", ">", now)]
-    )
-    times: dict[int, datetime] = {}
-    for row in waiting:
-        review: ReleaseReview = row["release_review_id"]
-        if (
-            isinstance(row.retry_at, datetime)
-            and not release_now_refusal(review, row, actor, now)
-            and row == decision_request(review)
-        ):
-            times[review.ids[0]] = row.retry_at
-    return times
-
-
 def hotfix_without_fallback(review: ReleaseReview) -> bool:
     try:
         return not RequestStore.rollback_target(review._request(), rejected_hotfix=True)  # pyright: ignore[reportPrivateUsage]
@@ -1879,24 +1800,21 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
 class OpenAnswers:
     accept: bool
     reject: bool
-    sooner_at: datetime | None
     alert: str
 
 
 def open_answers(review: ReleaseReview) -> OpenAnswers:
     env = review.env(su=False)
     if review.decision:
-        now = datetime.now(UTC).replace(tzinfo=None)
         takes_back = takes_back_acceptance(review, env.uid, "reject")
         refusal = decision_refusal(review, env.uid, "reject") if takes_back else None
-        sooner_at = releases_to_bring_forward(review, env.uid, now).get(review.ids[0])
-        return OpenAnswers(False, takes_back and not refusal, sooner_at, client_release_message(refusal, None))
+        return OpenAnswers(False, takes_back and not refusal, client_release_message(refusal, None))
     # The answer itself reads the servers before it counts.
     waits = review_wait(review, env) or {}
     refusal = client_release_message(waits.get("error"), waits.get("next_actor"))
     reject_refusal = client_release_message(review._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
     alert = "\n".join(dict.fromkeys(each for each in (refusal, reject_refusal) if each))
-    return OpenAnswers(not refusal, not reject_refusal, None, alert)
+    return OpenAnswers(not refusal, not reject_refusal, alert)
 
 
 def offline_note(review: ReleaseReview) -> str:
@@ -1910,27 +1828,9 @@ def offline_note(review: ReleaseReview) -> str:
     return f" {offline}" if offline else ""
 
 
-@dataclass(frozen=True)
-class Consequence:
-    says: str = ""
-    possible: bool = True
-    waits: bool = False
-
-
 # Accepting sends this exact build to production, and this is where the Client is told.
-def goes_live(review: ReleaseReview, when: str = "right away") -> str:
-    return f"Exactly this version goes live {when}.{offline_note(review)}"
-
-
-def accepting_means(review: ReleaseReview) -> Consequence:
-    if review.temporary_hotfix:
-        return Consequence()
-    client, now = review["client_id"], datetime.now(UTC)
-    at = release_schedule(review, now)
-    if at is None:
-        has_hours = bool(client["launchplane_release_calendar_id"])
-        return Consequence("No time outside business hours in the next 15 days.", possible=False, waits=has_hours)
-    return Consequence(goes_live(review, client_time(client, at)), waits=True) if at > now else Consequence(goes_live(review))
+def accepting_means(review: ReleaseReview) -> str:
+    return "" if review.temporary_hotfix else f"Exactly this version goes live.{offline_note(review)}"
 
 
 def rejecting_means(review: ReleaseReview) -> str:
