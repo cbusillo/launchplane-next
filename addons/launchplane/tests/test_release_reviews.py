@@ -3,7 +3,7 @@ import re
 import subprocess
 import sys
 from base64 import b64encode
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -1861,12 +1861,41 @@ class TestReleaseReviews(HttpCase):
         production.proxy.edit.assert_not_called()
 
     def test_live_adoption_needs_the_current_clients_decision_and_the_same_rehearsal(self) -> None:
+        self._adopt_live_site(ODOO_DESCRIPTION)
+
+    def test_a_website_with_its_own_database_is_adopted_by_the_same_review_and_release(self) -> None:
+        self._adopt_live_site({"database": {"image": "postgres:18"}})
+
+    def test_a_live_website_is_rehearsed_for_its_database_until_its_first_release(self) -> None:
+        self.product["production_use"] = LIVE
+        self.product.public_address = "https://site.example.invalid"
+        lane = LaneReading("site", "production", LaneRoute(None, WrittenRoute("old-web", datetime.now(UTC))))
+
+        def rehearsed(description: Mapping[str, object]) -> list[bool]:
+            self.product["description"] = description
+            with (
+                patch.object(release_reviews.ProductionStorage, "for_registration"),
+                patch.object(release_reviews, "Lanes") as lanes,
+                patch.object(release_reviews, "rehearse_on_host") as rehearse,
+                patch.object(self.env.cr, "rollback"),
+            ):
+                lanes.return_value.read.return_value.lane.return_value = lane
+                release_reviews.rehearse_if_needed(self.env, self.product, BUILD)
+            return [call.args[1].keywords["keeps_files"] for call in rehearse.call_args_list]
+
+        shop = {"database": {"image": "postgres:18"}}
+        self.assertEqual([rehearsed(each) for each in ({}, shop, ODOO_DESCRIPTION)], [[], [False], [True]])
+        released = self._testing_request(BUILD, requested=False)
+        released.write({"lane": "production", "release_verdict": Verdict.COMMITTED})
+        self.assertEqual(rehearsed(shop), [])
+
+    def _adopt_live_site(self, description: Mapping[str, object]) -> None:
         product = records(self.env, Product).create(
             {
                 "name": "live-adoption-fixture",
                 "client_id": self.client["partner_id"].id,
                 "responsible_id": self.env.uid,
-                "description": ODOO_DESCRIPTION,
+                "description": description,
                 "production_use": LIVE,
             }
         )
@@ -1902,6 +1931,7 @@ class TestReleaseReviews(HttpCase):
             web=old.model_copy(update={"container": "3" * 64}),
             web_name="legacy-web",
             port=8069,
+            keeps_files="odoo" in description,
             route="4" * 64,
             rehearsed_at=at,
             pause_seconds=10,

@@ -829,9 +829,9 @@ class RequestStore:
             backup_id = row.id
         description = self.with_production_release_settings(env, proof.registration, description, serving=serving)
         if isinstance(proof, AdoptionInvitation) and (
-            not description.odoo or not description.database or proof.adoption.settings != description.settings_revision
+            not description.database or proof.adoption.settings != description.settings_revision
         ):
-            raise Refused("The Odoo production settings changed after the adoption rehearsal.")
+            raise Refused("The production settings changed after the adoption rehearsal.")
         return {
             "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
@@ -1223,12 +1223,11 @@ class RequestStore:
                 or row.accepted_testing_settings
                 or review.temporary_hotfix
                 or review.production_use != LIVE
-                or description.odoo is None
                 or description.database is None
                 or (proof.registration, proof.product, proof.build, proof.settings)
                 != (registration, product, build, description.settings_revision)
             ):
-                raise Refused("The accepted adoption does not match this live Odoo release.")
+                raise Refused("The accepted adoption does not match this live release.")
             return AdoptionInvitation(registration, product, build, invited, proof)
         if not review["baseline_id"]:
             if (

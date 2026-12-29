@@ -187,7 +187,7 @@ def observe(
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
     observed_after = last_switch(product)
-    adoption_candidate = not hotfix and not observed_after and product["production_use"] == LIVE and description.odoo is not None
+    adoption_candidate = not hotfix and awaits_adoption(product, description)
     plain_takeover = stateless and not description.single_instance and not hotfix and product["production_use"] == LIVE
     adopted_settings = adoption_settings(env, product, description).settings_revision if adoption_candidate else ""
     use = product["production_use"]
@@ -623,11 +623,13 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
+def awaits_adoption(product: Product, description: ProductDescription) -> bool:
+    return product["production_use"] == LIVE and description.database is not None and not last_switch(product)
+
+
 def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> None:
-    if product["production_use"] != LIVE or last_switch(product):
-        return
     description = RequestStore.description(product)
-    if description.odoo is None or description.database is None or not product["public_address"]:
+    if not awaits_adoption(product, description) or not product["public_address"]:
         return
     storage = ProductionStorage.for_registration(product)
     if storage is None:
@@ -663,6 +665,7 @@ def rehearse_if_needed(env: api.Environment, product: Product, build: str) -> No
                 address=address,
                 settings=description.settings_revision,
                 image=image.image,
+                keeps_files=description.run.files is not None,
             ),
         )
 
