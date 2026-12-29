@@ -41,6 +41,7 @@ from .merges import (
     NO_KEY,
     NO_SERVER,
     NOT_OPEN,
+    NOTHING_TO_TEST,
     PREVIEW_CANCELLED,
     PRODUCT_CHANGED,
     QUESTION_CHANGED,
@@ -63,14 +64,15 @@ from .merges import (
     merges_without_client,
     note_title,
     prepare_client_review,
+    says_nothing_to_test,
     unread_checks,
     waiting,
+    was_ever_asked,
 )
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import AUTOMATIC
 from .preview_idle import latest_preview_move, preview_link
 from .recovery import open_form
-from .release_start import NOTHING_TO_TEST
 from .reports import Product
 from .requests import records
 from .store import RequestStore
@@ -132,6 +134,7 @@ class ListedChange:
     head: str
     wait: str = ""
     next_actor: str = ""
+    unasked: bool = False
     same_content: bool = False
 
 
@@ -186,8 +189,9 @@ def is_covered(host: MergeHost, review: MergeReceipt, change: Change) -> bool:
 
 def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | None = None) -> Listing:
     opened = host.open_changes()
+    internal = merges_without_client(product)
     try:
-        change_source(product.env, str(product.name), internal=merges_without_client(product))
+        change_source(product.env, str(product.name), internal=internal)
     except MergeRefused as error:
         # Agents land Launchplane's own changes on GitHub, so nothing there waits for a person here.
         refusal = waiting(str(error), "Change author" if product.name == CONTROL_PRODUCT else "Administrator")
@@ -195,10 +199,15 @@ def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | Non
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         review = current_review(product.env, product, each.number)
+        unasked = (
+            not internal
+            and says_nothing_to_test(change)
+            and not was_ever_asked(product.env, host.identity.repository_id, each.number)
+        )
         covered = is_covered(host, review, change)
-        merging = merges_without_client(product) or (covered and is_approved(product, review))
+        merging = internal or unasked or (covered and is_approved(product, review))
         shown = list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge))
-        listed.append(replace(shown, same_content=covered))
+        listed.append(replace(shown, unasked=unasked, same_content=covered))
     return Listing(tuple(listed))
 
 
@@ -261,6 +270,7 @@ class SiteChange(models.TransientModel):
     head = fields.Char(readonly=True)
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
+    unasked = fields.Boolean(readonly=True)
     same_content = fields.Boolean(readonly=True)
     merged = fields.Boolean(readonly=True)
     status = fields.Selection(STATES, compute="_compute_status")  # pyright: ignore[reportArgumentType]
@@ -288,19 +298,24 @@ class SiteChange(models.TransientModel):
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
             ask = ask.browse() if is_over(ask, review) else ask
-            row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved)
-            row.can_merge = not row.wait and (internal or approved)
             asking = ask.head == row.head and not ask.stopped
+            unasked = bool(row.unasked) and not review and not asking
+            row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
+            row.can_merge = not row.wait and (internal or approved or unasked)
             can_ask = not (row.wait or internal or asking or answered)
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
-    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str, str]:
+    def _describe(
+        self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool, unasked: bool
+    ) -> tuple[str, str, str]:
         client = str(self["product_id"]["client_id"].display_name)
         same = review.head == self.head or bool(review and self.same_content)
         if same and is_current_decline(review):
             return "declined", "An agent", f"{client} said it isn't right."
         if internal:
             state, who, answer = "ready_to_merge", "You", ""
+        elif unasked:
+            state, who, answer = "ready_to_merge", "You", f"{client} isn't asked. The notes say there's nothing to test."
         elif approved and same:
             return self._describe_approval(review, client)
         elif approved and not ask:
@@ -365,7 +380,7 @@ class SiteChange(models.TransientModel):
             {
                 "blocked": False if ready else explain(result),
                 "ready_head": result.head if ready else False,
-                "asks_reason": ready and not result.review,
+                "asks_reason": ready and merges_without_client(cast(Product, self["product_id"])),
                 "reason": False,
                 "needs_server": result.outcome == NO_SERVER,
             }
@@ -461,6 +476,7 @@ class ChangedSite(models.Model):
                 "head": change.head,
                 "wait": change.wait,
                 "next_actor": change.next_actor,
+                "unasked": change.unasked,
                 "same_content": change.same_content,
             }
             if row := kept.pop(change.number, None):

@@ -57,6 +57,8 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
                 "base": {"ref": target, "sha": base, "repo": {"id": FIXTURE.repository_id, "default_branch": default}},
                 "head": {"sha": change.head, "repo": {"id": FIXTURE.repository_id}},
                 "title": change.title,
+                "body": None,
+                "user": {"login": "someone"},
                 "state": "open",
                 "draft": False,
                 "merged": False,
@@ -544,6 +546,8 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
     pull = {
         "number": 1,
         "title": "Change",
+        "body": "Notes",
+        "user": {"login": "renovate[bot]"},
         "merged": True,
         "state": "closed",
         "draft": False,
@@ -576,7 +580,9 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
-        host.delete_branch(host.change(1), head)
+        change = host.change(1)
+        assert (change.body, change.author) == ("Notes", "renovate[bot]")
+        host.delete_branch(change, head)
     assert tip == ("0" * 40 if deleted else "c" * 40 if moved else head)
 
 

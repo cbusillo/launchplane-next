@@ -542,7 +542,7 @@ Before switching, Launchplane reads the word back from the candidate's container
 - **Agents:** everything except [accept for a Client or mark a product Live](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710), start a standalone production rollback, change which build a Live site runs outside an accepted release, delete Live data or grant access.
 - **Clients:** see their own products, approve or decline changes on previews and accept or reject releases. A Client can stop a change and can never merge one.
 
-Before merging a Client-visible change to a Live product, get the Client's [preview approval](#words). [Launchplane's merge](docs/odoo.md#merge-a-change) already asks during **Going live**. Ask last, after CI passes and the independent review has been weighed. Other changes can merge while the Client reviews. When the Director is the Client, his standing direction supplies preview approval. Testing shows the combined changes. The product's tests and Launchplane's checks verify the release. If they miss a break, add a test for it.
+Before merging a Client-visible change to a Live product, get the Client's [preview approval](#words). [Launchplane's merge](docs/odoo.md#merge-a-change) already asks during **Going live**. A change whose own notes say there is [nothing for the Client to test](docs/odoo.md#changes-a-client-would-not-see) merges without asking. Ask last, after CI passes and the independent review has been weighed. Other changes can merge while the Client reviews. When the Director is the Client, his standing direction supplies preview approval. Testing shows the combined changes. The product's tests and Launchplane's checks verify the release. If they miss a break, add a test for it.
 
 ## Also required
 
