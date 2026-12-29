@@ -9,7 +9,7 @@ from launchplane.record import Stands
 
 from .controllers import has_browser_session
 from .recovery import open_form
-from .release_time import ReleaseTime, time_choice
+from .release_time import ReleaseTime, time_ahead, time_choice
 from .requests import MoveRequest, records
 from .reviews import has_standing_acceptance, review_lock
 from .rollback import signed_in_director
@@ -17,9 +17,8 @@ from .store import CLEAR_RELEASE_WINDOW, RequestStore, is_planned, lock_requests
 
 
 def waits_until(row: MoveRequest) -> datetime | None:
-    at = row.release_at
     waits = row.stands == Stands.WAITING and row.lane == "production" and not row["attempt_ids"]
-    return at if waits and isinstance(at, datetime) and at > datetime.now(UTC).replace(tzinfo=None) else None
+    return time_ahead(row) if waits else None
 
 
 def accepted_by_reader(row: MoveRequest) -> bool:
@@ -54,7 +53,6 @@ class ReleaseSchedule(models.TransientModel):
     _description = "Change when a release goes live"
 
     request_id = fields.Many2one("launchplane.request", required=True, readonly=True, ondelete="cascade")
-    seen_at = fields.Datetime(readonly=True)
 
     def action_save(self) -> dict[str, Any]:
         self.ensure_one()
@@ -66,7 +64,7 @@ class ReleaseSchedule(models.TransientModel):
         if not can_change_time(row):
             raise UserError(self.env._("Too late to change it. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked = row.sudo()
-        if asked.release_at != self.seen_at:
+        if asked.release_at != self["seen_at"]:
             raise UserError(self.env._("The time changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked.release_at = at
         if is_planned(asked):

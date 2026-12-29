@@ -954,8 +954,8 @@ class TestReleaseStart(HttpCase):
                 self.assertIn("replaces", dialog["next_step"])
                 self.assertNotIn("error", self._press(dialog))
         newer = records(self.env, MoveRequest).search([("run", "=", str(RUN + 1))]).ensure_one()
-        self.assertEqual((newer.release_at, newer.release_replaces), (planned.release_at, planned.id))
-        self.assertEqual(planned.stands, Stands.WAITING, "It goes live as planned if the newer one can't be accepted.")
+        self.assertEqual(newer.release_at, planned.release_at)
+        self.assertEqual((planned.stands, planned["replaced_by_id"]), (Stands.REPLACED, newer))
         self.assertEqual(self._box(self.bot)["site_release_request"], newer.id)
 
     def test_the_page_and_home_say_when_another_backup_is_in_the_way(self) -> None:
@@ -1013,7 +1013,7 @@ class TestReleaseStart(HttpCase):
     def test_a_release_that_started_is_never_cancelled_or_reported_so(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
-        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"waiting_for": False, "retry_at": False})
+        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"attempt_ids": [fields.Command.create({})]})
         for started in changes:
             with self.subTest(started=started):
                 self._check_it_goes_on(started)

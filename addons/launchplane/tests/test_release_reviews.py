@@ -854,6 +854,7 @@ class TestReleaseReviews(HttpCase):
             row = self._accept_scheduled_release()
         self.product.write({"releases_held": True})
         self.assertNotIn("error", self._change_time(start="now"))
+        self.assertTrue(self._record()["can_change_time"], "The worker hasn't looked at it yet.")
         self.env.invalidate_all()
         self.assertIsNone(self.store.take_up(row.ids[0]))
         self.assertEqual((row.stands, row.error), (Stands.WAITING, RELEASE_HELD))
@@ -1092,6 +1093,18 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((row.stands, row.release_at, row.retry_at), (Stands.WAITING, planned.release_at, planned.release_at))
         self.assertEqual((planned.stands, planned["replaced_by_id"]), (Stands.REPLACED, row))
         self.assertIsNone(self.store.take_up(planned.ids[0]))
+
+    def test_a_window_with_the_old_time_never_replaces_a_release_that_was_moved(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            planned = self._accept_scheduled_release()
+            newer, reading = self._newer_review()
+            with patch.object(release_reviews, "observe", return_value=reading):
+                window = self._window("accept", newer.ids[0])
+                planned.release_at = cast(datetime, planned.release_at) + timedelta(days=1)
+                self.assertIn("error", self._send(window))
+        self.env.invalidate_all()
+        self.assertEqual((planned.stands, newer.decision), (Stands.WAITING, False))
 
     def test_a_planned_release_that_changed_behind_the_window_is_never_replaced(self) -> None:
         self._sign_in(self.client)
@@ -1615,38 +1628,38 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(requests.is_unopened_release(row))
         return row
 
-    def test_a_planned_release_keeps_its_place_until_the_newer_one_is_accepted(self) -> None:
+    def test_one_yes_never_leads_to_two_releases(self) -> None:
         admin = self._director()
         self.product.write({"client_id": admin["partner_id"].id})
         first = self._request_release_again("planned")
         first.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
         self._open_release(first, self.reading)
-        self.assertEqual(first.waiting_for, "Release window")
-        build = f"fixture@sha256:{'d' * 64}"
         asked = Asked(
             product=str(self.product.name),
             lane="testing",
             work=Work.MOVE,
-            build=build,
+            build=f"fixture@sha256:{'d' * 64}",
             release_changes="Newer",
             release_at=cast(datetime, first.release_at).replace(tzinfo=UTC),
         )
-        director, scope = admin.ids[0], (self.product.ids[0], self.product["client_id"].id)
+        agreed = asked.model_copy(update={"release_replaces": first.id})
+        director, scope = admin.ids[0], (self.product.ids[0], admin["partner_id"].id)
         with cast(TestCase, self).assertRaises(Refused):
             self.store.admit(asked, director, "unasked", release_scope=scope)
-        agreed = asked.model_copy(update={"release_replaces": first.id})
+        first.write({"attempt_ids": [fields.Command.create({})]})
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(agreed, director, "too-late", release_scope=scope)
+        first["attempt_ids"].unlink()
+        self.assertEqual(first.stands, Stands.WAITING)
         newer = records(self.env, MoveRequest).browse(self.store.admit(agreed, director, "agreed", release_scope=scope).id)
-        self.assertEqual((first.stands, newer.release_replaces), (Stands.WAITING, first.id))
-        tested = self._testing_request(build, requested=False)
-        tested.write({"stands": Stands.DONE, "release_verdict": "committed", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
-        reading = replace(self.reading, proof=replace(self.proof, build=build), testing=str(tested.generation))
-        self._open_release(newer, reading)
-        self.assertEqual((newer.stands, first.stands), (Stands.FAILED, Stands.WAITING), "The newer one never passed on fresh data.")
-        self._passed(self.backup, build)
-        newer = records(self.env, MoveRequest).browse(self.store.admit(agreed, director, "again", release_scope=scope).id)
-        self._open_release(newer, reading)
-        self.assertEqual((first.stands, first["replaced_by_id"]), (Stands.REPLACED, newer), newer["saved_error"])
-        self.assertEqual((newer.stands, newer.retry_at), (Stands.WAITING, first.release_at))
+        self.assertEqual((first.stands, first["replaced_by_id"], newer.stands), (Stands.REPLACED, newer, Stands.WAITING))
+        self.assertIsNone(self.store.take_up(first.ids[0]))
+        self.assertEqual(
+            self.store.admit(agreed, director, "agreed", release_scope=scope).id, newer.id, "A repeated yes is one release."
+        )
+        newer.record_end(Stands.CANCELLED)
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(agreed, director, "gone", release_scope=scope)
 
     def test_a_hotfix_goes_ahead_of_a_release_that_has_not_opened(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))

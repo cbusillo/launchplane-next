@@ -33,11 +33,12 @@ from .recovery import (
     opened_release,
     rejection_line,
 )
-from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired, still_ahead
-from .release_time import ReleaseTime, planned_release, replacing_line, time_choice
+from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
+from .release_time import ReleaseTime, planned_release, replacing_line, time_ahead, time_choice
 from .reports import FIRST_LIVE_RELEASE, LIVE, Product
 from .requests import MoveRequest, client_time, records
 from .reviews import ReleaseReview, current_review, has_standing_acceptance, was_told
+from .rollback import signed_in_director
 from .store import (
     RequestStore,
     automatic_request,
@@ -135,7 +136,7 @@ def asks_client(product: Product, build: str) -> bool:
 
 def client_time_ahead(product: Product, build: str) -> datetime | None:
     answered = standing_answer(product, build)
-    return still_ahead(decision_request(answered)) if answered else None
+    return time_ahead(decision_request(answered)) if answered else None
 
 
 def describe_press(product: Product, build: str, *, running: bool) -> str:
@@ -350,6 +351,8 @@ class ReleaseStart(models.TransientModel):
         product = records(self.env, Product).browse(self["product_id"].id)
         at = self.client_picked or (None if self.asks_client else cast(ReleaseTime, self)._release_at())  # pyright: ignore[reportPrivateUsage]
         replaces = None if self.asks_client else cast(ReleaseTime, self)._replaces()  # pyright: ignore[reportPrivateUsage]
+        if replaces and not signed_in_director():
+            raise UserError(self.env._("Only the Director can replace a waiting release."))  # pyright: ignore[reportUnknownMemberType]
         if product.releases_held:
             raise UserError(self.env._("Updates are paused."))  # pyright: ignore[reportUnknownMemberType]
         seen = (self.asks_client, self.client_picked or None)

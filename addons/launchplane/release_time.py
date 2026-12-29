@@ -45,6 +45,11 @@ def suggested_time(product: models.BaseModel, now: datetime) -> datetime | None:
     return next_night(client, now).replace(tzinfo=None)
 
 
+def time_ahead(row: MoveRequest) -> datetime | None:
+    at = row.release_at
+    return at if at and at > datetime.now(UTC).replace(tzinfo=None) else None
+
+
 def time_choice(product: models.BaseModel) -> dict[str, Any]:
     now = datetime.now(UTC)
     night = next_night(product["client_id"], now).replace(tzinfo=None)
@@ -52,12 +57,7 @@ def time_choice(product: models.BaseModel) -> dict[str, Any]:
     planned = planned_release(product)
     if at := time_ahead(planned):
         choice |= {"start": "pick", "pick_at": at}
-    return choice | {"replaces": planned.id}
-
-
-def time_ahead(planned: MoveRequest) -> datetime | None:
-    at = planned.release_at or None
-    return at if at and at > datetime.now(UTC).replace(tzinfo=None) else None
+    return choice | {"replaces": planned.id, "seen_at": planned.release_at}
 
 
 def planned_release(product: models.BaseModel) -> MoveRequest:
@@ -85,7 +85,9 @@ class ReleaseTime(models.AbstractModel):
     night_at = fields.Datetime(readonly=True)
     pick_at = fields.Datetime(string="Time")
     starts = fields.Char(compute="_compute_starts")
+    # The waiting release, and its time, as the person saw them.
     replaces = fields.Integer(readonly=True)
+    seen_at = fields.Datetime(readonly=True)
     hours = fields.Selection(HOURS, compute="_compute_starts")  # pyright: ignore[reportArgumentType]
 
     def _picked(self) -> datetime | None:
@@ -105,7 +107,7 @@ class ReleaseTime(models.AbstractModel):
     # Nothing is replaced that the window didn't name.
     def _replaces(self) -> int | None:
         planned = planned_release(self["product_id"])
-        if (planned.id or 0) != self.replaces:
+        if (planned.id or 0, planned.release_at) != (self.replaces, self.seen_at):
             raise UserError(self.env._("This changed while the window was open. Try again."))  # pyright: ignore[reportUnknownMemberType]
         return self.replaces or None
 

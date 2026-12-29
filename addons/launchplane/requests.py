@@ -220,7 +220,6 @@ class MoveRequest(models.Model):
     rollback_to_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     hotfix_hold_revision = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     release_at = fields.Datetime(string="Goes live", readonly=True, copy=False)
-    release_replaces = fields.Integer(readonly=True, copy=False)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)
@@ -658,7 +657,6 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "release_changes",
             "release_source",
             "release_at",
-            "release_replaces",
             "run",
             "generation",
             "stands",
