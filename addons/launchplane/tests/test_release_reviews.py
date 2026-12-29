@@ -126,6 +126,7 @@ from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
+    client_bar,
     control_request,
     event_intake,
     hotfix,
@@ -3658,15 +3659,24 @@ class TestReleaseReviews(HttpCase):
                 self.assertFalse(row.overdue, "An hour of another backup is not a stuck release.")
                 self.assertIn(OTHER_BACKUP, self._record()["details"])
                 self.assertEqual(self._record()["state"], "Waiting")
+                self.assertEqual(client_bar.accepted_stage(row["release_review_id"]), ("backup", None))
+            with patch.object(requests, "executor_running", return_value=False):
+                row.invalidate_recordset()
+                self.assertNotIn(OTHER_BACKUP, self._record()["details"], "A stopped worker is what holds it up now.")
             row.retry_at = False
         guest.snapshot.assert_not_called()
         self.assertFalse(row.release_pause_observed_at or row.release_switch_sent)
         guest.start_backup.return_value = self.snapshot
         guest.storage_busy.return_value = False
         guest.snapshot.return_value = None
-        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release again.")
         lanes.require_guest_release_backup(guest, target, lane, active, self.product.ids[0], Mock(generation=row.generation))
         guest.check_snapshot.assert_called_once()
+        self.store.end_other_backup(taken.attempt)
+        row.invalidate_recordset()
+        self.assertNotIn(OTHER_BACKUP, self._record()["details"], "The backup ended, so nothing says it is in the way.")
 
     def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
         active = self.production_source.model_copy(update={"data_set": None})

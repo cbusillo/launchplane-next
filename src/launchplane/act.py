@@ -23,6 +23,7 @@ from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import (
     OTHER_BACKUP,
     GuestBackup,
+    GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
     GuestSnapshotPending,
@@ -611,6 +612,16 @@ def check_guest_release_backup(
     return result
 
 
+def require_idle_storage(host: ContainerHost) -> None:
+    try:
+        guest = host.open_guest_backup()
+        busy = guest is not None and guest.storage_busy()
+    except (GuestBackupError, OSError) as error:
+        raise RefreshWaiting(str(error), "Storage operator") from error
+    if busy:
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
+
+
 def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool) -> None:
     if facts.data_set and not in_maintenance and guest.storage_busy():
         raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
@@ -922,6 +933,7 @@ class Lanes:
         save_deferral: Callable[[BackupRefusal], None] = lambda _refusal: None,
         release_reopening: Callable[[BackupRefusal], None] = lambda _refusal: None,
         resume_backup: Callable[[], None] | None = None,
+        require_idle_storage: Callable[[], None] | None = None,
         original: Product | None = None,
         testing_settings_change: bool = False,
         original_instance: RunningInstance | None = None,
@@ -1060,6 +1072,7 @@ class Lanes:
                     by,
                     check_host_backup,
                     resume_backup,
+                    require_idle_storage,
                     control=write_barrier is not None,
                     control_permission=control_permission,
                 )
@@ -1608,6 +1621,7 @@ class Lanes:
         by: Witness,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
+        require_idle_storage: Callable[[], None] | None,
         *,
         control: bool,
         control_permission: Callable[[str], str | None] | None,
@@ -1616,6 +1630,9 @@ class Lanes:
         self.check_release_close(by.generation, permission)
         if check_host_backup is not None:
             check_host_backup()
+        # Preparing the build can take long enough for the server's own backup to begin.
+        if require_idle_storage is not None:
+            require_idle_storage()
         if resume_backup is not None:
             resume_backup()
         self.check_release_close(by.generation, permission)

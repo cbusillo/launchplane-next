@@ -421,6 +421,7 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | `ready` | New version ready | |
 | `scheduled` | Goes live | when it starts |
 | `waiting` | Waiting for our team | |
+| `backup` | Waiting for another backup to finish | |
 | `going` | Going live now | |
 | `live` | Live since | when the release finished |
 | `failed` | Failed. The old version is still running. | |

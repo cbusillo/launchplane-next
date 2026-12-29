@@ -30,6 +30,7 @@ from launchplane.act import (
     recover_deferred_backup,
     release_backup_check,
     release_can_start,
+    require_idle_storage,
     settle,
     taken_and_told,
 )
@@ -545,6 +546,8 @@ class BedLanes(Lanes):
                     or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
 
+                self.store.end_other_backup(witness.attempt)
+
             def may_switch() -> str | None:
                 current = production.read(Scope(lane=(target.product, target.lane), storage=False))
                 return self.old_site_refusal(source, current.lane(target.product, target.lane), accepted) or forward()
@@ -577,6 +580,7 @@ class BedLanes(Lanes):
                     save_deferral=save_wait,
                     release_reopening=recovery.reopening,
                     resume_backup=recovery.resume if reopened else None,
+                    require_idle_storage=None if route.in_maintenance else partial(require_idle_storage, source),
                     original=original,
                     original_instance=(
                         serving

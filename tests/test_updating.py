@@ -37,7 +37,7 @@ from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
 from launchplane.gate import Answer as GateAnswer
 from launchplane.gate import GateAddressTaken
-from launchplane.guest_backup import GuestBackupUnavailable
+from launchplane.guest_backup import OTHER_BACKUP, GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -1179,6 +1179,24 @@ def test_a_control_release_without_odoo_checks_cannot_return_to_the_earlier_buil
         )
 
     assert not proxy.host.actions
+
+
+def test_a_backup_that_begins_while_the_build_is_prepared_never_closes_the_site(monkeypatch: pytest.MonkeyPatch) -> None:
+    current = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(current)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(current.product, current.lane)
+    original = lanes.read_product(current.product)
+    target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": original.settings_revision})
+    idle = Mock(side_effect=[RefreshWaiting(OTHER_BACKUP, "Launchplane"), None])
+    release = partial(lanes.move_with_backup, target, GENERATION, backup=(1, Mock()), original=original, require_idle_storage=idle)
+
+    with pytest.raises(RefreshWaiting, match=OTHER_BACKUP):
+        release(1, first())
+    assert proxy.written[address] == proxy.loaded_to(address) == old
+
+    assert release(2, Witness(generation=GENERATION, attempt=2)).outcome is Outcome.SWITCHED
+    assert idle.call_count == 2
 
 
 def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:

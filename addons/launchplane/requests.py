@@ -603,11 +603,12 @@ def invitation_check(row: MoveRequest) -> MoveRequest:
     return row.sudo().browse(opening.get("check") or []).exists()
 
 
-# The last attempt met other backup work. The words stay on the record, so they count only while nothing has changed yet.
+# Only while nobody has to act and nothing on the site has changed yet.
 def waits_for_other_backup(row: MoveRequest) -> bool:
     asked = row.sudo()
-    changed = asked.release_pause_observed_at or asked.release_switch_sent
-    return bool(asked.stands == Stands.WORKING and asked["saved_error"] == OTHER_BACKUP and not changed)
+    changed = asked.cancel_asked_at or asked.release_pause_observed_at or asked.release_switch_sent
+    waits = asked.stands == Stands.WORKING and asked["saved_error"] == OTHER_BACKUP and not changed
+    return bool(waits and asked.next_actor in (False, "Launchplane"))
 
 
 def release_check(row: MoveRequest) -> MoveRequest:

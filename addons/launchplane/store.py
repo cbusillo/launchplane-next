@@ -117,6 +117,7 @@ from .requests import (
     records,
     release_bound,
     wait_fingerprint,
+    waits_for_other_backup,
     with_history,
 )
 from .reviews import (
@@ -1601,6 +1602,11 @@ class RequestStore:
             if release.stands != Stands.WORKING or release.release_backup_task:
                 raise Interrupted("The release changed while starting its backup. Read its current request.")
             release.release_backup_task = task
+
+    def end_other_backup(self, attempt: int) -> None:
+        with self.open_attempt(attempt) as row:
+            if waits_for_other_backup(release := row["request_id"]):
+                release.write(CLEAR_RELEASE_WINDOW)
 
     def record_release_backup_wait(
         self,
