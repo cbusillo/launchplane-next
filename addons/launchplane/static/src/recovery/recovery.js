@@ -327,9 +327,10 @@ class WorkForm extends FormController {
         this.reloadSite = refresh;
         useListener(document, "visibilitychange", refresh);
         // An answer from a Client starts a request this page has not seen.
-        const followRelease = (ids) => {
+        const followRelease = (ids, { orAnother = false } = {}) => {
             const { data, resId, resModel } = this.model.root;
-            if (resModel === "launchplane.product" && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]) || ids.includes(data["site_step_request"]))) {
+            const shown = [data["site_release_request"], data["site_step_request"]].some((id) => ids.includes(id));
+            if (resModel === "launchplane.product" && !document.hidden && (shown || (orAnother && data["site_release_busy"]))) {
                 void showRelease(resId).catch(() => {});
             }
         };
@@ -342,12 +343,12 @@ class WorkForm extends FormController {
                 }
                 refresh();
             }
-            unsubscribeSteps = bus.subscribe("launchplane.step", followRelease);
+            unsubscribeSteps = bus.subscribe("launchplane.step", (ids) => followRelease(ids));
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
                 const { data, resId } = record;
                 const site = record.resModel === "launchplane.product";
-                followRelease(ids);
+                followRelease(ids, { orAnother: true });
                 const current = site ? [...(data["site_updates"]?.resIds || []), data["site_release_request"]] : [resId];
                 if (current.some((id) => ids.includes(id))) {
                     refresh();

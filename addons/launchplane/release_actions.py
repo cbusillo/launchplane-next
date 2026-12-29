@@ -1,22 +1,28 @@
-from collections.abc import Generator
-from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Self, cast
 
 from odoo import api, models
 
-from launchplane.instance import BACK_SOON, background_service_container_of
+from launchplane.control_roles import BACKGROUND_ROLES, control_background_name
+from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
+from launchplane.plan import DESTINATION_CHECK
 from launchplane.record import Reply
-from launchplane.telling import MERGE_DATA_LINE, TO_PUT_BACK
+from launchplane.steps import Check, GiveUp, OverlayStep
+from launchplane.telling import COPY_DATA_LINE, TO_PUT_BACK, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX
 
-from .requests import EventRecord, MoveRequest
+from .requests import AttemptRecord, EventRecord, MoveRequest
+
+MERGE_LINE = named(OverlayStep("merge", "", ""))
+GIVE_UP_LINE = named(GiveUp(""))
+BACKGROUND_NAMES = tuple(control_background_name("", role) for role in BACKGROUND_ROLES)
 
 
 def confirmed_at(event: EventRecord) -> datetime | None:
     reply = Reply.model_validate(event["saved_outcome"] or {})
-    return (reply.read_back_at or reply.at) if reply.made or reply.already or reply.read_back_at else None
+    at = (reply.read_back_at or reply.at) if reply.made or reply.already or reply.read_back_at else None
+    return at.replace(tzinfo=at.tzinfo or UTC) if at else None
 
 
 # What a release calls the version it brings and the one it replaces.
@@ -26,35 +32,50 @@ def version_names(job: MoveRequest) -> tuple[str, str]:
     return ("earlier version", "newer version") if job["rollback_to_id"] else ("new version", "old version")
 
 
+# What a release has done and is doing, told only from what it recorded.
 class ReleaseReading:
     def __init__(self, job: MoveRequest) -> None:
         self.original = str(job.release_original)
         self.coming, self.leaving = version_names(job)
         self.started: set[str] = set()
-        self.merged = self.opened = False
+        self.merged = self.returned = False
+        self.closed: datetime | None = None
+        self.opened: datetime | None = None
         self.now = ""
+        attempts: AttemptRecord = job["attempt_ids"]
+        for attempt in attempts:
+            # Whatever the last attempt was doing, it does no longer.
+            self.now = ""
+            for event in attempt["event_ids"]:
+                self.read(event)
 
     def read(self, event: EventRecord) -> None:
         did, sent = str(event["saved_did"]), cast(dict[str, Any], event["saved_action"] or {})
         if "web_address" in sent:
-            self.read_route(sent["to"], confirmed=confirmed_at(event) is not None)
+            self.read_route(sent.get("to"), confirmed_at(event))
+        elif event["saved_error"] or did.startswith(GIVE_UP_LINE):
+            self.now = ""
         elif did.endswith(TO_PUT_BACK):
             self.now = f"Putting the {self.leaving} back."
         elif "verb" in sent:
-            self.read_command(sent["verb"], str(sent["container"]))
-        elif not event["saved_error"]:
+            self.read_command(str(sent["verb"]), str(sent.get("container")))
+        else:
             self.read_line(did)
 
-    def read_route(self, to: str | None, *, confirmed: bool) -> None:
+    def read_route(self, to: str | None, at: datetime | None) -> None:
         if to == BACK_SOON:
-            if confirmed:
+            if at:
                 self.now = "" if self.opened else "Copying the data."
+                self.closed, self.opened = self.closed or at, None
+        # The old version is back, so nothing has finished.
         elif to == self.original:
-            self.now = "" if confirmed else f"Putting the {self.leaving} back."
-            self.merged = self.opened = False
+            self.now = f"The {self.leaving} is back." if at else f"Putting the {self.leaving} back."
+            if at:
+                self.closed = self.opened = None
+                self.returned, self.merged = True, False
         elif to:
-            self.opened = self.opened or confirmed
-            self.now = "" if confirmed else "Opening the site."
+            self.now = "" if at else "Opening the site."
+            self.opened = at or self.opened
 
     def read_command(self, verb: str, container: str) -> None:
         if verb == "start":
@@ -63,50 +84,44 @@ class ReleaseReading:
             self.now = f"Removing the {self.leaving}."
 
     def starting(self, container: str) -> str:
-        if container in (self.original, background_service_container_of(self.original)):
+        if container.startswith(self.original) and not self.returned:
             return f"Putting the {self.leaving} back."
+        if container.endswith(BACKGROUND_NAMES):
+            return "Turning scheduled jobs back on."
         if container.endswith(MODULE_UPDATE_SUFFIX):
             return "Updating the copy."
-        if container.endswith(background_service_container_of("")):
-            return "Turning scheduled jobs back on."
+        if DESTINATION_CHECK in container:
+            return "Checking where the keys lead."
         self.started.add(container)
         return "Testing it once more." if self.merged else f"Testing the {self.coming}."
 
     def read_line(self, did: str) -> None:
-        if did.startswith(MERGE_DATA_LINE):
+        if did.startswith(COPY_DATA_LINE):
+            self.now = "Preparing the copy."
+        elif did.startswith(MERGE_LINE):
             self.merged = True
-        elif any(did.startswith(f"check {container} at ") for container in self.started):
+        elif any(did.startswith(named(Check(container, ""))) for container in self.started):
             self.now = "Opening the site." if self.merged else "Putting the updated data in place."
 
 
-# Told only from what the release recorded. Empty when no action says more than the request itself does.
-def under_way(job: MoveRequest) -> str:
-    reading = ReleaseReading(job)
-    for event in job["attempt_ids"]["event_ids"]:
-        reading.read(event)
-    return reading.now
-
-
-# A page that shows the release reads its line again only when this says something else.
-@contextmanager
-def telling_each_step(attempts: models.BaseModel) -> Generator[None]:
-    jobs = attempts.sudo()["request_id"].filtered_domain([("lane", "=", "production"), ("work", "=", Work.MOVE)])
-    before = {job: under_way(job) for job in jobs}
-    yield
-    if changed := [job.id for job, told in before.items() if under_way(job) != told]:
-        cast(Any, attempts.env.ref("base.group_system"))._bus_send("launchplane.step", changed)
-
-
+# The page reads the records itself, so recording an action never waits for or fails on what they say.
 class RecordedAction(models.Model):
     _inherit = "launchplane.event"
 
+    def _tell_open_pages(self) -> None:
+        jobs = self.sudo()["attempt_id"]["request_id"].filtered_domain([("lane", "=", "production"), ("work", "=", Work.MOVE)])
+        if jobs:
+            cast(Any, self.env.ref("base.group_system"))._bus_send("launchplane.step", jobs.ids)
+
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
-        with telling_each_step(self.env["launchplane.attempt"].browse([vals["attempt_id"] for vals in vals_list])):
-            # noinspection PyTypeChecker,PyUnresolvedReferences
-            return super().create(vals_list)
+        # noinspection PyTypeChecker,PyUnresolvedReferences
+        events = super().create(vals_list)
+        events._tell_open_pages()
+        return events
 
     def write(self, vals: dict[str, Any]) -> Literal[True]:
-        with telling_each_step(self["attempt_id"]):
-            # noinspection PyUnresolvedReferences
-            return super().write(vals)
+        # noinspection PyUnresolvedReferences
+        written = super().write(vals)
+        self._tell_open_pages()
+        return written

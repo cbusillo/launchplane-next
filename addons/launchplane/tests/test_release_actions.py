@@ -9,7 +9,7 @@ from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 from launchplane.telling import TO_PUT_BACK
 
-from ..release_actions import under_way
+from ..release_actions import ReleaseReading
 
 # The order one ordinary release of an Odoo site recorded, and the second of each.
 ORDINARY = (
@@ -79,51 +79,87 @@ class TestReleaseActions(TransactionCase):
         event.invalidate_recordset(["create_date"])
         return event
 
+    @staticmethod
+    def now(job: Any) -> str:  # noqa: ANN401
+        return ReleaseReading(job).now
+
     def test_the_line_changes_only_when_the_release_starts_something_else(self) -> None:
         job, line = self.release(), ""
         changed: list[int] = []
-        with patch.object(type(self.env["res.groups"]), "_bus_send") as told:
-            for second, did in ORDINARY:
-                self.record(job, second, did)
-                if (now := under_way(job)) != line:
-                    changed.append(second)
-                    line = now
-        self.assertEqual(changed, [7, 28, 39, 47, 65, 76, 78, 80, 91])
-        self.assertEqual(told.call_args_list, [call("launchplane.step", job.ids)] * len(changed))
+        for second, did in ORDINARY:
+            self.record(job, second, did)
+            if (now := self.now(job)) != line:
+                changed.append(second)
+                line = now
+        self.assertEqual(changed, [7, 17, 28, 39, 47, 65, 76, 78, 80, 91])
+
+    def test_each_action_and_its_answer_reach_the_pages_of_administrators_for_a_release_only(self) -> None:
+        job, testing = self.release(), self.release(lane="testing")
+        with patch.object(type(self.env["res.groups"]), "_bus_send", autospec=True) as told:
+            self.record(testing, 1, ("start", "new"))
+            self.assertFalse(told.call_args_list)
+            opening = self.record(job, 1, ("route", "new"), confirmed=False)
+            opening.write({"outcome": {"made": True, "at": self.began.isoformat()}})
+        self.assertEqual(told.call_args_list, [call(self.env.ref("base.group_system"), "launchplane.step", job.ids)] * 2)
 
     def test_a_route_change_nobody_confirmed_does_not_say_the_site_closed_or_opened(self) -> None:
         job = self.release()
         closing = self.record(job, 1, ("route", BACK_SOON), confirmed=False)
-        self.assertFalse(under_way(job))
+        self.assertFalse(self.now(job))
         closing.write({"outcome": {"read_back_at": self.began.isoformat()}})
-        copying = under_way(job)
+        copying = self.now(job)
         self.assertTrue(copying)
         opening = self.record(job, 9, ("route", "new"), confirmed=False)
-        self.assertNotIn(under_way(job), ("", copying))
+        self.assertNotIn(self.now(job), ("", copying))
         opening.write({"outcome": {"made": True, "at": self.began.isoformat()}})
-        self.assertFalse(under_way(job))
+        self.assertFalse(self.now(job))
+
+    def test_a_refusal_or_a_new_attempt_ends_what_the_line_said(self) -> None:
+        endings: tuple[tuple[Did, str | bool], ...] = (
+            ("check new at /web/login", "It did not answer."),
+            (("start", "new-plain"), "Docker refused."),
+            ("give the copy up: It did not answer.", False),
+        )
+        for did, error in endings:
+            with self.subTest(did=did):
+                job = self.release()
+                for second, before in ORDINARY[:10]:
+                    self.record(job, second, before)
+                self.assertTrue(self.now(job))
+                self.record(job, 47, did, error=error)
+                self.assertFalse(self.now(job))
+                job.stands = "failed"
+        job = self.release()
+        for second, before in ORDINARY[:10]:
+            self.record(job, second, before)
+        job.write({"attempt_ids": [fields.Command.create({})]})
+        self.assertFalse(self.now(job))
 
     def test_every_way_back_to_the_old_version_reads_the_same_until_it_is_back(self) -> None:
-        for back in (("start", "old"), ("route", "old"), f"start the database old-database{TO_PUT_BACK}"):
-            with self.subTest(back=back):
-                job = self.release()
-                for second, did in ORDINARY[:10]:
-                    self.record(job, second, did)
-                testing = under_way(job)
-                self.record(job, 47, "check new at /web/login", error="It did not answer.")
-                self.assertEqual(under_way(job), testing, "A failed check alone does not put anything back.")
-                self.record(job, 48, back, confirmed=False)
-                self.assertEqual(under_way(job), "Putting the old version back.")
-                self.record(job, 60, ("route", "old"))
-                self.assertFalse(under_way(job))
-                job.stands = "failed"
+        returning, jobs = set[str](), set[str]()
+        for back in (("start", "old"), ("start", "old-background-service"), ("route", "old"), f"start old-database{TO_PUT_BACK}"):
+            job = self.release()
+            for second, did in ORDINARY[:10]:
+                self.record(job, second, did)
+            forward = self.now(job)
+            self.record(job, 48, back, confirmed=False)
+            returning.add(self.now(job))
+            self.record(job, 60, ("route", "old"))
+            self.assertNotIn(self.now(job), {"", forward, *returning})
+            self.record(job, 61, ("start", "old-background-service"))
+            jobs.add(self.now(job))
+            job.stands = "failed"
+        self.assertEqual((len(returning), len(jobs)), (1, 1))
+        self.assertFalse(returning & jobs)
 
     def test_a_key_change_and_going_back_never_speak_of_a_new_version(self) -> None:
         live = self.release(stands="done")
+        without_update = (*ORDINARY[:6], *ORDINARY[9:])
         for values in ({"settings_source_id": live.id}, {"rollback_of_id": live.id, "rollback_to_id": live.id}):
-            job, said = self.release(**values), set[str]()
-            for second, did in ORDINARY:
+            job, said = self.release(**values), list[str]()
+            for second, did in without_update:
                 self.record(job, second, did)
-                said.add(under_way(job))
+                said.append(self.now(job))
+            self.assertGreater(len(set(filter(None, said))), 5)
             self.assertFalse([line for line in said if "new version" in line or "old version" in line])
             job.stands = "done"
