@@ -56,7 +56,7 @@ A move does not answer success while the lane's web address does not answer a re
 
 A `503` means the move stopped where it was with nothing switched, the gate has confirmed that, and what the move made is gone. Its request has failed, and it is safe to ask again. A build Docker answers it does not have ends this way; a host that does not answer leaves the request working. A lane's requests are worked one at a time, and a newer one that asks for something else [cancels](requests.md#cancelling) a move whose routes file is not renamed yet: the instance it started is removed and the web address never moves.
 
-**The check.** The proxy requests `http://<instance>:<port><health path>`, the path real traffic takes. The instance passes once it has answered with a 2xx for 3 s without a failure, and fails if it has not passed after 20 s, with the last error. An instance of the Odoo kind must then pass [the check of its kind](odoo.md#the-check), run once inside it. The candidate of [a release that updates](odoo.md#a-release-that-updates), and no other instance, must also be the process that was started: one that has passed all of it still fails if Docker has started it again since, and `error` says how often. Before switching, the candidate must also serve a nonempty product page. Once the new route is loaded, Launchplane visits the public address. It verifies the responding route's instance header, rejects a stock nginx page and compares the page text and script and stylesheet references with the candidate. A wrong page or an unsuccessful HTTP response records `public check failed` with the committed switch and leaves the prior instance intact. The result names the responding container when the response identifies an instance on the lane. If either page cannot be read or the response lacks the instance header, the worker reads the route and probes again. Each reread counts toward the 50-step attempt limit. If the page is still unconfirmed at that limit, the request stays working for the next attempt. A bed publishing its proxy on a different address can set `LAUNCHPLANE_PUBLIC_ORIGIN`. The request still uses the lane's Host header.
+**The check.** The proxy requests `http://<instance>:<port><health path>`, the path real traffic takes. The instance passes once it has answered with a 2xx for 3 s without a failure, and fails if it has not passed after 20 s, with the last error. A live-update port is watched beside the page and data checks and must have answered for its last 3 s when they are done. A slower one has 20 s from then. An instance of the Odoo kind must also pass [the check of its kind](odoo.md#the-check), run once inside it. The candidate of [a release that updates](odoo.md#a-release-that-updates), and no other instance, must also be the process that was started: one that has passed all of it still fails if Docker has started it again since, and `error` says how often. Before switching, the candidate must also serve a nonempty product page. Once the new route is loaded, Launchplane visits the public address. It verifies the responding route's instance header, rejects a stock nginx page and compares the page text and script and stylesheet references with the candidate. A wrong page or an unsuccessful HTTP response records `public check failed` with the committed switch and leaves the prior instance intact. The result names the responding container when the response identifies an instance on the lane. If either page cannot be read or the response lacks the instance header, the worker reads the route and probes again. Each reread counts toward the 50-step attempt limit. If the page is still unconfirmed at that limit, the request stays working for the next attempt. A bed publishing its proxy on a different address can set `LAUNCHPLANE_PUBLIC_ORIGIN`. The request still uses the lane's Host header.
 
 **The old instance** is retired once the switch is loaded: Docker sends the image's stop signal, waits up to 30 s, then kills and removes it. A product must finish its requests in flight and exit on its stop signal. A request that needs longer than 30 s after the switch is cut off.
 
@@ -117,9 +117,20 @@ gated release path. A build rollback keeps the serving address. Point DNS and th
 outside proxy to the lane separately. Configure the outside proxy to pass the
 original Host through to the lane proxy, including on WebSocket requests.
 Launchplane verifies the responding page through the lane proxy with that Host
-and links to the address once the route is loaded. Preview addresses continue
-to use their existing entry point. Before downgrading Launchplane to a version
+and links to the address once the route is loaded. Before downgrading Launchplane to a version
 that expects single-host routes, clear the extra addresses through lane moves.
+
+Previews answer under their product's own preview address, kept on the product as
+**Previews**. With `https://shop-preview.example.com` there, preview 17 answers at
+`https://pr-17.shop-preview.example.com`. The next move of a preview installs it
+beside the internal name. Every product already has this address, its wildcard
+name and its certificate at the outside proxy. When a product's previews move to
+Launchplane, make one change there: point the existing wildcard at the server that
+holds them, and pass the original Host through. Previews still open on the old
+server stop answering at that moment, so close them or let them finish first. To
+undo it, point the wildcard back. Keep a product's previews on one server. Anyone
+who has the address can open a preview, as on Testing. A product without the
+address has previews on their internal names only.
 
 - Routes are one file per lane, such as `testing.test-bed-site.test.yml`, in the folder `routes` of the volume `launchplane-proxy-routes`. Retiring a lane deletes its file.
 - The gate's folder `gate` is beside `routes` in the same volume, so the gate's rename stays inside one file system. Reading where visitors go fetches the folder `routes` and nothing else, also while the proxy is stopped.
@@ -176,8 +187,31 @@ release, made while the old site's route already serves.
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
 2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
-3. Register the site as **Live**, the default for a site already in use. Put the build the old site runs on
-   Testing and request the release.
+3. Register the site as **Live**, the default for a site already in use, with **Host** set to the production server.
+   Set the public production address, and any `production_alias`, exactly as staged. Then an administrator posts
+   `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where production runs, and nothing
+   moves it afterward, so check **Host** first.
+4. Assign Testing to another server, because `stage` refuses one that already has a lane. Request the release by
+   putting the build the old site runs on Testing: post `{"run": <number>, "release_changes": "<what changes>"}` to
+   `/lanes/<product>/testing/move`.
+
+Compare the old container's variable names with `production_settings` first. Launchplane refuses a declared file that is
+missing. It cannot know about a variable nobody declared, and the page can pass its check while the forms fail.
+
+GitHub keeps a run's publishing manifest for 90 days by default. After that Launchplane cannot verify the run. For an
+older build, leave `publisher` out of the description until the takeover is done and send
+`"build": "<image>@<digest>"` in place of `run`. Launchplane signs in to the registry only for a run, so have the host
+operator pull a private image on the Testing server first. After adding `publisher`, start the next release through the
+API too. The site page cannot tell what changed since a build it never saw a run for.
+
+A production host without `uv` can run `stage` and `check` from Launchplane's own image:
+
+```sh
+docker run --rm -i --user 0 --network host \
+  -v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro \
+  --entrypoint /venv/bin/python LAUNCHPLANE_IMAGE \
+  -m launchplane.prepare_serving_route stage /dev/stdin < site.json
+```
 
 The review holds the old site's exact route and build. If either changes, request a new review. The old site must be one
 container on the production host, or a Swarm service that runs one there. Launchplane refuses one that keeps files in a

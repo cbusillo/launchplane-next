@@ -25,6 +25,7 @@ access_staff_testing_hold,Staff changes testing holds,launchplane.lane.registrat
 access_client_registered_lanes,Client reads product lanes,launchplane.lane.registration,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
 access_agent_registered_lanes,Seat reads registered lanes,launchplane.lane.registration,launchplane.group_agent,r,"[('product_id', 'access', 'read')]"
 access_admin_attach_host,Administrator attaches prepared hosts,launchplane.host,base.group_system,cr,
+access_admin_changes,Administrator reads and merges a site's open changes,launchplane.change,base.group_system,crud,"[('create_uid', '=', user.id)]"
 access_admin_site_power,Administrator gives a site more power,launchplane.site.power,base.group_system,cr,
 access_admin_site_slow,Administrator reads why a site is slow,launchplane.site.slow,base.group_system,cr,
 access_admin_release_start,Administrator releases an update,launchplane.release.start,base.group_system,cru,
@@ -40,3 +41,8 @@ access_watch_registration,Watch reads registered lanes,launchplane.lane.registra
 access_watch_requests,Watch reads requests,launchplane.request,launchplane.group_watch_viewer,r,
 access_watch_backups,Watch reads backup evidence,launchplane.backup,launchplane.group_watch_viewer,r,
 access_watch_hosts,Watch reads hosts,launchplane.host,launchplane.group_watch_viewer,r,
+access_agent_assistant_waits,Seat reads who is waiting,launchplane.assistant.wait,launchplane.group_agent,r,"[('product_id', 'access', 'read')]"
+access_client_questions,Client reads what they are asked,launchplane.client.question,launchplane.group_client,r,"[('client_id', '=', user.partner_id.id), ('product_id', 'access', 'read')]"
+access_admin_urgent_questions,Administrator reads an urgent fix they are asked about,launchplane.client.question,base.group_system,r,"[('client_id', '=', user.partner_id.id), ('kind', '=', 'urgent')]"
+access_client_answers,Client answers a question,launchplane.client.answer,launchplane.group_client,cru,"[('create_uid', '=', user.id)]"
+access_admin_answers,Administrator answers an urgent fix,launchplane.client.answer,base.group_system,cru,"[('create_uid', '=', user.id)]"

@@ -481,6 +481,7 @@ def builds(lane: None) -> Iterator[dict[int, str]]:
         remove_builds()
 
 
+@pytest.mark.isolated_bed(shared_as="the_field")
 def test_7_the_old_build_serves_the_website_route_on_data_that_lacks_the_field(builds: dict[int, str]) -> None:
     serving, field = read_fixture_lane(), in_database(serving_data_set(), READ_THE_FIELD)
     said("7. Original", state=lane_state(), website=site_status("/"), field_in_its_database=field, **serving)
@@ -504,6 +505,7 @@ def read_fixture_lane() -> dict[str, str]:
 
 
 @pytest.mark.usefixtures("builds")
+@pytest.mark.isolated_bed(shared_as="the_field")
 def test_8_an_update_that_fails_starts_no_web_process_of_the_new_build_and_the_old_build_serves_and_takes_a_write() -> None:
     original = read_fixture_lane()
     in_database(serving_data_set(), REFUSE_THE_FIELD)
@@ -535,6 +537,7 @@ def test_8_an_update_that_fails_starts_no_web_process_of_the_new_build_and_the_o
     assert partners_written() == [f"{PARTNER}after its update failed"]
 
 
+@pytest.mark.isolated_bed(shared_as="the_field")
 def test_9_the_update_is_committed_before_the_first_web_process_of_the_new_build_which_then_serves_the_website_route(
     builds: dict[int, str],
 ) -> None:
@@ -630,6 +633,7 @@ def test_9_the_update_is_committed_before_the_first_web_process_of_the_new_build
     assert partners_written() == [f"{PARTNER}after its update failed"]
 
 
+@pytest.mark.isolated_bed(shared_as="the_field")
 def test_10_the_new_build_serves_again_after_a_restart_and_on_a_database_it_initialized_itself(builds: dict[int, str]) -> None:
     serving = read_fixture_lane()["instance"]
     on_scratch(f"docker restart {serving}")

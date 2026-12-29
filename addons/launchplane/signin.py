@@ -11,11 +11,15 @@ from odoo.exceptions import AccessDenied
 from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
+from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
-from .controllers import IncomingHTTP, current
+from .controllers import IncomingHTTP, client_home, current
 from .people import Configuration, is_seat, production_id
+from .reports import ARCHIVED_TOO
 
 HOME = "/odoo/launchplane-home"
+# Where Odoo opens when nobody asked for a page.
+STARTS = (HOME, "/odoo", "/web")
 
 
 class SignInRequest(Protocol):
@@ -25,6 +29,7 @@ class SignInRequest(Protocol):
 
 class WebRoot(Protocol):
     def index(self, s_action: str | None = None, db: str | None = None, **kwargs: object) -> http.Response: ...
+    def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response: ...
 
 
 def local_destination(target: object) -> str:
@@ -42,6 +47,15 @@ class ProductionLogin(AuthentikOAuthLogin):
         if os.getenv("PLATFORM_INSTANCE") == "prod" and not current.session.uid:
             return http.Response(status=HTTPStatus.UNAUTHORIZED)
         return cast(WebRoot, super()).index(s_action=s_action, db=db, **kwargs)
+
+    @http.route()
+    def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response:
+        # Home is the Director's. A Client starts on their own site.
+        if current.httprequest.path.rstrip("/") in STARTS and current.session.uid:
+            client = current.env(user=current.session.uid)
+            if is_client(client):
+                return http.Response(status=303, headers={"Location": client_home(client)})
+        return cast(WebRoot, super()).web_client(s_action=s_action, **kwargs)
 
     @http.route()
     def authentik_login(self, **kwargs: object) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -62,6 +76,11 @@ class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_fallback_partner_id = fields.Many2one("res.partner", copy=False, groups=fields.NO_ACCESS)
+
+    # Production signs in only accounts it already has. A Client the company names in Authentik gets one on the first visit.
+    @property
+    def _authentik_callback_mode(self) -> str | None:
+        return "provision" if self.env.context.get("launchplane_client_sign_in") else None  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
     def _check_credentials(self, credential: dict[str, Any], env: Any) -> dict[str, Any]:  # noqa: ANN401
         if is_seat(self.env(user=self, su=False)):
@@ -107,9 +126,10 @@ class Users(models.Model):
     @api.model
     def _auth_oauth_signin(self, provider: int, validation: dict[str, Any], params: dict[str, Any]) -> str | None:
         # The shared callback refreshes the token before it reconciles groups.
+        users = self.with_context(launchplane_client_sign_in=self._signs_in_as_client(provider, validation))  # pyright: ignore[reportUnknownMemberType]
         with self.env.cr.savepoint() as attempt:
             # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
-            login = cast(str | None, super()._auth_oauth_signin(provider, validation, params))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            login = cast(str | None, super(Users, users)._auth_oauth_signin(provider, validation, params))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             if not login:
                 attempt.rollback()
             return login
@@ -120,6 +140,24 @@ class Users(models.Model):
         if not validation.get("email"):
             normalized.pop("email_verified", None)
         return normalized
+
+    # Only an account that is a Client, or can only become one, has its groups read from Authentik.
+    def _signs_in_as_client(self, provider: int, validation: dict[str, Any]) -> bool:
+        # noinspection PyUnresolvedReferences
+        if self.env["auth.oauth.provider"].sudo().browse(provider)["name"] != self._authentik_provider_name():  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            return False
+        claims = self._normalize_authentik_validation(validation)
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        _, named = self._authentik_group_mappings(claims)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        granted, client = cast(models.BaseModel, named)["odoo_groups"], self.env.ref("launchplane.group_client")
+        if granted["all_implied_ids"] - client["all_implied_ids"]:
+            return False
+        linked = fields.Domain("oauth_provider_id", "=", provider) & fields.Domain("oauth_uid", "=", claims.get("user_id"))
+        account = self.with_context({"active_test": False}).search(linked)  # pyright: ignore[reportUnknownMemberType]
+        if not account:
+            return granted == client
+        only_a_client = not (account["all_group_ids"] - client["all_implied_ids"])
+        return is_client(account.env(user=account.ids[0], su=False)) or (granted == client and only_a_client)
 
     def _is_client_signup(self, provider: int, validation: dict[str, Any]) -> bool:
         # noinspection PyUnresolvedReferences
@@ -162,10 +200,8 @@ class Users(models.Model):
         address = email_normalize(email)  # pyright: ignore[reportUnknownVariableType]
         if not isinstance(address, str) or not address:
             raise AccessDenied()
-        products = self.env["launchplane.product"].sudo().with_context({"active_test": False})  # pyright: ignore[reportUnknownMemberType]
-        products = products.search([("client_id.email_normalized", "=", address)])
-        contact = products["client_id"]
-        if len(contact) != 1 or not contact.active or contact.user_ids:
+        contact = first_visitor(self.env, address)
+        if not contact:
             raise AccessDenied()
         return contact
 
@@ -186,7 +222,7 @@ class Users(models.Model):
         return oauth_user["partner_id"] != previous_contact
 
     def _link_client(self, user: models.BaseModel, validation: dict[str, Any]) -> None:
-        if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id)], limit=1):
+        if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id), ARCHIVED_TOO], limit=1):
             return
         contact = self._matched_client(validation)
         contact.write({"user_ids": [fields.Command.link(user.ids[0])]})

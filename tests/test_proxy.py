@@ -9,12 +9,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Collection
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, Unpack
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import pytest
 from docker import DockerClient
@@ -33,6 +35,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     WrittenRoute,
+    events_port_for,
     new_generation,
 )
 from launchplane.judge import is_loaded_as_written
@@ -97,15 +100,23 @@ def test_a_host_full_of_slow_web_addresses_stops_at_one_deadline_with_no_checks_
     assert stopped == started
 
 
-def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline() -> None:
+def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_clock = time.monotonic
+    started = real_clock()
+    arrived: list[float] = []
+
+    def clock_from_arrival() -> float:
+        return started + (real_clock() - arrived[0] if arrived else 0)
+
+    monkeypatch.setattr(time, "monotonic", clock_from_arrival)
+
     async def check() -> None:
-        received = asyncio.Event()
         disconnected = asyncio.Event()
 
         async def silent_docker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
                 await reader.readuntil(b"\r\n\r\n")
-                received.set()
+                arrived.append(real_clock())
                 if not await reader.read():
                     disconnected.set()
             finally:
@@ -121,9 +132,10 @@ def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline() -> None:
             with closing(DockerClient(base_url=endpoint, version=DOCKER_API_VERSION)) as client:
                 host = ContainerHost(client, endpoint)
                 with pytest.raises(ContainerHostError, match="inventory deadline"):
-                    await host.check_addresses(PROXY_NAME, ["one"], visit, time.monotonic() + 2)
-            assert received.is_set()
-            await asyncio.wait_for(disconnected.wait(), timeout=1)
+                    # Docker's client gets this rounded up to 2 whole seconds, so the deadline comes first.
+                    await host.check_addresses(PROXY_NAME, ["one"], visit, time.monotonic() + 1.1)
+            assert arrived
+            await asyncio.wait_for(disconnected.wait(), timeout=2)
 
     asyncio.run(check())
 
@@ -776,6 +788,108 @@ def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monke
     with pytest.raises(CheckFailed, match="attachment mismatch"):
         ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], updated_copy=True)
     assert next(host.answers, None) is None
+
+
+class SiteBesideItsPage(ProxyHost):
+    """Live updates answer in the given spans of a clock that only sleep moves. The page and data checks end at `page_done`."""
+
+    def __init__(
+        self, page_done: float, *answering: tuple[float, float], failure: Exception | None = None, probe_seconds: float = 0
+    ) -> None:
+        super().__init__({})
+        self.probe_seconds = probe_seconds
+        self.now, self.page_done, self.answering, self.failure = 0.0, page_done, answering, failure
+        self.page: Future[None] = Future()
+
+    def run_in(self, container: str, command: list[str]) -> CommandResult:
+        asked = urlsplit(command[-1])
+        assert (container, asked.port, asked.path) == (PROXY_NAME, events_port_for(80), "/websocket/health")
+        if self.probe_seconds:
+            self.sleep(self.probe_seconds)
+        answers = any(start <= self.now < end for start, end in self.answering)
+        return CommandResult(0, "") if answers else CommandResult(1, "Connection refused")
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        if self.now >= self.page_done and not self.page.done():
+            if self.failure is None:
+                self.page.set_result(None)
+            else:
+                self.page.set_exception(self.failure)
+
+    def seconds_to_pass(self) -> float:
+        proxy = TraefikProxy(self, steady_seconds=3, check_deadline_seconds=20, sleep=self.sleep, clock=lambda: self.now)
+        proxy.check_websocket("candidate", 80, beside=self.page)
+        return self.now
+
+
+def test_live_updates_steady_beside_the_page_add_no_wait_of_their_own() -> None:
+    site = SiteBesideItsPage(8, (1, 99))
+    assert site.seconds_to_pass() == site.page_done
+
+
+def test_live_updates_that_dropped_out_beside_the_page_must_be_steady_again() -> None:
+    back_at = 7
+    seconds = SiteBesideItsPage(8, (1, 6), (back_at, 99)).seconds_to_pass()
+    assert seconds - back_at == pytest.approx(3, abs=0.5)
+
+
+def test_live_updates_slower_than_the_page_keep_their_whole_deadline() -> None:
+    page_done, last_moment = 15, 15 + 19.5
+    seconds = SiteBesideItsPage(page_done, (last_moment, 99)).seconds_to_pass()
+    assert seconds - last_moment == pytest.approx(3, abs=0.5)
+
+
+def test_a_stalled_probe_beside_the_page_does_not_spend_the_live_updates_deadline() -> None:
+    site = SiteBesideItsPage(30, (31, 999), probe_seconds=25)
+    assert site.seconds_to_pass() > site.page_done
+
+
+def test_live_updates_that_never_answer_fail_at_their_own_deadline() -> None:
+    site = SiteBesideItsPage(15)
+    with pytest.raises(CheckFailed, match="Connection refused"):
+        site.seconds_to_pass()
+    assert site.now - site.page_done == pytest.approx(20, abs=0.5)
+
+
+def test_a_failed_page_ends_the_watch_on_live_updates_at_once() -> None:
+    site = SiteBesideItsPage(8, failure=CheckFailed("The page is empty"))
+    with pytest.raises(CheckFailed, match="The page is empty"):
+        site.seconds_to_pass()
+    assert site.now == site.page_done
+
+
+def test_an_updated_copy_begins_its_page_data_and_live_updates_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ProxyHost({})
+    together = threading.Barrier(3, timeout=5)
+    begun: set[str] = set()
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        part = "data" if container != PROXY_NAME else str(urlsplit(command[-1]).port)
+        if part not in begun:
+            begun.add(part)
+            together.wait()
+        return CommandResult(0, "")
+
+    monkeypatch.setattr(host, "run_in", answer)
+    proxy = TraefikProxy(host, steady_seconds=0, sleep=lambda _: None)
+    proxy.check_instance("candidate", "/", ["verify"], updated_copy=True, events=True)
+
+
+@pytest.mark.parametrize("refusing", ["page", "live updates", "data"])
+def test_a_site_with_live_updates_opens_only_when_every_part_answers(monkeypatch: pytest.MonkeyPatch, refusing: str) -> None:
+    host = ProxyHost({})
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        live = str(events_port_for(80)) in command[-1]
+        part = "data" if container != PROXY_NAME else "live updates" if live else "page"
+        return CommandResult(int(part == refusing), f"{part} refused")
+
+    monkeypatch.setattr(host, "run_in", answer)
+    with pytest.raises(CheckFailed, match=f"{refusing} refused"):
+        TraefikProxy(host, steady_seconds=0, check_deadline_seconds=0.2, sleep=lambda _: None).check_instance(
+            "candidate", "/", ["verify"], events=True
+        )
 
 
 def test_an_instance_that_never_answers_fails_its_check_with_the_proxys_error() -> None:

@@ -16,13 +16,13 @@ PUBLIC_ADDRESS_REQUIRED: Final = "Set the product's Website before releasing its
 
 class Outcome(StrEnum):
     SWITCHED = "switched"
+    CHECKED = "checked"
     PUBLIC_CHECK_FAILED = "public check failed"
     UNCHANGED = "unchanged"
     REPAIRED = "repaired"
     SERVING = "serving"
     CHECK_FAILED = "check failed"
     NOT_UPDATED = "not updated"
-    REFRESH_UNAVAILABLE = "refresh unavailable"
     BACKGROUND_SERVICE_FAILED = "background service failed"
 
 
@@ -197,6 +197,8 @@ class OpenControlDatabase:
 @dataclass(frozen=True)
 class DisarmControlBarrier:
     database: str
+    fenced_attempt: int | None = None
+    candidate: str | None = None
 
 
 @dataclass(frozen=True)

@@ -336,7 +336,7 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_c
         assert on_control(f"docker inspect --format '{{{{.State.Running}}}}' {worker}").strip() == "false"
         card = renewal_card(host)
         assert card["condition"] in {"Stuck", "Down"}, card
-        assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
+        assert product in card["product_names"] and "worker is stopped" in card["problem"].lower(), card
 
 
 @pytest.mark.parametrize("aged", ["original", "staged"])
@@ -471,7 +471,7 @@ record.write_text(json.dumps(document))
 """,
         )
         [late] = rpc(staff, "launchplane.host", "read", [[host], ROLE_FIELDS])["result"]
-        assert late["condition"] in {"Stuck", "Down"} and "behind its check window" in late["problem"]
+        assert late["condition"] in {"Stuck", "Down"} and "renewal is late" in late["problem"]
         agent = int(people["agent"]["user"])
         condition = odoo_shell(
             f"import os\nos.environ['LAUNCHPLANE_HOST_OPERATIONS'] = '1'\n"
@@ -743,6 +743,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
 ) -> None:
     host = attach()
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
+    someone_needed = "Needs an agent"
     with people_on_host(host) as people, ExitStack() as restore:
         visitors = [people[key]["login"] for key in ("first", "second")]
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
@@ -762,8 +763,8 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
             renew_server_for_proof()
             with stopped_executor():
                 renew_due_for_proof()
-                role_failure = renewal_card(host)
-                assert "executor" in role_failure["problem"] and "administrator" in role_failure["problem"]
+                problem = renewal_card(host)["problem"]
+                assert any("executor" in line and someone_needed in line for line in problem.splitlines()), problem
                 on_control(credential(f"{root}/current"))
             with held_docker_call(lambda container: executor_wait(root, container), on_control) as (name, call):
                 renew_due_for_proof()
@@ -776,7 +777,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
         assert peer(docker_start) == previous_docker
         assert visitor_state(visitors) == state
         after = renewal_card(host)
-        assert "days" in after["expiry"] and "days" in after["issuer_expiry"] and "acts next" not in after["problem"], after
+        assert "days" in after["expiry"] and "days" in after["issuer_expiry"] and someone_needed not in after["problem"], after
         on_control(credential(f"{root}/current"))
         print(f"Two independent visitor loops recorded {[len(loop.answers) for loop in loops]} successful visits.")  # noqa: T201
         assert all(loop.answers and not loop.failures for loop in loops), [(len(loop.answers), loop.failures) for loop in loops]

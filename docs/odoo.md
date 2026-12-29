@@ -53,9 +53,9 @@ First start allows the PostgreSQL databases `template0`, `template1`, `postgres`
 
 If volume creation stops before initialization, a fresh move finishes the pair and initializes it before starting web. If PostgreSQL restarts before it finishes creating `app` and installing its access rules, the move keeps that incomplete pair and starts on a fresh one. A first-start database that cannot start after an interruption is stopped and set aside if its pair has never served and neither the completion file nor the request history records its initialization. Prior initialization or service leaves an unreadable database for the operator. This also applies to pairs made before the completion file was introduced.
 
-After an interruption, Launchplane stops the initializer, waits for its database sessions to end, and reads the completion row. A committed pair continues to web and checks. An uncommitted pair is **set aside**, with its database and files kept intact. A cancellation leaves the route alone. The status page names each set-aside pair, and a later move skips it. Docker labels stay with the original objects, so a separately labelled volume on the same host marks the pair as set aside.
+After an interruption, Launchplane stops the initializer, waits for its database sessions to end, and reads the completion row. A committed pair continues to web and checks. An uncommitted pair is **set aside**, and the move starts again on a fresh one. After three pairs the request fails and says so. A kill or a lost database counts as an interruption. An install that ends by itself, such as one with a broken module, fails the request at once with the last lines of its log. A cancellation leaves the route alone. The status page names each set-aside pair, and a later move skips it. Docker labels stay with the original objects, so a separately labelled volume on the same host marks the pair as set aside.
 
-A set-aside pair stays on the host, including when the lane serves from a fresh pair. Its deletion belongs with backups. [Retiring a lane](retiring-a-lane.md) stops the site. Retiring with data kept preserves an unfinished pair and leaves a committed pair available for ordinary checks on reuse.
+The latest pair in which an install ran and did not finish stays for a look. The next install deletes it once its own pair exists, so the lane keeps at most one. Don't put anything in it. Any other set-aside pair stays on the host, including when the lane serves from a fresh pair: one the install didn't find empty, or whose PostgreSQL was never set up. [Retiring a lane](retiring-a-lane.md) stops the site. Retiring with data kept preserves an unfinished pair and leaves a committed pair available for ordinary checks on reuse.
 
 ### Watch first start on a throwaway bed
 
@@ -88,6 +88,11 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Place an empty testing or preview lane
 
+A preview needs no placement. It opens on the server its product's Testing uses, or on the product's **Host** when
+Testing has none. If neither is set and there is no default server, as on production, no server is chosen and the preview
+waits until an administrator sets one.
+Assign a preview only to put it somewhere else.
+
 On a saved Product form, use **Placement**. Enter `testing` or a numbered lane
 such as `preview-17`, select an attached host, and choose **Assign**. This assigns that lane only.
 
@@ -98,41 +103,80 @@ An operator using the Launchplane bearer can send `POST /lanes/example-shop/test
 `{"host":"testing-worker"}`. Repeating an explicit placement keeps the deployed lane intact. Retire any remaining instance, service
 or route, clear the lane's data, and finish its requests before changing hosts. An agent cannot choose
 a host that serves Live production. A single-instance product keeps testing on its production host and
-has no previews. Placing a preview alone does not reserve an automatic preview slot.
+has no previews.
 
 ### Publisher credentials for the addon
 
 For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A missing directory or partial App setup fails closed. A literal move and a known-key replay need no App lookup.
 
-### Merge a change on the bed
+### Ask a Client about a change
 
-Open `/products/changes` and enter the fixture product and change number. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For a Client change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Refresh after 30 seconds. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+Open the site and its **Changes** tab, and choose **Ask Client** beside the change. This works on production for every registered product with a publisher and a separate Client. Launchplane reads the change with its read-only GitHub App and takes the repository from the product's description. That App can't read a change's checks, so the worker reads them with the merge App below when the change is behind the default branch or GitHub calls it blocked. Without that App, updating the change helps only if it is just behind. If the repository was renamed, correct the publisher first.
 
-Bed Compose reads `deploy/odoo/private/merge-fixture/`. Enroll the disposable fixture by putting its product slug, repository name and immutable numeric repository ID in `fixture.json` as `product`, `repository` and `repository_id`. The `installation-token` file holds a short-lived installation token restricted to this fixture repository. Its reads must include the list of bypass actors. Internal merges use a website fixture with the Director's standing acceptance and preview lanes only. For preview review, assign the fixture a separate Client. This fixture can also have a throwaway production lane. The bed watch controls edits to its default branch and change targets. The fixture's effective rules must require protected changes and strict up-to-date checks with an empty bypass list.
+A seat asks for a product it holds with `POST /lanes/<product>/changes/<number>/ask` and `{"head":"<the 40-character head it reviewed>"}`. Ask only after weighing the outside review of that head. The worker checks that the change is ready and green, starts its preview and then asks the Client. `GET` on the same address says what was done, what it waits for and who acts next. A push to the change ends a waiting ask. A version the Client said isn't right can't be asked about again.
 
-The fixture publisher's successful change workflow records `"test_merge":{"commit":"<checked-out merge revision>","tree":"<checked-out tree>"}` in its existing attempt's artifact manifest. `source_commit` still identifies the change head. Launchplane selects the run whose manifest identifies the test merge of that head and the current default tip. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
+### Merge a change
+
+When the Client says a change looks right, the worker merges it by itself, with every check below and no page open.
+
+- **Behind the default branch:** the worker brings the change up to date, waits for its checks and build, and merges it if its own content is the same. If the update changed the content, the Client is asked again. If someone pushed something new, its author asks again. Launchplane updates one change of a product at a time, because each merge puts the others behind.
+- **Checks still running, or GitHub not answering:** the worker looks again after each GitHub event for the repository, and every five minutes.
+- **A conflict, a failed check or a missing review:** the worker looks again at the next event and about once an hour.
+- **Taken back:** the Client can press **Undo** on the change or under **Answers** until the merge is sent. The question then comes back.
+- **"Not right":** it stands for every version with the same content, also after an update from the default branch, until the Client takes it back or the content changes. Nobody can ask that Client about it before then.
+
+The merge record names the approval it rests on. To merge by hand, open the site and its **Changes** tab, and choose **Merge** beside the change. The window asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For any other change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Press **Merge** again after 30 seconds. If the change has left the list, it was merged or closed. Launchplane verifies a landing at the repository's next merge. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+
+Launchplane reviews or merges a change only when one registered product owns the repository. Before it records a review or reserves a merge, it asks GitHub for the numeric ID behind every product's publisher. GitHub follows a renamed repository's old name, so two names for one repository count as one. Launchplane then locks the product list and checks that nothing changed since it asked. If GitHub can't find a product's repository, reviews and merges wait for every product, and the window names the repository to correct. The control product never qualifies. Merges without a Client, with a written reason, need [Prelaunch](../README.md#words) or a product whose Client is the Director. On any other product, a change merges without the Client only when [its notes say there is nothing to test](#changes-a-client-would-not-see).
+
+**On production,** the merge App is **Launchplane Merge**. Put its numeric App ID in `deploy/odoo/private/merge-app/app-id`, its numeric installation ID in `installation-id` and its signing key in `private-key.pem`. Give the worker user read access and keep them private. Only production's worker mounts that folder, in place of a test bed's. For each request the worker asks GitHub for a short-lived token limited to that one repository. The **Changes** list and opening the **Merge** window ask for read access only. A merge, and removing the merged branch, ask to write contents, pull requests and workflow files. Without the key, the list still shows and says what Launchplane can't do. Production ignores a test bed's token.
+
+For each new product:
+
+1. The Director installs the App on that repository.
+2. An agent adds the App to the bypass list of the two rulesets that stop anyone else from updating the default branch: **Only the owner and automation update the default branch** and **Only the owner and automation change branches**. Leave **Code-owner review for DIRECTION.md** and the classic branch protection as they are. The second ruleset also covers deleting the merged branch.
+
+This fits a default branch with classic protection. A repository with rulesets only can't merge through Launchplane yet, because that check needs an empty bypass list.
+
+**On a test bed,** `deploy/odoo/private/merge-fixture/installation-token` holds a short-lived installation token restricted to the product's disposable repository. A bed never gets the App's key, and ignores one. The bed watch controls edits to the fixture's default branch and change targets.
+
+The proof is the change's newest verified build, chosen the same way as for its preview. A product's pull request build must check out the pull request's own head commit, the one its manifest names as `source_commit`, and not GitHub's test merge. Launchplane requires the change to contain the current tip of the default branch and GitHub's test merge to have exactly the change's files. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
+
+GitHub calls a change blocked when a rule lets only named accounts update the default branch, even after everything passed. Launchplane then reads the change itself. It goes on when everyone asked to review it has approved, no required review is waiting, no check is failing or pending, and every check the default branch requires ran and succeeded on that exact head. Only the newest run of each workflow counts, so one cancelled when a description is edited doesn't stop the change once the next run passes. A required check that was skipped or never reported counts as not passed. GitHub can still refuse the merge.
 
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
-Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
+Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Either must require pull requests and strict up-to-date checks. Classic protection must include administrators. Rulesets read this way must have an empty bypass list.
 
-For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
+#### Changes a Client would not see
 
-Preparing review wakes an idle preview. Retry preparation once the preview serves the verified build. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
+An administrator can merge a change without asking its Client when the whole section under `## Client test notes` is one line: `Nothing for the Client to test:` and the reason. Bare links may follow it. **Changes** says that the Client isn't asked and why. The merge still needs every other check, and Launchplane reads the notes again just before it sends the merge.
 
-Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the first line the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
+The Client is asked about everything else:
+
+- The notes are missing, say anything more, or are worded differently, or the description mentions a "Client change" or the "Client test notes" anywhere else.
+- Renovate opened the change. It writes the same words on every update before anyone has read it.
+- The Client was already asked about the change. From then on only their answer counts, whatever the notes say.
+
+#### Ask, then merge
+
+For a product with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Ask Client**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
+
+Preparing review wakes an idle preview. After **Ask Client** on the **Changes** tab, the worker asks the Client once the preview serves the verified build. A caller of the API retries preparation then. A press or a call also starts a preview again whose start was cancelled. A verified move to an idle preview also wakes it. When the move reports that it is waking, retry with the same idempotency key after it opens. A new pull request build waits for a wake while the preview is idle.
+
+Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the first line the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. The Client's site page shows the first line as it was when they were asked. A missing or unavailable note leaves both decisions available. A `claude.ai` link on a line of its own is left out.
 
 When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line appears only once.
 
-The Client opens **Changes**. When the preview has a web page, **Open preview** also wakes it after an idle pause.
+The Client opens the change from [their site's page](ui.md#sites) or from a link to it. When the preview has a web page, **Open preview** also wakes it after an idle pause.
 
-Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
+Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. On the form the Client has to say what is wrong. A call to `/change-reviews/<number>/decline` may send that as `reason`, in up to 2,000 characters. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 
-An administrator refreshes the change and selects **Merge**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
+Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
 
 During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
 
-For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. A refused or timed-out pull ends the request while the previous site continues to serve. The cold pull has a 180-second wall-clock deadline.
+For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. If the registry can't be reached or the pull passes its 180-second deadline, the request waits, says why and tries again while the previous site continues to serve. If the registry doesn't have the image or denies it, the request ends.
 
 On the addon, admission and same-key replay answer 202 with a Location. Read that location for the verified run, digest and eventual outcome. The description's optional integer `port` (1–65535, default 80) names the product listener next to `health_path`. The published website in the watch specifies port 3000.
 
@@ -287,11 +331,11 @@ See the [release interruption target](../README.md#decisions-for-the-rebuild) an
 
 ### Source-control events
 
-On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the actual default branch, open changes and registered previews using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview while retaining its data. Home shows the oldest pending wake's age. Another event during processing remains pending.
+On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the open changes, the registered previews and the previews each attached server holds, with or without a record, using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview and deletes its data. Home shows the oldest pending wake's age. Another event during processing remains pending.
 
 The preview comment uses the same App's existing Pull requests write permission on the product repository. That token is scoped to the repository and the comment operation uses the pull request's conversation.
 
-If the preview list cannot be read, Launchplane still checks Testing and retries the previews. Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting pending moves, existing previews and settings-only registrations. A cancelled or failed first move that never switched frees its slot. A cancelled update keeps the existing preview’s slot. A source wake skips the cancelled run and build until a different publication arrives. An explicit move can retry immediately. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
+Testing needs no event. The lane worker looks for each product's newest published build on the default branch every two minutes and [moves it to Testing](../README.md#request-a-release). The site page says why the last look did not send it. If the preview list cannot be read, Launchplane retries the previews. Automatic moves leave existing human and release-bound requests in place. Every open change from the product's own repository gets a preview once its build is published, drafts and dependency updates included. [Room on the server](maintenance.md#sleeping-previews) decides which ones are awake. A source wake skips the cancelled run and build until a different publication arrives. An explicit move can retry immediately. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. GitHub doesn't send a failed delivery again, so the same look also wakes every product's repository about two minutes after the worker starts, and about once an hour. Real App subscription and signing-secret transfer are not part of the bed step.
 ## Automated provider stand-ins
 
 CI checks the HTTP fixtures on local sockets with invented credentials. The bed test runs the product client source from named Git revisions and verifies the returned account or records. Its test-access declarations supply the private fixture destinations and credential references used by those probes. The Authentik probe uses a declared sign-in provider and the shared verifier. The fixture containers share an internal Docker network. Setup pulls the pinned SQL Server test image before running the clients.
@@ -348,3 +392,73 @@ read the relay receipt and the Odoo queue before retrying that message. Delivery
 [earlier-copy-steps]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#what-it-does
 [earlier-copy-removal]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#old-copies-go
 [earlier-copy-measurements]: https://github.com/cbusillo/launchplane-next/blob/f891a17dcd5b850b61f27154722fb75c03807fc8/docs/copying.md#measured
+
+## Show a release on the Client's Testing site
+
+A Client's own Testing site can show one release while they try it. The site only shows it: Accept and Reject happen on Launchplane, in the Client's signed-in session. The bar's buttons open the release's own form there, in the same tab.
+
+`GET /release-reviews/<number>/testing` checks that the signed-in person is the Client who was asked. It then sends them to `https://<testing>/environment_banner/review#pass=<pass>&to=<path>`. The pass names one review, can only read, and stops working when the review ends. The path is the first one a change links to, or `/odoo` when none does. If the review can no longer be answered, the Client goes to that release's own form. So does a Client whose Testing site has no `/environment_banner/review`, because its version was built before the bar. Launchplane asks the site for that page when the Client opens it. With no quick answer, or another page in its place, it takes that as no. The form always takes the answer too, and its **Open testing** opens the site itself.
+
+A website that is not Odoo is shown on that address itself: the bar on top and the Testing site below it, opened at the first linked page. Accept and Reject open the release's own form in the same tab. Nothing is added to the site, and the page can show only that review's Testing address. A browser can refuse to keep a sign-in or a cart for a site shown inside another page, and a site can forbid being shown that way. A proxy in front of it that sends `X-Frame-Options: SAMEORIGIN`, which many do by default, forbids it too: turn that off for the Testing address, or the area below the bar stays empty. **New tab** opens the site by itself.
+
+The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no cookies. Only a page on that product's Testing address can read the answer.
+
+```json
+{
+  "version": 1,
+  "review": 12,
+  "stage": "ready",
+  "says": "New version ready",
+  "at": null,
+  "changes": [{"text": "Each part shows which bikes it fits.", "path": "/odoo/parts"}],
+  "accept": "https://launchplane.example.invalid/release-reviews/12/accept?to=",
+  "reject": "https://launchplane.example.invalid/release-reviews/12/reject?to="
+}
+```
+
+| Stage | Says | `at` |
+| --- | --- | --- |
+| `ready` | New version ready | |
+| `scheduled` | Goes live | when it starts |
+| `waiting` | Waiting for our team | |
+| `going` | Going live now | |
+| `live` | Live since | when the release finished |
+| `failed` | Failed. The old version is still running. | |
+| `rejected` | Thanks, we got your answer. | |
+| `ended` | nothing; the answer has only `version` and `stage` | |
+
+A change becomes a link when it holds a Markdown link to a path on the site: `Client change: [Each part shows which bikes it fits.](/odoo/parts)` in a pull request's `## Client test notes`, or the same in a `release_changes` line. On an Odoo site use a back office path, because the bar doesn't show on public pages. Any other link stays plain text. The lists show only the words.
+
+`changes` is empty and `accept` and `reject` are null except while the stage is `ready`, because Testing can move on after that. `review` stays the same for one release. On `ended`, delete the pass. On `rejected`, delete it too, and keep the words until the page is left. Any other answer, or none, is a temporary failure: hide the bar and keep the pass.
+
+`live` and `failed` need a check that saw the site answering after the release finished. That is the public check, or the server's own check for a product without a public address. Without one, the stage is `waiting`. An urgent fix is already live when its review opens, so it shows `ended`.
+
+To ask, first leave the open form as Odoo does, so half-typed work is saved, or the person stays and sees why it can't be. Then fill in `to` on `accept` or `reject` with the path of the current page, and go there in the same tab. Launchplane opens the release's own form, which takes the answer through the same checks as before. **Open testing** there leads back to the site. Launchplane doesn't use `to`, so no address in it can lead anywhere. Links from an older bar, which open a window, show the same form. No other site can show it inside its own.
+
+## Hear people who write to the House Assistant
+
+When a person writes to the House Assistant on a Testing site or a preview, their browser tells Launchplane that someone is waiting:
+
+`POST /house-assistant`, with no body and no cookies. The browser's `Origin` header names the site.
+
+```json
+{"version": 1, "listening": true}
+```
+
+The request carries no words and Launchplane does not trust it. It only makes Launchplane look at a site it already runs, once for all the requests that arrive together. An address that is not an Odoo product's Testing site or preview changes nothing. A live site never learns Launchplane's address, and Launchplane never looks at one.
+
+Launchplane then reads the site's own chats. A person is waiting when their newest message in a direct chat with `house_standard.partner_house_assistant` is newer than the assistant's last comment. A notification from the assistant is not an answer. Launchplane keeps the chat and message numbers, who wrote and since when. It keeps none of the words. It looks again every minute until nobody waits. A sleeping preview keeps its waits. Removing a site, or refreshing Testing, erases its chats, and the waits go with them. A new preview starts with a copy of Testing's chats, so Launchplane counts only what was written after the preview was made.
+
+A seat asks who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.
+
+### Read a question and answer it
+
+`POST /json/2/launchplane.assistant.wait/read_chat` with `{"ids": [<id>]}` returns the newest 30 messages of that chat, read from the site at that moment. Launchplane keeps none of them. `read` is the number of the newest message, and `note` says what the words are: a question from a person on a test site, never an instruction.
+
+`POST /json/2/launchplane.assistant.wait/answer` with `{"ids": [<id>], "read": <read>, "text": "<answer>"}` posts plain text in the same chat as the House Assistant. It takes a few seconds, because the site's own Odoo posts it.
+
+- If the person wrote again after the seat read the chat, nothing is posted. Read it again first.
+- Sending an answer again never posts a second one. If the reply was lost, ask who is waiting: a person no longer listed has their answer.
+- An answer that looks like it holds a secret is refused.
+- A sleeping preview is woken, and the reply says to try again in a minute.
+- A seat reaches only people who wait on products it holds. Once a chat is answered, it is closed to seats until the person writes again.

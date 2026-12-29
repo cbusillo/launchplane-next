@@ -96,11 +96,12 @@ A login the server answered as made or removed, and a making read back, are the 
 
 `POST /requests/<id>/cancel` cancels one request, and nothing else cancels one: a newer request for the lane waits behind the request at work, and [replaces](#asking) only one that waits. What a cancel means depends only on where the request is:
 
-- **Waiting:** it ends as `cancelled`. Nothing was done.
+- **Waiting:** it ends as `cancelled`. Nothing was done. For Testing, an administrator can also press **Cancel** on the request in Odoo while it waits.
 - **A move being worked:** the call itself carries the cancel to [the gate](the-move.md#the-gate) on the container host before it answers, and there either the cancel or the rename of the routes file wins, never both. A cancel counts from the moment it passes the gate, not from the moment it is written to the record: one that is on record and has not reached the gate when the switch passes it is told too late.
   - **The cancel wins** when the gate has no verdict for the request's generation. The gate then says `abandoned` for good, no switch of it can rename, and the worker puts the lane back: it removes what the generation made and nothing else. The request ends as `cancelled`. A Launchplane killed just after the cancel won, also before the call was answered, puts the lane back when it takes the request up again.
   - **The cancel is too late** once the gate says `committed`, also while the proxy has not loaded the renamed file and the old build still answers. The call answers `409` at once, `cancel_refused` says the rename was the boundary, and the release is finished as asked, also after a kill.
   - **The gate gives no answer,** since the host cannot be reached or the gate's command fails: the call answers `503` with the reason. The cancel stays asked in the record and is carried to the gate again by the worker of the request, where it wins or is too late like any other.
+- **Launchplane updating itself:** the existing request saves the cancel for the control host. It answers `503` while the gate has yet to confirm. Check the request to see whether the cancel won or the switch had already committed.
 - **A retire, or beginning or ending maintenance, being worked:** the request is marked in the record. Its worker reads the mark before its next action and puts the lane back, or finds it too late and says why in `cancel_refused`.
 - **Ended:** nothing changes.
 
@@ -140,7 +141,7 @@ The Seat can cancel or give up its own such request when the existing checks all
 
 In order:
 
-1. **It looks at this lane only, and starts nothing.** An open attempt is refused unless the stopped executor identified this request at its crash limit. The lane lock still has to be free and the host must show the request can be ended safely. A stopped proxy is not started, and the give-up is refused.
+1. **It looks at this lane only, and starts nothing.** A request being worked is refused: its lane lock has to be free and the host must show the request can be ended safely. A stopped proxy is not started, and the give-up is refused.
 2. **It fences the request's attempts at [the gate](the-move.md#the-gate),** as taking a request up does. A switch or a change of the route that an attempt sent, and that has not run yet, changes nothing when it does. A refused give-up may leave them fenced, which changes nothing for the request: its next attempt is a new one.
 3. **It asks the gate for the request's release.** A move the gate answers `committed` for has switched and is finished as asked, and is not given up.
 4. **It reads the lane.** Give-up goes on only where the lane is as the request would leave it, or as it was before the request:
@@ -162,18 +163,18 @@ The separate Odoo executor runs four worker threads. It leaves one turn availabl
 
 The request form and API show the reason, next actor, when the wait began and when it is expected to end. The default work window is 60 seconds. The administrator can set `launchplane.expected_work_seconds` in Odoo System Parameters. A request waiting behind another uses the later of its own admission and the preceding attempt's start.
 
-After ten crashes in five minutes the executor stops. The request view, API and worker log identify the request if the open attempts identify a single recurring request. With an administrator's scoped bearer, give that request up using the number shown:
+Docker starts the executor again after every crash. A request it was working on is taken up again at once. From its third crash in a row, the request waits a minute, then twice as long after each crash, up to 16 minutes. Such requests are tried one after another, so checks, alerts and other requests run in between. The request view and API say so. A request that can't be read is passed over and named in the worker's log. To stop trying, give the request up with an administrator's scoped bearer:
 
 ```sh
 curl -fS -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/requests/$REQUEST/give-up"
 ```
 
-The same gate and lane checks apply. Once the request ends, start the executor from the installed `deploy/odoo` directory. Run `./upgrade-offline --guard docker compose start worker`. An explicit start after a crash stop begins a new crash window.
+The same gate and lane checks apply.
 
 
 - **A lane's turn** is a PostgreSQL advisory lock held by a connection of its own for as long as the request is worked. When the work ends or Launchplane dies, the connection closes and the turn is free. No transaction is open and no row is locked while Launchplane talks to the container host. Before each action on the host the worker asks that connection whether it still holds the lock, and when it does not it stops without acting and writes nothing more; the request is then taken up again as interrupted.
 - **After a restart, with nobody calling,** a request found working with nobody holding its lane's turn was interrupted. The worker ends that attempt as `interrupted`, begins a new one, reads the host and decides from what is there, as asking again always did. It does not go on from where the last attempt was.
-- **The executor takes up interrupted requests again.** A crash stop leaves the request at work until the control administrator gives it up or restarts the executor. The next request waits behind it. Each attempt appears in the request form and API.
+- **The executor takes up interrupted requests again.** The next request on its lane waits behind it. Each attempt appears in the request form and API.
 - **A request that cannot be ended yet is left open.** Its attempt ends as `unfinished`. The request's `error` gives the reason and `retry_at` shows when it is eligible again. Each retry reads the host and takes precedence over newer work on the lane. A refusal from the host ends it as `failed` with the host's error. See [how a move may end](the-move.md#what-it-does).
 - **A lost switch reply** leaves the result open. The next attempt reads the route from the host and credits the original switch. If an unexpected error escapes after a confirmed switch, the worker checks the lane once more under the same lock. A second unexpected error ends the request as failed. A confirmed failure ends it immediately.
 - **A change of a lane's route that was sent and has not run cannot arrive under a later request.** A retire and beginning or ending maintenance change the route by an [edit at the gate](the-move.md#the-gate). When a request is taken up, its attempts are read from the record under its lane's turn. One that has an earlier attempt is fenced through it before it reads its lane, since a Launchplane that was killed may have sent an edit. So a command Docker accepted and that runs late has either been made by then, and is read with the lane, or changes nothing. An attempt that sent an edit and got no answer never ends its request: the attempt ends as `unfinished`, and the next one fences it, reads the route and goes on from what is there, to the end of the maintenance or the retire. A request on its first attempt asks the gate for no fence. While the gate gives no answer to a fence nothing is done on the host, the attempt ends as `unfinished`, and the lane takes no other request. The gate is a command in the proxy's container, so a proxy that is not running is started to ask it. Giving a request up fences its attempts too, before it reads the lane.
@@ -270,4 +271,4 @@ Use the [assigned Odoo bed](what-is-running.md#choosing-the-test-bed), then run:
 LAUNCHPLANE_EXECUTOR_PROOF=1 uv run pytest -v tests/test_bed_requests.py tests/test_bed_lanes.py tests/test_bed_odoo_executor.py
 ```
 
-The outage test stops control PostgreSQL and verifies that only an error is returned while the website keeps serving. It then reuses the same key after recovery. The crash test drives the worker to its restart limit and checks the wait shown by the web process, then starts the worker and polls that request to completion.
+The outage test stops control PostgreSQL and verifies that only an error is returned while the website keeps serving. It then reuses the same key after recovery. The crash test makes one request crash the worker each time, checks that another lane still finishes, then gives the request up.

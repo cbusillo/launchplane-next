@@ -2,12 +2,13 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import partial, wraps
 from importlib import import_module
 from time import monotonic
-from typing import Any
+from typing import Any, override
 
 from githubkit import GitHub
 
@@ -28,6 +29,15 @@ _logger = logging.getLogger(__name__)
 admitting = ContextVar("admitting", default="")
 working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
+# The worker is its container's first process, and Linux ignores a kill that process sends itself.
+CRASHED = 137
+
+
+# A look reads storage in a thread of its own, and a hold must still know which lane that thread works for.
+class LaneThreads(ThreadPoolExecutor):
+    @override
+    def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
+        return super().submit(copy_context().run, partial(fn, *args, **kwargs))
 
 
 def track_lane(admit: Callable[..., Any], scope: ContextVar[str]) -> Callable[..., Any]:
@@ -121,12 +131,10 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def lose_inventory(
-    inventory: Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead | None], DataSet],
-) -> Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead | None], DataSet]:
+    inventory: Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead], DataSet],
+) -> Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead], DataSet]:
     @wraps(inventory)
-    def read(
-        host: ContainerHost, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
-    ) -> DataSet:
+    def read(host: ContainerHost, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead) -> DataSet:
         target = f"{working.get()}/{data.data_set}"
         if consume("lose-inventory", target):
             observed = FolderRead("", None, "", error="The bed lost the storage inventory reply.")
@@ -163,10 +171,18 @@ def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
     return open_reader
 
 
+def crash_on_request(carry: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(carry)
+    def carried(lanes: Any, request: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if (HOLDS / f"crash-on-{request.id}").exists():
+            os._exit(CRASHED)
+        return carry(lanes, request, *args, **kwargs)
+
+    return carried
+
+
 def install() -> None:
     running_worker = "lane_worker" in sys.argv and "--host-operations" not in sys.argv
-    if running_worker and (HOLDS / "crash-worker").exists():
-        raise SystemExit(71)
     git_host.reader = use_recorded_publisher(git_host.reader)
     git_host.public_reader = use_recorded_publisher(git_host.public_reader)
     HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
@@ -175,12 +191,14 @@ def install() -> None:
     store.admit = track_lane(store.admit, admitting)
     store.transaction = hold_transaction(store.transaction)
     proxy.switch = hold_switch(proxy.switch)
-    host = import_module("launchplane.container_host").ContainerHost
+    container_host = import_module("launchplane.container_host")
+    container_host.ThreadPoolExecutor = LaneThreads  # pyright: ignore[reportAttributeAccessIssue]
+    host = container_host.ContainerHost
     host.run_in = delay_delivery(host.run_in)
     api = import_module("docker").APIClient
     api._get_raw_response_socket = record_switch_port(api._get_raw_response_socket)
     host.read_folder_data = lose_inventory(host.read_folder_data)
-    worker.carried_out = track_lane(worker.carried_out, working)
+    worker.carried_out = track_lane(crash_on_request(worker.carried_out), working)
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):

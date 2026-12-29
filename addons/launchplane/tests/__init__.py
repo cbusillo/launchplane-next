@@ -1,5 +1,11 @@
 from . import (
+    test_approved_merges,
+    test_assistant_answers,
+    test_assistant_waits,
     test_boundary,
+    test_client_bar,
+    test_client_questions,
+    test_client_tickets,
     test_contacts,
     test_decisions,
     test_event_intake,
@@ -18,12 +24,19 @@ from . import (
     test_running,
     test_seats,
     test_signin,
+    test_site_changes,
     test_sites,
     test_views,
 )
 
 __all__ = [
+    "test_approved_merges",
+    "test_assistant_answers",
+    "test_assistant_waits",
     "test_boundary",
+    "test_client_bar",
+    "test_client_questions",
+    "test_client_tickets",
     "test_contacts",
     "test_decisions",
     "test_event_intake",
@@ -42,6 +55,7 @@ __all__ = [
     "test_running",
     "test_seats",
     "test_signin",
+    "test_site_changes",
     "test_sites",
     "test_views",
 ]

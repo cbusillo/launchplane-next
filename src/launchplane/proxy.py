@@ -5,9 +5,10 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from html.parser import HTMLParser
 from importlib.resources import files
 from ipaddress import IPv4Address
@@ -121,6 +122,8 @@ INSTANCE_HEADER: Final = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS: Final = 2
 POLL_SECONDS: Final = 0.5
 HEARTBEAT_SECONDS: Final = 90
+# The proxy closes the connection of a visitor who has asked for nothing this long. It is Traefik's own default.
+VISITOR_GONE: Final = timedelta(minutes=3)
 
 
 class ProxyError(Exception):
@@ -250,7 +253,7 @@ def tracks_visits(web_address: str, *, legacy_prelaunch: bool) -> bool:
     return bool(lane and (PREVIEW.fullmatch(lane[1]) or (legacy_prelaunch and lane[1] == "production")))
 
 
-def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
+def lane_visits(log: str, public_hosts: Mapping[str, tuple[str, str]]) -> dict[tuple[str, str], datetime]:
     visits: dict[tuple[str, str], datetime] = {}
     for line in log.splitlines():
         if not line.startswith("{"):
@@ -266,13 +269,26 @@ def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
             host, stamp = entry.get("RequestHost"), entry.get("StartUTC")
             if not isinstance(host, str) or not isinstance(stamp, str):
                 continue
-            lane = lane_at_address(host.partition(":")[0])
+            name = host.partition(":")[0]
+            lane = public_hosts.get(name) or lane_at_address(name)
             at = datetime.fromisoformat(stamp)
         except ValueError:
             continue
         if lane and at.tzinfo is not None:
             visits[lane] = max(at.astimezone(UTC), visits.get(lane, at))
     return visits
+
+
+# An open Odoo page holds a connection to the events port, even while its reader clicks nothing.
+def has_open_page(host: ContainerHost, web_address: str, routes: ProxySeen) -> bool:
+    route, web = routes.route_of(web_address), routes.sends_visitors_to().get(web_address)
+    if web in (None, BACK_SOON) or not route.events or not isinstance(route.file, WrittenRoute):
+        return False
+    port, established = f":{events_port_for(route.file.port):04X}", "01"
+    table = host.run_in(web, ["sh", "-c", "cat /proc/net/tcp*"])
+    if not table.succeeded:
+        raise ProxyError("The open pages of a preview could not be read.")
+    return any(row[1].endswith(port) and row[3] == established for line in table.output.splitlines() if len(row := line.split()) > 3)
 
 
 def route_body(
@@ -1061,15 +1077,26 @@ class TraefikProxy:
 
         return candidate_page
 
-    def await_steady_http(self, container: str, health_path: str, port: int, *, page: bool = True) -> None:
+    # Beside another check it samples until that check has passed, and its own deadline runs only from then.
+    def await_steady_http(
+        self, container: str, health_path: str, port: int, *, page: bool = True, beside: Future[None] | None = None
+    ) -> None:
         now = self.clock()
         deadline = now + self.check_deadline_seconds
         answering_since: float | None = None
+        waiting = beside is not None
         while True:
-            seconds = max(1, ceil(deadline - now)) if answering_since is None else CHECK_REQUEST_SECONDS
+            if beside is not None and waiting:
+                waiting = not beside.done()
+                if not waiting:
+                    beside.result()
+                now = self.clock()
+                deadline = now + self.check_deadline_seconds
+            quick = waiting or answering_since is not None
+            seconds = CHECK_REQUEST_SECONDS if quick else max(1, ceil(deadline - now))
             result = self.request_instance(container, health_path, port, seconds=seconds)
             now = self.clock()
-            if now >= deadline and (page or not result.succeeded):
+            if not waiting and now >= deadline and (page or not result.succeeded):
                 url = instance_url(container, port) + health_path
                 reason = f"{url} did not reach steady health within {self.check_deadline_seconds:g} s. {result.output}"
                 raise CheckFailed(reason.strip())
@@ -1077,7 +1104,7 @@ class TraefikProxy:
                 answering_since = None
             elif answering_since is None:
                 answering_since = now
-            elif now - answering_since >= self.steady_seconds:
+            elif now - answering_since >= self.steady_seconds and not waiting:
                 if page:
                     self.check_page(container, port, health_path, deadline)
                 return
@@ -1110,6 +1137,17 @@ class TraefikProxy:
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
+        events: bool = False,
+    ) -> None:
+        check = partial(self.check_page_and_kind, container, health_path, command, port, updated_copy=updated_copy)
+        if not events:
+            check()
+            return
+        with ThreadPoolExecutor(max_workers=1) as checks:
+            self.check_websocket(container, port, beside=checks.submit(check))
+
+    def check_page_and_kind(
+        self, container: str, health_path: str, command: Sequence[str], port: int, *, updated_copy: bool
     ) -> None:
         if command and updated_copy:
             # The update committed before this process started. The registry check needs the copy, not a web response.
@@ -1125,8 +1163,8 @@ class TraefikProxy:
         if not ran.succeeded:
             raise CheckFailed(kind_check_failure(container, ran.output))
 
-    def check_websocket(self, container: str, port: int) -> None:
-        self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False)
+    def check_websocket(self, container: str, port: int, *, beside: Future[None] | None = None) -> None:
+        self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False, beside=beside)
 
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None:
         url = urlsplit(website_url)

@@ -18,6 +18,7 @@ from launchplane.docker_answers import (
 )
 from launchplane.gate import ALREADY, DONE, LOST, GateError, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
+from launchplane.guest_backup import GuestBackup
 from launchplane.instance import (
     BACK_SOON,
     BOT_STATE,
@@ -354,6 +355,7 @@ class PretendHost:
             commit_seen=committed,
             initializer=None,
             set_aside=None if committed else f"{found.data_set}-set-aside",
+            unfinished=not committed and bool(step.command),
         )
         action = "initialize" if step.command and not found.initializer else "resolve first start of"
         self.record(f"{action} {found.data_set}")
@@ -435,8 +437,13 @@ class PretendHost:
         self.change_database(container, accepts_connections=True, unheld_logins=self.logins_left_in.get(container, ()))
         self.record(f"await {container}")
 
+    guest_backup: GuestBackup | None = None
+
+    def open_guest_backup(self) -> GuestBackup | None:
+        return self.guest_backup
+
     def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
-        assert not automatic or found.release_copy or found.generation in self.unopened_generations
+        assert not automatic or found.release_copy or found.unfinished or found.generation in self.unopened_generations
         del self.data_sets[found.data_set]
         self.record(f"delete {found.data_set}")
 
@@ -757,7 +764,14 @@ class PretendProxy:
                     raise CheckFailed(failure)
 
     def check_instance(
-        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = 80,
+        *,
+        updated_copy: bool = False,
+        events: bool = False,
     ) -> None:
         if updated_copy:
             pair = self.host.instances[container].data_set
@@ -769,6 +783,8 @@ class PretendProxy:
             raise CheckFailed("Connection refused")
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
+        if events:
+            self.check_websocket(container, port)
 
     def check_websocket(self, container: str, port: int) -> None:
         assert port == self.ports[container]

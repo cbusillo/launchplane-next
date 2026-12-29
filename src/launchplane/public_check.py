@@ -12,7 +12,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, D
 from aiohttp.abc import ResolveResult
 
 from launchplane.down_alert import Outcome as Outcome
-from launchplane.instance import DNS_NAME, LANE_DOMAIN
+from launchplane.instance import DNS_NAME, LANE_DOMAIN, PREVIEW
 from launchplane.proxy import (
     BACK_SOON_BODY,
     access_refused,
@@ -52,8 +52,14 @@ class PublicAddressError(ValueError):
     pass
 
 
+NOT_PUBLIC: Final = "Enter a public HTTPS address without sign-in details, a query, or a fragment."
+
+
 def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
-    url = urlsplit(address)
+    try:
+        url = urlsplit(address)
+    except ValueError:
+        raise PublicAddressError(NOT_PUBLIC) from None
     host = https_host(url)
     if (
         not host
@@ -62,7 +68,7 @@ def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
         or url.fragment
         or any(ord(char) <= 32 or char == "\\" for char in address)
     ):
-        raise PublicAddressError("Enter a public HTTPS address without sign-in details, a query, or a fragment.")
+        raise PublicAddressError(NOT_PUBLIC)
     if re.fullmatch(r"[0-9.]+", host):
         raise PublicAddressError("Enter the site's DNS name.")
     return url
@@ -73,6 +79,11 @@ def lane_public_host(address: str | None) -> str | None:
         return None
     host = public_url(address).hostname
     return host if host and not host.endswith(f".{LANE_DOMAIN}") else None
+
+
+def public_preview_host(address: str | None, lane: str) -> str | None:
+    parent, number = lane_public_host(address), PREVIEW.fullmatch(lane)
+    return f"pr-{number[1]}.{parent}" if parent and number else None
 
 
 def globally_routed(host: str) -> bool:

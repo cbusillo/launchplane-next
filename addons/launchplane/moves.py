@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from docker.errors import DockerException
-from odoo import api, http
+from odoo import api, fields, http
 from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
@@ -43,17 +43,27 @@ from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
 from .description import product_description
-from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, is_disposable_copy_operation, is_routine_lane, records, release_bound, with_history
+from .reports import product_named
+from .requests import (
+    LANE_WORK,
+    MoveRequest,
+    is_disposable_copy_operation,
+    is_routine_lane,
+    is_unopened_release,
+    records,
+    release_bound,
+    with_history,
+)
 from .reviews import ReleaseReview, review_lock
 from .self_move import BedLanes
 from .store import (
     PreviewMoveNeedsWake,
     RequestStore,
+    is_host_control_request,
     lock_lane,
     lock_requests,
     set_testing_hold,
@@ -127,10 +137,6 @@ def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept |
         if not held or not kept.attempts:
             return error_response("The executor is still working on this request.", HTTPStatus.SERVICE_UNAVAILABLE)
         last = kept.attempts[-1]
-        stopped = None if last.ended or executor_running() else executor_stop()
-        crashed = stopped is not None and stopped.request() == number
-        if not last.ended and not crashed:
-            return error_response("The executor is still working on this request.", HTTPStatus.SERVICE_UNAVAILABLE)
         reason = "The proxy is stopped. Giving up cannot start it."
         verdict = lanes.fence(*lane, kept.generation, last.id, observing_only(reason, kept)).verdict
         if verdict != Verdict.NONE:
@@ -139,7 +145,7 @@ def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept |
             return error_response(
                 "The lane is part way through the request or its state could not be confirmed.", HTTPStatus.SERVICE_UNAVAILABLE
             )
-        if held() and (result := store.give_up(number, last.id, interrupted=crashed)):
+        if held() and (result := store.give_up(number, last.id)):
             return answer(result, HTTPStatus.OK)
     return error_response("The request changed while its lane was being read.", HTTPStatus.SERVICE_UNAVAILABLE)
 
@@ -174,7 +180,7 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
     return response
 
 
-def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+def admit_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
     if not can_work_on(env, asked.product):
@@ -193,10 +199,10 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         if asked.work is Work.END_MAINTENANCE:
             return error_response("Reopen production through the gated release recovery.", HTTPStatus.FORBIDDEN)
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
-    return admit_allowed_request(env, asked, key)
+    return admit_allowed_request(env, asked, key, shown_build=shown_build)
 
 
-def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+def admit_allowed_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     actor = env.user["id"]
     try:
         asked, release_scope = name_release_request(env, asked)
@@ -212,7 +218,7 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
         try:
-            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent)
+            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent, shown_build=shown_build)
         except PreviewMoveNeedsWake as paused:
             from .preview_idle import queue_wake
 
@@ -237,9 +243,14 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.
 def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tuple[int, int] | None]:
     if asked.release_changes is None and asked.release_source is None:
         return asked, None
-    from .release_reviews import valid_text
+    from .release_reviews import valid_release_notes
 
-    if asked.work is not Work.MOVE or asked.lane != "testing" or not asked.release_changes or not valid_text(asked.release_changes):
+    if (
+        asked.work is not Work.MOVE
+        or asked.lane != "testing"
+        or not asked.release_changes
+        or not valid_release_notes(asked.release_changes)
+    ):
         raise ProductError("A release request needs plain-text changes on its testing move.")
     if asked.release_source is not None:
         try:
@@ -258,26 +269,22 @@ def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tup
 def release_work(
     source: ReleaseReview | MoveRequest, *, lock: bool = False, lanes: tuple[str, ...] = ("testing", "production")
 ) -> MoveRequest:
-    pending = records(source.env, MoveRequest).search(
-        [
-            ("product", "=", source["product_id"]["name"]),
-            ("lane", "in", lanes),
-            ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
-        ]
-    )
+    unfinished = [
+        ("product", "=", source["product_id"]["name"]),
+        ("lane", "in", lanes),
+        ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
+    ]
+    pending = records(source.env, MoveRequest).search(fields.Domain(unfinished) & LANE_WORK)
     if lock and pending:
         lock_requests(pending)
     return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
 
 
+# A check leaves Testing and production alone, so it never holds up a release or a hotfix.
 def review_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
-    pending = release_work(review, lock=lock)
+    pending = release_work(review, lock=lock).filtered(lambda row: row.work != Work.CHECK)
     queued = pending.filtered(lambda row: row.lane == "testing" and row.stands == Stands.WAITING and not row["attempt_ids"])
-    return pending - queued.filtered(
-        lambda row: (
-            (row.agent_move and not release_bound(row)) or (review.temporary_hotfix and row.work == Work.REFRESH and bool(row.build))
-        )
-    )
+    return pending - queued.filtered(lambda row: row.agent_move and not release_bound(row))
 
 
 def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
@@ -320,11 +327,10 @@ def admit_accepted(
     proof: ReleaseInvitation,
     actor: int,
     *,
+    asked: MoveRequest | None = None,
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
-    from .release_reviews import require_no_failed_copy
-
     pending = review_work(review, lock=True)
     if hold_revision:
         if blocker := keep_held_releases(pending)[:1]:
@@ -335,11 +341,9 @@ def admit_accepted(
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
     if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
-    if not review.temporary_hotfix:
-        require_no_failed_copy(store, proof)
     parked.record_end(Stands.REPLACED)
     parked.flush_recordset(["stands"])
-    replacement = store.keep_accepted(review, proof, actor)
+    replacement = store.keep_accepted(review, proof, actor, asked=asked)
     pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
 
@@ -367,6 +371,7 @@ def cancel_request(
     director_session: bool = False,
     settings_only: bool = False,
     rollback_only: bool = False,
+    unless_started: bool = False,
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
@@ -379,9 +384,26 @@ def cancel_request(
         return error_response("Name a rollback request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
+    if is_host_control_request(visible):
+        return queue_control_cancel(env, visible.sudo())
     if forward:
-        return forward_operation(env, "cancel", {"number": number})
-    return cancel_on_host(env, visible)
+        arguments: dict[str, JsonValue] = {"number": number}
+        if unless_started:
+            arguments["unless_started"] = True
+        return forward_operation(env, "cancel", arguments)
+    return cancel_on_host(env, visible, unless_started=unless_started)
+
+
+def queue_control_cancel(env: api.Environment, row: MoveRequest) -> http.Response:
+    store = RequestStore(env.registry, Gate(process_secrets), default=True)
+    lock_requests(row)
+    store.cancel_locked(row, env.uid)
+    kept = with_history(row)
+    if reason := why_not_cancelled(kept):
+        return error_response(reason, HTTPStatus.CONFLICT)
+    if kept.stands == Stands.CANCELLED:
+        return located(kept, row.ids[0], HTTPStatus.OK)
+    return error_response("Cancellation was saved. The control host has not yet confirmed the gate.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
 def retry_rollback(env: api.Environment, number: int, *, director_session: bool, forward: bool = False) -> http.Response:
@@ -488,15 +510,20 @@ def retry_committed_release(env: api.Environment, number: int, *, director_sessi
     )
 
 
-def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
+ALREADY_STARTED = "It's already starting, so it wasn't cancelled."
+
+
+def cancel_on_host(env: api.Environment, visible: MoveRequest, *, unless_started: bool = False) -> http.Response:
     number = visible.ids[0]
     actor = env.user["id"]
     committed = False
     try:
         with execution(env, request_host(visible)) as (host, store, lanes):
-            row = store.cancel(number, actor)
+            row = store.cancel(number, actor, unless_started=unless_started)
             if row is None:
                 return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+            if unless_started and row.stands in (Stands.WAITING, Stands.WORKING):
+                return error_response(ALREADY_STARTED, HTTPStatus.CONFLICT)
             host.read_secrets()
             if Work(row.work).switches_route and row.stands == Stands.WORKING and not row.cancel_refused:
                 reason = lanes.abandon(row.product, row.lane, row.generation)
@@ -545,7 +572,9 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
             if env.is_admin() or row["asked_by_id"].id == env.uid
             else "Only the requesting agent or administrator can cancel retirement."
         )
-    if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
+    if row.lane == "production" and (
+        not env.is_admin() or not (row["release_review_id"] or is_unopened_release(row) or is_host_control_request(row))
+    ):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
         if owns_disposable_request(env, row):
@@ -687,7 +716,7 @@ class Moves(http.Controller):
             return error_response(message, HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(product) or is_control(product, "testing"):
             return error_response("Name a product testing lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        product_row = records(current.env, ProductRecord).search([("name", "=", product)], limit=1)
+        product_row = product_named(current.env, product)
         if not product_row:
             return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
         try:

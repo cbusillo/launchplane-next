@@ -50,7 +50,6 @@ import json
 
 product, attachment = payload
 products = env["launchplane.product"].search([("name", "=", product)])
-teams = products["team_id"]
 host = env["launchplane.host"].search([("name", "=", attachment)])
 requests = env["launchplane.request"].search([("product", "=", product), ("product_id", "in", products.ids)])
 reviews = env["launchplane.release.review"].search([("product_id", "in", products.ids)])
@@ -62,8 +61,8 @@ requests.unlink()
 env["launchplane.merge.receipt"].search([("product_id", "in", products.ids)]).unlink()
 env["launchplane.backup"].search([("product_id", "in", products.ids)]).unlink()
 env["launchplane.lane.registration"].search([("product_id", "in", products.ids)]).unlink()
+env["launchplane.public.check"].search([("product_id", "in", products.ids)]).unlink()
 products.unlink()
-teams.unlink()
 host.unlink()
 users = env["res.users"].search([("login", "in", [f"{product}-director", f"{product}-client"])])
 director = users.filtered(lambda user: user.login == f"{product}-director")
@@ -127,7 +126,7 @@ from pathlib import Path
 from githubkit import GitHub
 from githubkit.exception import RequestFailed
 
-path = Path("/run/launchplane/merge-fixture/installation-token")
+path = Path("/run/launchplane/merge/installation-token")
 with GitHub(path.read_text().strip(), timeout=30, http_cache=False, auto_retry=False) as client:
     try:
         response = client.request("DELETE", "/installation/token")
@@ -203,7 +202,7 @@ def clear_merge(product: str) -> None:
     try:
         on_control(
             f"cd {directory} && if test -s private/merge-fixture/installation-token; then "
-            "docker compose exec -T odoo /venv/bin/python -; fi",
+            "docker compose exec -T worker /venv/bin/python -; fi",
             given=REVOKE,
         )
     finally:
