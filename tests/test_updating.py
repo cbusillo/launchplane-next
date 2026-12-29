@@ -2402,6 +2402,18 @@ def restored_lane(monkeypatch: pytest.MonkeyPatch, lane: str = "testing") -> tup
     return lanes, proxy, old
 
 
+@pytest.mark.parametrize(
+    ("product", "updated"), [("launchplane", ("launchplane",)), ("another-site", ("document_knowledge", "launchplane"))]
+)
+def test_launchplane_never_updates_an_addon_that_its_own_access_rules_break(product: str, updated: tuple[str, ...]) -> None:
+    target = LaneBuild(product=product, lane="production", build="fixture")
+    move = Mock(target=target, requested_rollback=True)
+    move.product.odoo.modules = ["authentik_sso", "launchplane"]
+    move.done = (steps.ReadOdooUpdate(target, "database", ("document_knowledge", "launchplane"), "copy"),)
+
+    assert updating.update_scope(move, "database") == updated
+
+
 @pytest.mark.parametrize("lane", ["testing", "preview-1"])
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(
     monkeypatch: pytest.MonkeyPatch,
