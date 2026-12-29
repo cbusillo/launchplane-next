@@ -13,6 +13,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Final, NoReturn
 
 type Facts = dict[str, Any]
@@ -37,7 +38,7 @@ HALF_MERGED: Final = (
     "Leave Back soon up. If the release can't finish by itself, Chris decides what happens to the data."
 )
 SERVER: Final = "/odoo/odoo-bin"
-# Each background part: the end of its container's name, the installed service whose access it has, and its command.
+# Each background part: the end of its container's name, the service whose access it has, and its command.
 ROLES: Final[Mapping[str, tuple[str, str, tuple[str, ...]]]] = {
     "worker": ("-background-service", "worker", (SERVER, "lane_worker")),
     "reader": ("-host-reader", "reader", (SERVER, "lane_worker", "--host-operations")),
@@ -275,8 +276,14 @@ def without_image(container: Facts, image: Facts) -> Facts:
     }
 
 
-def installed_services() -> Facts:
-    return json.loads(docker("compose", "-f", "compose.yaml", "-f", "production/compose.yaml", "config", "--format", "json"))
+# The build's own service settings, whichever build's files are on the server now.
+def services_of(revision: str) -> Facts:
+    unpack = 'git -C "$1" archive "$2" deploy/odoo | tar -x -C "$3"'
+    with TemporaryDirectory() as folder:
+        run("sh", "-ec", unpack, "sh", str(RECEIPTS), revision, folder)
+        files = [f"{folder}/deploy/odoo/{name}" for name in ("compose.yaml", "production/compose.yaml")]
+        options = [word for file in files for word in ("--file", file)]
+        return json.loads(docker("compose", "--project-directory", str(Path.cwd()), *options, "config", "--format", "json"))
 
 
 def web_body(site: Facts, supplied: Facts, image: str) -> Facts:
@@ -376,7 +383,7 @@ def start_roles(name: str, web: Facts, installed: Facts) -> None:
         wait_for(f"the {role}", partial(role_works, name, role, installed))
 
 
-# The jobs only have to run. The installed services say how to ask the other two.
+# The jobs only have to run. The services say how to ask the other two.
 def role_works(name: str, role: str, installed: Facts) -> bool:
     ending, service, _ = ROLES[role]
     kind, *test = ["CMD", "true"] if role == "jobs" else installed["services"][service]["healthcheck"]["test"]
@@ -452,8 +459,9 @@ def is_finished(image: str, origin: str, revision: str) -> bool:
     webs = lane("web")
     if CLOSED.exists() or SAVED.exists() or SET_ASIDE.exists() or [label(web, "build") for web in webs] != [image]:
         return False
-    name, installed = name_of(webs[0]), installed_services()
+    name = name_of(webs[0])
     try:
+        installed = services_of(revision)
         works = route_reaches(name, origin.removeprefix("https://"), revision)
         works = works and all(role_works(name, role, installed) for role in ROLES)
         check_door(origin)
@@ -486,7 +494,7 @@ def restore(revision: str) -> None:
         web = start_web(site, image)
         name = name_of(site).removesuffix(TEMPLATE)
         in_odoo(name, END_STUCK_RELEASE)
-        start_roles(name, web, installed_services())
+        start_roles(name, web, services_of(revision))
         send_visitors_to(name, route, hostname)
         wait_for("the private route to reach this build", partial(route_reaches, name, hostname, revision))
         docker("rm", name + TEMPLATE)
