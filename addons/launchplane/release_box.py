@@ -195,7 +195,7 @@ def newest_started(product: Product) -> MoveRequest:
     moves = [("product_id", "=", product.id), ("lane", "=", "production"), ("work", "=", Work.MOVE), ("attempt_ids", "!=", False)]
     model = records(product.env, MoveRequest)
     working = model.search([*moves, ("stands", "=", Stands.WORKING)], limit=1)
-    return working or model.search(moves, order="id desc", limit=1)
+    return working or model.search(fields.Domain(moves), order="id desc", limit=1)
 
 
 class ReleasedProduct(models.Model):
