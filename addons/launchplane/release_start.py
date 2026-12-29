@@ -53,6 +53,7 @@ RELEASE_LANES = ("testing", "production")
 FIRST_LIVE = "The version running now."
 UNSURE = "Can't check for a new version."
 BEING_TESTED = "The new version is being tested."
+NOT_CLEANED = "There's a new version, but its build can't clean a copy of live data to test on. Ask an agent."
 
 
 @dataclass(frozen=True)
@@ -249,8 +250,10 @@ def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck 
     description = RequestStore.description(product)
     requests = records(env, MoveRequest)
     nothing_live = live.known and not live.build
-    if not description.cleans_copies or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
+    if description.database is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
         return {}
+    if not description.cleans_copies:
+        return {"blocked": NOT_CLEANED}
     serving = observed_move(requests, product, "testing", check)
     testing = testing_description(description, serving)
     if live.instance is None or not isinstance(testing, Description):

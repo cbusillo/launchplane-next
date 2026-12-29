@@ -150,6 +150,7 @@ from ..backups import (
     TakeoverInvitation,
     WebsiteInvitation,
     receipt,
+    recorded_snapshot,
 )
 from ..boundary import process_secrets
 from ..controllers import current
@@ -3205,7 +3206,7 @@ class TestReleaseReviews(HttpCase):
         proxy.switch.assert_not_called()
         self.assertFalse(row.displaced_data_set)
 
-    def test_two_release_requests_of_a_website_with_its_own_database_each_pass_on_fresh_data(self) -> None:
+    def test_two_release_requests_of_a_website_with_its_own_database_each_pass_and_go_to_production(self) -> None:
         cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
         self.product.description = {"database": cleaned}
         host, proxy = Mock(), Mock()
@@ -3213,10 +3214,9 @@ class TestReleaseReviews(HttpCase):
         proxy.gate.fence.return_value.verdict = proxy.gate.verdict.return_value.verdict = Verdict.NONE
         lanes, name = BedLanes(host, proxy, self.store), str(self.product.name)
         live, taken = self.production_source, datetime.now(UTC).replace(microsecond=0)
-        for number, build in enumerate((BUILD, f"fixture@sha256:{'c' * 64}")):
-            move = self._testing_request(build, requested=False)
-            move.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
-            active = live.model_copy(update={"lane": "testing", "build": build, "generation": str(move.generation)})
+        for number, build in enumerate(f"fixture@sha256:{digit * 64}" for digit in "cd"):
+            request = self._testing_request(build)
+            active = live.model_copy(update={"lane": "testing", "build": build, "generation": str(request.generation)})
             route = LaneRoute(LoadedRoute(active.container, RouteStatus.ENABLED), None)
             testing = LaneReading(name, "testing", route, instances=(active,))
             facts = self.snapshot.facts.model_copy(update={"build": live.build, "generation": f"live-{number}", "files": False})
@@ -3232,19 +3232,30 @@ class TestReleaseReviews(HttpCase):
                 patch.object(lanes, "clean_up"),
                 patch.object(lanes, "restore_copy", return_value=checked),
             ):
-                asked = partial(
+                proof = partial(
                     lanes.invitation_backup, name, build, datetime.now(UTC), defer=True, testing=testing, production=live
                 )
                 with cast(TestCase, self).assertRaises(InvitationCheck) as needed:
-                    asked()
-                check = self.store.invitation_check(self.env, needed.exception.asked, self.product.ids[0])
-                row = records(self.env, MoveRequest).browse(cast(int, check["check"]))
-                self.assertEqual(lanes.refresh(requests.as_request(row), 1).outcome, Outcome.CHECKED)
-                row.record_end(Stands.DONE)
-                self.assertEqual((asked().build, asked().snapshot), (build, backup))
+                    proof()
+                self._finish_testing(request, needed.exception)
+                check = records(self.env, MoveRequest).browse(request["answer"]["release_review"]["check"])
+                self.assertEqual(lanes.refresh(requests.as_request(check), 1).outcome, Outcome.CHECKED)
+                passed = replace(self.reading, proof=proof(), baseline=str(live.build), original=str(live.generation))
+            self._finish_testing(check, replace(passed, testing=str(request.generation)))
+            review = records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)], limit=1)
+            self.assertEqual((review.build, review["testing_id"], recorded_snapshot(review["backup_id"])), (build, request, backup))
+            self._sign_in(self.client)
+            with (
+                patch.object(release_reviews, "call_operation", self._socket),
+                patch.object(release_reviews, "observe", return_value=replace(passed, testing=str(request.generation))),
+            ):
+                accepted = self._post("accept", number=review.ids[0])
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            self.env.invalidate_all()
+            released = records(self.env, MoveRequest).search([("release_review_id", "=", review.id), ("lane", "=", "production")])
+            self.assertEqual((released.build, released.stands), (build, Stands.WAITING))
             # The next backup is taken once this version is live. One from before would not count.
             went_live = (taken - timedelta(minutes=1)).replace(tzinfo=None)
-            released = self._testing_request(build, requested=False, lane="production")
             released.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED}, at=went_live)
             live = live.model_copy(update={"build": build, "generation": str(released.generation)})
 

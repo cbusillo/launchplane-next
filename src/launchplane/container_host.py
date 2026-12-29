@@ -1277,9 +1277,13 @@ class ContainerHost:
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-                # A website's check names what is left on its standard output, and none of it may be cut off.
-                every_line = ran.logs(stderr=False).decode(errors="replace") if update.website_copy else visible_log_tail(ran)
-                output = "" if update.private_destination else every_line.strip()
+                if update.private_destination or update.website_copy == "clean":
+                    output = ""
+                elif update.website_copy == "check":
+                    # It names what is left on its standard output, and none of it may be cut off.
+                    output = ran.logs(stderr=False).decode(errors="replace").strip()
+                else:
+                    output = visible_log_tail(ran).strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
