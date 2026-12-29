@@ -1029,14 +1029,13 @@ class TestHome(TransactionCase):
                     home.save_public_checks(self.env, targets, {number: home.ManagedCheck(Outcome.STUCK, quiet, at=at)})
                 at += timedelta(seconds=home.PUBLIC_CHECK_INTERVAL)
                 unread = home.ManagedCheck(Outcome.STUCK, home.HOST_UNREAD, at=at)
-                home.save_public_checks(self.env, targets, {number: unread})
                 with (
                     patch.object(self.env.cr, "commit"),
                     patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
                     patch.object(home, "post_notice", return_value=True) as post,
                 ):
+                    home.record_production_checks(registry, targets, {number: unread}, Event())
                     self._checking_tick(at)
-                    post.assert_not_called()
                     lost = at
                     while at - lost < home.UNREAD_NOTICE_AFTER:
                         post.assert_not_called()
@@ -1044,6 +1043,7 @@ class TestHome(TransactionCase):
                         home.record_production_checks(registry, targets, {number: replace(unread, at=at)}, Event())
                         self._checking_tick(at)
                     post.assert_called_once()
+                    self.assertIn("server isn't answering", post.call_args.kwargs["message"])
 
     def test_check_gap_waits_through_restart_and_resumption_does_not_claim_recovery(self) -> None:
         old = datetime.now(UTC).replace(microsecond=0)
