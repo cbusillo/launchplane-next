@@ -1,5 +1,5 @@
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -7,10 +7,11 @@ from odoo import fields, models
 from odoo.exceptions import UserError
 from odoo.http import request
 
+from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 from launchplane.record import Stands
 
-from .description import site_or_bot
+from .description import goes_offline, site_or_bot
 from .home import REASON_UNKNOWN, recovery_failure_reason
 from .merges import without_form_words
 from .moves import cancel_request
@@ -18,10 +19,12 @@ from .people import who_acts
 from .recovery import (
     ACTIVE,
     SiteActions,
+    eastern,
     is_recovery_request,
     next_release_request,
     open_form,
     opened_release,
+    planned,
     release_step,
     version,
     work_line,
@@ -37,6 +40,7 @@ from .store import waits_for_release_window
 
 RESULT_KEPT = timedelta(days=1)
 UNSOLVED = (Stage.FAILED, Stage.JOBS_OFF)
+STEPS = [("backup", "Backup"), ("update", "Update"), ("reopen", "Reopen")]
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,7 @@ class ReleaseBox:
     can_cancel: bool
     changes: str
     request: MoveRequest
+    offline_since: datetime | None
 
 
 # The request on testing that holds a question for a Client leads to the live one after their answer.
@@ -144,12 +149,54 @@ def follow_release(product: Product) -> ReleaseBox | None:
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     details = row.browse() if question else row
     can_cancel = can_cancel_release(row) and bool(waits_for_release_window(row) or waits_until(product, row))
-    return ReleaseBox(state.stage, line, kept_old, can_cancel, bullets(without_form_words(changes)), details)
+    return ReleaseBox(state.stage, line, kept_old, can_cancel, bullets(without_form_words(changes)), details, state.offline_since)
 
 
 def failed_build(product: Product) -> str:
     box = follow_release(product)
     return str(box.request.build or "") if box and box.stage == Stage.FAILED else ""
+
+
+@dataclass(frozen=True)
+class Closure:
+    closed: datetime | None = None
+    opened: datetime | None = None
+
+
+# An opening counts only in the current attempt. Closing again after it puts the old version back.
+def confirmed_closure(job: MoveRequest) -> Closure:
+    closure = Closure()
+    current = job["attempt_ids"][-1:]
+    for event in job["attempt_ids"]["event_ids"]:
+        action: dict[str, Any] = event["saved_action"] or {}
+        reply: dict[str, Any] = event["saved_outcome"] or {}
+        if not action.get("to") or "web_address" not in action:
+            continue
+        if not (reply.get("made") or reply.get("already") or reply.get("read_back_at")):
+            continue
+        if action["to"] != BACK_SOON:
+            closure = replace(closure, opened=event["create_date"]) if event["attempt_id"] == current else Closure()
+        elif closure.opened:
+            return Closure(closure.closed)
+        else:
+            closure = Closure(event["create_date"])
+    return closure
+
+
+# The site closes only once its backup has passed, so a closed site is what confirms the backup.
+def step_times(job: MoveRequest) -> tuple[datetime, ...]:
+    paused = recorded_time(job.release_pause_observed_at)
+    closure = confirmed_closure(job)
+    closed = closure.closed or paused
+    if not closed:
+        return ()
+    return (closed, closure.opened) if closure.opened and job.release_switch_sent and not paused else (closed,)
+
+
+def running_update(product: Product) -> MoveRequest:
+    working = [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "=", Stands.WORKING)]
+    row = records(product.env, MoveRequest).search([*working, ("work", "=", Work.MOVE)], order="id desc", limit=1)
+    return row if row and planned(row) and goes_offline(product) else row.browse()
 
 
 class ReleasedProduct(models.Model):
@@ -163,6 +210,10 @@ class ReleasedProduct(models.Model):
     site_release_cancel = fields.Boolean(compute="_compute_release", groups="base.group_system")
     site_release_state = fields.Char(compute="_compute_release", groups="base.group_system")
     site_release_busy = fields.Boolean(compute="_compute_release")
+    site_step = fields.Selection(STEPS, compute="_compute_release", groups="base.group_system")  # pyright: ignore[reportArgumentType]
+    site_step_times = fields.Char(compute="_compute_release", groups="base.group_system")
+    site_step_request = fields.Integer(compute="_compute_release", groups="base.group_system")
+    site_offline_since = fields.Datetime(compute="_compute_release", groups="base.group_system")
 
     def _compute_release(self) -> None:
         director = bool(request and signed_in_director())
@@ -176,6 +227,13 @@ class ReleasedProduct(models.Model):
             site.site_release_cancel = bool(box and box.can_cancel)
             site.site_release_state = box.request["site_state"] if box else False
             site.site_release_busy = bool(box and box.stage in UNDER_WAY)
+            job = running_update(records(self.env, Product).browse(site.ids if director else [])).sudo()
+            times = step_times(job)
+            finished = [f"{STEPS[n][1]} finished {eastern(at, show_seconds=True)}" for n, at in enumerate(times)]
+            site.site_step = STEPS[len(times)][0] if job else False
+            site.site_step_times = " · ".join(finished)
+            site.site_step_request = job.id
+            site.site_offline_since = job.release_pause_observed_at if job else box.offline_since if box else False
 
     def action_release_details(self) -> dict[str, Any]:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]

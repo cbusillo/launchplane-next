@@ -316,18 +316,24 @@ class TestSites(TransactionCase):
                 ]
             )
 
-        with patch.multiple(self.recovery, planned=MagicMock(return_value=True)):
-            baseline = self.sites.steps(job)
-            sent(first, BACK_SOON, confirmed=True)
-            sent(first, "earlier", confirmed=True)
-            self.assertEqual(self.sites.steps(job), baseline)
-            sent(current, BACK_SOON, confirmed=True)
-            closed = self.sites.steps(job)
-            self.assertNotEqual(closed, baseline)
-            opening = sent(current, "new", confirmed=False)
-            self.assertEqual(self.sites.steps(job), closed)
-            opening.write({"outcome": {"made": True}})
-            self.assertNotEqual(self.sites.steps(job), closed)
+        box = import_module("odoo.addons.launchplane.release_box")
+        sent(first, BACK_SOON, confirmed=True)
+        sent(first, "earlier", confirmed=True)
+        self.assertFalse(box.step_times(job))
+        sent(current, BACK_SOON, confirmed=False)
+        self.assertFalse(box.step_times(job))
+        sent(current, BACK_SOON, confirmed=True)
+        self.assertEqual(len(box.step_times(job)), 1)
+        opening = sent(current, "new", confirmed=False)
+        self.assertEqual(len(box.step_times(job)), 1)
+        opening.write({"outcome": {"made": True}})
+        self.assertEqual(len(box.step_times(job)), 2)
+        job.release_pause_observed_at = self.now
+        self.assertEqual(len(box.step_times(job)), 1)
+        job.release_pause_observed_at = False
+        sent(current, BACK_SOON, confirmed=True)
+        sent(current, "earlier", confirmed=True)
+        self.assertEqual(len(box.step_times(job)), 1)
 
     def _live_odoo_site(self) -> models.BaseModel:
         odoo = {
@@ -453,7 +459,7 @@ class TestSites(TransactionCase):
             {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": "working"}
         )
         with patch.multiple(self.recovery, planned=MagicMock(return_value=True)):
-            lines = [self.recovery.work_line(job, serving=True), self.sites.steps(job)]
+            lines = [self.recovery.work_line(job, serving=True)]
             for change in ({"release_backup_task": "UPID"}, {"release_switch_sent": True}, {"release_pause_observed_at": self.now}):
                 job.write(change)
                 lines += [self.recovery.work_line(job), self.recovery.work_line(job, serving=True)]

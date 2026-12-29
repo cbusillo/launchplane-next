@@ -38,6 +38,7 @@ from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..recovery import eastern, version
 from ..release_reviews import CHECKING_REVIEW
+from ..release_state import minutes_and_seconds
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -745,6 +746,10 @@ class TestReleaseStart(HttpCase):
             "site_release_cancel",
             "site_release_state",
             "site_release_busy",
+            "site_step",
+            "site_step_times",
+            "site_step_request",
+            "site_offline_since",
         ]
         params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -762,12 +767,24 @@ class TestReleaseStart(HttpCase):
         self.assertIn(WHAT_CHANGED, going["site_release_changes"])
         self.assertFalse(going["site_release_kept"])
         release.stands = Stands.WORKING
-        self.assertEqual(self._box(self.bot), going)
+        steps = {"site_step": "backup", "site_step_request": release.id}
+        self.assertEqual(self._box(self.bot), going | steps)
+        closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=6)
+        release.release_pause_observed_at = closed
+        offline = self._box(self.bot)
+        self.assertEqual((offline["site_step"], offline["site_offline_since"]), ("update", str(closed)))
+        self.assertIn(eastern(closed, show_seconds=True), offline["site_step_times"])
+        release.write({"needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
+        stuck = self._box(self.bot)
+        self.assertEqual((stuck["site_step"], stuck["site_offline_since"]), (False, str(closed)))
+        release.write({"needs_operator": False, "waiting_for": False, "error": False})
+        release.write({"release_pause_observed_at": False, "release_pause_seconds": 72})
         ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
         release.record_end(Stands.DONE, {"release_verdict": "committed"}, at=ended)
         live = self._box(self.bot)
         self.assertIn(eastern(ended), live["site_release_line"])
-        self.assertFalse(live["site_release_busy"])
+        self.assertIn(minutes_and_seconds(72), live["site_release_line"])
+        self.assertFalse(live["site_release_busy"] or live["site_step"] or live["site_offline_since"])
         release.ended_at = ended - timedelta(days=2)
         self.assertFalse(self._box(self.bot)["site_release"])
 
