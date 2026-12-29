@@ -312,7 +312,7 @@ class ClientQuestion(models.Model):
     def _answer_release(self, decision: str, reason: str, release_at: datetime | None, replaces: int | None) -> int:
         release = cast(ReleaseReview, self.sudo()["release_id"])
         values: dict[str, JsonValue] = {"number": release.ids[0], "decision": "undo_rejection" if decision == "undo" else decision}
-        said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or ""), "replaces": replaces}
+        said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or ""), "replaces": str(replaces or "")}
         reply = send_decision(self.env, values | {name: value for name, value in said.items() if value})
         body = reply.body if isinstance(reply.body, dict) else {}
         if reply.status < HTTPStatus.BAD_REQUEST:

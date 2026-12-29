@@ -196,12 +196,20 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
-# Accepted, and only its time or a pause holds it back. Nothing on the site has changed for it.
+# Accepted but not started, so nothing on the site has changed for it. A hotfix and going back start right away.
 def is_planned(row: MoveRequest) -> bool:
-    ordinary = row["release_review_id"] and not (row["release_review_id"].temporary_hotfix or row["rollback_of_id"])
-    if row.stands != Stands.WAITING or not ordinary or row["attempt_ids"]:
+    review = row["release_review_id"]
+    if not review or row.lane != "production" or row.stands != Stands.WAITING or row["attempt_ids"]:
         return False
-    return waits_for_release_window(row) or row.error == RELEASE_HELD
+    return not (review.temporary_hotfix or row["rollback_of_id"] or row["settings_source_id"])
+
+
+# What the person agreed to replace has to be there still, or two releases could follow one yes.
+def agreed_replacement(pending: MoveRequest, number: int | None) -> MoveRequest:
+    planned = (pending & pending.browse(number or ())).filtered(is_planned)
+    if number and not planned:
+        raise Refused("The waiting release changed. Look at it and try again.")
+    return planned
 
 
 def was_review_testing_replaced(review: ReleaseReview) -> bool:
@@ -1431,14 +1439,15 @@ class RequestStore:
         lock_requests(pending | unopened)
         pending = pending.filtered(lambda row: row.stands in (Stands.WAITING, Stands.WORKING))
         unopened = unopened.filtered(is_unopened_release)
-        wanted = asked.model_copy(update={"lane": "production", "build": build})
+        wanted = asked.model_copy(update={"lane": "production", "build": build, "release_replaces": None})
         # A request that something overtook ends by itself, so a new one is never answered with it.
         same = unopened.filtered(
             lambda row: as_request(row).asked() == wanted and row["asked_by_id"].id == by and not opening_refusal(row, product)
         )
         if same:
             return same
-        pending = pending.filtered(lambda row: not (is_planned(row) and row.id == asked.release_replaces))
+        replaced = agreed_replacement(pending, asked.release_replaces)
+        pending -= replaced
         waiting = unopened or pending.filtered(lambda row: row.stands == Stands.WAITING)
         blocker = waiting[:1] or release_blocker(pending, str(build))
         if blocker:
@@ -1458,6 +1467,7 @@ class RequestStore:
                 "host_id": self.host_id or False,
             }
         )
+        replaced.record_end(Stands.REPLACED, {"replaced_by_id": row.id})
         if check := testing.filtered(lambda check: check.work == Work.CHECK and check.build == build):
             row["answer"] = {"release_review": {"check": check.ids[0]}}
             wait_to_open(self, row, CHECKING_ON_FRESH_DATA, "Launchplane")

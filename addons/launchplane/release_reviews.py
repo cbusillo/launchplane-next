@@ -71,7 +71,7 @@ from .merges import ReleaseChange, client_note, note_title, read_changes, withou
 from .moves import SLUG, admit_accepted, release_blocker, review_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, is_seat, production_id, who_acts
-from .release_time import replacing_line
+from .release_time import replacing_line, time_ahead
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import (
     AttemptRecord,
@@ -947,12 +947,6 @@ def is_request_open(intent: MoveRequest) -> bool:
     return review._is_current() and not review.decision and not review_expired(review)  # pyright: ignore[reportPrivateUsage]
 
 
-# The Client picked it. Asking again doesn't move it.
-def still_ahead(previous: MoveRequest) -> datetime | None:
-    at = previous.release_at
-    return at if isinstance(at, datetime) and at > datetime.now(UTC).replace(tzinfo=None) else None
-
-
 def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:
     previous = decision_request(review)
     if review.temporary_hotfix or not can_retry_before_switch(previous) or not is_new_release_intent(intent, previous):
@@ -962,7 +956,8 @@ def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: M
     if blocker := review_work(review, lock=True)[:1]:
         raise lane_work_wait(blocker, review.env)
     row = store.replace_release(previous)
-    row.release_at = still_ahead(previous) or intent.release_at
+    # The Client picked it. Asking again doesn't move it.
+    row.release_at = time_ahead(previous) or intent.release_at
     store.wait_for_release_time(row, datetime.now(UTC).replace(tzinfo=None))
 
 
@@ -982,7 +977,7 @@ def release_with_standing_acceptance(store: RequestStore, row: MoveRequest, read
         raise ReviewNotReady(refusal, refusal_actor(refusal))
     proof = match_review(review, reading)
     review._save_decision(actor, "accept", "Director's standing acceptance.")  # pyright: ignore[reportPrivateUsage]
-    admit_accepted(store, review, proof, actor, asked=row, replaces=row.release_replaces or None)
+    admit_accepted(store, review, proof, actor, asked=row)
 
 
 def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonValue]:
@@ -1423,9 +1418,11 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if review.temporary_hotfix:
         return None
+    if not include_lane_work:
+        return None
     # Accepting offers to take a planned release's place.
     in_the_way = review_work(review).filtered(lambda row: not is_planned(row))
-    if include_lane_work and (blocker := release_blocker(in_the_way, str(review.build))):
+    if blocker := release_blocker(in_the_way, str(review.build)):
         wait = lane_work_wait(blocker, env)
         return {"error": str(wait), "next_actor": wait.actor}
     return None
@@ -1572,14 +1569,15 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
 
 def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
     number, decision, reason = values.get("number"), values.get("decision"), values.get("reason", "")
-    picked, replaces = values.get("release_at", ""), values.get("replaces")
+    picked, replaces = values.get("release_at", ""), values.get("replaces", "")
     if (
         not isinstance(number, int)
         or not isinstance(decision, str)
         or not isinstance(reason, str)
         or not ((decision in ("accept", "undo_rejection") and not reason) or (decision == "reject" and valid_text(reason)))
         or not isinstance(picked, str)
-        or not (replaces is None or type(replaces) is int)
+        or not isinstance(replaces, str)
+        or not (replaces.isascii() and (replaces or "0").isdigit())
         or ((picked or replaces) and decision != "accept")
         or values.keys() - {"number", "decision", "reason", "release_at", "replaces"}
     ):
@@ -1591,7 +1589,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
     try:
         if decision == "undo_rejection":
             return undo_rejection(env, number)
-        return decide(env, number, decision, reason, release_at, replaces)
+        return decide(env, number, decision, reason, release_at, int(replaces or 0) or None)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
     except (ReviewNotReady, RefreshWaiting) as error:
