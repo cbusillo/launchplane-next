@@ -3,42 +3,22 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
-deploy=$PWD
+# shellcheck source-path=SCRIPTDIR source=door.sh
+source production/door.sh
 closed=private/release-status/closed
-door=private/production-door.conf
 before=private/adoption-before
 fence=production/adopted.yaml
-port=19443
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 
 refuse() { printf '%s\n' "$1" >&2; exit 1; }
 enter() { printf '%s\n' "$1" > "$closed.new"; chmod 0644 "$closed.new"; mv "$closed.new" "$closed"; sync -f "$closed"; }
-set_variable() {
-    sed "/^$1=/d" .env > .env.adopting
-    printf '%s=%s\n' "$1" "$2" >> .env.adopting
-    mv .env.adopting .env
-    sync -f .env
-}
 driver() {
     docker compose -f compose.yaml -f production/compose.yaml config --format json |
         docker run --rm --init --interactive --pull never --name launchplane-adopt-control --network host --user root \
             --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
             --entrypoint /venv/bin/python "$image" -m launchplane.control_adopt "$@"
 }
-use_door() {
-    local digest
-    docker compose run --rm --no-deps -v "$deploy/$1:/etc/nginx/conf.d/default.conf:ro" --entrypoint nginx door -t -q
-    digest=$(sha256sum "$1")
-    cp "$1" "$door.new"
-    mv "$door.new" "$door"
-    set_variable LAUNCHPLANE_DOOR_CONFIG "${digest%% *}"
-    docker compose up -d --no-deps --force-recreate --wait door
-}
-answers_with_revision() {
-    [[ $(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$@") == "$revision" ]]
-}
-
 exec 9>offline-backups/upgrade.lock
 # The certificate check holds it for a moment every minute.
 flock -w 60 9 || refuse 'Another control data operation is running. Try again when it ends.'
@@ -88,6 +68,7 @@ if [[ -z $now ]]; then
     web=$(docker compose ps -q odoo)
     docker inspect --format '{{.Image}}' "$web" > "$before/image"
     sed -n 's/^COMPOSE_FILE=//p' .env > "$before/compose-file"
+    # shellcheck disable=SC2154 # door.sh sets it.
     cp "$door" "$before/door.conf"
 fi
 image=$(cat "$before/image")
@@ -95,28 +76,29 @@ build=$(docker image inspect --format '{{join .RepoDigests " "}}' "$image")
 build=${build%% *}
 if [[ -z $build ]]; then refuse 'The serving image was not published, so no release could name it. Release a published build first.'; fi
 revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
-hostname=$(python3 -c 'import json; print(json.load(open("private/production-sign-in.json"))["web_base_url"].removeprefix("https://"))')
+hostname=$(public_hostname)
 
 if [[ $now != opening ]]; then
     if [[ -z $now ]]; then driver fetch; fi
     enter copying
     docker compose stop worker reader odoo
     docker compose stop db
+    # shellcheck disable=SC2154 # door.sh sets it.
     driver copy "$port" "$build" "$hostname" "$(docker compose ps -aq db)" "$(docker compose ps -aq odoo)"
     set_variable COMPOSE_FILE "$(cat "$before/compose-file"):$fence"
     enter opening
 fi
 driver open "$build"
-answers_with_revision --insecure --resolve "$hostname:$port:127.0.0.1" "https://$hostname:$port/launchplane/release-status?revision=1" ||
+[[ $(routed_revision) == "$revision" ]] ||
     refuse "The private route does not answer for $revision. The site stays on Back soon."
-python3 production/settings.py --render-control-door private/production-sign-in.json "$port" > "$before/adopted-door.conf"
+render_control_door "$PWD" > "$before/adopted-door.conf"
 use_door "$before/adopted-door.conf"
 install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable launchplane-control-move.service
 rm -f private/release-status/bed-pass-refused
 rm "$closed"
-if ! answers_with_revision -H "Host: $hostname" 'http://127.0.0.1:8780/launchplane/release-status?revision=1'; then
+if ! door_answers_for "$revision"; then
     enter opening
     refuse "The sign-in door does not answer for $revision, so it was closed again."
 fi
