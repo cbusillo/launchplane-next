@@ -1,6 +1,6 @@
 # A lane with a database
 
-A product that says it has a database runs each lane against a data set: a PostgreSQL server on its own quiet network, with its data on a Docker volume. Outside production, a release that does not change the data's structure starts the new instance on the same data set. A product of [the Odoo kind](odoo.md#the-data-set) has a files volume in its data set too. A release that updates the data is made on [a copy taken inside the release](odoo.md#a-release-that-updates), and a lane's data is also [copied by a call of its own](copying.md).
+A product that says it has a database runs each lane against a data set: a PostgreSQL server on its own quiet network, with its data on a Docker volume. Outside production, a release that does not change the data's structure starts the new instance on the same data set. A product of [the Odoo kind](odoo.md#the-data-set) has a files volume in its data set too. An Odoo release that updates the data is made on [a copy taken inside the release](odoo.md#a-release-that-updates), and a lane's data is also [copied by a call of its own](copying.md).
 
 ## The product description
 
