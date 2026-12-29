@@ -220,6 +220,7 @@ def test_a_build_that_cannot_run_on_todays_data_leaves_back_soon_up() -> None:
     refused = emergency("steady")
 
     assert refused.returncode == 1
+    assert "launchplane_request.waiting_for" in refused.stdout
     assert "Chris decides" in refused.stdout
     assert serving() == "Release in progress."
     on_control(f"docker start {database}; {rename} drill TO waiting_for'")

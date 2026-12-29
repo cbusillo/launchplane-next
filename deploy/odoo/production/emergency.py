@@ -68,8 +68,9 @@ def refuse(reason: str) -> NoReturn:
 def run(*command: str, given: str | None = None) -> str:
     result = subprocess.run(command, input=given, capture_output=True, text=True, check=False)  # noqa: S603
     if result.returncode:
-        said = result.stderr.strip().splitlines()[-1:] or [f"exit {result.returncode}"]
-        refuse(f"{' '.join(command[:3])} failed: {said[0]}")
+        # The image's Python ends with profiling lines that say nothing about the failure.
+        said = [line for line in result.stderr.splitlines() if line.strip() and not line.startswith("profiling:")]
+        refuse(f"{' '.join(command[:3])} failed: {said[-1] if said else f'exit {result.returncode}'}")
     return result.stdout.strip()
 
 
