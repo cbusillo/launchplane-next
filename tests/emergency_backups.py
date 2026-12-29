@@ -76,6 +76,7 @@ def main() -> None:
     Backups.refuse = Path(folder) / "refuse"
     server = ThreadingHTTPServer((address, 8006), Backups)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(Path(folder) / "ca.pem", Path(folder) / "key.pem")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     server.serve_forever()
