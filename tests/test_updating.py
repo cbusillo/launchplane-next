@@ -1189,7 +1189,10 @@ def test_a_backup_that_begins_while_the_build_is_prepared_never_closes_the_site(
     original = lanes.read_product(current.product)
     target = BUILD_B.model_copy(update={"lane": "production", "settings_revision": original.settings_revision})
     idle = Mock(side_effect=[RefreshWaiting(OTHER_BACKUP, "Launchplane"), None])
-    release = partial(lanes.move_with_backup, target, GENERATION, backup=(1, Mock()), original=original, require_idle_storage=idle)
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    release = partial(
+        lanes.move_with_backup, target, GENERATION, backup=(1, Mock()), original=original, writes=writes, require_idle_storage=idle
+    )
 
     with pytest.raises(RefreshWaiting, match=OTHER_BACKUP):
         release(1, first())
