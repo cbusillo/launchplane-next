@@ -521,8 +521,6 @@ def reusable_decision(review: ReleaseReview, latest_review: ReleaseReview, basel
     move = review._request()  # pyright: ignore[reportPrivateUsage]
     if not is_new_release_intent(intent, move):
         return True
-    if move.stands == Stands.DONE and move.release_verdict == Verdict.COMMITTED:
-        return True
     if not can_retry_before_switch(move):
         return False
     reviewed_baseline: MoveRequest = review["baseline_id"]
