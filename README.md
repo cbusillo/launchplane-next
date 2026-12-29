@@ -199,6 +199,23 @@ sudo ./production/control-move MAIN_COMMIT
 
 The command checks the publication, saves the Odoo request and starts `launchplane-control-move.service`. A reboot resumes a saved request, and so does the same command. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
 
+### Put a good build back by hand
+
+Use this after the move, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself.
+
+From `/opt/launchplane-odoo/deploy/odoo`, name the full commit of a build that passed the full suite:
+
+```sh
+sudo python3 production/emergency.py GOOD_COMMIT
+```
+
+The build must be from after the move. The tool first waits for a new checked PBS backup and snapshot, and refuses without them. Then people see Back soon while it stops the site, puts the build on today's data, checks it and opens the door. It works with the main data as it is, never puts old data back and runs no Odoo update.
+
+A stuck release ends as Failed in Launchplane, and the next release starts with `control-move` as usual. If the command is cut off, run it again.
+
+- **Back soon stays up and it says Chris decides:** that build can't run on today's data, or a release was cut off while its changes were going into the main data. Don't restore a backup. Another good build may still work.
+- **It says the site is open but a check failed:** people can use the site now. Check it first, then run the command again if needed.
+
 ### Send the release email
 
 Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no other mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
