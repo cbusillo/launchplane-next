@@ -39,6 +39,11 @@ dev = [
 line-length = 133
 target-version = "py314"
 
+# The server's own Python runs these, and the newest syntax stops them there.
+[tool.ruff.per-file-target-version]
+"deploy/**/*.py" = "py312"
+"tests/emergency_*.py" = "py312"
+
 [tool.ruff.lint]
 select = [
     "E", "F",

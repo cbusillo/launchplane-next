@@ -275,6 +275,10 @@ else
         echo 'Production recovery cannot change the recorded image. Wait for the passed-build release.' >&2
         exit 1
     fi
+    if grep -qs '^COMPOSE_FILE=.*production/adopted.yaml' .env; then
+        echo 'This control site moved to its own lane. The installed containers hold its old data. Use production/control-move.' >&2
+        exit 1
+    fi
     test "$(docker image inspect --format '{{.Id}}' "$candidate")" = "$candidate"
     test -n "$web"
     source_image=$(docker inspect --format '{{.Image}}' "$web")
