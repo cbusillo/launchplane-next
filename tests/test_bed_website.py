@@ -19,15 +19,29 @@ def test_a_websites_form_arrives_or_says_it_failed_while_its_private_values_and_
     print(proof, end="")  # noqa: T201
 
 
-# It turns the control guest into an old tool's host, so it needs a pair of its own.
-@pytest.mark.isolated_bed
-def test_a_websites_form_keeps_arriving_while_its_old_container_is_taken_over_given_back_and_released() -> None:
+# It turns the control guest into an old tool's host, so each case needs a pair of its own.
+def take_over_on_control(exercise: str, *others: str, base: str = "") -> None:
     worker = on_control(f"{odoo_compose()} ps -q worker").strip()
-    image = on_control(f"docker inspect --format '{{{{.Image}}}}' {worker}").strip()
-    tools = "-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro"
+    image = on_control(f"docker inspect --format '{{{{.Config.Image}}}}' {worker}").strip()
+    plugins = "/usr/libexec/docker/cli-plugins"
+    tools = (
+        "-v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/local/bin/docker:ro "
+        f"-v {plugins}:{plugins}:ro -v /srv/launchplane:/srv/launchplane"
+    )
     run = f"docker run --rm -i --user 0 --network host --add-host form.example.invalid:127.0.0.1 {tools}"
+    arguments = " ".join((exercise, base or image, *others))
     try:
-        proof = on_control(f"{run} --entrypoint /venv/bin/python {image} - takeover {TAKEOVER_BASE}", given=PROBE)
+        proof = on_control(f"{run} --entrypoint /venv/bin/python {image} - {arguments}", given=PROBE)
     except CalledProcessError as error:
         pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
     print(proof, end="")  # noqa: T201
+
+
+@pytest.mark.isolated_bed
+def test_a_websites_form_keeps_arriving_while_its_old_container_is_taken_over_given_back_and_released() -> None:
+    take_over_on_control("takeover", base=TAKEOVER_BASE)
+
+
+@pytest.mark.isolated_bed
+def test_a_websites_own_database_moves_whole_and_the_old_site_returns_until_the_switch() -> None:
+    take_over_on_control("database", "postgres:18-alpine")

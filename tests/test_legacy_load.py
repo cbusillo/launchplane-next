@@ -1,4 +1,5 @@
 import subprocess
+from dataclasses import replace
 from pathlib import PurePosixPath
 from unittest.mock import Mock
 
@@ -39,6 +40,14 @@ def test_only_the_image_the_old_database_ran_is_given_the_old_cluster() -> None:
     load_stopped_pair(host, SOURCE, DECLARED, WORK)
     assert [image for image, _ in started] == [OLD_IMAGE, DECLARED, OVERLAY_IMAGE]
     assert [str(SOURCE.database_path) in mounted for _, mounted in started] == [True, False, False]
+
+
+def test_a_site_without_files_is_copied_and_loaded_from_its_database_alone() -> None:
+    host, started = host_whose_loaders_end(0, 0, 0, 0, 0)
+    copy = copy_serving_pair(host, replace(SOURCE, filestore_path=None), SERVING_DATABASE, WORK)
+    load_stopped_pair(host, copy, DECLARED, WORK)
+    assert len(started) == 5
+    assert str(SOURCE.filestore_path) not in {source for _, mounted in started for source in mounted}
 
 
 def test_a_refusal_of_an_older_declared_postgres_says_so_and_stops_before_the_files() -> None:

@@ -14,6 +14,7 @@ from launchplane.adoption import (
     local_source_mount,
     observed_part,
     read_old_site,
+    refuse_kept_files,
     serving_container,
     source_parts,
     stopped_pair,
@@ -132,6 +133,33 @@ def test_the_site_names_its_own_database_when_the_cluster_was_set_up_with_anothe
     config["Env"] = ["ODOO_DB_NAME=shop"]
     pair = stopped_pair(with_data(legacy, "sha256:" + "f" * 64), proof)
     assert (pair.database, pair.filestore_path) == ("shop", PurePosixPath("/srv/legacy/files/filestore/shop"))
+
+
+def website(legacy: dict[str, dict[str, object]], proof: Adoption, *env: str) -> Adoption:
+    with_data(legacy, "sha256:" + "f" * 64)
+    legacy[WEB] |= {"Config": {"Labels": {"com.docker.compose.project": PROJECT}, "Env": list(env)}, "Mounts": []}
+    return proof.model_copy(update={"keeps_files": False})
+
+
+def test_a_website_moves_the_database_its_own_address_names(legacy: dict[str, dict[str, object]], proof: Adoption) -> None:
+    proof = website(legacy, proof, "DATABASE_URL=postgresql://shop:p%40ss@old-db:5432/my%20shop?schema=public")
+    pair = stopped_pair(legacy, proof)
+    assert (pair.database, pair.filestore_path) == ("my shop", None)
+
+
+@pytest.mark.parametrize("env", [(), ("DATABASE_URL=postgresql://shop:half#word@old-db:5432/shop",)])
+def test_a_website_that_names_no_database_never_moves_the_clusters_default_one(
+    legacy: dict[str, dict[str, object]], proof: Adoption, env: tuple[str, ...]
+) -> None:
+    with pytest.raises(ContainerHostRefused, match="does not name its database"):
+        stopped_pair(legacy, website(legacy, proof, *env))
+
+
+def test_files_a_websites_web_or_job_keeps_are_never_left_behind() -> None:
+    web: dict[str, object] = {"Mounts": [{"Destination": "/etc/site", "RW": False}]}
+    refuse_kept_files([web])
+    with pytest.raises(ContainerHostRefused, match="/app/exports"):
+        refuse_kept_files([web, {"Mounts": [{"Destination": "/app/exports", "RW": True}]}])
 
 
 def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:
