@@ -9,7 +9,7 @@ from launchplane.judge import Work
 from launchplane.plan import DESTINATION_CHECK
 from launchplane.record import Reply
 from launchplane.steps import Check, GiveUp, OverlayStep
-from launchplane.telling import COPY_DATA_LINE, TO_PUT_BACK, named
+from launchplane.telling import COPY_DATA_LINE, TO_PUT_BACK, UPDATE_DATA_LINE, WATCH_JOBS_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX
 
 from .requests import AttemptRecord, EventRecord, MoveRequest
@@ -42,12 +42,16 @@ class ReleaseReading:
         self.closed: datetime | None = None
         self.opened: datetime | None = None
         self.now = ""
+        self.step = "backup"
+        self.lines: dict[str, list[tuple[datetime, str]]] = {"backup": [], "update": [], "checks": []}
+        self.switches = 0
         attempts: AttemptRecord = job["attempt_ids"]
         for attempt in attempts:
             # Whatever the last attempt was doing, it does no longer.
             self.now = ""
             for event in attempt["event_ids"]:
                 self.read(event)
+                self.tell(event)
 
     def read(self, event: EventRecord) -> None:
         did, sent = str(event["saved_did"]), cast(dict[str, Any], event["saved_action"] or {})
@@ -61,6 +65,51 @@ class ReleaseReading:
             self.read_command(str(sent["verb"]), str(sent.get("container")))
         else:
             self.read_line(did)
+
+    # Only what is over has a line of its own.
+    def tell(self, event: EventRecord) -> None:
+        did, sent = str(event["saved_did"]), cast(dict[str, Any], event["saved_action"] or {})
+        at = confirmed_at(event)
+        if "web_address" in sent and at:
+            self.tell_route(sent.get("to"), at)
+        elif "verb" in sent and at:
+            if self.opened and (sent["verb"], sent.get("container")) == ("remove", self.original):
+                self.add(at, f"{self.leaving.capitalize()} removed")
+        elif not sent and (line := self.line_of(did, failed=bool(event["saved_error"]))):
+            self.add(event["create_date"].replace(tzinfo=UTC), line)
+
+    def add(self, at: datetime, line: str) -> None:
+        self.lines[self.step].append((at, line))
+
+    def tell_route(self, to: str | None, at: datetime) -> None:
+        if to == BACK_SOON:
+            if self.step == "backup":
+                self.add(at, "Backup finished")
+                self.step = "update"
+            self.add(at, "Site closed")
+        elif to == self.original:
+            self.add(at, f"{self.leaving.capitalize()} back")
+        elif to:
+            self.add(at, "Site opened")
+            self.step = "checks"
+        self.switches += 1
+
+    def line_of(self, did: str, *, failed: bool) -> str:
+        if did.startswith(COPY_DATA_LINE):
+            return "" if failed else "Data copied"
+        if did.startswith(MERGE_LINE):
+            return "" if failed else "Updated data put in place"
+        if did.startswith(UPDATE_DATA_LINE) and did.endswith(MODULE_UPDATE_SUFFIX):
+            return "Update failed" if failed else "Copy updated"
+        if did.startswith(WATCH_JOBS_LINE):
+            return "Scheduled jobs didn't start" if failed else "Scheduled jobs back on"
+        if self.is_check(did):
+            passed = "passed again" if self.merged else "passed its checks"
+            return f"{self.coming.capitalize()} {'failed its checks' if failed else passed}"
+        return ""
+
+    def is_check(self, did: str) -> bool:
+        return any(did.startswith(named(Check(container, ""))) for container in self.started)
 
     def read_route(self, to: str | None, at: datetime | None) -> None:
         if to == BACK_SOON:
@@ -100,7 +149,7 @@ class ReleaseReading:
             self.now = "Preparing the copy."
         elif did.startswith(MERGE_LINE):
             self.merged = True
-        elif any(did.startswith(named(Check(container, ""))) for container in self.started):
+        elif self.is_check(did):
             self.now = "Opening the site." if self.merged else "Putting the updated data in place."
 
 
