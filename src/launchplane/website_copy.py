@@ -43,7 +43,7 @@ def refuse_what_was_left(host: CopyHost, action: Update, ran: CommandResult) -> 
     if action.website_copy == "clean":
         why = f"The website's cleaning step ended with code {ran.exit_code}. {HIDDEN}"
         return None if ran.succeeded else UpdateRefused(action.container, why)
-    database = action.use.database_container
+    database = action.on_data.database_container
     columns = read_columns(host, database)
     printed = {line.strip() for line in ran.output.splitlines()}
     left, what = sorted(printed & {name for name, _ in columns}), "Private details are"

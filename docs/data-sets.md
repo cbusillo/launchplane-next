@@ -19,8 +19,9 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 | `health_path` | The path the check requests on the instance and through its routed address. Default `/`. |
 | `database` | The lane runs against a data set whose server is this PostgreSQL image. Leave it out for a product with no data. |
 | `database.testing` | For a website that isn't Odoo: the `clean` and `check` commands that let Testing use [a copy of its live data](#clean-a-copy-of-live-data). |
-| `production_settings` | For a website with no database: the environment variables production gets, each naming [its private file](../README.md#move-production-settings). |
-| `background_service` | The command that runs the product's background service, from the same build as its web part. Leave it out for a product with none. |
+| `production_settings` | For a website that isn't Odoo: the environment variables its web part gets, each naming [its private file](../README.md#move-production-settings). |
+| `production_destinations` | For a website that isn't Odoo: each private file that leads to an outside service, with [the check that confirms it](../README.md#move-production-settings). |
+| `background_service` | The `command` that runs the product's background service, from the same build as its web part. For a website that isn't Odoo, its own `production_settings` name what this part gets. Leave it out for a product with none. |
 
 The web part and the background service reach their database through libpq's own variables: `PGHOST=database`, `PGPORT=5432`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`. The login is the instance's own: see [logins](#logins).
 

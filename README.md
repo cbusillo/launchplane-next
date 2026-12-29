@@ -310,7 +310,19 @@ A replacement can have an optional end date. The page shows it beside the saved 
 Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **End date** updates the date without changing the key.
 Clear the date to remove the reminder. The reminder follows the saved key, so saving a replacement can clear it while the site still uses the old key.
 
-A website with no database names its environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane starts a second copy of the serving build with the new values, and visitors move to it once it answers `health_path`. It does not check where the values lead, so send one form after a change. Testing and previews never get these values, so a form there should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+
+A key that leads somewhere, such as a mail service, a payment account or another database, is a destination. List its file under `production_destinations` with a check:
+
+```json
+{"mail-key": {"command": ["node", "check-mail.js"], "endpoint": {"hostname": "api.mail.example"}}}
+```
+
+The check is a command in the website's own build, started through the image's entrypoint. It must only read, and it ends with 0 only when it has confirmed that the key leads where the site means it to. It gets the private values of the part that names the file, or the web part's when both do. It reaches only the database copy and its `endpoint`. Launchplane runs it before visitors reach the site when the key is new, has changed, or fills a different setting. Until the first change saved on **Keys**, it runs at every release, because the host operator can still edit those files. If it fails, the earlier keys keep serving. Launchplane never shows what the check prints.
+
+Whoever writes the product description decides which keys are destinations. A key that leads nowhere, such as a signing key, needs no check. When unsure, list it. A listed key with `null` instead of a check is refused.
+
+Testing for a website with a database gets its own values for the same names. The host operator puts those files in `tls/testing-settings/<product>/testing` in the control deployment. A name with no file there is not set on Testing. A changed file or a removed name reaches Testing with its next version. Never put a live key there.
 
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
