@@ -11,7 +11,7 @@ from launchplane.record import Stands
 from .description import site_or_bot
 from .merges import without_form_words
 from .recovery import ACTIVE, eastern, work_line
-from .release_actions import ReleaseReading
+from .release_actions import RecordedRelease
 from .release_box import followed_state, records_steps, what_waits
 from .release_reviews import bullets
 from .release_state import minutes_and_seconds, recorded_time, tell_offline, tell_release
@@ -65,7 +65,7 @@ def tell_line(at: datetime, line: str) -> str:
 
 
 # A release that went back or opened twice has no single length to tell.
-def tell_length(job: MoveRequest, reading: ReleaseReading, step: str, began: datetime | None) -> str:
+def tell_length(job: MoveRequest, reading: RecordedRelease, step: str, began: datetime | None) -> str:
     if step == reading.step and job.stands != Stands.DONE:
         return "Under way" if job.stands in ACTIVE else "Stopped here"
     closed = reading.closed if reading.switches == (2 if reading.opened else 1) else None
@@ -82,7 +82,7 @@ def tell_length(job: MoveRequest, reading: ReleaseReading, step: str, began: dat
 def tell_steps(job: MoveRequest) -> dict[str, tuple[str, str]]:
     if not (is_release(job) and job["attempt_ids"] and records_steps(job)):
         return {}
-    reading = ReleaseReading(job)
+    reading = RecordedRelease(job)
     began = task_began(str(job.release_backup_task or ""))
     # A second backup replaces the first one's record, so its start says nothing about the first.
     backup = reading.lines["backup"]
