@@ -201,8 +201,8 @@ def stuck_release_stopped() -> Generator[None]:
 def refuse_half_merged_data() -> None:
     if any(may_be_half_merged(copy) for copy in DATA.iterdir() if copy.is_dir()):
         raise Refused(
-            "A release may have been cut off while its changes were going into the main data. It is trying again by itself. "
-            "If it can't finish, leave Back soon up. Chris decides what happens to the data."
+            "A release may have been cut off while its changes were going into the main data, so nothing was changed. "
+            "Leave Back soon up. If the release can't finish by itself, Chris decides what happens to the data."
         )
 
 
