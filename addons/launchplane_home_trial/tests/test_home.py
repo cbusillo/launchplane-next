@@ -17,9 +17,14 @@ class TestHomeTrial(TransactionCase):
             self.assertEqual(self.home.retrieve_dashboard(day)["needs_you"], len(shown))
             self.assertEqual(shown, self.home.search([("day", "=", day), ("ask_count", ">", 0)]))
 
-    def test_down_site_comes_first(self) -> None:
-        first = self.home.search([("day", "=", "bad")], limit=1)
-        self.assertEqual(first.production_state, "Down")
+    def test_down_site_comes_before_earlier_trouble(self) -> None:
+        calm, stuck, down = self.home.create(
+            [
+                {"day": "good", "name": state, "production_state": state, "sequence": place}
+                for place, state in enumerate(("Healthy", "Stuck", "Down"))
+            ]
+        )
+        self.assertEqual(self.home.search([("id", "in", (calm + stuck + down).ids)]), down + stuck + calm)
 
     def test_only_a_phone_groups_the_rows(self) -> None:
         phone, _ = self.home._get_view(view_type="kanban", mobile=True)  # pyright: ignore[reportPrivateUsage]

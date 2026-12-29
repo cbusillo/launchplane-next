@@ -26,14 +26,13 @@
                 <field name="week_line"/>
                 <field name="problems"/>
                 <field name="releases"/>
-                <field name="starts_open"/>
                 <field name="ask_count"/>
                 <templates>
                     <t t-name="card" class="p-0">
                         <t t-set="tones" t-value="{'Down': 'danger', 'Release failed': 'warning', 'Stuck': 'warning', 'Backup overdue': 'warning', 'Deploying': 'info', 'Awaiting approval': 'secondary', 'Staff testing': 'secondary'}"/>
                         <t t-set="down" t-value="record.production_state.raw_value === 'Down'"/>
                         <t t-set="calm" t-value="!record.ask_count.raw_value"/>
-                        <details t-att-name="context.open_rows ? false : 'site'" t-att-open="record.starts_open.raw_value or context.open_rows" t-att-class="down ? 'o_lp_down bg-danger-subtle' : ''">
+                        <details t-att-name="context.open_rows ? false : 'site'" t-att-open="down or context.open_rows" t-att-class="down ? 'o_lp_down bg-danger-subtle' : ''">
                             <summary class="o_lp_row row g-0 align-items-center p-2" t-att-class="calm ? 'o_lp_calm' : ''">
                                 <div class="o_lp_name col-md-3">
                                     <span t-if="record.changed.raw_value" class="o_lp_dot o_lp_changed d-none d-md-inline-block bg-primary rounded-circle p-1" role="img" title="Changed since 8:15 AM" aria-label="Changed since 8:15 AM"/>
@@ -48,7 +47,7 @@
                                             <span class="o_lp_label d-md-none small text-muted text-capitalize" t-out="lane"/>
                                             <span t-if="tone" class="o_lp_state w-md-100"><span t-attf-class="badge bg-{{tone}}-subtle text-{{tone}}-emphasis" t-out="state"/></span>
                                             <span t-elif="['Paused', 'Not live'].includes(state)" class="o_lp_state w-md-100 small text-muted"><span class="o_lp_dot d-inline-block bg-secondary rounded-circle p-1"/> <t t-out="state"/></span>
-                                            <span t-elif="lane === 'production'" class="o_lp_dot d-inline-block bg-success rounded-circle p-1" role="img" title="Up" aria-label="Up"/>
+                                            <span t-elif="lane === 'production' and state === 'Healthy'" class="o_lp_dot d-inline-block bg-success rounded-circle p-1" role="img" title="Up" aria-label="Up"/>
                                             <span class="o_lp_what text-truncate" t-out="record[lane + '_what'].raw_value or '—'"/>
                                             <span t-if="record[lane + '_age'].raw_value" class="o_lp_age text-muted text-nowrap" t-out="record[lane + '_age'].raw_value"/>
                                         </div>

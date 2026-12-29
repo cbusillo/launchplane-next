@@ -11,7 +11,7 @@ TROUBLE = ("Down", "Release failed", "Stuck", "Backup overdue")
 class HomeTrial(models.Model):
     _name = "launchplane.home.trial"
     _description = "Sample site on the trial Home"
-    _order = "production_in_trouble desc, sequence"
+    _order = "urgency, sequence"
 
     day = fields.Selection([("good", "Good day"), ("bad", "Bad day")], required=True)  # pyright: ignore[reportArgumentType]
     sequence = fields.Integer()
@@ -36,17 +36,16 @@ class HomeTrial(models.Model):
     tickets = fields.Integer()
     problems = fields.Json()
     releases = fields.Json()
-    starts_open = fields.Boolean()
     ask_count = fields.Integer(compute="_compute_attention", store=True)
     look = fields.Selection(LOOKS, compute="_compute_attention", store=True)  # pyright: ignore[reportArgumentType]
-    production_in_trouble = fields.Boolean(compute="_compute_attention", store=True)
+    urgency = fields.Integer(compute="_compute_attention", store=True)
 
     @api.depends("preview_state", "testing_state", "production_state")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_attention(self) -> None:
         for site in self:
             site.ask_count = sum(site[f"{lane}_state"] in (*TROUBLE, "Awaiting approval") for lane in LANES)
             site.look = "attention" if site.ask_count else "calm"
-            site.production_in_trouble = site.production_state in TROUBLE
+            site.urgency = 0 if site.production_state == "Down" else 1 if site.production_state in TROUBLE else 2
 
     @api.model
     def _get_view(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[ElementBase, models.Model]:
@@ -62,8 +61,6 @@ class HomeTrial(models.Model):
     def retrieve_dashboard(self, day: str) -> dict[str, int | float]:
         sites = self.search([("day", "=", day)])
         live = sites.filtered(lambda site: site.production_state != "Not live")
-        changed = sites.filtered("changed")
-        failed = changed.filtered(lambda site: site.production_state == "Release failed")
         return {
             "needs_you": len(sites.filtered("ask_count")),
             "down": len(live.filtered(lambda site: site.production_state == "Down")),
@@ -71,8 +68,8 @@ class HomeTrial(models.Model):
             "live": len(live),
             "healthy": len(live.filtered(lambda site: site.production_state not in ("Down", "Stuck"))),
             "not_live": len(sites - live),
-            "releases": len(changed - failed),
-            "failed": len(failed),
+            "releases": sum(when == "Today" for site in sites for _, when in cast(list[tuple[str, str]], site["releases"])),
+            "failed": len(live.filtered(lambda site: site.production_state == "Release failed")),
         }
 
     def action_sample(self) -> dict[str, object]:

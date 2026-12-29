@@ -80,7 +80,6 @@
     ],
     "bad_day": {
         "Maple Bikes website": {
-            "starts_open": true,
             "production_state": "Down", "production_what": "Release 22 · 502 on /health", "production_age": "4 min",
             "week_uptime": 99.1, "week_line": "0,13 60.9,13 66.5,17.4 72,24", "week_summary": "99.1% · 7 days · down now",
             "problems": [{"tone": "danger", "text": "Release 22 · 502 on /health · Down 4 min · Release 21 ready", "first": "Roll back to Release 21", "second": "Retry check"}]
