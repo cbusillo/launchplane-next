@@ -698,6 +698,8 @@ def entries_in(site: Website, container: str, login: str, database: str) -> list
         if site.forms.send() in site.forms.told_sent:
             break
         sleep(1)
+    else:
+        raise AssertionError("The site saved no form for a minute.")
     told = set(site.forms.told_sent)
     entries = ask_database(container, login, database, "SELECT body FROM entries ORDER BY id;")
     assert len(entries) == len(set(entries))
@@ -799,7 +801,7 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
     import_module("odoo.modules.module").initialize_sys_path()
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
     host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))
-    for image in (*TAKEOVER_IMAGES, postgres):
+    for image in TAKEOVER_IMAGES:
         if not host.images.has_image(image):
             client.images.pull(image)
     proxy = TraefikProxy(host, direct_origin="https://127.0.0.1")
@@ -837,10 +839,11 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
             tool.write(override, staged.getvalue())
             prepare(host, old, "https://127.0.0.1")
 
+            proofs: list[Adoption] = []
             unsent = len(forms.told_failed) + len(forms.unanswered)
-            pauses["practice"] = forms.pause_during(lambda: rehearse(site, postgres))
+            pauses["practice"] = forms.pause_during(lambda: proofs.append(rehearse(site, postgres)))
             assert len(forms.told_failed) + len(forms.unanswered) == unsent, "The practice kept a visitor from sending a form."
-            proof = rehearse(site, postgres)
+            [proof] = proofs
             assert proof.keeps_files is False
             pauses["takeover cancelled before the switch"] = forms.pause_during(
                 lambda: adopt(site, proof, KilledAfter(steps.StartInstance), cancel=True)

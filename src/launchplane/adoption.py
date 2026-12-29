@@ -6,7 +6,7 @@ from json import dumps
 from pathlib import PurePosixPath
 from time import monotonic
 from typing import Annotated, Final
-from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 from docker.errors import NotFound
 from docker.models.containers import Container
@@ -27,6 +27,8 @@ type Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 OBJECT: Final = TypeAdapter(dict[str, object])
 ROWS: Final = TypeAdapter(list[dict[str, object]])
 ENVIRONMENT: Final = TypeAdapter(list[str])
+# In the query of a PostgreSQL address, these win over what the address itself says.
+REDIRECTS: Final = frozenset({"dbname", "host", "hostaddr", "port", "service"})
 SWARM_SERVICE_LABEL: Final = "com.docker.swarm.service.name"
 
 
@@ -268,16 +270,18 @@ def accepted_layout(parts: dict[str, dict[str, object]], proof: Adoption) -> Sto
 
 
 def old_address(web: dict[str, object]) -> SplitResult:
-    return urlsplit(variable_value(environment(web), "DATABASE_URL") or "")
+    address = urlsplit(variable_value(environment(web), "DATABASE_URL") or "")
+    redirected = REDIRECTS & parse_qs(address.query).keys()
+    if address.scheme not in ("postgres", "postgresql") or redirected or not address.path.removeprefix("/"):
+        unnamed = "The old site's DATABASE_URL does not name its database as postgresql://USER:PASSWORD@SERVER/DATABASE."
+        raise ContainerHostRefused(unnamed)
+    return address
 
 
 def check_old_address(web: dict[str, object], database: dict[str, object]) -> None:
     joined = OBJECT.validate_python(OBJECT.validate_python(database.get("NetworkSettings")).get("Networks") or {})
-    aliases = [
-        alias
-        for network in joined.values()
-        for alias in ENVIRONMENT.validate_python(OBJECT.validate_python(network).get("Aliases") or [])
-    ]
+    networks = [OBJECT.validate_python(network) for network in joined.values()]
+    aliases = [alias for network in networks for alias in ENVIRONMENT.validate_python(network.get("Aliases") or [])]
     if old_address(web).hostname not in (str(database.get("Name")).removeprefix("/"), *aliases):
         elsewhere = "The old site's DATABASE_URL leads to another server than the database container the profile names."
         raise ContainerHostRefused(elsewhere)
@@ -290,11 +294,7 @@ def source_layout(database: dict[str, object], web: dict[str, object], *, keeps_
     if keeps_files:
         name = variable_value(web_env, "ODOO_DB_NAME") or variable_value(env, "POSTGRES_DB") or login
     else:
-        address = old_address(web)
-        name = unquote(address.path.removeprefix("/"))
-        if address.scheme not in ("postgres", "postgresql") or "dbname=" in address.query or not name:
-            unnamed = "The old site's DATABASE_URL does not name its database."
-            raise ContainerHostRefused(unnamed)
+        name = unquote(old_address(web).path.removeprefix("/"))
     files = variable_value(web_env, "ODOO_DATA_DIR") or "/var/lib/odoo"
     image = database.get("Image")
     if not home or not name or "/" in name or name in (".", "..") or not isinstance(image, str) or not image:

@@ -155,6 +155,7 @@ def test_a_website_moves_the_database_its_own_address_names(legacy: dict[str, di
         (),
         ("DATABASE_URL=postgresql://shop:half#word@old-db:5432/shop",),
         ("DATABASE_URL=postgresql://shop:invented@old-db/unused?dbname=shop",),
+        ("DATABASE_URL=postgresql://shop:invented@old-db/shop?host=elsewhere",),
         ("DATABASE_URL=host=old-db user=shop password=invented",),
     ],
 )

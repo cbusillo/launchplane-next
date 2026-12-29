@@ -220,14 +220,15 @@ use the site while that runs.
 
 1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
    server and check them. The old proxy must find the site by its service name, as a file route does.
-2. On that server, run the script with Python 3 and Docker's Compose plugin. It changes nothing if the data isn't on a named
-   volume or if a plain container would lack something the service has. If a later step fails, it puts the services back.
+2. On that server, run the script with Python 3 and Docker's Compose plugin. It copies what runs now. It changes
+   nothing if data is outside a named volume, or if a plain container would lack a setting it knows about. If a later step fails,
+   it puts the services back. If it is cut off, run it with `undo`.
 
    ```sh
    python3 swap-swarm-pair.py swap WEB_SERVICE DATABASE_SERVICE
    ```
 
-3. Open the site and compare its data. Then put [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site),
+3. Open the site and compare its data. If anything is wrong, undo the swap. Then put [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site),
    with the site's own `web_port` and `health` and `"events": false`, and rehearse. The project is `old-site`, and each
    container has its service's name.
 
@@ -236,7 +237,7 @@ meets, so setting one back to 1 copy starts nothing. A new deploy from the old t
 on one volume damage it.
 
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
-`swap`. Never run it while a takeover is under way or after one has finished.
+`swap`. Then turn its deploys and jobs back on. Never run it while a takeover is under way or after one has finished.
 
 #### When going back stops being free
 
