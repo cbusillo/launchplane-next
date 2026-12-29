@@ -1610,7 +1610,7 @@ class BedLanes(Lanes):
             self.check_hold(request, self.store.refresh_hold(request.generation))
         if description.database is None:
             raise Stopped("This product has no testing data to refresh.")
-        if description.odoo is None:
+        if not description.cleans_copies:
             raise Stopped("This product does not declare how to scrub a restored data set.")
         if request.legacy_import and (description.testing_settings or description.background_service):
             raise Stopped("Clear testing connections, settings and jobs before importing a legacy capture.")

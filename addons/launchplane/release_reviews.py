@@ -1947,7 +1947,7 @@ def release_details(review: ReleaseReview) -> str:
     def at(moment: object) -> str:
         return client_time(client, moment, compact=True) if isinstance(moment, datetime) else ""
 
-    refreshes = review["baseline_id"] and not review.temporary_hotfix and RequestStore.description(product.sudo()).odoo
+    refreshes = review["baseline_id"] and not review.temporary_hotfix and RequestStore.description(product.sudo()).cleans_copies
     lines = [
         ("Now", f"{release_outcome(review, decision_request(review))} {open_answers(review).alert}".strip()),
         ("Answered by", str(review["decided_by_id"]["name"] or "")),

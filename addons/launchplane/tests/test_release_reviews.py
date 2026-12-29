@@ -150,6 +150,7 @@ from ..backups import (
     TakeoverInvitation,
     WebsiteInvitation,
     receipt,
+    recorded_snapshot,
 )
 from ..boundary import process_secrets
 from ..controllers import current
@@ -3100,6 +3101,11 @@ class TestReleaseReviews(HttpCase):
 
         self._sign_in(self.client)
         self.assertIn("Tested on a copy of your data", self._record(current_review.ids[0])["details"])
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        for database, told in (({"image": "postgres:18"}, False), (cleaned, True)):
+            self.product.sudo().description = {"database": database}
+            self.env.flush_all()
+            self.assertEqual("Tested on a copy of your data" in self._record(current_review.ids[0])["details"], told)
 
     def test_a_failed_or_waiting_check_never_opens_the_review(self) -> None:
         self.product.description = ODOO_DESCRIPTION
@@ -3229,6 +3235,59 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row.stands, Stands.WAITING, "A check that cannot read production must not hold Testing.")
         proxy.switch.assert_not_called()
         self.assertFalse(row.displaced_data_set)
+
+    def test_two_release_requests_of_a_website_with_its_own_database_each_pass_and_go_to_production(self) -> None:
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        self.product.description = {"database": cleaned}
+        host, proxy = Mock(), Mock()
+        host.discard_restores.return_value = set()
+        proxy.gate.fence.return_value.verdict = proxy.gate.verdict.return_value.verdict = Verdict.NONE
+        lanes, name = BedLanes(host, proxy, self.store), str(self.product.name)
+        live, taken = self.production_source, datetime.now(UTC).replace(microsecond=0)
+        for number, build in enumerate(f"fixture@sha256:{digit * 64}" for digit in "cd"):
+            request = self._testing_request(build)
+            active = live.model_copy(update={"lane": "testing", "build": build, "generation": str(request.generation)})
+            route = LaneRoute(LoadedRoute(active.container, RouteStatus.ENABLED), None)
+            testing = LaneReading(name, "testing", route, instances=(active,))
+            facts = self.snapshot.facts.model_copy(update={"build": live.build, "generation": f"live-{number}", "files": False})
+            backup = replace(self.snapshot, name=f"live-{number}", guid=f"live-{number}", created=taken, facts=facts)
+            self.store.record_replica(self.product.ids[0], backup)
+            checked = self_move.unmoved(testing).model_copy(update={"outcome": Outcome.CHECKED})
+            with (
+                patch.object(self_move, "serving_data_set", return_value="what-testers-entered"),
+                patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=testing))),
+                patch.object(lanes, "production_for_testing", return_value=live),
+                patch.object(lanes, "empty_prelaunch_source", return_value=False),
+                patch.object(lanes, "refresh_backup", return_value=backup),
+                patch.object(lanes, "clean_up"),
+                patch.object(lanes, "restore_copy", return_value=checked),
+            ):
+                proof = partial(
+                    lanes.invitation_backup, name, build, datetime.now(UTC), defer=True, testing=testing, production=live
+                )
+                with cast(TestCase, self).assertRaises(InvitationCheck) as needed:
+                    proof()
+                self._finish_testing(request, needed.exception)
+                check = records(self.env, MoveRequest).browse(request["answer"]["release_review"]["check"])
+                self.assertEqual(lanes.refresh(requests.as_request(check), 1).outcome, Outcome.CHECKED)
+                passed = replace(self.reading, proof=proof(), baseline=str(live.build), original=str(live.generation))
+            self._finish_testing(check, replace(passed, testing=str(request.generation)))
+            review = records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)], limit=1)
+            self.assertEqual((review.build, review["testing_id"], recorded_snapshot(review["backup_id"])), (build, request, backup))
+            self._sign_in(self.client)
+            with (
+                patch.object(release_reviews, "call_operation", self._socket),
+                patch.object(release_reviews, "observe", return_value=replace(passed, testing=str(request.generation))),
+            ):
+                accepted = self._post("accept", number=review.ids[0])
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            self.env.invalidate_all()
+            released = records(self.env, MoveRequest).search([("release_review_id", "=", review.id), ("lane", "=", "production")])
+            self.assertEqual((released.build, released.stands), (build, Stands.WAITING))
+            # The next backup is taken once this version is live. One from before would not count.
+            went_live = (taken - timedelta(minutes=1)).replace(tzinfo=None)
+            released.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED}, at=went_live)
+            live = live.model_copy(update={"build": build, "generation": str(released.generation)})
 
     def test_unconfirmed_candidate_retirement_cannot_be_replaced_or_cancelled_as_waiting(self) -> None:
         row = self._testing_request(BUILD, refresh=True)

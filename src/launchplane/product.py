@@ -31,8 +31,15 @@ class MissingProductRegistration(ProductError):
     pass
 
 
+# Commands in the website's own build. Both run on a private copy of live data that Testing is about to serve.
+class CleanCopy(BaseModel, extra="forbid", frozen=True):
+    clean: list[str] = Field(min_length=1)
+    check: list[str] = Field(min_length=1)
+
+
 class Database(BaseModel, extra="forbid", frozen=True):
     image: str
+    testing: CleanCopy | None = Field(default=None, exclude_if=lambda value: value is None)
     address: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,62}$", exclude_if=lambda value: value is None)
 
 
@@ -78,6 +85,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.background_service is not None and self.odoo.testing.approved_jobs(settings):
             raise ProductError("The product already has a background service.")
         return self.model_copy(update={"testing_settings": settings})
+
+    @property
+    def cleans_copies(self) -> bool:
+        return self.database is not None and (self.odoo is not None or self.database.testing is not None)
 
     def has_production_jobs(self, lane: str) -> bool:
         return lane == "production" and self.odoo is not None and self.odoo.production_jobs is not None
@@ -169,6 +180,9 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.odoo is not None:
             if self.database is None:
                 raise ValueError("Declare the database image for the Odoo product.")
+            if self.database.testing is not None:
+                reason = "Odoo cleans its own copies. Leave testing out of database."
+                raise ValueError(reason)
             if self.odoo.production_jobs is not None and self.background_service is not None:
                 raise ValueError("Declare one production background service. Use production_jobs for Odoo.")
         return self.check_size()

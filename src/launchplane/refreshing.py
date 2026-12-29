@@ -149,20 +149,22 @@ def private_import_command(stage: str, command: tuple[str, ...]) -> tuple[str, .
 
 def prepare_copy(move: plan.Move, snapshot: Snapshot, *, private: bool) -> Action | Stop:
     product = move.product
-    if product.odoo is None or product.database is None:
+    if not product.cleans_copies:
         return Stop("This product does not declare how to scrub a restored data set.")
     data_set = move.fresh.data_set
     restore = steps.RestoreDataSet(snapshot, move.target.product, move.target.lane, data_set, move.generation, scrub_odoo_files=True)
     if restore not in move.done:
         return restore
     copy = move.lane.data_set(data_set)
-    if copy is None or not copy.storage_ready or not copy.testing_copy or len(copy.files) != 1:
+    if copy is None or not copy.storage_ready or not copy.testing_copy or len(copy.files) != (product.odoo is not None):
         return Stop("The restored database and files could not be verified. Testing still serves its previous data.")
-    if not private and (save := checked_preview_source(move, snapshot, copy, product.odoo)) is not None:
+    if product.odoo and not private and (save := checked_preview_source(move, snapshot, copy, product.odoo)) is not None:
         return save
     use = plan.prepared(move.judged, data_set, None, product, move.done, move.generation)
     if not isinstance(use, DataSetUse):
         return use or Stop("The restored data set has no database server.")
+    if product.odoo is None:
+        return website_step_on_copy(move, use)
     checks = steps_on_copy(move, snapshot, use, product.odoo)
     if product.testing_settings:
         testing = product.odoo.without_anonymization() if snapshot.facts.lane == LEGACY_SOURCE else product.odoo
@@ -173,6 +175,16 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot, *, private: bool) -> Actio
         if step not in move.done:
             return step
     return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
+
+
+# Until the copy is proven clean the site does not start on it, so no log of the site can hold a private detail.
+def website_step_on_copy(move: plan.Move, use: DataSetUse) -> Action | Stop:
+    container = move.fresh.container
+    for stage in ("clean", "check"):
+        step = plan.website_copy_step(move, f"{container}-{stage}", use, stage)
+        if step not in move.done:
+            return step
+    return steps.StartInstance(move.target, container, use, move.generation)
 
 
 def checked_preview_source(move: plan.Move, snapshot: Snapshot, copy: DataSet, odoo: Odoo) -> Action | Stop | None:
