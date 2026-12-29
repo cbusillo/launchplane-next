@@ -93,14 +93,14 @@ fi
 driver open "$build"
 answers_with_revision --insecure --resolve "$hostname:$port:127.0.0.1" "https://$hostname:$port/launchplane/release-status?revision=1" ||
     refuse "The private route does not answer for $revision. The site stays on Back soon."
-render_control_door > "$before/adopted-door.conf"
+render_control_door "$PWD" > "$before/adopted-door.conf"
 use_door "$before/adopted-door.conf"
 install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable launchplane-control-move.service
 rm -f private/release-status/bed-pass-refused
 rm "$closed"
-if ! answers_with_revision -H "Host: $hostname" 'http://127.0.0.1:8780/launchplane/release-status?revision=1'; then
+if ! door_answers_for "$revision"; then
     enter opening
     refuse "The sign-in door does not answer for $revision, so it was closed again."
 fi

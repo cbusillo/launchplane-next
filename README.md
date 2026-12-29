@@ -197,7 +197,7 @@ Run this on the control guest, with the full commit ID from the suite receipt:
 sudo ./production/control-move MAIN_COMMIT
 ```
 
-The command checks the publication, puts that commit's own scripts and settings in `deploy/odoo`, saves the Odoo request and starts `launchplane-control-move.service`. When the release ends, those files stay only if the new build serves. Otherwise the earlier ones go back. `.env`, `private`, `tls`, `executor-tls` and `offline-backups` are never replaced. A reboot resumes a saved request, and so does the same command. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
+The command checks the publication, sets that commit's own scripts and settings aside, saves the Odoo request and starts `launchplane-control-move.service`. The new containers are made from those settings. Once the new build serves, its scripts and settings replace the ones in `deploy/odoo`, and the sign-in door and boot services are refreshed. If the release goes back or stops, the server's files were never touched. `private`, `tls`, `executor-tls` and `offline-backups` are never replaced, and only the door's line in `.env` changes. A reboot resumes a saved request, and so does the same command. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
 
 ### Send the release email
 
