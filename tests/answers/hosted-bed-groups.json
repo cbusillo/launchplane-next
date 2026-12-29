@@ -153,6 +153,7 @@
     "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[M5, proxy on B, old instance still up: a kill, then a cancel]",
     "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[M5, proxy on B, old instance still up: a cancel, then a kill]",
     "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[M6, old instance gone: a cancel]",
+    "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[M6, old instance gone, on a second attempt: a cancel]",
     "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[M6, old instance gone: a kill, then a cancel]",
     "tests/test_bed_interruptions.py::test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_release_is_finished_as_asked[M6, old instance gone: a cancel, then a kill]",
     "tests/test_bed_retire.py::test_retiring_takes_the_name_away_first_then_the_copies_and_no_other_lane_changes",

@@ -30,6 +30,7 @@ from tests.bed import (
     request_loop,
     retire,
     scratch_connection,
+    unfinished_requests,
     wait_for,
     wait_until_stopped_at,
 )
@@ -99,6 +100,8 @@ class Pause:
     from_nothing: bool = False
     # A hold reached first, at which the lane's background service is stopped by hand, so that it is watched after.
     service_stopped_at: str | None = None
+    # A call whose reply is lost once before the rename, so that a second attempt first removes what the first one left.
+    reply_lost: str | None = None
     # At the hold, the candidate's routes file is staged and armed as the gate does just before it renames.
     staged: bool = False
     # The one interruption this pause is proven with on the bed. A pause with none stands for its row and has all four.
@@ -122,6 +125,9 @@ SITE_PAUSES = {
     "M5, proxy on B, the reply to the rename not yet had": Pause(f"after.{THE_RENAME}", renamed=True, proxy_on_b=True, once=CANCEL),
     "M5, proxy on B, old instance still up": Pause("before.host.retire_instance", renamed=True),
     "M6, old instance gone": Pause("after.host.retire_instance", renamed=True),
+    "M6, old instance gone, on a second attempt": Pause(
+        "after.host.retire_instance", renamed=True, reply_lost="lose.host.start_instance", once=CANCEL
+    ),
     "Z, before its result is saved": Pause("before.record.end", renamed=True),
     "Z, result saved": Pause("after.record.end", renamed=True, saved=True),
 }
@@ -246,9 +252,25 @@ class Held:
     def cancel_is_answered_or_has_won_at_the_gate(self) -> bool:
         return bool(self.cancel_answers) or verdict_of(self.lane, self.asked["generation"]) == ABANDONED
 
+    # A second attempt also retires what the first one left, so a retire is held only for the instance serving before the release.
+    def hold_the_pause(self) -> None:
+        only = ""
+        if self.pause.hold.endswith(".retire_instance"):
+            [serving] = instances_of(self.lane)
+            only = "?only=" + quote(f"(('{serving['container']}")
+        hold(self.pause.hold + only)
+
+    # With no other release at work on the bed, only this one can have reached the hold.
+    def prove_the_pause(self) -> None:
+        verdict = verdict_of(self.lane, self.asked["generation"]).verdict
+        at_work = [each["id"] for each in unfinished_requests()]
+        assert (verdict, at_work) == (
+            Verdict.COMMITTED if self.pause.renamed else Verdict.NONE,
+            [] if self.pause.saved else [self.asked["id"]],
+        ), f"{self.pause.hold} was not reached by this release at its moment"
+
     # What the host shows at the pause: the gate says committed, and the proxy still sends visitors to A.
     def look_while_the_proxy_is_held(self, loop: RequestLoop) -> None:
-        assert verdict_of(self.lane, self.asked["generation"]).verdict is Verdict.COMMITTED
         [receiving] = [each for each in instances_of(self.lane) if each["receives_visitors_for"]]
         assert (receiving["build"], loop.answers[-1]) == (self.lane.builds[0], self.lane.answers[0])
 
@@ -302,7 +324,9 @@ class Held:
         untouched = self.lane.beside(UNTOUCHED)
         if self.pause.proxy_held:
             hold("proxy-delivery")
-        hold(self.pause.hold)
+        self.hold_the_pause()
+        if self.pause.reply_lost:
+            hold(self.pause.reply_lost)
         if self.pause.service_stopped_at:
             hold(self.pause.service_stopped_at)
         with request_loop(lambda: answering(self.lane)) as loop, request_loop(lambda: answering(untouched)) as beside:
@@ -312,7 +336,8 @@ class Held:
                 wait_until_stopped_at(self.pause.service_stopped_at, seconds=120)
                 stop_background_services_of(self.lane)
                 let_go(self.pause.service_stopped_at)
-            wait_until_stopped_at(self.pause.hold, seconds=120)
+            wait_until_stopped_at(self.pause.hold, seconds=120, request=self.asked["id"])
+            self.prove_the_pause()
             if self.pause.staged:
                 interrupt_armed_switch(self.lane, self.asked)
             if self.pause.proxy_held:
@@ -445,6 +470,8 @@ def test_a_cancel_from_the_rename_on_is_told_too_late_names_the_rename_and_the_r
     assert [(status, TOO_LATE in body["error"]) for status, body in run.cancel_answers] == [(409, True)] * len(run.cancel_answers)
     assert (again_status, TOO_LATE in again["error"]) == (409, True)
     assert committed_to_the_one_instance_of(lane, run.asked["generation"], lane.builds[1])
+    if pause.reply_lost:
+        assert run.ended["attempts"][0]["ended"] == "unfinished"
     if lane.has_data:
         assert "written before the release" in rows_of(lane)
 
