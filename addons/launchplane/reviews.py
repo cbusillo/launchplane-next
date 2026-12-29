@@ -49,19 +49,21 @@ class ReleaseReview(models.Model):
         return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
 
     def _was_rejected(self) -> bool:
+        return bool(self._rejection())
+
+    def _rejection(self) -> ReleaseReview:
         if self.production_use == PRELAUNCH:
-            return False
-        return bool(
-            self.search_count(
-                [
-                    ("product_id", "=", self["product_id"].id),
-                    ("client_id", "=", self["client_id"].id),
-                    ("build", "=", self.build),
-                    ("decision", "=", "reject"),
-                    ("reopened_review_id", "=", False),
-                ],
-                limit=1,
-            )
+            return records(self.env, ReleaseReview)
+        return records(self.env, ReleaseReview).search(
+            [
+                ("product_id", "=", self["product_id"].id),
+                ("client_id", "=", self["client_id"].id),
+                ("build", "=", self.build),
+                ("decision", "=", "reject"),
+                ("reopened_review_id", "=", False),
+            ],
+            order="id desc",
+            limit=1,
         )
 
     def _superseded(self) -> bool:
@@ -213,6 +215,9 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
             *COUNTED,
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
+            "|",
+            ("temporary_hotfix", "=", True),
+            ("product_id.active", "=", True),
             ("production_use", "!=", PRELAUNCH),
             ("product_id.production_use", "!=", PRELAUNCH),
         ]

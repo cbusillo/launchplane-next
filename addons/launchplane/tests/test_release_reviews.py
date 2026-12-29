@@ -88,6 +88,7 @@ from launchplane.proxy import TraefikProxy, route_text
 from launchplane.record import (
     RELEASE_HELD,
     RELEASE_HOLD_CHANGED,
+    SITE_ARCHIVED,
     Asked,
     Gate,
     Held,
@@ -156,10 +157,11 @@ from ..home import HomeProduct, LaneCheck, Observed, request_problem
 from ..hosts import Host
 from ..moves import can_park_held_release, cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
+from ..people import who_acts
 from ..recovery import HotfixTarget, LaneRecovery, hotfix_target, maintenance_request, progress
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import AttemptRecord, EventRecord, MoveRequest, client_time, records
+from ..requests import BACKING_UP, AttemptRecord, EventRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, RELEASE_STARTED, RELEASE_SWITCHING, ReleaseReview, current_review
 from ..self_move import BedLanes, InvitationCheck, release_backup_check
 from ..snapshot_retention import prune_snapshots
@@ -804,6 +806,58 @@ class TestReleaseReviews(HttpCase):
             accepted = self._post("accept")
         self.assertEqual(accepted.status_code, 202, accepted.text)
         return records(self.env, MoveRequest).browse(accepted.json()["request"])
+
+    def test_an_archived_sites_waiting_release_cannot_be_accepted_or_go_live(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.product.active = False
+            self.assertEqual(self._post("accept").status_code, 404)
+            asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD)
+            with cast(TestCase, self).assertRaisesRegex(Refused, escape(SITE_ARCHIVED)):
+                self.store.admit(asked, self.env.uid, "archived")
+            self.product.active = True
+            row = self._accept_scheduled_release()
+        row.retry_at = False
+        self.product.active = False
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_HELD)
+        self.product.active = True
+        self.assertIsNone(self.store.release_permission(str(row.generation)))
+
+    def test_archiving_during_a_release_still_lets_it_end_and_keep_its_retry(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not take the release.")
+        row.release_original = self.production_source.container
+        self.product.active = False
+        answer = {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": row.release_original, "error": NOT_FINISHED}
+        self.store.end(taken.attempt, Stands.FAILED, answer, NOT_FINISHED, decided=Verdict.NONE)
+        self.assertEqual((row.stands, row["replaced_by_id"].stands), (Stands.FAILED, Stands.WAITING))
+
+    def test_a_client_can_still_reject_a_live_hotfix_after_its_site_is_archived(self) -> None:
+        fixture, followup, _proof = self._hotfix_with_followup()
+        self.env["launchplane.request"].create(
+            [
+                {
+                    "product": self.product.name,
+                    "product_id": self.product.id,
+                    "lane": "production",
+                    "work": Work.MOVE.value,
+                    "build": followup.build,
+                    "asked_by": "fixture",
+                    "stands": Stands.WAITING.value,
+                    "release_review_id": followup.id,
+                }
+            ]
+        )
+        self.product.active = False
+        row = self._reject_hotfix(fixture.original["release_review_id"], fixture.active)
+        self.assertEqual(row["rollback_to_id"], fixture.target)
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
 
     def test_client_can_bring_forward_the_same_accepted_release_with_a_saved_reason(self) -> None:
         self._sign_in(self.client)
@@ -4500,8 +4554,10 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_for_testing", return_value=self.production_source),
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
         ):
-            with cast(TestCase, self).assertRaises(RefreshWaiting):
+            with cast(TestCase, self).assertRaises(RefreshWaiting) as waiting:
                 lanes.backup_for_refresh(request, witness)
+            self.assertFalse(who_acts(waiting.exception.actor), "A backup that is on its way needs nobody.")
+            self.assertEqual(str(waiting.exception), BACKING_UP, "Another reason gets the short time limit.")
             [facts] = guest.start_backup.call_args.args
             taken = replace(self.snapshot, name="taken", guid="taken", created=datetime.now(UTC), facts=facts)
             guest.restorable_archives.return_value = [taken, stale]

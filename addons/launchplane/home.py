@@ -136,7 +136,12 @@ class ManagedCheck(Result):
 def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
     targets = public_targets(env) if public is None else public.copy()
     lanes = records(env, LaneRegistration).search(
-        [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
+        [
+            ("name", "=", "production"),
+            ("product_id.active", "=", True),
+            ("product_id.production_use", "=", LIVE),
+            ("product_id.name", "!=", CONTROL_PRODUCT),
+        ]
     )
     default = default_host_record(env)
     for lane in lanes:

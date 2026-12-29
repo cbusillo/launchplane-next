@@ -80,7 +80,7 @@ Anyone who can run `docker inspect` on a web part or background service can read
 Every answer of the API, headers and body, and every line of Launchplane's own log has each secret replaced with `[a secret Launchplane gave this lane, removed]`. Only the secret is replaced; the explanation around it stays.
 
 - Before every answer is made, Launchplane lists every marked container and describes it, and notes the secrets in its environment: every web part, background service and database server. So an answer that reads nothing else, such as a refusal of what was sent, is cleaned too, also just after Launchplane starts.
-- A container's secrets are noted as it is described, before the next one is and before anything else is made of the list. So an error about the read itself, from that read or a later one, is cleaned of what was already found.
+- A container's secrets are noted as it is described, and every container is described before anything else is made of the list. So an error about the read itself is cleaned of what every container that could be read holds.
 - Launchplane also keeps, in memory only, every secret it has read or given out since it started. A log line is cleaned with those.
 - When the secrets cannot be read, no answer is made and nothing is moved: the call answers `503` with the reason. The page itself still opens. A container Launchplane cannot make sense of does not stop this read; only Docker not answering does.
 - A secret a product has changed before printing it, such as encoding it, is not recognised.
@@ -123,7 +123,7 @@ If a testing refresh cannot safely retire displaced data, the failed request nam
 
 ## Retiring a lane with data
 
-When a pull request closes, retiring its preview also deletes the preview's data. If the pull request reopens after that, its preview starts from a new copy. Data that was set aside stays with its database stopped. Data that has a part twice, or that Launchplane can't tie to this product's registration, stays as it is. What stays is listed in `kept_data_sets`.
+When a pull request closes, retiring its preview also deletes the preview's data. If the pull request reopens after that, its preview starts from a new copy. Data that was set aside stays with its database stopped. Data that has a part twice, or that another product is known to own, stays as it is. Data nobody has a record of goes with its preview. What stays is listed in `kept_data_sets`.
 
 A retire someone asks for removes the route, then the background services, then the instances, then the logins no container holds. It keeps the lane's data sets and lists them in `kept_data_sets`. To delete one, name it:
 

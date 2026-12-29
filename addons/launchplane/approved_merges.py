@@ -87,11 +87,12 @@ def merge_reviewed(review: MergeReceipt, source: Publisher) -> Result:
 
 
 def keep_waits(registry: Registry, reviews: list[int], result: Result) -> None:
+    actor = "Launchplane" if result.can_retry else result.next_actor
     with registry.cursor() as cursor:
         receipts = merge_receipts(api.Environment(cursor, SUPERUSER_ID, {}))
         for review in receipts.search([("id", "in", reviews), ("finished", "=", False)]):
-            if (review.merge_wait, review.merge_next_actor) != (result.reason, result.next_actor):
-                review.write({"merge_wait": result.reason, "merge_next_actor": result.next_actor})
+            if (review.merge_wait, review.merge_next_actor) != (result.reason, actor):
+                review.write({"merge_wait": result.reason, "merge_next_actor": actor})
 
 
 # Each step reads the approval afresh, and saves what it learned apart from the calls to GitHub.
@@ -101,7 +102,7 @@ def continue_merge(
     with registry.cursor() as cursor:
         review = merge_receipts(api.Environment(cursor, SUPERUSER_ID, {})).browse(number)
         product = cast(Product, review["product_id"])
-        if review.finished or merges_without_client(product) or check_approval(product, review):
+        if review.finished or not product["active"] or merges_without_client(product) or check_approval(product, review):
             return None
         result = step(review, source)
     _logger.info("Approved change in %s: %s", source.repository, result.reason)

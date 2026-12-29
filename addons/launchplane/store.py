@@ -94,7 +94,7 @@ from .description import product_description
 from .hosts import assigned_host
 from .people import can_work_on, is_director, is_seat
 from .provenance import resolve, testing_description
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, release_hold_revision
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, product_named, release_hold_revision
 from .reports import Product as ProductRecord
 from .requests import (
     LANE_WORK,
@@ -610,12 +610,16 @@ def check_event(
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
     domain = lane_request_domain(product.ids[0], asked.lane)
-    last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
+        here = fields.Domain("host_id", "=", assigned_host(product, asked.lane).id)
+        last = requests.search(domain & here, order="id desc", limit=1)
         vacant = not active and not observed.route.names and not observed.instances and not observed.background_services
-        if vacant and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
+        retired = last.work == Work.RETIRE and last.stands == Stands.DONE
+        # What an automatic retirement left on this server, it kept on purpose.
+        if vacant and ((retired and automatic_request(last)) or ((retired or not last) and not observed.data_sets)):
             raise EventUnchanged()
         return
+    last = requests.search(domain, order="id desc", limit=1)
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
@@ -718,7 +722,7 @@ class RequestStore:
         *,
         actor: int | None = None,
     ) -> ProductRecord:
-        row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
+        row = product_named(env, name)
         if not row:
             raise ProductError("The product has no description in Launchplane.")
         if actor is not None and not can_work_on(env(user=actor, su=False), row.ids[0]):
@@ -752,12 +756,13 @@ class RequestStore:
             row = records(env, MoveRequest).search([("generation", "=", generation), ("work", "=", Work.RETIRE)], limit=1)
             return bool(row and PREVIEW.fullmatch(str(row.lane)) and automatic_request(row))
 
-    def owns_lane(self, generation: str, reading: Reading) -> bool:
+    # A closed preview's data goes even where no record says who made it, but never what another product is known to own.
+    def may_delete_lane(self, generation: str, reading: Reading) -> bool:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            resolved = resolve(env, reading, None)
-            owners = lane_owners(resolved.reading, resolved.owners)
-            return bool(row["product_id"] and owners.get((str(row.product), str(row.lane))) == row["product_id"].id)
+            owners = resolve(env, reading, None).owners
+            here = {owner for (product, lane, _), owner in owners.items() if (product, lane) == (row.product, row.lane)}
+            return bool(row["product_id"]) and here <= {row["product_id"].id}
 
     def passed_on_testing(self, name: str, generation: str) -> bool:
         from .release_reviews import completed
@@ -1280,6 +1285,12 @@ class RequestStore:
             return RELEASE_HELD
         return None if hold_revision == release_hold_revision(product) else RELEASE_HOLD_CHANGED
 
+    # A hotfix or a rollback mends a site people may still use, so only an ordinary release stops.
+    @staticmethod
+    def is_archived_release(row: MoveRequest) -> bool:
+        review = row["release_review_id"]
+        return bool(review and not review.temporary_hotfix and not row["rollback_of_id"] and not row["product_id"].active)
+
     # A hotfix owns the closed site from the moment the switched release it replaces names it. A hold cannot stop it then.
     @classmethod
     def owns_closed_site(cls, row: MoveRequest) -> bool:
@@ -1302,6 +1313,8 @@ class RequestStore:
                 refusal = self.check_release(row)
             if refusal or not starting or self.owns_closed_site(row):
                 return refusal
+            if self.is_archived_release(row):
+                return RELEASE_HELD
             hotfix = not row["rollback_of_id"] and row["release_review_id"].temporary_hotfix
             return self.hold_refusal(row["product_id"], row["hotfix_hold_revision"] if hotfix else "")
 
@@ -2153,7 +2166,7 @@ class RequestStore:
             row.lane != "production"
             or not (row["release_review_id"] or row["rollback_to_id"] or row["settings_source_id"])
             or row["hotfix_hold_revision"]
-            or not row["product_id"].releases_held
+            or not (row["product_id"].releases_held or RequestStore.is_archived_release(row))
             or RequestStore.owns_closed_site(row)
         ):
             return False
