@@ -1,11 +1,13 @@
 import json
 import sys
 from collections import Counter
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from http.client import IncompleteRead
 from ipaddress import IPv4Interface
 from pathlib import Path
 from subprocess import PIPE, Popen, TimeoutExpired
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock
 
 import pytest
@@ -25,6 +27,7 @@ from tests.nightly_beds import (
     run_queue,
 )
 from tests.nightly_results import FullCollection, case_start_file, group_plan_file, has_case_started, read_group_plan
+from tests.release_evidence import GitHubHalf
 
 
 def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() -> None:
@@ -340,6 +343,81 @@ def test_only_booking_loss_cancels_an_active_group(
     else:
         assert not run_queue(lease, tmp_path / "identity", tmp_path, groups, workers=2)
     assert observed == [booking_lost]
+
+
+def failing_github(ready: Callable[[], object]) -> Mock:
+    def watch(_stopped: Event) -> None:
+        ready()
+        raise ValueError("'test_planted' did not pass")
+
+    return Mock(spec=GitHubHalf, watch=Mock(side_effect=watch))
+
+
+def test_a_failed_github_case_stops_running_groups_and_gives_their_pairs_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    all_running = Barrier(3, timeout=5)
+    commands: list[str] = []
+
+    def exchange(_lock: Popen[str], command: str) -> object:
+        commands.append(command)
+        return {"label": f"pair-{len(commands)}"} if command == "allocate" else "retired"
+
+    def pair(reply: dict[str, str]) -> Allocation:
+        return Allocation(reply["label"], Guest(300, "lp-tb300", "192.0.2.1", "key"), Guest(301, "lp-host", "192.0.2.2", "key"))
+
+    def exercise(lease: Booking, *_args: object, **_options: object) -> int:
+        all_running.wait()
+        assert lease.cancelled.wait(5)
+        raise nightly_beds.BookingLost("studio stopped")
+
+    def run_studio(cancelled: Event) -> bool:
+        lease = Booking(Mock(spec=Popen), cancelled=cancelled)
+        return run_queue(lease, tmp_path, tmp_path, [Group(name, [name]) for name in ("one", "two", "queued")], workers=2)
+
+    monkeypatch.setattr(nightly_beds, "exchange", exchange)
+    monkeypatch.setattr(Allocation, "from_reply", pair)
+    monkeypatch.setattr(nightly_beds, "exercise_allocation", exercise)
+    with pytest.raises(RuntimeError, match=r"studio stopped.*test_planted"):
+        nightly_beds.run_beside_github(failing_github(all_running.wait), run_studio)
+    assert sorted(commands) == ["allocate", "allocate", "retire 300 pair-1", "retire 300 pair-2"]
+
+
+def test_a_failed_github_case_stops_the_template_and_ends_the_booking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seeding, ended = Event(), Event()
+    commands: list[str] = []
+
+    @contextmanager
+    def booking(_pool: Path, _identity: Path) -> Generator[Mock]:
+        try:
+            yield Mock(spec=Popen)
+        finally:
+            ended.set()
+
+    def exchange(_lock: Popen[str], command: str) -> object:
+        commands.append(command)
+        return {}
+
+    def seed(*_args: object, cancelled: Event, **_options: object) -> int:
+        seeding.set()
+        assert cancelled.wait(5)
+        raise nightly_beds.BookingLost("studio stopped")
+
+    guest = Guest(300, "lp-tb300", "192.0.2.1", "key")
+    monkeypatch.setattr(nightly_beds, "booking", booking)
+    monkeypatch.setattr(nightly_beds, "exchange", exchange)
+    monkeypatch.setattr(Allocation, "from_reply", Mock(return_value=Allocation("seed", guest, guest)))
+    monkeypatch.setattr(nightly_beds, "make_bed", Mock(return_value=Mock(environment=Mock(return_value={}))))
+    monkeypatch.setattr(nightly_beds, "wait_for_pair", Mock())
+    monkeypatch.setattr(nightly_beds, "run_while_booked", seed)
+    with pytest.raises(RuntimeError, match=r"studio stopped.*test_planted"):
+        nightly_beds.run_beside_github(
+            failing_github(lambda: seeding.wait(5)),
+            lambda cancelled: nightly_beds.run_groups(
+                tmp_path, tmp_path, tmp_path / "out", [Group("one", ["one"])], cancelled=cancelled
+            ),
+        )
+    assert ended.is_set() and commands == ["seed"]
 
 
 def test_an_unreadable_start_marker_does_not_look_like_an_unstarted_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
