@@ -33,7 +33,7 @@ from .reviews import ReleaseReview, current_review
 from .store import RequestStore, waits_for_release_window, was_review_testing_replaced
 
 BAR_SCOPE: Final = "launchplane-client-bar"
-# A release can wait up to 15 days for a time outside business hours. The review itself ends the pass sooner.
+# Long enough for a release planned two weeks ahead. The review itself ends the pass sooner.
 PASS_LIFE: Final = timedelta(days=16)
 ANSWER_VERSION: Final = 1
 # The public check runs every 30 seconds, so a finished release gets a few chances to be seen answering.

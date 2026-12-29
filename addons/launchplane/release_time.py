@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, time, timedelta
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from odoo import api, fields, models
@@ -67,7 +67,7 @@ class ReleaseTime(models.AbstractModel):
     hours = fields.Selection(HOURS, compute="_compute_starts")  # pyright: ignore[reportArgumentType]
 
     def _picked(self) -> datetime | None:
-        return cast(datetime | None, {"night": self.night_at, "pick": self.pick_at}.get(str(self.start)) or None)
+        return {"night": self.night_at, "pick": self.pick_at}.get(str(self.start)) or None
 
     @api.depends("start", "night_at", "pick_at", "product_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_starts(self) -> None:
