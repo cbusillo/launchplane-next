@@ -379,7 +379,8 @@ def main() -> None:
 
 
 def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
-    host.control_roles = ControlRoles.model_validate_json(sys.stdin.read())
+    new, installed = sys.stdin.read().splitlines()
+    host.control_roles, host.earlier_control_roles = (ControlRoles.model_validate_json(roles) for roles in (new, installed))
     control = installed_control(host, resuming=args.action == "resume")
     if args.action == "resume":
         raise SystemExit(resume(control))

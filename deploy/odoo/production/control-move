@@ -10,15 +10,21 @@ source production/door.sh
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 
+render_roles() {
+    docker compose --project-directory "$deploy" -f "$1/compose.yaml" -f "$1/production/compose.yaml" config --format json | tr -d '\n'
+    echo
+}
+
+# The driver reads the new build's settings and the installed ones, which an earlier build is checked with on its return.
 run_driver() {
-    local image=$1 compose=.
+    local image=$1 new=$deploy
     shift
     if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ ]]; then
         echo 'The saved release does not name its working image.' >&2
         return 1
     fi
-    if [[ -f $files/revision ]]; then compose=$files/files; fi
-    docker compose --project-directory "$deploy" -f "$compose/compose.yaml" -f "$compose/production/compose.yaml" config --format json |
+    if [[ $1 != recover && -f $files/revision ]]; then new=$files/files; fi
+    { render_roles "$new" && render_roles "$deploy"; } |
         docker run --rm --init --interactive --pull never --name launchplane-control-move --network host --user root \
         --hostname "$(hostname -s)" \
         --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
@@ -44,7 +50,7 @@ revision_of() { docker image inspect --format '{{index .Config.Labels "org.openc
 # the server changes until that build serves.
 stage_files() {
     local new=$files.new
-    rm -rf "$files" "$new"
+    rm -rf "$new"
     install -d "$new/files"
     (
         umask 022
@@ -52,30 +58,29 @@ stage_files() {
         git -C "$source" archive "$1" src/launchplane/{__init__,host_tls}.py |
             tar -x --no-same-owner --no-same-permissions -C "$new/files" --strip-components=1
     )
+    (cd "$new/files" && python3 -B -ES -c 'from launchplane.host_tls import RENEW_BEFORE')
     (cd "$new/files" && render_control_door "$deploy") > "$new/door.conf"
     docker compose --project-directory "$deploy" -f "$new/files/compose.yaml" -f "$new/files/production/compose.yaml" \
         -f "$new/files/production/adopted.yaml" run --rm --no-deps -v "$new/door.conf:/etc/nginx/conf.d/default.conf:ro" \
         -v "$new/files/production/session-headers.conf:/etc/nginx/launchplane-session-headers.conf:ro" --entrypoint nginx door -t -q
     printf '%s\n' "$1" > "$new/revision"
     sync -f "$new"
+    if [[ -e $files ]]; then rm -f "$files/revision" && rm -rf "$files"; fi
     mv "$new" "$files"
 }
 
 # Asked after every release and at boot, it goes on from wherever it stopped. Files of a build that doesn't serve stay aside.
 install_files() {
-    local serving revision unit changed=false
+    local serving revision unit
     if [[ ! -f $files/revision || -f $state || -e private/release-status/closed ]]; then return; fi
-    serving=$(serving_image) && serving=$(revision_of "$serving") && revision=$(<"$files/revision") || return
+    serving=$(routed_revision) && revision=$(<"$files/revision") || return
     if [[ $serving != "$revision" ]]; then return; fi
     python3 "$files/files/production/host_files.py" replace "$files/files" "$deploy" || return
     for unit in production/launchplane-control-move.service launchplane-odoo.service launchplane-host-renewal.{service,timer}; do
-        if ! cmp -s "$unit" "/etc/systemd/system/${unit##*/}"; then
-            install -m 0644 "$unit" "/etc/systemd/system/${unit##*/}.new" &&
-                mv "/etc/systemd/system/${unit##*/}.new" "/etc/systemd/system/${unit##*/}" || return
-            changed=true
-        fi
+        install -m 0644 "$unit" "/etc/systemd/system/${unit##*/}.new" &&
+            mv "/etc/systemd/system/${unit##*/}.new" "/etc/systemd/system/${unit##*/}" || return
     done
-    if "$changed"; then systemctl daemon-reload || return; fi
+    systemctl daemon-reload || return
     refresh_door "$revision" || return
     mv "$files" "$files.done" && rm -rf "$files.done"
 }
@@ -126,7 +131,9 @@ if [[ -f $state ]]; then
     exit 0
 fi
 
-install_files || echo "The last release's scripts, settings or door are not all in place yet. This release will bring its own." >&2
+installed=0
+install_files || installed=1
+if (( installed )); then echo "The last release's scripts, settings or door are not all in place yet." >&2; fi
 driver=$(serving_image)
 serving=$(revision_of "$driver")
 
@@ -137,7 +144,7 @@ if [[ -f $state ]]; then
 fi
 if [[ $1 == "$serving" ]]; then
     printf 'The requested control build is already serving.\n'
-    exit 0
+    exit "$installed"
 fi
 
 repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}

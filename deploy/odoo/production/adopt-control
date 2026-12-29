@@ -19,10 +19,6 @@ driver() {
             --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock \
             --entrypoint /venv/bin/python "$image" -m launchplane.control_adopt "$@"
 }
-answers_with_revision() {
-    [[ $(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$@") == "$revision" ]]
-}
-
 exec 9>offline-backups/upgrade.lock
 # The certificate check holds it for a moment every minute.
 flock -w 60 9 || refuse 'Another control data operation is running. Try again when it ends.'
@@ -79,7 +75,7 @@ build=$(docker image inspect --format '{{join .RepoDigests " "}}' "$image")
 build=${build%% *}
 if [[ -z $build ]]; then refuse 'The serving image was not published, so no release could name it. Release a published build first.'; fi
 revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
-hostname=$(python3 -c 'import json; print(json.load(open("private/production-sign-in.json"))["web_base_url"].removeprefix("https://"))')
+hostname=$(public_hostname)
 
 if [[ $now != opening ]]; then
     if [[ -z $now ]]; then driver fetch; fi
@@ -91,7 +87,7 @@ if [[ $now != opening ]]; then
     enter opening
 fi
 driver open "$build"
-answers_with_revision --insecure --resolve "$hostname:$port:127.0.0.1" "https://$hostname:$port/launchplane/release-status?revision=1" ||
+[[ $(routed_revision) == "$revision" ]] ||
     refuse "The private route does not answer for $revision. The site stays on Back soon."
 render_control_door "$PWD" > "$before/adopted-door.conf"
 use_door "$before/adopted-door.conf"
