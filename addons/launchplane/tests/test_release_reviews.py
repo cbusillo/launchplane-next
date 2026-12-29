@@ -8207,6 +8207,12 @@ class TestReleaseReviews(HttpCase):
         self.store.end(taken.attempt, Stands.FAILED, answer, "Stopped", decided=Verdict.COMMITTED)
         self._check_new_review(fixture, undo)
 
+    def test_a_rollback_that_switched_back_keeps_the_acceptance(self) -> None:
+        fixture = self._rollback_fixture()
+        undo = self._undo(fixture, fixture.original, self._director())
+        undo.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED, "release_rollback_verified": True})
+        self.assertFalse(fixture.original["release_review_id"]._superseded())
+
     def test_reassigned_client_blocks_a_rollback_but_not_its_cleanup(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()

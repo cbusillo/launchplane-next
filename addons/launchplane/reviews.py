@@ -67,12 +67,12 @@ class ReleaseReview(models.Model):
         )
 
     def _superseded(self) -> bool:
-        rollbacks = records(self.env(su=True), MoveRequest).search(
+        rollbacks = records(self.env, MoveRequest).search(
             [
                 ("product_id", "=", self["product_id"].id),
                 ("rollback_of_id", "!=", False),
-                ("stands", "=", "done"),
                 ("release_verdict", "=", "committed"),
+                ("release_rollback_verified", "=", False),
             ]
         )
         undone: MoveRequest = rollbacks["rollback_of_id"]
