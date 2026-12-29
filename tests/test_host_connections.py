@@ -45,15 +45,13 @@ class DockerOverTls(ThreadingHTTPServer):
 class Answers(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    # noinspection PyPep8Naming
     def do_GET(self) -> None:
         body = tar_of("route.yml", b"route") if "/archive" in self.path else b'{"Id": "proxy", "Name": "/proxy"}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:
-        pass
 
 
 @pytest.fixture
