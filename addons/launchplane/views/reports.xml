@@ -53,7 +53,7 @@
                     <div groups="base.group_system" class="mb-3" role="status" invisible="not site_step_request or site_step_request == site_release_request">
                         <field name="site_step" widget="statusbar" class="lp_steps" invisible="not site_step"/>
                         <div class="text-muted" invisible="not site_step_times"><field name="site_step_times"/></div>
-                        <div invisible="not site_offline_since">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
+                        <div invisible="not site_offline_since or site_live">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
                     </div>
                     <div groups="base.group_system" class="mb-3" role="status" invisible="not site_update or site_update_seen or site_update == site_release_line or site_release_busy or (site_release == 'live' and not site_update_check) or (site_release == 'went_back' and site_update in ('Up to date', 'Checking for a new version…')) or (site_update_request and not site_update_check and site_update_request in (site_details, site_release_request))">
                         <field name="site_update" class="mb-2"/>
@@ -73,7 +73,7 @@
                                     <field name="site_step" widget="statusbar" class="lp_steps"/>
                                     <div class="text-muted" invisible="not site_step_times"><field name="site_step_times"/></div>
                                 </div>
-                                <div invisible="not site_offline_since or site_step_request != site_release_request">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
+                                <div invisible="not site_offline_since or site_live or site_step_request != site_release_request">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
                                 <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"
                                             context="{'release': site_release_request}"/>

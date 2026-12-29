@@ -185,15 +185,17 @@ def release_steps(job: MoveRequest) -> tuple[str, str]:
     return step, " · ".join(f"{name} finished {eastern(at, show_seconds=True)}" for name, at in finished if at)
 
 
-# A bot's handoff and a site that stays up never close the address, so their records can't say which step they are on.
-def closes_for_updates(product: Product) -> bool:
-    description = product_description(product.sudo()["description"])
-    return bool(description.database and not description.single_instance)
+# Only a site with a database closes its running version's address first. Without that, the records can't say which step it is.
+def records_steps(job: MoveRequest) -> bool:
+    description = product_description(job["product_id"].sudo()["description"])
+    return bool(planned(job) and job.release_original and description.database and not description.single_instance)
 
 
 def newest_started(product: Product) -> MoveRequest:
-    started = [("product_id", "=", product.id), ("lane", "=", "production"), ("attempt_ids", "!=", False)]
-    return records(product.env, MoveRequest).search([*started, ("work", "=", Work.MOVE)], order="id desc", limit=1)
+    moves = [("product_id", "=", product.id), ("lane", "=", "production"), ("work", "=", Work.MOVE), ("attempt_ids", "!=", False)]
+    model = records(product.env, MoveRequest)
+    working = model.search([*moves, ("stands", "=", Stands.WORKING)], limit=1)
+    return working or model.search(moves, order="id desc", limit=1)
 
 
 class ReleasedProduct(models.Model):
@@ -229,7 +231,7 @@ class ReleasedProduct(models.Model):
                 if director and site.ids
                 else records(self.env, MoveRequest)
             )
-            steps = release_steps(job.sudo()) if planned(job) and closes_for_updates(job["product_id"]) else (False, False)
+            steps = release_steps(job.sudo()) if records_steps(job) else (False, False)
             site.site_step, site.site_step_times = steps
             site.site_offline_since = closed_since(job["release_review_id"], job.sudo()) if job else False
             site.site_step_request = job.id if site.site_step or site.site_offline_since else False
