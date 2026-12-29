@@ -322,9 +322,11 @@ class TestMerges(MergeFixture):
             # PostgreSQL cancels a cleanup that something has waited for this long.
             cancel = Timer(1, cleanup.rollback)
 
-            def lock_during_cleanup(*asked: Any) -> merges.Result | None:
+            def lock_during_cleanup(
+                env: api.Environment, owners: merges.RepositoryOwners, row: Product, repository: int
+            ) -> merges.Result | None:
                 cancel.start()
-                return lock_owner(*asked)
+                return lock_owner(env, owners, row, repository)
 
             with patch.object(merges, "lock_owner", lock_during_cleanup):
                 merged = self._run_before_launch()
