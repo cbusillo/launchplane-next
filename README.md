@@ -199,6 +199,26 @@ sudo ./production/control-move MAIN_COMMIT
 
 The command checks the publication, sets that commit's own scripts and settings aside, saves the Odoo request and starts `launchplane-control-move.service`. The new containers are made from those settings. Once the new build serves, its scripts and settings replace the ones in `deploy/odoo`, and the sign-in door and boot services are refreshed. If the release goes back or stops, the server's files were never touched. `private`, `tls`, `executor-tls` and `offline-backups` are never replaced, and only the door's line in `.env` changes. A reboot resumes a saved request, and so does the same command. If the reboot comes while the copy is being updated or just after the switch, the release can end on the earlier build with today's data. Ask for the same commit again. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
 
+### Put a good build back by hand
+
+Use this once the control site has moved, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself. The recovery steps for the installed layout above no longer apply after the move.
+
+From `/opt/launchplane-odoo/deploy/odoo`, list the builds that passed the full suite, then name the full commit of a good one from after the move:
+
+```sh
+sudo git -C private/control-release-source.git log --format=%s --grep='^Bed suite passed' bed-suite-passed
+sudo python3 production/emergency.py GOOD_COMMIT
+```
+
+The list is there after the first `control-move`. Before it changes anything, the tool waits for a new checked PBS backup and snapshot, and refuses without them. Then people see Back soon while it stops the site, puts the build on today's data and checks it. It never puts old data back and runs no Odoo update. A stuck release ends as Failed in Launchplane, and the next release starts with `control-move` as usual. If the command is cut off, run it again. `control-move` waits while it works.
+
+If GitHub can't be reached, the tool uses the suite results and images already on the guest.
+
+- **The build can't run on today's data:** Back soon stays up. Another good build may still work. Otherwise Chris decides. Don't restore a backup.
+- **A release may have been cut off while its changes were going into the main data:** no build can mend this. The tool changes nothing and starts the release again so it can finish. Follow it with `journalctl -u launchplane-control-move.service`. If it can't finish, Chris decides.
+- **Someone who is not signed in could use the site:** the door is closed again. Find out why before you run the command again.
+- **Sign-in could not be checked:** the door is open. Check the site from outside right away.
+
 ### Send the release email
 
 Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no other mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
