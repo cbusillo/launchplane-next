@@ -312,6 +312,8 @@ class Update:
     secret_scan: bool = False
     private_destination: str | None = None
     keep_fields: bool = False
+    # A website's own command on a copy of live data. Nothing it prints is shown but the names of columns.
+    website_copy: Literal["clean", "check"] | None = None
 
 
 @dataclass(frozen=True)

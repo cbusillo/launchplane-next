@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from unittest.mock import Mock
@@ -5,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 from docker.errors import NotFound
 
+from launchplane import adoption
 from launchplane.adoption import (
     SWARM_SERVICE_LABEL,
     Adoption,
@@ -13,6 +15,7 @@ from launchplane.adoption import (
     digest,
     local_source_mount,
     observed_part,
+    prepare_rehearsal,
     read_old_site,
     serving_container,
     source_parts,
@@ -21,7 +24,7 @@ from launchplane.adoption import (
 from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostRefused
 from launchplane.instance import LaneReading, LaneRoute, LoadedRoute, RouteStatus, WrittenRoute
 
-DATABASE, WEB, IMAGE = "a" * 64, "b" * 64, "sha256:" + "c" * 64
+DATABASE, WEB, JOB, IMAGE = "a" * 64, "b" * 64, "9" * 64, "sha256:" + "c" * 64
 BUILD = "example.invalid/test/site@" + IMAGE
 WHEN = datetime(2026, 1, 1, tzinfo=UTC)
 PROJECT = "old-site"
@@ -132,6 +135,93 @@ def test_the_site_names_its_own_database_when_the_cluster_was_set_up_with_anothe
     config["Env"] = ["ODOO_DB_NAME=shop"]
     pair = stopped_pair(with_data(legacy, "sha256:" + "f" * 64), proof)
     assert (pair.database, pair.filestore_path) == ("shop", PurePosixPath("/srv/legacy/files/filestore/shop"))
+
+
+def website(legacy: dict[str, dict[str, object]], proof: Adoption, *env: str) -> Adoption:
+    with_data(legacy, "sha256:" + "f" * 64)
+    legacy[WEB] |= {"Config": {"Labels": {"com.docker.compose.project": PROJECT}, "Env": list(env)}, "Mounts": []}
+    return proof.model_copy(update={"keeps_files": False})
+
+
+def test_a_website_moves_the_database_its_own_address_names(legacy: dict[str, dict[str, object]], proof: Adoption) -> None:
+    proof = website(legacy, proof, "DATABASE_URL=postgresql://shop:p%40ss@old-db:5432/my%20shop?schema=public")
+    pair = stopped_pair(legacy, proof)
+    assert (pair.database, pair.filestore_path) == ("my shop", None)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        (),
+        ("DATABASE_URL=postgresql://shop:half#word@old-db:5432/shop",),
+        ("DATABASE_URL=postgresql://shop:invented@old-db/unused?dbname=shop",),
+        ("DATABASE_URL=postgresql://shop:invented@old-db/shop?host=elsewhere",),
+        ("DATABASE_URL=postgresql://shop:invented@old-db/shop?host=",),
+        ("DATABASE_URL=host=old-db user=shop password=invented",),
+    ],
+)
+def test_a_website_that_names_no_database_never_moves_the_clusters_default_one(
+    legacy: dict[str, dict[str, object]], proof: Adoption, env: tuple[str, ...]
+) -> None:
+    with pytest.raises(ContainerHostRefused, match="does not name its database"):
+        stopped_pair(legacy, website(legacy, proof, *env))
+
+
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("web files", "/app/uploads"),
+        ("job files", "/app/exports"),
+        ("other server", "leads to another server"),
+        ("same name on a network the web is not on", "leads to another server"),
+        ("", "copying started"),
+    ],
+)
+def test_a_websites_practice_copies_nothing_it_would_lose_files_from_or_cannot_identify(
+    legacy: dict[str, dict[str, object]], proof: Adoption, monkeypatch: pytest.MonkeyPatch, problem: str, reason: str
+) -> None:
+    server = "elsewhere" if problem == "other server" else "db"
+    website(legacy, proof, f"DATABASE_URL=postgresql://shop:invented@{server}:5432/shop")
+    legacy[DATABASE]["NetworkSettings"] = {"Networks": {"private": {"Aliases": ["db"]}, "shared": {}}}
+    joined = ("shared",) if problem.startswith("same name") else ("shared", "private")
+    legacy[WEB]["NetworkSettings"] = {"Networks": {name: {} for name in joined}}
+    legacy[JOB] = legacy[WEB] | {"Id": JOB}
+    if problem.endswith("files"):
+        part, path = (WEB, "/app/uploads") if problem == "web files" else (JOB, "/app/exports")
+        legacy[part]["Mounts"] = [{"Type": "bind", "Source": "/srv/files", "Destination": path, "RW": True}]
+    for row in legacy.values():
+        row["State"] = {"Status": "running", "StartedAt": "2025-12-31T00:00:00Z"}
+    host = Mock()
+    host.system_information.return_value = {"ID": "old-host"}
+    host.client.containers.list.return_value = [Mock(id=each) for each in legacy]
+    host.client.images.get.return_value.attrs = {"RepoDigests": [BUILD]}
+    host.describe.side_effect = legacy.__getitem__
+    storage = host.lane_storage.return_value
+    storage.directory.return_value = PurePosixPath("/srv/practice")
+    storage.filesystem.return_value = "device"
+    profile = {"serving": {"project": PROJECT, "database": DATABASE, "web": WEB, "jobs": [JOB]}}
+
+    def stored(command: str, *_details: str) -> str:
+        return json.dumps(profile) if command == "adoption-profile" else ""
+
+    storage.overlay.side_effect = stored
+    monkeypatch.setattr(adoption, "copy_serving_pair", Mock(side_effect=ContainerHostRefused("copying started")))
+    name = "site.example.invalid"
+    route = LaneRoute(
+        LoadedRoute("old-web", RouteStatus.ENABLED, public_host=name), WrittenRoute("old-web", WHEN, "staged", public_host=name)
+    )
+    with pytest.raises(ContainerHostRefused, match=reason):
+        prepare_rehearsal(
+            host,
+            LaneReading("test-site", "production", route),
+            registration=1,
+            build=BUILD,
+            address=f"https://{name}",
+            settings="configured",
+            image="postgres:18",
+            keeps_files=False,
+            hold=lambda: None,
+        )
 
 
 def test_docker_mount_order_does_not_change_the_source_identity(legacy: dict[str, dict[str, object]]) -> None:

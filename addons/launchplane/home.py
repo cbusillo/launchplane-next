@@ -172,6 +172,10 @@ def is_change(row: PublicCheck, result: Result) -> bool:
     return row.outcome != result.outcome or (result.outcome is Outcome.STUCK and (row.reason or "") != result.reason)
 
 
+def ends_quiet_time(row: PublicCheck, result: Result) -> bool:
+    return row.outcome == Outcome.STUCK and not check_unread(row.reason) and check_unread(result.reason)
+
+
 def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetime) -> dict[str, Any]:
     sample = result.outcome
     confirmed = Outcome(row.confirmed_outcome or Outcome.HEALTHY) if row else Outcome.HEALTHY
@@ -211,6 +215,8 @@ def save_public_checks(
             continue
         same = same_target(row, target)
         previous_check = row.checked if row and same else False
+        if row and same and ends_quiet_time(row, result):
+            previous_check = row.observed
         values = {
             "product_id": number,
             "address": target.address,

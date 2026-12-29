@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -17,12 +17,13 @@ from types import FrameType
 from typing import Any
 
 from deploy.odoo.production.bed_pass import bed_modules, unique_fields
+from launchplane.git_host import GitHostError
 from tests.backup_fixture import Bed, allocated_control_url
 from tests.bed_booking import BookingLost, hold_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest
 from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
-from tests.release_evidence import recorded_results
+from tests.release_evidence import GitHubHalf
 
 PAIR_READY_SECONDS = 30
 SHARED_PAIRS = 3
@@ -303,6 +304,7 @@ def make_template(lease: Booking, identity: Path, output: Path) -> None:
                 output=log.fileno(),
                 env=dict(os.environ) | bed.environment(),
                 heartbeat=True,
+                cancelled=lease.cancelled,
             )
     if result or lease.request("seal") != "sealed":
         raise RuntimeError(f"Could not prepare the run's image template. See {output / 'template.log'}.")
@@ -333,11 +335,13 @@ def run_queue(lease: Booking, identity: Path, output: Path, groups: list[Group],
     return all(outcomes)
 
 
-def run_groups(pool: Path, identity: Path, output: Path, groups: list[Group], *, workers: int = 1) -> bool:
+def run_groups(
+    pool: Path, identity: Path, output: Path, groups: list[Group], *, workers: int = 1, cancelled: Event | None = None
+) -> bool:
     output.mkdir(mode=0o700)
     start = time.monotonic()
     with booking(pool, identity) as lock:
-        lease = Booking(lock)
+        lease = Booking(lock, cancelled=cancelled or Event())
         make_template(lease, identity, output)
         sys.stderr.write(f"Image template ready after {time.monotonic() - start:.1f} seconds.\n")
         passed = run_queue(lease, identity, output, groups, workers)
@@ -409,17 +413,53 @@ def write_receipt(
     sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
 
 
+def run_beside_github(github: GitHubHalf, run_studio: Callable[[Event], bool]) -> bool:
+    cancelled = Event()
+
+    def watch() -> None:
+        try:
+            github.watch(cancelled)
+        except BaseException:
+            if not cancelled.is_set():
+                sys.stderr.write("GitHub's half failed. Stopping the test servers.\n")
+            cancelled.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        watching = pool.submit(watch)
+        try:
+            passed = run_studio(cancelled)
+            if passed or watching.done():
+                watching.result()
+            return passed
+        except RuntimeError as error:
+            if watching.done() and (cause := watching.exception()):
+                raise RuntimeError(f"{error} {cause}") from None
+            raise
+        finally:
+            cancelled.set()
+
+
 def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
     revision, run = args.qualify
     assignment = {group.name: group.cases for group in groups}
-    github = recorded_results(args.github_results, revision, collection, assignment) if args.github_results else {}
+    github = GitHubHalf(revision, collection, assignment, args.github_reader) if args.github_reader else None
+    elsewhere = github.cases if github else set[str]()
     server = [
-        Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in github])
+        Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in elsewhere])
     ]
     planned = qualification_groups(server, historical_durations(args.durations))
-    if not run_groups(args.pool, args.identity, args.output, planned, workers=ACTIVE_PAIRS):
+
+    def run_studio(cancelled: Event) -> bool:
+        return run_groups(args.pool, args.identity, args.output, planned, workers=ACTIVE_PAIRS, cancelled=cancelled)
+
+    if not (run_beside_github(github, run_studio) if github else run_studio(Event())):
         return False
-    write_receipt(args.output, collection, revision, run, len(planned), github)
+    results: dict[str, str | None] = {}
+    if github:
+        results, build = github.keep_asking(github.verify, Event())
+        (args.output / "image.txt").write_text(f"{build.run} {build.attempt} {build.image}\n")
+    write_receipt(args.output, collection, revision, run, len(planned), results)
     return True
 
 
@@ -438,7 +478,7 @@ def main() -> int:
     mode.add_argument("--qualify", nargs=2, metavar=("REVISION", "RUN"))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
-    parser.add_argument("--github-results", type=Path, help="Use the verified GitHub results for this commit.")
+    parser.add_argument("--github-reader", type=Path, help="Count the cases GitHub runs for this commit, read with this client.")
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -455,7 +495,7 @@ def main() -> int:
         if args.reverse:
             groups.reverse()
         return 0 if run_groups(args.pool, args.identity, args.output, groups) else 1
-    except (RuntimeError, ValueError, OSError) as error:
+    except (GitHostError, RuntimeError, ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")
 
 

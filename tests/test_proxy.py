@@ -100,15 +100,23 @@ def test_a_host_full_of_slow_web_addresses_stops_at_one_deadline_with_no_checks_
     assert stopped == started
 
 
-def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline() -> None:
+def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_clock = time.monotonic
+    started = real_clock()
+    arrived: list[float] = []
+
+    def clock_from_arrival() -> float:
+        return started + (real_clock() - arrived[0] if arrived else 0)
+
+    monkeypatch.setattr(time, "monotonic", clock_from_arrival)
+
     async def check() -> None:
-        received = asyncio.Event()
         disconnected = asyncio.Event()
 
         async def silent_docker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
                 await reader.readuntil(b"\r\n\r\n")
-                received.set()
+                arrived.append(real_clock())
                 if not await reader.read():
                     disconnected.set()
             finally:
@@ -124,9 +132,10 @@ def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline() -> None:
             with closing(DockerClient(base_url=endpoint, version=DOCKER_API_VERSION)) as client:
                 host = ContainerHost(client, endpoint)
                 with pytest.raises(ContainerHostError, match="inventory deadline"):
-                    await host.check_addresses(PROXY_NAME, ["one"], visit, time.monotonic() + 2)
-            assert received.is_set()
-            await asyncio.wait_for(disconnected.wait(), timeout=1)
+                    # Docker's client gets this rounded up to 2 whole seconds, so the deadline comes first.
+                    await host.check_addresses(PROXY_NAME, ["one"], visit, time.monotonic() + 1.1)
+            assert arrived
+            await asyncio.wait_for(disconnected.wait(), timeout=2)
 
     asyncio.run(check())
 
