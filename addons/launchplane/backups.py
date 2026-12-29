@@ -116,6 +116,11 @@ class AcceptedRelease:
     def first_production(self) -> bool:
         return not self.baseline and isinstance(self.invitation, FirstProductionInvitation | TakeoverInvitation)
 
+    # Changed settings are checked on a copy of the site's own data, which no version on Testing has to prove.
+    @property
+    def settings_on_copy(self) -> bool:
+        return self.settings_change and self.description.database is not None
+
 
 @dataclass(frozen=True)
 class VerifiedBackup:

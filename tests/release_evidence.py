@@ -6,6 +6,7 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable
+from contextlib import suppress
 
 # noinspection PyProtectedMember
 from http.client import parse_headers
@@ -14,11 +15,12 @@ from threading import Event
 from typing import Any, Literal
 
 import httpx2
-from githubkit import GitHub
+from githubkit import GitHub, Response
 from githubkit.exception import GitHubException
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import Artifact, ArtifactPropWorkflowRun, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
+from pydantic import ValidationError
 
 from deploy.odoo.production.bed_pass import git_read
 from launchplane.git_host import ProductionBuild, is_main_push, main_build
@@ -166,10 +168,15 @@ def push_run(client: GitHub[Any], revision: str, workflow: str) -> WorkflowRun:
     return response.workflow_runs[0]
 
 
-def run_jobs(client: GitHub[Any], run: WorkflowRun, attempts: Literal["latest", "all"]) -> list[Job]:
-    jobs = client.rest.actions.list_jobs_for_workflow_run
+def run_jobs[Row](
+    client: GitHub[Any], run: WorkflowRun, attempts: Literal["latest", "all"], rows: Callable[[Response[Any]], list[Row]]
+) -> list[Row]:
     # noinspection PyTypeChecker
-    return list(client.rest.paginate(jobs, lambda page: page.parsed_data.jobs, OWNER, REPO, run.id, filter_=attempts, per_page=100))
+    return list(
+        client.rest.paginate(
+            client.rest.actions.list_jobs_for_workflow_run, rows, OWNER, REPO, run.id, filter_=attempts, per_page=100
+        )
+    )
 
 
 def run_artifacts(client: GitHub[Any], run: WorkflowRun) -> dict[int, Artifact]:
@@ -187,12 +194,15 @@ def check_progress(
     collection: dict[str, list[str]],
 ) -> None:
     run = push_run(client, revision, workflow)
-    for job in run_jobs(client, run, "latest"):
-        if job.conclusion in {None, "success", "skipped"}:
+    # GitHub's published schema rejects the "pending" steps it sends for a running job.
+    for job in run_jobs(client, run, "latest", lambda page: page.json()["jobs"]):
+        name, conclusion = job["name"], job["conclusion"]
+        if conclusion in {None, "success", "skipped"}:
             continue
-        if job.name in expected:
-            check_job(client, run_artifacts(client, run), run, job, expected[job.name], collection)
-        raise ValueError(f"{job.name}, run {run.id}, attempt {job.run_attempt}: The job ended with {job.conclusion}.")
+        if name in expected:
+            with suppress(ValidationError, GitHubException):
+                check_job(client, run_artifacts(client, run), run, Job.model_validate(job), expected[name], collection)
+        raise ValueError(f"{name}, run {run.id}, attempt {job['run_attempt']}: The job ended with {conclusion}.")
     completed_attempt(run, workflow, revision)
 
 
@@ -206,7 +216,7 @@ def workflow_results(
     run = push_run(client, revision, workflow)
     attempt = completed_attempt(run, workflow, revision)
     planner: dict[str, list[str]] = {"hosted-bed-plan": []} if workflow == HOSTED_WORKFLOW else {}
-    selected = latest_jobs(run_jobs(client, run, "all"), run, attempt, expected | planner)
+    selected = latest_jobs(run_jobs(client, run, "all", lambda page: page.parsed_data.jobs), run, attempt, expected | planner)
     if plan := selected.pop("hosted-bed-plan", None):
         first_attempt = plan.run_attempt
         if not isinstance(first_attempt, int):

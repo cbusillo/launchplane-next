@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 from hashlib import sha256
 from ipaddress import IPv4Address
@@ -16,10 +17,10 @@ from launchplane.instance import (
     WebAlias,
     events_port_for,
 )
-from launchplane.odoo import JOBS_COMMAND, Odoo
+from launchplane.odoo import JOBS_COMMAND, DestinationCheck, Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size, WebSize
 from launchplane.steps import Check, Stop
-from launchplane.test_settings import SCHEDULED_JOBS, PrivateVariables
+from launchplane.test_settings import SCHEDULED_JOBS, PrivateVariables, SecretName, TestEndpoint
 from launchplane.workflow import Publisher
 
 
@@ -45,6 +46,16 @@ class Database(BaseModel, extra="forbid", frozen=True):
 
 class BackgroundService(BaseModel, extra="forbid", frozen=True):
     command: list[str] = Field(min_length=1)
+    production_settings: PrivateVariables = Field(default_factory=dict[str, str], exclude_if=lambda settings: not settings)
+
+
+# A command in the website's own build that ends with 0 only when the key leads where the site means it to.
+class WebsiteDestinationCheck(BaseModel, extra="forbid", frozen=True):
+    command: list[str] = Field(min_length=1)
+    endpoint: TestEndpoint | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+type DestinationChecks = dict[str, DestinationCheck | WebsiteDestinationCheck]
 
 
 class Product(BaseModel, extra="forbid", frozen=True):
@@ -59,8 +70,11 @@ class Product(BaseModel, extra="forbid", frozen=True):
     sizing: Size | WebSize | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
     bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
-    # A plain website's environment variables on production, each filled from the private file it names.
+    # The environment variables of a website's web part on production, each filled from the private file it names.
     production_settings: PrivateVariables = Field(default_factory=dict[str, str], exclude_if=lambda settings: not settings)
+    production_destinations: dict[SecretName, WebsiteDestinationCheck | None] = Field(
+        default_factory=dict, exclude_if=lambda destinations: not destinations
+    )
     # The saved version of the production private files, for a plain website too. Released descriptions carry this name.
     odoo_bundle: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
     # The callers that may reach a bot's production lane on the proxy's bridge port, by exact IPv4 address: Docker hands
@@ -110,19 +124,52 @@ class Product(BaseModel, extra="forbid", frozen=True):
         return () if self.background_service is None else tuple(self.background_service.command)
 
     def run_for(self, lane: str) -> Run:
-        return replace(
-            self.run, jobs=self.jobs_for(lane), private_variables=self.production_settings if lane == "production" else {}
-        )
+        run = replace(self.run, jobs=self.jobs_for(lane))
+        if not self.has_private_values(lane):
+            return run
+        return replace(run, private_variables=self.production_settings, background_variables=self.background_settings)
+
+    # Testing fills the same variables from its own files, never from a live one.
+    def has_private_values(self, lane: str) -> bool:
+        return lane == "production" or (lane == "testing" and self.database is not None)
 
     @property
-    def private_variables(self) -> dict[str, str]:
-        if self.odoo is None:
-            return self.production_settings
-        return self.odoo.production_jobs.settings if self.odoo.production_jobs else {}
+    def background_settings(self) -> dict[str, str]:
+        return self.background_service.production_settings if self.background_service else {}
 
     @property
     def private_names(self) -> frozenset[str]:
-        return self.odoo.production_key_names if self.odoo else frozenset(self.production_settings.values())
+        if self.odoo:
+            return self.odoo.production_key_names
+        return frozenset((*self.production_settings.values(), *self.background_settings.values()))
+
+    # The files production reads from the host operator until the first saved change.
+    @property
+    def operator_names(self) -> frozenset[str]:
+        if self.odoo:
+            return frozenset(self.odoo.production_jobs.settings.values() if self.odoo.production_jobs else ())
+        return self.private_names
+
+    @property
+    def destinations(self) -> Mapping[str, DestinationCheck | WebsiteDestinationCheck | None]:
+        return self.odoo.production_destinations if self.odoo else self.production_destinations
+
+    # The part and variable of a website that each private file fills.
+    def uses_of(self, name: str) -> frozenset[tuple[str, str]]:
+        parts = {"web": self.production_settings, "background": self.background_settings}
+        return frozenset((part, variable) for part, held in parts.items() for variable, file in held.items() if file == name)
+
+    # How the build checks the key in the private file `name`, and the private values that run gets.
+    def destination_check(
+        self, run: Run, name: str, check: DestinationCheck | WebsiteDestinationCheck
+    ) -> tuple[Run, tuple[str, ...]]:
+        if isinstance(check, WebsiteDestinationCheck):
+            part = self.production_settings if name in self.production_settings.values() else self.background_settings
+            return replace(run, private_variables=part), tuple(check.command)
+        if self.odoo is None:
+            reason = f"The private check for {name} needs an Odoo build."
+            raise ProductError(reason)
+        return replace(run, odoo_secret_names=tuple(sorted(self.private_names))), self.odoo.verify_production_destination(check)
 
     def lane_settings(self) -> dict[str, object]:
         return self.testing_settings | ({SIZE_SETTING: self.sizing.model_dump()} if self.sizing else {})
@@ -147,18 +194,25 @@ class Product(BaseModel, extra="forbid", frozen=True):
             facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):
             facts["odoo"]["update"] = self.odoo.earlier_update
+        if not self.has_private_values(lane):
+            for part in (facts, facts.get("background_service") or {}):
+                part.pop("production_settings", None)
         if lane != "production":
-            facts.pop("production_settings", None)
+            facts.pop("production_destinations", None)
         if lane != "production" and "odoo" in facts and facts["odoo"] is not None:
             facts["odoo"].pop("production_jobs", None)
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")
     def check_private_settings(self) -> Self:
-        if self.production_settings and (self.single_instance or self.database):
-            reason = "Declare production_settings only for a website with no database."
+        declared = self.production_settings or self.background_settings or self.production_destinations
+        if declared and (self.single_instance or self.odoo):
+            reason = "Declare production_settings and production_destinations only for a website that isn't Odoo."
             raise ValueError(reason)
-        if SITE_LANE_VARIABLE in self.production_settings:
+        if self.production_destinations.keys() - self.private_names:
+            reason = "Every production destination must name a declared private field."
+            raise ValueError(reason)
+        if SITE_LANE_VARIABLE in self.production_settings.keys() | self.background_settings.keys():
             reason = f"Launchplane sets {SITE_LANE_VARIABLE} itself. Leave it out of production_settings."
             raise ValueError(reason)
         if self.odoo_bundle and self.single_instance:
