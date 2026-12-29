@@ -1,0 +1,71 @@
+#!/bin/bash
+# installed_site_setup sets the names this uses.
+# shellcheck disable=SC2154
+set -euo pipefail
+# shellcheck source=tests/installed_site_setup
+source "$(dirname "$0")/installed_site_setup"
+
+deploy=/opt/launchplane-odoo/deploy/odoo
+docker tag "launchplane-control:$base" "$registry:installed"
+docker push -q "$registry:installed"
+install -m 0644 "$deploy"/production/launchplane-production-release.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+install -d "$deploy/offline-backups"
+"$deploy/production/adopt-control"
+
+previous=$base
+receipt=
+index=300
+for name in steady mute repaired before-switch after-switch later last; do
+    index=$((index + 1))
+    printf '%s\n' "$name" > emergency-fixture
+    git add emergency-fixture
+    revision=$(git commit-tree "$(git write-tree)" -p "$previous" -m "Emergency fixture $name")
+    previous=$revision
+    # This one serves well and can't release what comes after it.
+    broken=true
+    if [[ $name == mute ]]; then broken='echo "raise SystemExit(1)" > /opt/project/src/launchplane/control_entry.py'; fi
+    docker build -q --tag "$registry:$name" - <<DOCKERFILE
+FROM launchplane-control:$base
+USER root
+RUN $broken && echo $revision > /opt/project/revision
+USER ubuntu
+LABEL org.opencontainers.image.revision="$revision" launchplane.run-id="$index" launchplane.run-attempt="1"
+DOCKERFILE
+    docker push -q "$registry:$name"
+    image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$registry:$name")
+    pass=$(python3 - "$revision" <<'PYTHON' | git hash-object -w --stdin
+import json
+import sys
+
+from deploy.odoo.production.bed_pass import bed_modules
+from pathlib import Path
+
+cases = [f"{module}::fixture" for module in bed_modules(Path.cwd(), sys.argv[1])]
+report = {"revision": sys.argv[1], "run": "nightly-run-drill000", "collection": dict.fromkeys(cases, []), "passed": cases, "skipped": {}}
+print(json.dumps(report))
+PYTHON
+)
+    published=$(printf '%s 1 %s\n' "$index" "$image" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tbed-suite-pass\n100644 blob %s\tbed-suite-image\n' "$pass" "$published" | git mktree)
+    receipt=$(git commit-tree "$tree" -p "$revision" ${receipt:+-p "$receipt"} -m "Suite receipt for $name")
+    printf '%s %s\n' "$revision" "$receipt" > "$fixture/$name"
+done
+
+backups=$fixture/backups
+install -d "$backups"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$backups/key.pem" -out "$backups/ca.pem" \
+    -subj "/CN=$ip" -addext "subjectAltName=IP:$ip" 2>/dev/null
+# A hosted server's disk can have another name inside a container, where the release driver looks.
+disk=$(findmnt -n -o SOURCE --target /srv/launchplane/data)
+inside=$(docker run --rm --entrypoint findmnt -v /srv/launchplane/data:/srv/launchplane/data "launchplane-control:$base" \
+    -n -o SOURCE --target /srv/launchplane/data)
+systemd-run --unit=drill-backups --working-directory="$source" /usr/bin/python3 -m tests.emergency_backups \
+    "$ip" "$backups" "$(hostname -s)" "$disk" "$inside"
+install -d "$deploy/executor-tls/control"
+printf '{"origin":"https://%s:8006","node":"drill","storage":"pbs","vmid":104,"hostname":"%s"}\n' \
+    "$ip" "$(hostname -s)" > "$deploy/executor-tls/control/guest.json"
+cp "$backups/ca.pem" "$deploy/executor-tls/control/proxmox-ca.pem"
+printf 'drill@pve!drill=not-a-secret\n' > "$deploy/executor-tls/proxmox.token"
+chown -R 1000:1000 "$deploy/executor-tls"
+for tool in docker curl sync systemctl; do install -D -m 0755 tests/emergency_cut "$fixture/cut-bin/$tool"; done

@@ -113,6 +113,7 @@ def test_control_release_requires_boot_recovery_and_resumes_saved_work(
         (private / "control-release.json").touch()
     command = production / "control-move"
     shutil.copy2(RELEASE.with_name("control-move"), command)
+    shutil.copy2(RELEASE.with_name("door.sh"), production)
     tools = tmp_path / "tools"
     tools.mkdir()
     docker_called = tmp_path / "docker-called"
@@ -122,6 +123,7 @@ def test_control_release_requires_boot_recovery_and_resumes_saved_work(
     monkeypatch.setenv("SYSTEMCTL_STARTED", str(started))
     monkeypatch.setenv("BOOT_UNIT_STATE", unit_state)
     executable(tools / "docker", 'touch "$DOCKER_CALLED"; exit 1')
+    executable(tools / "flock", "exit 0")
     executable(
         tools / "systemctl",
         r"""case "$*" in

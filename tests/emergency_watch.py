@@ -1,0 +1,41 @@
+"""Leaves a release stuck: ends its driver the first time the server is seen at the named point."""
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SAVED = Path("/opt/launchplane-odoo/deploy/odoo/private/control-release.json")
+DRIVER = "launchplane-control-move"
+
+
+def names(*filters: str) -> list[str]:
+    options = [word for each in filters for word in ("--filter", each)]
+    command = ["/usr/bin/docker", "ps", "-a", "--format", "{{.Names}}", *options]
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()  # noqa: S603
+
+
+def is_at(point: str) -> bool:
+    if not SAVED.exists():
+        return False
+    saved = json.loads(SAVED.read_text())
+    made = names(f"label=launchplane.generation={saved['generation']}", "label=launchplane.part=web", "status=running")
+    if point != "later":
+        return bool(made)
+    # The earlier build's background parts go first, so none of either build's may be left here.
+    return bool(made) and f"{saved['original']['container']}-background-service" not in names("label=launchplane.instance")
+
+
+def main() -> None:
+    deadline = time.monotonic() + 900
+    while not is_at(sys.argv[1]):
+        if time.monotonic() > deadline:
+            sys.exit("The release never got there.")
+        time.sleep(0.05)
+    subprocess.run(["/usr/bin/docker", "kill", DRIVER], check=False)  # noqa: S603
+    subprocess.run(["/usr/bin/systemctl", "stop", f"{DRIVER}.service"], check=True)  # noqa: S603
+
+
+if __name__ == "__main__":
+    main()
