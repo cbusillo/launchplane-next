@@ -111,6 +111,25 @@ def requested_build(repository: Path, registry: str, requested: str, serving: st
     return f"{revision} {publication}"
 
 
+# Each receipt's last parent is the receipt before it, so an earlier build that passed can still be named.
+def passed_build(repository: Path, registry: str, requested: str) -> str:
+    marker = "refs/heads/bed-suite-passed"
+    while True:
+        marker, tested, *earlier = git_read(repository, "rev-list", "--parents", "--max-count=1", marker).split()
+        if tested == requested:
+            break
+        if not earlier:
+            reason = "This build never passed the full bed suite."
+            raise ValueError(reason)
+        [marker] = earlier
+    passed_revision(repository, marker)
+    publication = publication_for(repository, marker, registry)
+    if not publication:
+        reason = "The full-suite receipt for this build does not identify its published image."
+        raise ValueError(reason)
+    return publication
+
+
 def main(repository: Path, marker: str, registry: str = "") -> None:
     revision = passed_revision(repository, marker)
     publication = publication_for(repository, marker, registry) if registry else ""
@@ -121,6 +140,8 @@ def cli(arguments: list[str]) -> None:
     match arguments:
         case ["--requested-build", repository, registry, requested, serving]:
             sys.stdout.write(requested_build(Path(repository), registry, requested, serving) + "\n")
+        case ["--passed-build", repository, registry, requested]:
+            sys.stdout.write(passed_build(Path(repository), registry, requested) + "\n")
         case ["--requested-build", *_]:
             sys.exit("Supply the release repository, image registry, requested commit and installed commit.")
         case [repository, *selector]:

@@ -7,10 +7,11 @@ from odoo import fields, models
 from odoo.exceptions import UserError
 from odoo.http import request
 
+from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
-from launchplane.record import Stands
+from launchplane.record import Reply, Stands
 
-from .description import site_or_bot
+from .description import product_description, site_or_bot
 from .home import REASON_UNKNOWN, recovery_failure_reason
 from .merges import without_form_words
 from .moves import cancel_request
@@ -18,10 +19,12 @@ from .people import who_acts
 from .recovery import (
     ACTIVE,
     SiteActions,
+    eastern,
     is_recovery_request,
     next_release_request,
     open_form,
     opened_release,
+    planned,
     release_step,
     version,
     work_line,
@@ -29,7 +32,7 @@ from .recovery import (
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
 from .release_schedule import can_change_time, open_schedule, waits_until
 from .release_start import can_still_answer
-from .release_state import UNDER_WAY, ReleaseState, Stage, recorded_time, release_state, tell_release, waits_for_resume
+from .release_state import UNDER_WAY, ReleaseState, Stage, closed_since, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
 from .requests import MoveRequest, is_unopened_release, records
 from .reviews import ReleaseReview
@@ -38,6 +41,7 @@ from .store import is_planned
 
 RESULT_KEPT = timedelta(days=1)
 UNSOLVED = (Stage.FAILED, Stage.JOBS_OFF)
+STEPS = [("backup", "Backup"), ("update", "Update"), ("checks", "Final checks")]
 
 
 @dataclass(frozen=True)
@@ -154,6 +158,48 @@ def failed_build(product: Product) -> str:
     return str(box.request.build or "") if box and box.stage == Stage.FAILED else ""
 
 
+# Reopening on the original puts the old version back, so nothing has finished.
+def route_times(job: MoveRequest) -> tuple[datetime | None, datetime | None]:
+    closed = opened = None
+    for event in job["attempt_ids"]["event_ids"]:
+        action: dict[str, Any] = event["saved_action"] or {}
+        reply = Reply.model_validate(event["saved_outcome"] or {})
+        if "web_address" not in action or not (reply.made or reply.already or reply.read_back_at):
+            continue
+        at = reply.read_back_at or reply.at
+        if action["to"] == BACK_SOON:
+            closed, opened = closed or at, None
+        elif action["to"] == job.release_original:
+            closed = opened = None
+        elif action["to"]:
+            opened = at
+    return closed, opened
+
+
+# The site closes only once its backup has passed, so a closed site is what confirms the backup.
+def release_steps(job: MoveRequest) -> tuple[str, str]:
+    closed, opened = route_times(job)
+    paused = recorded_time(job.release_pause_observed_at)
+    closed = closed or paused
+    opened = None if paused else opened
+    step = "checks" if opened else "update" if closed or job.release_switch_sent else "backup"
+    finished = (("Backup", closed), ("Update", opened))
+    return step, " · ".join(f"{name} finished {eastern(at, show_seconds=True)}" for name, at in finished if at)
+
+
+# Only a site with a database closes its running version's address first. Without that, the records can't say which step it is.
+def records_steps(job: MoveRequest) -> bool:
+    description = product_description(job["product_id"].sudo()["description"])
+    return bool(planned(job) and job.release_original and description.database and not description.single_instance)
+
+
+def newest_started(product: Product) -> MoveRequest:
+    moves = [("product_id", "=", product.id), ("lane", "=", "production"), ("work", "=", Work.MOVE), ("attempt_ids", "!=", False)]
+    model = records(product.env, MoveRequest)
+    working = model.search([*moves, ("stands", "=", Stands.WORKING)], limit=1)
+    return working or model.search(fields.Domain(moves), order="id desc", limit=1)
+
+
 class ReleasedProduct(models.Model):
     _inherit = "launchplane.product"
 
@@ -166,6 +212,10 @@ class ReleasedProduct(models.Model):
     site_release_time = fields.Boolean(compute="_compute_release", groups="base.group_system")
     site_release_state = fields.Char(compute="_compute_release", groups="base.group_system")
     site_release_busy = fields.Boolean(compute="_compute_release")
+    site_step = fields.Selection(STEPS, compute="_compute_release", groups="base.group_system")  # pyright: ignore[reportArgumentType]
+    site_step_times = fields.Char(compute="_compute_release", groups="base.group_system")
+    site_step_request = fields.Integer(compute="_compute_release", groups="base.group_system")
+    site_offline_since = fields.Datetime(compute="_compute_release", groups="base.group_system")
 
     def _compute_release(self) -> None:
         director = bool(request and signed_in_director())
@@ -180,6 +230,15 @@ class ReleasedProduct(models.Model):
             site.site_release_time = bool(box and box.can_change_time)
             site.site_release_state = box.request["site_state"] if box else False
             site.site_release_busy = bool(box and box.stage in UNDER_WAY)
+            job = (
+                newest_started(records(self.env, Product).browse(site.ids))
+                if director and site.ids
+                else records(self.env, MoveRequest)
+            )
+            steps = release_steps(job.sudo()) if records_steps(job) else (False, False)
+            site.site_step, site.site_step_times = steps
+            site.site_offline_since = closed_since(job["release_review_id"], job.sudo()) if job else False
+            site.site_step_request = job.id if site.site_step or site.site_offline_since else False
 
     def action_release_details(self) -> dict[str, Any]:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]

@@ -30,4 +30,4 @@ function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     git push "$3" "$4"
 }
 ZSH
-zsh "$ZDOTDIR/nightly-bed-suite" "$1" https://release-proof.test
+zsh "$ZDOTDIR/nightly-bed-suite" "$1" https://release-proof.invalid
