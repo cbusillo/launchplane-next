@@ -106,18 +106,23 @@ SAFE = {"/web": f"303 {ORIGIN}/authentik/login?redirect=/web"}
         ({}, True, False),
         ({"/web/dataset/call_kw": "200"}, False, True),
         ({"/web/dataset/call_kw": "no answer", "/json/2/res.users/create": "200"}, False, True),
+        ({"/running": "303 https://elsewhere.example.com"}, False, True),
+        ({"/web": "200"}, False, True),
         ({"/running": "502"}, False, False),
         ({"/web": "500"}, False, False),
     ],
 )
+@pytest.mark.parametrize("obeys", [True, False])
 def test_the_door_closes_again_when_a_signed_out_person_gets_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], *, opens: bool, closed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str], *, opens: bool, closed: bool, obeys: bool
 ) -> None:
     def status_of(_origin: str, path: str, *_options: str) -> str:
-        return (SAFE | answers).get(path, "401")
+        return "503" if obeys and emergency.CLOSED.exists() else (SAFE | answers).get(path, "401")
 
+    docker = Mock()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(emergency, "run", Mock(return_value=""))
+    monkeypatch.setattr(emergency, "docker", docker)
     monkeypatch.setattr(emergency, "status_of", status_of)
     emergency.CLOSED.parent.mkdir(parents=True)
 
@@ -125,3 +130,4 @@ def test_the_door_closes_again_when_a_signed_out_person_gets_in(
         emergency.check_door(ORIGIN)
 
     assert emergency.CLOSED.exists() == closed
+    assert docker.called == (closed and not obeys)

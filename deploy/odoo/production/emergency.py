@@ -14,13 +14,12 @@ from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Final, NoReturn
+from typing import Any, Final, NoReturn, TextIO
 
 type Facts = dict[str, Any]
 
 CLOSED: Final = Path("private/release-status/closed")
 SAVED: Final = Path("private/control-release.json")
-SET_ASIDE: Final = Path("private/control-release.set-aside.json")
 RECEIPTS: Final = Path("private/control-release-source.git")
 DATA: Final = Path("/srv/launchplane/data")
 DRIVER: Final = "launchplane-control-move"
@@ -98,12 +97,9 @@ def wait_for(what: str, ready: Callable[[], bool], seconds: int = 90) -> None:
         time.sleep(1)
 
 
-def write(path: Path, content: str, mode: int = 0o600) -> None:
-    pending = path.with_name(path.name + ".new")
-    pending.write_text(content)
-    pending.chmod(mode)
-    pending.replace(path)
-    run("sync", "-f", str(path.parent))
+def close_site() -> None:
+    CLOSED.touch()
+    run("sync", "-f", str(CLOSED.parent))
 
 
 # Finding the build
@@ -113,8 +109,7 @@ def passed_build(revision: str) -> tuple[str, dict[str, str]]:
     repository = os.environ.get("LAUNCHPLANE_RELEASE_REPOSITORY", "cbusillo/launchplane-next")
     origin = os.environ.get("LAUNCHPLANE_RELEASE_GIT", f"https://github.com/{repository}.git")
     registry = os.environ.get("LAUNCHPLANE_RELEASE_IMAGE", f"ghcr.io/{repository}")
-    if not RECEIPTS.is_dir():
-        run("git", "init", "--bare", "-q", str(RECEIPTS))
+    run("git", "init", "--bare", "-q", str(RECEIPTS))
     marker = "refs/heads/bed-suite-passed"
     try:
         run("git", "-C", str(RECEIPTS), "fetch", "--no-tags", origin, f"+{marker}:{marker}")
@@ -189,21 +184,29 @@ def may_be_half_merged(copy: Path) -> bool:
 # Stopping what is under way
 
 
-def remove_driver() -> None:
+def stop_release() -> None:
+    run("systemctl", "stop", SERVICE)
     for driver in containers(f"name=^/{DRIVER}$"):
         docker("rm", "--force", driver["Id"])
+
+
+def is_held(lock: TextIO) -> bool:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
 
 
 # control-move holds the same lock while it prepares or resumes a release. It frees itself if this command is killed.
 @contextmanager
 def releases_held_off() -> Generator[None]:
     try:
-        run("systemctl", "stop", SERVICE)
-        # Left behind by a control-move that was killed, it would still hold the lock.
-        remove_driver()
         with Path("private/control-move.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            remove_driver()
+            stop_release()
+            while not is_held(lock):
+                time.sleep(1)
+                stop_release()
             yield
     finally:
         if SAVED.exists():
@@ -250,9 +253,8 @@ def back_up(revision: str, image: str, image_id: str, serving: str) -> None:
 
 
 def close_door() -> None:
-    if SAVED.exists():
-        SAVED.replace(SET_ASIDE)
-    write(CLOSED, "emergency\n", 0o644)
+    close_site()
+    SAVED.unlink(missing_ok=True)
     docker("compose", "up", "-d", "--no-deps", "--wait", "door")
 
 
@@ -438,18 +440,23 @@ def status_of(origin: str, path: str, *options: str) -> str:
 
 def check_door(origin: str) -> None:
     empty = ("-H", "Content-Type: application/json", "-d", "{}")
-    signed_out = {"/web/dataset/call_kw": empty, "/json/2/res.users/create": empty, "/running": ()}
+    signed_out = {
+        "/web/dataset/call_kw": (empty, "401"),
+        "/json/2/res.users/create": (empty, "401"),
+        "/running": ((), "401"),
+        "/web": (("-H", "Accept: text/html"), f"303 {origin}/authentik/login?redirect=/web"),
+    }
     wrong: list[str] = []
-    for path, options in signed_out.items():
+    for path, (options, expected) in signed_out.items():
         status = status_of(origin, path, *options)
-        if status[0] in "23":
-            write(CLOSED, "emergency\n", 0o644)
+        if status == expected:
+            continue
+        if status[0] == "2" or (status[0] == "3" and expected == "401"):
+            close_site()
+            if not status_of(origin, path, *options).startswith("503"):
+                docker("compose", "stop", "door")
             refuse(f"Someone who is not signed in could use {path}, so the door was closed again.")
-        if status != "401":
-            wrong.append(f"{path} gave {status}")
-    front = status_of(origin, "/web", "-H", "Accept: text/html")
-    if front != f"303 {origin}/authentik/login?redirect=/web":
-        wrong.append(f"/web gave {front}")
+        wrong.append(f"{path} gave {status}")
     if wrong:
         refuse(f"The door is open, but sign-in could not be checked at {origin}: {', '.join(wrong)}. Check the site now.")
 
@@ -457,16 +464,17 @@ def check_door(origin: str) -> None:
 # A run that was cut off while it opened the door is not finished until the door has been checked.
 def is_finished(image: str, origin: str, revision: str) -> bool:
     webs = lane("web")
-    if CLOSED.exists() or SAVED.exists() or SET_ASIDE.exists() or [label(web, "build") for web in webs] != [image]:
+    if CLOSED.exists() or SAVED.exists() or [label(web, "build") for web in webs] != [image]:
         return False
     name = name_of(webs[0])
     try:
         installed = services_of(revision)
         works = route_reaches(name, origin.removeprefix("https://"), revision)
         works = works and all(role_works(name, role, installed) for role in ROLES)
-        check_door(origin)
     except EmergencyError:
         return False
+    if works:
+        check_door(origin)
     return works
 
 
@@ -500,7 +508,6 @@ def restore(revision: str) -> None:
         docker("rm", name + TEMPLATE)
         CLOSED.unlink()
         check_door(origin)
-        SET_ASIDE.unlink(missing_ok=True)
     sys.stdout.write(f"Launchplane is open again on {revision}, with today's data. Its next release starts with control-move.\n")
 
 
@@ -511,7 +518,9 @@ def main(arguments: list[str]) -> None:
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     if not re.fullmatch(r"[0-9a-f]{40}", " ".join(arguments)):
         sys.exit("Supply the full commit of a build that passed the full suite.")
-    if "production/adopted.yaml" not in Path(".env").read_text() or (CLOSED.exists() and CLOSED.read_text().strip() == "opening"):
+    if "production/adopted.yaml" not in Path(".env").read_text() or (
+        CLOSED.exists() and CLOSED.read_text().strip() in ("copying", "opening")
+    ):
         sys.exit("This site has not finished moving to its own release. Use upgrade-offline or adopt-control.")
     with Path("offline-backups/upgrade.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
