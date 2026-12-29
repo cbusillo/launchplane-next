@@ -169,7 +169,7 @@ def test_private_settings_stay_away_from_bots_odoo_and_the_process() -> None:
     refusals: list[dict[str, object]] = [{"single_instance": True}, TK.model_dump(mode="json")]
     for name in ("PATH", "PGPASSWORD", SITE_LANE_VARIABLE):
         settings: dict[str, object] = {"production_settings": {name: "mail"}}
-        refusals += [settings, {"background_service": {"command": ["work"], **settings}}]
+        refusals.extend((settings, {"background_service": {"command": ["work"], **settings}}))
     for refused in refusals:
         with pytest.raises(ValidationError):
             Product.model_validate(website.model_dump() | refused)
