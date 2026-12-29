@@ -369,6 +369,8 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
+# Docker's own name for being on no network at all.
+NO_NETWORK: Final = "none"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -1013,7 +1015,8 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
-        self.read_private_variables(target, target.run.private_variables)
+        for variables in (target.run.private_variables, target.run.background_variables):
+            self.read_private_variables(target, variables)
         if (jobs := target.run.jobs) is not None:
             self.read_private_variables(target, jobs.settings)
 
@@ -1270,15 +1273,19 @@ class ContainerHost:
             as_instance = self.instance_options(target, container, use, update.generation, "update")
             if update.setting_secrets:
                 as_instance = with_private_variables(as_instance, self.read_testing_secrets(target, update.setting_secrets))
-            once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
+            if update.private_destination:
+                private = self.read_private_variables(target, target.run.private_variables)
+                as_instance = with_private_variables(as_instance, private)
+            networks: dict[str, list[str]] = {} if use is None else {use.network: []}
+            once = replace(as_instance, networks=networks or {NO_NETWORK: []}, command=[*update.command], restart=RUNS_ONCE)
             if update.testing_endpoints and target.lane != "testing" and not update.private_destination:
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
             if update.secret_scan and update.testing_endpoints:
                 raise ContainerHostRefused("A stored secret scan needs an isolated network.")
             try:
                 if update.testing_endpoints:
-                    network = self.ensure_egress(container, update.testing_endpoints)
-                    once = replace(once, networks=once.networks | {network: []})
+                    outside = self.ensure_egress(container, update.testing_endpoints)
+                    once = replace(once, networks=networks | {outside: []})
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
@@ -1461,6 +1468,7 @@ class ContainerHost:
         name = background_service_container_of(instance)
         options = part_options(target, name, "background-service", networks, command)
         with attempting(f"Starting the background service of the instance {instance}", self.address):
+            options = with_private_variables(options, self.read_private_variables(target, target.run.background_variables))
             if (jobs := target.run.jobs) is not None:
                 if target.lane != jobs.lane or use is None or use.files is None:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
@@ -1563,7 +1571,9 @@ class ContainerHost:
         if target.lane == "production" and target.run.odoo_bundle is not None:
             values = self.odoo_private_values(target, names=settings.values())
             return {variable: values[name].decode() for variable, name in settings.items()}
-        return self.read_private_inputs(target.product, target.lane, dict(settings)) if settings else {}
+        # Testing may do without a value, such as a payment key. A live site may not.
+        optional = tuple(settings) if target.lane == "testing" else ()
+        return self.read_private_inputs(target.product, target.lane, dict(settings), optional=optional) if settings else {}
 
     def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)

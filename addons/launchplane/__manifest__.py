@@ -59,6 +59,7 @@
         "views/client_tickets.xml",
         "views/site_power.xml",
         "views/site_slow.xml",
+        "views/site_uptime.xml",
         "views/release_start.xml",
         "views/merges.xml",
         "views/preview_idle.xml",

@@ -461,10 +461,11 @@ class PretendHost:
     # What runs once is on the host as an instance of its build for as long as it runs, and is removed once it answered.
     def run_once(self, update: Update, by: Witness = NOBODY) -> CommandResult:
         target, container, use, command = update.target, update.container, update.use, update.command
-        self.change_login(by, "make", use.database_container, login_of(container))
+        if use is not None:
+            self.change_login(by, "make", use.database_container, login_of(container))
         with self.command(by, "make", container), self.command(by, "start", container):
             self.place(target, container, use=use, generation=update.generation)
-            alone = {"is_update": True, "networks": (use.network,)}
+            alone = {"is_update": True, "networks": (use.network,) if use else ()}
             self.instances[container] = self.instances[container].model_copy(update=alone)
         self.record(f"update {container} with {' '.join(command)}")
         if target.build in self.updates_unanswered:

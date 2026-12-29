@@ -129,7 +129,11 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
         if step.found.databases
         else f"set aside the data set {step.found.data_set}"
     ),
-    steps.Update: lambda step: f"{UPDATE_DATA_LINE}{step.use.data_set} in {step.container}",
+    steps.Update: lambda step: (
+        f"{UPDATE_DATA_LINE}{step.data_set} in {step.container}"
+        if step.use
+        else f"check where {step.private_destination} leads in {step.container}"
+    ),
     steps.AwaitBackgroundService: lambda step: f"watch the background service {step.container} stay up",
     steps.StopPart: lambda step: f"stop {step.container}",
     steps.SetAside: lambda step: f"set aside the retired production data set {step.data_set}",
