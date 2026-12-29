@@ -5,6 +5,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError
 
 from launchplane.record import RELEASE_HELD, Refused, Stands, Verdict
+from launchplane.steps import Outcome
 
 from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
@@ -67,15 +68,10 @@ class ReleaseReview(models.Model):
         )
 
     def _superseded(self) -> bool:
-        rollbacks = records(self.env, MoveRequest).search(
-            [
-                ("product_id", "=", self["product_id"].id),
-                ("rollback_of_id", "!=", False),
-                ("release_verdict", "=", "committed"),
-                ("release_rollback_verified", "=", False),
-            ]
+        switched = records(self.env, MoveRequest).search(
+            [("product_id", "=", self["product_id"].id), ("rollback_of_id", "!=", False), ("release_verdict", "=", "committed")]
         )
-        undone: MoveRequest = rollbacks["rollback_of_id"]
+        undone: MoveRequest = switched.filtered(serves_the_earlier_build)["rollback_of_id"]
         while undone:
             if self in undone["release_review_id"]:
                 return True
@@ -168,6 +164,12 @@ class ReleaseReview(models.Model):
                 "rejection_host_failed_at": False,
             }
         )
+
+
+# After a failed public check the undone build can be serving again. Failed jobs leave the earlier build serving.
+def serves_the_earlier_build(rollback: MoveRequest) -> bool:
+    answer: dict[str, object] = rollback["saved_answer"] or {}
+    return rollback.stands == Stands.DONE or answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED
 
 
 def has_standing_acceptance(row: models.BaseModel) -> bool:

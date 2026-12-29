@@ -8197,20 +8197,22 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(review._superseded())  # pyright: ignore[reportPrivateUsage]
         self._check_new_review(fixture, undo)
 
-    def test_an_undone_build_needs_a_new_decision_while_the_rollbacks_jobs_are_off(self) -> None:
-        fixture = self._rollback_fixture()
-        undo = self._undo(fixture, fixture.original, self._director())
+    def _fail_after_switching(self, undo: MoveRequest, outcome: Outcome) -> None:
         taken = self.store.take_up(undo.ids[0])
         if taken is None:
             self.fail("The rollback did not start.")
-        answer = {"outcome": Outcome.BACKGROUND_SERVICE_FAILED, "build": undo.build, "data_set": "changed-data"}
+        answer = {"outcome": outcome, "build": undo.build, "data_set": "changed-data"}
         self.store.end(taken.attempt, Stands.FAILED, answer, "Stopped", decided=Verdict.COMMITTED)
-        self._check_new_review(fixture, undo)
 
-    def test_a_rollback_that_switched_back_keeps_the_acceptance(self) -> None:
+    def test_an_undone_build_needs_a_new_decision_while_the_rollbacks_jobs_are_off(self) -> None:
         fixture = self._rollback_fixture()
         undo = self._undo(fixture, fixture.original, self._director())
-        undo.record_end(Stands.FAILED, {"release_verdict": Verdict.COMMITTED, "release_rollback_verified": True})
+        self._fail_after_switching(undo, Outcome.BACKGROUND_SERVICE_FAILED)
+        self._check_new_review(fixture, undo)
+
+    def test_a_rollback_that_failed_in_public_keeps_the_acceptance_of_the_build_put_back(self) -> None:
+        fixture = self._rollback_fixture()
+        self._fail_after_switching(self._undo(fixture, fixture.original, self._director()), Outcome.PUBLIC_CHECK_FAILED)
         self.assertFalse(fixture.original["release_review_id"]._superseded())
 
     def test_reassigned_client_blocks_a_rollback_but_not_its_cleanup(self) -> None:
