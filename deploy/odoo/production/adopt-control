@@ -68,6 +68,7 @@ if [[ -z $now ]]; then
     web=$(docker compose ps -q odoo)
     docker inspect --format '{{.Image}}' "$web" > "$before/image"
     sed -n 's/^COMPOSE_FILE=//p' .env > "$before/compose-file"
+    # shellcheck disable=SC2154 # door.sh sets it.
     cp "$door" "$before/door.conf"
 fi
 image=$(cat "$before/image")
@@ -82,6 +83,7 @@ if [[ $now != opening ]]; then
     enter copying
     docker compose stop worker reader odoo
     docker compose stop db
+    # shellcheck disable=SC2154 # door.sh sets it.
     driver copy "$port" "$build" "$hostname" "$(docker compose ps -aq db)" "$(docker compose ps -aq odoo)"
     set_variable COMPOSE_FILE "$(cat "$before/compose-file"):$fence"
     enter opening
