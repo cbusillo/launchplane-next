@@ -933,7 +933,7 @@ class Lanes:
         save_deferral: Callable[[BackupRefusal], None] = lambda _refusal: None,
         release_reopening: Callable[[BackupRefusal], None] = lambda _refusal: None,
         resume_backup: Callable[[], None] | None = None,
-        require_idle_storage: Callable[[], None] | None = None,
+        check_idle: Callable[[], None] | None = None,
         original: Product | None = None,
         testing_settings_change: bool = False,
         original_instance: RunningInstance | None = None,
@@ -1072,7 +1072,7 @@ class Lanes:
                     by,
                     check_host_backup,
                     resume_backup,
-                    require_idle_storage,
+                    check_idle,
                     control=write_barrier is not None,
                     control_permission=control_permission,
                 )
@@ -1621,7 +1621,7 @@ class Lanes:
         by: Witness,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
-        require_idle_storage: Callable[[], None] | None,
+        check_idle: Callable[[], None] | None,
         *,
         control: bool,
         control_permission: Callable[[str], str | None] | None,
@@ -1631,8 +1631,8 @@ class Lanes:
         if check_host_backup is not None:
             check_host_backup()
         # Preparing the build can take long enough for the server's own backup to begin.
-        if require_idle_storage is not None:
-            require_idle_storage()
+        if check_idle is not None:
+            check_idle()
         if resume_backup is not None:
             resume_backup()
         self.check_release_close(by.generation, permission)
