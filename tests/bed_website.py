@@ -2,18 +2,21 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 from typing import Any
-from unittest.mock import patch
-from urllib.parse import urlsplit
+from unittest.mock import Mock, patch
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import docker
@@ -25,19 +28,27 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 from docker.models.containers import Container
-from docker.types import EndpointSpec
+from docker.types import EndpointSpec, Mount
 
 from launchplane import steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope
-from launchplane.adoption import read_old_site
+from launchplane.adoption import (
+    SWARM_SERVICE_LABEL,
+    Adoption,
+    prepare_rehearsal,
+    read_adoption,
+    read_old_site,
+    source_parts,
+)
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
 from launchplane.prepare_serving_route import Site, prepare
-from launchplane.product import Product
+from launchplane.product import Database, Product
 from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
+from launchplane.storage import DATA, OVERLAY_IMAGE
 from launchplane.telling import Witness
 
 RELAY_PORT = 8025
@@ -107,6 +118,7 @@ class Forms:
     told_failed: list[str] = field(default_factory=list[str])
     unanswered: list[str] = field(default_factory=list[str])
     served_by: list[str] = field(default_factory=list[str])
+    sent_at: list[float] = field(default_factory=list[float])
 
     def send(self) -> str:
         message = uuid4().hex
@@ -120,7 +132,26 @@ class Forms:
         except requests.RequestException:
             told = self.unanswered
         told.append(message)
+        if told is self.told_sent:
+            self.sent_at.append(monotonic())
         return message
+
+    # How long no visitor could send a form while `action` ran.
+    def pause_during(self, action: Callable[[], object]) -> float:
+        self.wait_for_answer()
+        first = len(self.sent_at) - 1
+        action()
+        self.wait_for_answer()
+        sent = self.sent_at[first:]
+        return round(max(after - before for before, after in pairwise(sent)), 1)
+
+    def wait_for_answer(self) -> None:
+        seen = len(self.sent_at)
+        for _ in range(600):
+            if len(self.sent_at) > seen + 1:
+                return
+            sleep(0.1)
+        raise AssertionError("No visitor could send a form for a minute.")
 
     @contextmanager
     def throughout(self) -> Generator[None]:
@@ -231,7 +262,15 @@ class Website:
 
 @contextmanager
 def website(
-    host: ContainerHost, proxy: TraefikProxy, base: str, relay_host: str, origin: str, address: str = ""
+    host: ContainerHost,
+    proxy: TraefikProxy,
+    base: str,
+    relay_host: str,
+    origin: str,
+    address: str = "",
+    *,
+    page: str = SITE,
+    python: str = "python3",
 ) -> Generator[Website]:
     urllib3.disable_warnings()
     product = f"form-proof-{uuid4().hex[:10]}"
@@ -241,15 +280,15 @@ def website(
         relay = host.client.containers.run(
             base,
             ["-u", "-c", f"KEYS, PORT = { ({value: name for name, value in KEYS.items()})!r}, {RELAY_PORT}\n{RELAY}"],
-            entrypoint=["python3"],
+            entrypoint=[python],
             name=f"{product}-relay",
             ports={f"{RELAY_PORT}/tcp": RELAY_PORT},
             detach=True,
         )
         try:
             for build in ("one", "two", "leaky"):
-                code = f"BUILD, RELAY = {build!r}, 'http://{relay_host}:{RELAY_PORT}'\n{SITE}"
-                recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps(['python3', '-u', '-c', code])}\nCMD []\n"
+                code = f"BUILD, RELAY = {build!r}, 'http://{relay_host}:{RELAY_PORT}'\n{page}"
+                recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps([python, '-u', '-c', code])}\nCMD []\n"
                 images[build] = f"launchplane-test-{product}:{build}"
                 host.client.images.build(fileobj=io.BytesIO(recipe.encode()), tag=images[build], network_mode="none", rm=True)
             site = Website(host, proxy, product, relay, Forms(origin, address or web_address_of(product, "production")), images)
@@ -316,7 +355,8 @@ ADDRESS = "form.example.invalid"
 OLD, FRONT, INGRESS = "old-web", "old-front", "old-ingress"
 REGISTRY_IMAGE = "registry:2"
 TAKEOVER_BASE = "python:3.14-alpine"
-TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
+TAKEOVER_DATABASE = "postgres:18-alpine"
+TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image, OVERLAY_IMAGE, TAKEOVER_DATABASE)
 OLD_ROUTES = f"""
 tls: {{stores: {{default: {{defaultCertificate: {{certFile: /old/cert.pem, keyFile: /old/key.pem}}}}}}}}
 http:
@@ -383,6 +423,13 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
     finally:
         front.remove(force=True)
         client.swarm.leave(force=True)
+
+
+def staged_site(site: Website) -> tuple[str, Site]:
+    facts = {"docker_id": site.host.client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80}
+    behind = {"ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/", "events": False}
+    old = Site.model_validate(facts | behind | {"product": site.product})
+    return f"{old.rule_name}.yml", old
 
 
 def publish(site: Website) -> None:
@@ -495,11 +542,7 @@ def exercise_takeover(base: str) -> None:
             sleep(1)
         site.check_forms("one", "operator")
 
-        facts = {"docker_id": client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80, "events": False}
-        old = Site.model_validate(
-            facts | {"product": site.product, "ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/"}
-        )
-        override = f"{old.rule_name}.yml"
+        override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
             staged = io.StringIO()
@@ -541,5 +584,300 @@ def exercise_takeover(base: str) -> None:
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 
+DB, PROJECT, VOLUME, LOGIN, PASSWORD = "old-db", "old-site", "old-db-data", "shop_owner", "in$vented/1"
+ADDONS = "/odoo/addons,/opt/project/addons,/opt/launchplane/addons,/opt/extra_addons"
+CLUSTER = "/var/lib/postgresql/18/docker"
+SHOP = """
+import os, signal, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import psycopg2
+
+def run(statement, *values):
+    with psycopg2.connect(os.environ.get("DATABASE_URL", ""), connect_timeout=3) as connection, connection.cursor() as cursor:
+        cursor.execute(statement, values)
+
+class Shop(BaseHTTPRequestHandler):
+    def answer(self, statement, values, text):
+        try:
+            run(statement, *values)
+            status, body = 200, text.encode()
+        except psycopg2.Error:
+            status, body = 502, b"not sent"
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.answer("SELECT 1", (), BUILD)
+
+    def do_POST(self):
+        message = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        self.answer("INSERT INTO entries (body) VALUES (%s)", (message,), "sent")
+
+    def log_message(self, *args):
+        pass
+
+while True:
+    try:
+        run("CREATE TABLE IF NOT EXISTS entries (id bigserial PRIMARY KEY, body text NOT NULL)")
+        break
+    except psycopg2.OperationalError:
+        time.sleep(0.2)
+server = ThreadingHTTPServer(("", 80), Shop)
+server.daemon_threads = False
+signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+server.serve_forever()
+server.server_close()
+"""
+SEED = """
+CREATE TABLE orders (id bigserial PRIMARY KEY, total numeric(9, 2), details jsonb, placed timestamptz);
+INSERT INTO orders (total, details, placed)
+SELECT n / 7.0, jsonb_build_object('note', 'order ' || n), timestamptz '2026-01-01' + n * interval '1 minute'
+FROM generate_series(1, 5000) n;
+CREATE SCHEMA billing;
+CREATE TABLE billing.charges (id serial PRIMARY KEY, order_id bigint REFERENCES orders (id), paid boolean);
+INSERT INTO billing.charges (order_id, paid) SELECT n, n % 2 = 0 FROM generate_series(1, 1200) n;
+SELECT setval('billing.charges_id_seq', 9000);
+CREATE TABLE never_used (id int);
+"""
+FINGERPRINTS = r"""
+SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), %L)) FROM %I.%I t',
+              schemaname || '.' || tablename, '', schemaname, tablename)
+FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename <> 'entries' ORDER BY 1 \gexec
+SELECT sequencename, last_value FROM pg_sequences WHERE sequencename <> 'entries_id_seq' ORDER BY 1;
+"""
+
+
+def docker_command(*arguments: str, given: str = "") -> str:
+    result = subprocess.run(["docker", *arguments], input=given, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert result.returncode == 0, f"docker {arguments[0]} {arguments[1]}: {result.stderr}"
+    return result.stdout
+
+
+def ask_database(container: str, login: str, database: str, statements: str) -> list[str]:
+    psql = ("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", login, "-d", database)
+    return docker_command("exec", "-i", container, *psql, given=statements).splitlines()
+
+
+# The host operator's script, run as they run it.
+@dataclass
+class Pair:
+    client: docker.DockerClient
+    script: str
+
+    def tasks(self, service: str) -> list[Container]:
+        return self.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
+
+    def run(self, action: str) -> None:
+        subprocess.run([sys.executable, "-", action, OLD, DB], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
+
+
+def start_swarm_pair(site: Website, postgres: str, script: str) -> Pair:
+    client = site.host.client
+    dnsrr = EndpointSpec(mode="dnsrr")
+    address = f"DATABASE_URL=postgresql://{LOGIN}:{quote(PASSWORD, safe='')}@{DB}:5432/shop"
+    settings = [f"POSTGRES_USER={LOGIN}", f"POSTGRES_PASSWORD={PASSWORD}", "POSTGRES_DB=unused"]
+    mounts = [Mount(CLUSTER, VOLUME)]
+    client.services.create(postgres, name=DB, networks=[INGRESS], env=settings, mounts=mounts, endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
+    pair = Pair(client, script)
+    # While the image sets a new cluster up, its server answers on the socket only and then restarts.
+    for _ in range(180):
+        if (tasks := pair.tasks(DB)) and not tasks[0].exec_run(["pg_isready", "-h", "127.0.0.1", "-U", LOGIN]).exit_code:
+            break
+        sleep(0.5)
+    task = str(pair.tasks(DB)[0].id)
+    ask_database(task, LOGIN, "unused", "CREATE DATABASE shop;")
+    ask_database(task, LOGIN, "shop", SEED)
+    client.services.create(site.images["one"], name=OLD, networks=[INGRESS], env=[address], endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
+    return pair
+
+
+def entries_in(site: Website, container: str, login: str, database: str) -> list[str]:
+    for _ in range(60):
+        if site.forms.send() in site.forms.told_sent:
+            break
+        sleep(1)
+    else:
+        raise AssertionError("The site saved no form for a minute.")
+    told = set(site.forms.told_sent)
+    entries = ask_database(container, login, database, "SELECT body FROM entries ORDER BY id;")
+    assert len(entries) == len(set(entries))
+    lost = told.difference(entries)
+    assert not lost, f"{len(lost)} visitors were told their form was sent, and it is not in the database."
+    return entries
+
+
+WRITE_PROFILE = """
+import pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+folder.mkdir(mode=0o700, exist_ok=True)
+(folder / "source.json").write_text(sys.argv[2])
+"""
+
+
+def rehearse(site: Website, postgres: str) -> Adoption:
+    client, host = site.host.client, site.host
+    serving = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
+    arguments = ["python3", "-c", WRITE_PROFILE, f"/data/adopt-{site.product}", json.dumps({"serving": serving})]
+    client.containers.run(OVERLAY_IMAGE, arguments, volumes={str(DATA): {"bind": "/data", "mode": "rw"}}, remove=True)
+    lane = site.lanes.read(Scope(lane=(site.product, "production"), storage=False)).lane(site.product, "production")
+    address, settings, build = f"https://{ADDRESS}", site.description.settings_revision, site.images["one"]
+    prepare_rehearsal(
+        host,
+        lane,
+        registration=1,
+        build=build,
+        address=address,
+        settings=settings,
+        image=postgres,
+        keeps_files=False,
+        hold=lambda: None,
+    )
+    proof = read_adoption(host, lane, registration=1, build=build, address=address, settings=settings)
+    assert proof is not None
+    return proof
+
+
+# The worker's own takeover. The bed has no backup server and no request record, so those two stand in.
+def adopt(site: Website, proof: Adoption, killed: KilledAfter, *, cancel: bool = False) -> MoveResult | None:
+    bed_lanes = import_module("odoo.addons.launchplane.self_move").BedLanes
+    store = Mock()
+    store.release_recovery.return_value = (None, ReleaseWriteCheck(lambda _position: None, lambda _position: None))
+    store.release_permission.return_value = None
+    accepted = Mock(switch_recorded=False, description=site.description)
+    accepted.invitation.registration = 1
+    target = LaneBuild(product=site.product, lane="production", build=proof.build)
+    generation, lanes = new_generation(), bed_lanes(site.host, site.proxy, store)
+
+    def attempt(number: int) -> MoveResult:
+        by = Witness(generation=generation, attempt=number, cancel_asked=lambda: cancel and number > 1)
+        return lanes.adopt_on_host(site.lanes, site.host, target, accepted, proof, by)
+
+    def check_backup(source: ContainerHost, *_facts: object, paused: bool) -> None:
+        source_parts(source, proof, paused=paused)
+
+    with (
+        patch.object(lanes, "check_legacy_backup", check_backup),
+        patch.object(bed_lanes, "bind_legacy_storage"),
+        patch.object(lanes, "require_release_start"),
+    ):
+        try:
+            with killed.happens():
+                attempt(1)
+        except Killed:
+            pass
+        else:
+            raise AssertionError(f"The takeover never reached {killed.step.__name__}.")
+        try:
+            return attempt(2)
+        except Cancelled:
+            return None
+
+
+# What the stopped old database holds, read from a copy so that the original stays as the takeover left it.
+def read_old_database(client: docker.DockerClient, postgres: str) -> tuple[list[str], list[str]]:
+    name = f"{VOLUME}-read"
+    command = f"cp -a /old/. {CLUSTER}/ && exec docker-entrypoint.sh postgres"
+    volumes = {VOLUME: {"bind": "/old", "mode": "ro"}, name: {"bind": CLUSTER, "mode": "rw"}}
+    reader = client.containers.run(
+        postgres, ["-c", command], entrypoint=["sh"], name=name, network_mode="none", volumes=volumes, detach=True
+    )
+    try:
+        for _ in range(60):
+            if reader.exec_run(["pg_isready", "-U", LOGIN, "-d", "shop"]).exit_code == 0:
+                break
+            sleep(0.5)
+        bodies = ask_database(name, LOGIN, "shop", "SELECT body FROM entries ORDER BY id;")
+        return ask_database(name, LOGIN, "shop", FINGERPRINTS), bodies
+    finally:
+        reader.remove(force=True, v=True)
+        client.volumes.get(name).remove()
+
+
+def exercise_database(base: str, postgres: str, script: str) -> None:
+    sys.path.insert(0, "/odoo")
+    import_module("odoo.tools").config.parse_config([f"--addons-path={ADDONS}"])
+    import_module("odoo.modules.module").initialize_sys_path()
+    client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
+    host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))
+    for image in TAKEOVER_IMAGES:
+        if not host.images.has_image(image):
+            client.images.pull(image)
+    proxy = TraefikProxy(host, direct_origin="https://127.0.0.1")
+    gateway = str(client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"])
+    python = "/venv/bin/python"
+    with (
+        TemporaryDirectory() as folder,
+        website(host, proxy, base, gateway, "https://127.0.0.1", ADDRESS, page=SHOP, python=python) as site,
+        old_tool(host, Path(folder)) as tool,
+    ):
+        site.description = Product(database=Database(image=postgres))
+        publish(site)
+        pair = start_swarm_pair(site, postgres, script)
+        forms, pauses = site.forms, dict[str, float]()
+        with forms.throughout():
+            forms.wait_for_answer()
+            [task] = pair.tasks(DB)
+            before = ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS)
+
+            pauses["swap to plain containers"] = forms.pause_during(lambda: pair.run("swap"))
+            docker_command("service", "scale", "--detach", f"{DB}=1", f"{OLD}=1")
+            sleep(5)
+            assert not pair.tasks(DB) + pair.tasks(OLD), "Swarm started a second copy beside the plain pair."
+            entries_in(site, DB, LOGIN, "shop")
+            pauses["undo the swap"] = forms.pause_during(lambda: pair.run("undo"))
+            [task] = pair.tasks(DB)
+            entries_in(site, str(task.id), LOGIN, "shop")
+            assert ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS) == before
+            pair.run("swap")
+
+            override, old = staged_site(site)
+            staged = io.StringIO()
+            with redirect_stdout(staged):
+                prepare(host, old, None)
+            tool.write(override, staged.getvalue())
+            prepare(host, old, "https://127.0.0.1")
+
+            proofs: list[Adoption] = []
+            unsent = len(forms.told_failed) + len(forms.unanswered)
+            pauses["practice"] = forms.pause_during(lambda: proofs.append(rehearse(site, postgres)))
+            assert len(forms.told_failed) + len(forms.unanswered) == unsent, "The practice kept a visitor from sending a form."
+            [proof] = proofs
+            assert proof.keeps_files is False
+            pauses["takeover cancelled before the switch"] = forms.pause_during(
+                lambda: adopt(site, proof, KilledAfter(steps.StartInstance), cancel=True)
+            )
+            entries_in(site, DB, LOGIN, "shop")
+            assert forms.served_by[-1] == OLD
+            assert ask_database(DB, LOGIN, "shop", FINGERPRINTS) == before
+
+            proof = rehearse(site, postgres)
+            results: list[MoveResult | None] = []
+            pauses["takeover"] = forms.pause_during(lambda: results.append(adopt(site, proof, KilledAfter(steps.Switched))))
+            [taken] = results
+            assert taken is not None
+            assert taken.outcome is Outcome.SWITCHED, taken
+            assert forms.served_by[-1] == taken.container_receiving_visitors
+        lane = site.lanes.read(Scope(lane=(site.product, "production"))).lane(site.product, "production")
+        [database] = lane.databases
+        after = ask_database(database.container, "postgres", "app", FINGERPRINTS)
+        entries = entries_in(site, database.container, "postgres", "app")
+        old_tables, old_entries = read_old_database(client, postgres)
+        assert after == old_tables == before
+        assert entries[: len(old_entries)] == old_entries
+        assert {client.containers.get(name).status for name in (DB, OLD)} == {"exited"}
+        report = {
+            "tables and sequences, the same before and after": after,
+            "entries at the pause": len(old_entries),
+            "entries now": len(entries),
+            "last entry before the pause is in the new database": old_entries[-1] in entries,
+            "seconds no form could be sent": pauses,
+            "seconds the practice load took": round(proof.pause_seconds, 1),
+        }
+        print(json.dumps(report, indent=1), flush=True)  # noqa: T201
+
+
 if __name__ == "__main__":
-    {"settings": exercise_settings, "takeover": exercise_takeover}[sys.argv[1]](sys.argv[2])
+    exercise = {"settings": exercise_settings, "takeover": exercise_takeover, "database": exercise_database}[sys.argv[1]]
+    exercise(*sys.argv[2:])
