@@ -580,7 +580,7 @@ class BedLanes(Lanes):
                     save_deferral=save_wait,
                     release_reopening=recovery.reopening,
                     resume_backup=recovery.resume if reopened else None,
-                    require_idle_storage=None if route.in_maintenance else partial(require_idle_storage, source),
+                    check_idle=None if route.in_maintenance else partial(require_idle_storage, source),
                     original=original,
                     original_instance=(
                         serving
