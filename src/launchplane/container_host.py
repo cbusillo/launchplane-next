@@ -54,6 +54,7 @@ from launchplane.docker_answers import (
     DOCKER_CONTAINER_DETAILS,
     DOCKER_IMAGE_DETAILS,
     DOCKER_NETWORK,
+    DOCKER_NETWORK_LIST,
     DOCKER_SYSTEM_TIME,
     DOCKER_VOLUME_LIST,
     EVENTS_LABEL,
@@ -495,6 +496,16 @@ class ContainerHost:
                 marks = [marks, SECRET_VARIABLES_LABEL] if isinstance(marks, str) else [*marks, SECRET_VARIABLES_LABEL]
             return self.client.api.containers(all=True, filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         return self.client.api.volumes(filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    # The changes whose previews have anything on this server, running or not, whoever remembers them.
+    def previews_of(self, product: str) -> set[int]:
+        with attempting(f"Listing the previews of {product}", self.address):
+            containers = container_summaries(self.list_marked("containers", product))
+            volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", product), "volume list").volumes or []
+            networks = checked(DOCKER_NETWORK_LIST, self.list_networks(), "network list")
+        marks = [each.labels or {} for each in (*containers, *volumes, *networks)]
+        lanes = (PREVIEW.fullmatch(str(each.get(LANE_LABEL))) for each in marks if each.get(PRODUCT_LABEL) == product)
+        return {int(lane[1]) for lane in lanes if lane}
 
     def list_networks(self) -> object:
         return self.client.api.networks()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]

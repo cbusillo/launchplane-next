@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import CommandResult
 from launchplane.instance import LoadedRoute, ProxySeen, RouteStatus, WrittenRoute, web_address_of
 from launchplane.proxy import PROBE_HEADER, has_open_page, lane_visits, route_body, written_route_from_file
@@ -58,3 +59,27 @@ def test_an_open_odoo_page_is_a_live_connection_to_the_events_port(line: str, is
     route = WrittenRoute("web", datetime.now(UTC), events=True)
     loaded = LoadedRoute("web", RouteStatus.ENABLED)
     assert has_open_page(host, preview, ProxySeen(True, True, {preview: route}, {preview: loaded})) is is_open
+
+
+def test_a_server_names_every_preview_that_left_anything_there() -> None:
+    client = Mock()
+    labels = {"launchplane.product": "shop", "launchplane.lane": "preview-3"}
+    container: dict[str, object] = {
+        "Names": ["/web"],
+        "Image": "site",
+        "ImageID": "sha256:1",
+        "State": "exited",
+        "Labels": labels,
+        "Mounts": [],
+        "NetworkSettings": {"Networks": {}},
+    }
+    client.api.containers.return_value = [container, container | {"Labels": labels | {"launchplane.lane": "testing"}}]
+    volume = {"Name": "data", "Labels": labels | {"launchplane.lane": "preview-12"}}
+    client.api.volumes.return_value = {"Volumes": [volume]}
+    networks = [
+        labels | {"launchplane.lane": "preview-15"},
+        {"launchplane.product": "other", "launchplane.lane": "preview-99"},
+        None,
+    ]
+    client.api.networks.return_value = [{"Name": "net", "Internal": True, "Options": None, "Labels": each} for each in networks]
+    assert ContainerHost(client, "fixture").previews_of("shop") == {3, 12, 15}
