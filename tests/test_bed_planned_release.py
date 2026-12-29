@@ -1,5 +1,6 @@
 import json
 import shlex
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -95,6 +96,13 @@ print(prepare_review(env, product, build, "A newer version"))
 """
 
 
+BACKED_UP = """
+[number] = payload
+print(json.dumps(bool(env["launchplane.request"].browse(number).release_backup_task)))
+"""
+WAKE_SECONDS = 30
+
+
 def in_worker(source: str, *payload: object) -> Any:  # noqa: ANN401 whatever the script prints
     said = odoo_shell(f"import json\npayload = json.loads({json.dumps(json.dumps(payload))})\n{source}", executor=True)
     return json.loads(said.strip().splitlines()[-1])
@@ -109,11 +117,18 @@ class Site:
     def answers(self) -> str:
         return server_answering(web_address_of(self.name, "production"))
 
-    # Testing gets the version, the Client opens the question and picks the time in the window.
-    def accept(self, build: str, at: datetime) -> int:
+    @property
+    def other_build(self) -> str:
+        return NEW if self.answers == SAYS[OLD] else OLD
+
+    # Testing gets the version and the Client is asked.
+    def offer(self, build: str) -> int:
         status, moved = move_lane(self.name, "testing", build)
         assert status == 200, moved
-        question = 2 * in_worker(REVIEW, self.name, build) + 1
+        return 2 * in_worker(REVIEW, self.name, build) + 1
+
+    # The Client opens the question and picks the time in the window.
+    def accept(self, question: int, at: datetime) -> int:
         client = signed_in(self.account)
         opened = rpc(client, "launchplane.client.question", "action_agree", [[question]])["result"]
         picked = {"start": "pick", "pick_at": f"{at.astimezone(UTC):%Y-%m-%d %H:%M:%S}"}
@@ -154,54 +169,70 @@ def sites() -> tuple[Site, Site]:
     return Site(names[0], people[names[0]]), Site(names[1], people[names[1]])
 
 
+def took_its_own_backup(number: int) -> bool:
+    return in_worker(BACKED_UP, number)
+
+
 def test_two_sites_planned_for_the_same_time_both_go_live(sites: tuple[Site, Site]) -> None:
-    at = in_a_moment(90)
-    releases = {site.name: site.accept(NEW, at) for site in sites}
+    plans = [(site, site.answers, site.other_build) for site in sites]
+    questions = [site.offer(build) for site, _, build in plans]
+    at = in_a_moment(40)
+    releases = [site.accept(question, at) for site, question in zip(sites, questions, strict=True)]
     assert datetime.now(UTC) < at, "Accepting both took longer than the wait."
-    assert [site.answers for site in sites] == [SAYS[OLD]] * 2
-    for site in sites:
-        ended = request_ended(releases[site.name], seconds=240)
+    assert [site.answers for site in sites] == [before for _, before, _ in plans]
+    for (site, _, build), number in zip(plans, releases, strict=True):
+        ended = request_ended(number, seconds=240)
         assert ended["stands"] == "done", ended
         assert started_at(ended) >= at
-        assert site.answers == SAYS[NEW]
+        assert site.answers == SAYS[build]
+        assert took_its_own_backup(number)
 
 
 def test_a_planned_release_waits_for_another_backup_with_the_site_up_and_then_finishes(sites: tuple[Site, Site]) -> None:
     site = sites[0]
+    before, build = site.answers, site.other_build
+    question = site.offer(build)
     with bed_file("other-backup") as backup, request_loop(lambda: site.answers) as visits:
-        number = site.accept(OLD, in_a_moment(15))
+        number = site.accept(question, in_a_moment(20))
 
-        def says_why() -> bool:
-            return ask(f"/requests/{number}")[1]["wait_reason"] == OTHER_BACKUP
+        def reads() -> dict[str, Any]:
+            return ask(f"/requests/{number}")[1]
 
-        wait_for(says_why, seconds=90)
-        attempts = len(ask(f"/requests/{number}")[1]["attempts"])
-        wait_for(lambda: len(ask(f"/requests/{number}")[1]["attempts"]) > attempts + 1, seconds=120)
-        assert ask(f"/requests/{number}")[1]["stands"] == "working"
-        assert site.answers == SAYS[NEW]
+        wait_for(lambda: reads()["wait_reason"] == OTHER_BACKUP, seconds=90)
+        tries = len(reads()["attempts"])
+        wait_for(lambda: len(reads()["attempts"]) > tries + 1, seconds=120)
+        assert reads()["stands"] == "working"
+        assert not took_its_own_backup(number)
+        assert set(visits.answers) == {before}
         on_control(f"rm {backup}")
         ended = request_ended(number, seconds=240)
         assert ended["stands"] == "done", ended
-    assert site.answers == SAYS[OLD]
+        assert took_its_own_backup(number)
+    assert site.answers == SAYS[build]
     assert not visits.failures, visits.failures[:5]
 
 
 def test_a_planned_release_that_fails_leaves_the_earlier_version_up_and_says_so_once(sites: tuple[Site, Site]) -> None:
     site = sites[1]
+    before = site.answers
+    question = site.offer(site.other_build)
     with bed_file("discord-notices") as notices, request_loop(lambda: site.answers) as visits:
-        number = site.accept(OLD, in_a_moment(15))
         hold(f"refuse.host.start_instance?only={site.name}-production")
         try:
+            number = site.accept(question, in_a_moment(20))
             ended = request_ended(number, seconds=240)
         finally:
             let_go("refuse.host.start_instance")
         assert ended["stands"] == "failed", ended
+        assert "refused" in json.dumps(ended), ended
 
         def told() -> list[str]:
             return [line for line in on_control(f"cat {notices}").splitlines() if site.name in line]
 
         wait_for(lambda: bool(told()), seconds=240)
-        assert len(told()) == 1, told()
         assert "release failed. The earlier version is still running." in told()[0]
-    assert set(visits.answers) == {SAYS[NEW]}
+        # Two more passes of the housekeeping that sends it.
+        time.sleep(2 * WAKE_SECONDS + 5)
+        assert len(told()) == 1, told()
+    assert set(visits.answers) == {before}
     assert not visits.failures, visits.failures[:5]
