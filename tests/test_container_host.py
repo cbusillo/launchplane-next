@@ -1002,6 +1002,24 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
     assert restored.storage_ready and restored.storage_error is None
 
 
+def test_a_bed_storage_loss_reaches_the_storage_read_of_a_whole_look(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    clone = DataSet(product="shop", lane="testing", data_set="clone", volumes=("clone",), networks=(), databases=())
+    folders = Mock(return_value=[overlay_copy.FolderRead("shop/testing", None, "")])
+    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [clone])))
+    monkeypatch.setattr(container_host, "ThreadPoolExecutor", odoo_probe.LaneThreads)
+    monkeypatch.setattr(storage.Storage, "inventory_folders", folders)
+    monkeypatch.setattr(ContainerHost, "read_folder_data", odoo_probe.lose_inventory(ContainerHost.read_folder_data))
+    monkeypatch.setattr(holds, "HOLDS", tmp_path)
+    (tmp_path / "lose-inventory").write_text("testing.shop.test/clone")
+
+    with odoo_probe.working.set("testing.shop.test"):
+        [lost] = host.read().data_sets
+        [reread] = host.read().data_sets
+
+    assert lost.storage_error and reread.storage_error is None
+
+
 @pytest.mark.parametrize("failure_before_read", [True, False])
 def test_an_inventory_group_failure_keeps_completed_groups_without_further_reads(
     monkeypatch: pytest.MonkeyPatch, failure_before_read: bool
