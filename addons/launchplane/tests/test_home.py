@@ -1014,12 +1014,12 @@ class TestHome(TransactionCase):
         self.assertFalse(home.checks_have_stopped(self.env, now))
         first, second = self._product("first-site"), self._product("second-site")
         first.public_address = "https://first-site.example.com"
-        records(self.env, LaneRegistration).create({"product_id": second.id, "name": "production"})
+        records(self.env, LaneRegistration).create([{"product_id": second.id, "name": "production"}])
         self.assertTrue(home.checks_have_stopped(self.env, now), "A worker that never finished its first check is noticed.")
 
-        healthy, unchecked = Result(Outcome.HEALTHY, at=now), Result(Outcome.STUCK, home.NO_PUBLIC_CHECK, at=now)
+        healthy, unchecked = Result(Outcome.HEALTHY, at=now), Result(Outcome.STUCK, "No public check", at=now)
         paused, jobs_off = (Result(Outcome.STUCK, reason, at=now) for reason in (home.PAUSED_CHECK, home.JOBS_OFF))
-        waiting = Result(Outcome.STUCK, "Needs an agent.", at=now)
+        updating = Result(Outcome.STUCK, home.WORK_UNDER_WAY, at=now)
         for one, other, stopped in (
             (healthy, unchecked, False),
             (Result(Outcome.DOWN, "No answer", at=now), unchecked, False),
@@ -1027,9 +1027,9 @@ class TestHome(TransactionCase):
             (unchecked, unchecked, True),
             (unchecked, Result(Outcome.STUCK, home.HOST_UNREAD, at=now), True),
             (paused, unchecked, True),
-            (waiting, unchecked, True),
+            (paused, Result(Outcome.STUCK, home.LANE_UNVERIFIED, at=now), True),
             (paused, paused, False),
-            (paused, waiting, False),
+            (paused, updating, False),
         ):
             with self.subTest(one=one.reason or one.outcome, other=other.reason):
                 records(self.env, home.PublicCheck).search([]).unlink()

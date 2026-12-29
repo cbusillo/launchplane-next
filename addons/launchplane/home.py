@@ -31,15 +31,7 @@ from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, background_service_container_of, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
-from launchplane.public_check import (
-    INTERNET_UNAVAILABLE,
-    NO_CONNECTION_OPENED,
-    SITE_UNREACHABLE,
-    Outcome,
-    Result,
-    Target,
-    check_products,
-)
+from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
 from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, RELEASE_HELD, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
@@ -79,8 +71,6 @@ SHOWS_BACK_SOON = "Back soon page."
 QUIET_CHECKS = {PAUSED_CHECK, WORK_UNDER_WAY, SHOWS_BACK_SOON}
 HOST_UNREAD = "Server didn't answer."
 REASON_UNKNOWN = "Reason unknown."
-NO_PUBLIC_CHECK = "No public check"
-CHECK_FAILURES = {HOST_UNREAD, NO_PUBLIC_CHECK, INTERNET_UNAVAILABLE, NO_CONNECTION_OPENED}
 JOBS_OFF = "Up, but scheduled jobs are off."
 LANE_UNVERIFIED = "Live site not confirmed."
 UNKNOWN = "Unknown"
@@ -184,12 +174,14 @@ def checked_live_sites(env: api.Environment) -> set[int]:
     return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
 
 
-# None when the row says nothing about the worker, such as a planned pause.
+# None for a planned pause or an update, which says nothing about the worker.
 def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
     at = row.observed if row else None
-    if row is None or not isinstance(at, datetime) or not fresh_observation(at, now) or row.reason in CHECK_FAILURES:
+    if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
         return False
-    return True if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF else None
+    if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
+        return True
+    return False if check_unread(row.reason) else None
 
 
 def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
@@ -476,7 +468,7 @@ def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck
     if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
         return managed
     if not public or not fresh_observation(public.at, datetime.now(UTC)):
-        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or NO_PUBLIC_CHECK)
+        return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "No public check")
     if public.outcome == Outcome.DOWN or managed.outcome == Outcome.HEALTHY:
         return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at))
     return managed
@@ -502,7 +494,7 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
             return asyncio.run(check_products({number: public[number] for number in order}))
         except Exception:
             _logger.exception("The public production sweep failed.")
-            return {number: Result(Outcome.STUCK, NO_PUBLIC_CHECK) for number in numbers}
+            return {number: Result(Outcome.STUCK, "No public check") for number in numbers}
 
     external = [n for n in public if not isinstance(targets[n], ManagedTarget)]
     record_production_checks(registry, public, probe(external), stopped)
@@ -878,7 +870,7 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     card = {**card, "url": "" if target.address.startswith("host:") else target.address}
     if not check or not same_target(check, target):
         if card["label"] == Outcome.HEALTHY:
-            return card | {"label": UNKNOWN, "reason": NO_PUBLIC_CHECK}
+            return card | {"label": UNKNOWN, "reason": "No public check"}
         return card
     surface = check_surface(check)
     return card | {

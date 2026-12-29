@@ -175,14 +175,17 @@ class Watch:
             release_since = now if self.release_since is None else self.release_since
         if door is Door.CHECKS_STOPPED:
             checks_stopped_since = now if self.checks_stopped_since is None else self.checks_stopped_since
-        quiet = (release_since is not None and now - release_since < RELEASE_GRACE) or (
-            checks_stopped_since is not None and now - checks_stopped_since < CHECKS_GRACE
+        elif door is Door.FAILED and not self.failed:
+            # One missed look says nothing about the checks.
+            checks_stopped_since = self.checks_stopped_since
+        quiet = (door is Door.RELEASE and now - (release_since or now) < RELEASE_GRACE) or (
+            door is Door.CHECKS_STOPPED and now - (checks_stopped_since or now) < CHECKS_GRACE
         )
         sample = Outcome.STUCK if quiet else Outcome.HEALTHY if door is Door.ANSWERING else Outcome.DOWN
         immediate = door in (Door.RELEASE, Door.NEEDS_PERSON, Door.CHECKS_STOPPED)
         confirmed = confirm_outcome(self.confirmed, sample, self.failed, immediate=immediate)
-        watch = replace(self, confirmed=confirmed, failed=sample is Outcome.DOWN, release_since=release_since)
-        return replace(watch, checks_stopped_since=checks_stopped_since), sample
+        failed = sample is Outcome.DOWN
+        return Watch(confirmed, self.notified, failed, release_since, checks_stopped_since), sample
 
 
 def save_watch(path: Path, watch: Watch) -> None:

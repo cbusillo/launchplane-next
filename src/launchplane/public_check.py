@@ -28,7 +28,6 @@ from launchplane.proxy import (
 
 REFERENCE: Final = "https://www.google.com/generate_204"
 SITE_UNREACHABLE: Final = "No answer"
-INTERNET_UNAVAILABLE: Final = "Internet check unavailable"
 NO_CONNECTION_OPENED: Final = "Launchplane couldn't open a connection"
 # This machine ran out of something, which says nothing about the site.
 LOCAL_FAILURES: Final = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.EADDRNOTAVAIL, socket.EAI_MEMORY})
@@ -216,7 +215,7 @@ async def check_products(targets: dict[int, Target]) -> dict[int, Result]:
             failure = (
                 Result(Outcome.DOWN, SITE_UNREACHABLE)
                 if online.result() and still_online
-                else Result(Outcome.STUCK, INTERNET_UNAVAILABLE)
+                else Result(Outcome.STUCK, "Internet check unavailable")
             )
             results.update(dict.fromkeys(unreachable, failure))
         return results

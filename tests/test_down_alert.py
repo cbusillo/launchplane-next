@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
@@ -175,13 +176,22 @@ def test_stopped_checks_alert_once_while_the_address_answers_and_once_when_they_
         assert [notice.args[-1] for notice in post.call_args_list] == [Outcome.DOWN, Outcome.HEALTHY]
 
 
-@pytest.mark.parametrize("before", [Door.RELEASE, Door.ANSWERING, Door.FAILED])
-def test_a_worker_still_starting_after_an_update_or_restart_stays_quiet(before: Door) -> None:
-    watch, _ = Watch().observe(Door.CHECKS_STOPPED, 0)
-    watch, _ = watch.observe(before, CHECKS_GRACE - 30)
+@pytest.mark.parametrize("before", [[Door.RELEASE], [Door.ANSWERING], [Door.FAILED, Door.FAILED]])
+def test_a_worker_still_starting_after_an_update_or_outage_stays_quiet(before: list[Door]) -> None:
+    watch, _ = Watch().observe(Door.CHECKS_STOPPED, 1)
+    for door in before:
+        watch, _ = watch.observe(door, CHECKS_GRACE - 30)
+    watch = replace(watch, confirmed=Outcome.HEALTHY)
     for now in (CHECKS_GRACE, 2 * CHECKS_GRACE - 31):
         watch, _ = watch.observe(Door.CHECKS_STOPPED, now)
         assert watch.confirmed is Outcome.HEALTHY
+
+
+def test_one_missed_look_does_not_delay_the_stopped_checks_notice() -> None:
+    watch, _ = Watch().observe(Door.CHECKS_STOPPED, 1)
+    watch, _ = watch.observe(Door.FAILED, CHECKS_GRACE - 30)
+    watch, _ = watch.observe(Door.CHECKS_STOPPED, 1 + CHECKS_GRACE)
+    assert watch.confirmed is Outcome.DOWN
 
 
 @pytest.mark.parametrize(
