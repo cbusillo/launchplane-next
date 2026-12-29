@@ -45,9 +45,35 @@ class Access(models.Model):
         }
 
 
+class Activities(models.AbstractModel):
+    _inherit = "mail.activity.mixin"
+
+    activity_ids = fields.One2many(bypass_search_access=False)
+    activity_summary = fields.Char(related_sudo=False)
+    activity_type_id = fields.Many2one(related_sudo=False)
+    activity_type_icon = fields.Char(related_sudo=False)
+
+
 class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_product_ids = fields.One2many("launchplane.product", "responsible_id", readonly=True)
     launchplane_assigned_ids = fields.One2many("helpdesk.ticket", "user_id", readonly=True)
     launchplane_posted_ids = fields.One2many("mail.message", "create_uid", readonly=True)
+
+
+class Thread(models.AbstractModel):
+    _inherit = "mail.thread"
+
+    # A Client writes to everyone who follows. Suggesting people asks the Client for our addresses.
+    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
+        if is_client(self.env):
+            # noinspection PyUnnecessaryCast
+            return {cast(int, record.id): [] for record in self}
+        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
+        return cast(dict[int, list[dict[str, Any]]], super()._message_get_suggested_recipients_batch(*args, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    # Odoo reads every message here to suggest who to write to, and fails on one the reader can't open.
+    def _sort_suggested_messages(self, messages: models.BaseModel) -> models.BaseModel:
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._sort_suggested_messages(messages._filtered_access("read"))  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]

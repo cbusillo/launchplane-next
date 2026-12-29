@@ -54,7 +54,8 @@
                         <field name="site_update_request" invisible="1"/>
                         <field name="site_update_check" invisible="1"/>
                         <div class="d-flex gap-2 flex-wrap">
-                            <button name="action_update_progress" type="object" string="Progress" invisible="not site_update_request"/>
+                            <button name="action_release_details" type="object" string="Progress"
+                                    context="{'release': site_update_request}" invisible="not site_update_request"/>
                             <button name="action_check_again" type="object" string="Check again" invisible="not site_update_check"/>
                         </div>
                     </div>
@@ -63,7 +64,8 @@
                             <div invisible="not site_release or (site_release == 'live' and site_update_seen)">
                                 <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
-                                <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"/>
+                                <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"
+                                            context="{'release': site_release_request}"/>
                                     <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
                                             context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>

@@ -444,14 +444,11 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
-        try:
-            preview = describe_preview(current.env, row, lane, inventory.read_snapshot(current.env))
-        except inventory.InventoryUnavailable:
-            preview = PreviewReading(None)
+        from .merges import client_review, note_title, read_preview, review_note
+
+        preview = read_preview(current.env, row, number)
         if preview.build:
             return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
-        from .merges import client_review, note_title, review_note
-
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
         pending = pending_preview_move(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
@@ -473,10 +470,17 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
+        from .merges import read_preview
+
         try:
-            if describe_preview(current.env, row, lane, inventory.read_snapshot(current.env)).paused:
+            preview = read_preview(current.env, row, number)
+            if preview.build is None:
+                raise ContainerHostError(
+                    "The preview's server could not be read." if preview.has_server else "The preview needs a server."
+                )
+            if preview.paused:
                 queue_wake(current.env, row, lane)
-        except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
+        except (Refused, ContainerHostError) as error:
             return preview_problem(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"waiting": str(error), "next_actor": "Control administrator"},
