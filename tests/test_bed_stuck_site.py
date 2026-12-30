@@ -285,8 +285,9 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     pages.picture("1-closed")
     wait_for(lambda: in_worker(LAST_CHECK, site.name).startswith("Needs you"), seconds=120)
     wait_for(lambda: bool(alerts(notices)), seconds=240)
-    [alert] = alerts(notices)
-    assert "Example Shop" in alert and "Needs you" in alert, alert
+    found = alerts(notices)
+    assert len(found) == 1, found
+    assert "Example Shop" in found[0] and "Needs you" in found[0], found
     pages.window("1-window", "before the Client approves it")
     in_worker(APPROVE, number, True)
     pages.window("2-window-approved", "live. Today's data stays.")
