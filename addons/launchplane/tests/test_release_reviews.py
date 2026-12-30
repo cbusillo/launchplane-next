@@ -7302,7 +7302,7 @@ class TestReleaseReviews(HttpCase):
         for name in ("decision", "decided_by_id", "decided_at", "reason"):
             self.assertEqual(kept[name], first[name], name)
         self.assertEqual(client_questions.sort_releases(first | kept), ([], [2 * kept.ids[0] + 1]))
-        question = self.env["launchplane.client.question"].browse(2 * kept.ids[0] + 1)
+        question = records(self.env, client_questions.ClientQuestion).browse(2 * kept.ids[0] + 1)
         self.assertEqual(question.kind, "release")
         label = client_questions.release_label(kept, third)
         kept.temporary_hotfix = False
@@ -7312,7 +7312,7 @@ class TestReleaseReviews(HttpCase):
         back.write({"rollback_of_id": third.id, "release_verdict": Verdict.COMMITTED, "stands": Stands.DONE})
         self.assertEqual(client_questions.release_label(kept, third), client_questions.STATES[release_state.Stage.UNDONE])
         told = site_history.tell_who(third)
-        self.assertIn(f"{self.client.name} accepted it on the first try, ", told)
+        self.assertIn(f"{self.client['name']} accepted it on the first try, ", told)
         self.assertIn(site_history.eastern(first["decided_at"], show_date=True), told)
 
     def test_a_second_try_asks_the_client_unless_their_first_yes_still_holds(self) -> None:

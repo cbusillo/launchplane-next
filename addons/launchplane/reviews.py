@@ -67,9 +67,8 @@ class ReleaseReview(models.Model):
 
     # An undone rejection counts too: it ends the older answers, and the Client is asked anew.
     def _rejected_since(self) -> bool:
-        same = [(name, "=", self[name].id) for name in ("product_id", "client_id")]
-        later = [*same, ("build", "=", self.build), ("decision", "=", "reject"), ("id", ">", self.id)]
-        return bool(self.search_count(later, limit=1))
+        same = [("product_id", "=", self["product_id"].id), ("client_id", "=", self["client_id"].id), ("build", "=", self.build)]
+        return bool(self.search_count(fields.Domain([*same, ("decision", "=", "reject"), ("id", ">", self.id)]), limit=1))
 
     def _superseded(self) -> bool:
         switched = records(self.env, MoveRequest).search(
