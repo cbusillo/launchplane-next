@@ -6,10 +6,12 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler
 from io import BytesIO, StringIO
+from logging.config import dictConfig
 from pathlib import Path
 from socketserver import UnixStreamServer
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic, sleep
 from typing import cast, override
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
@@ -26,6 +28,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBinding
 from launchplane.instance import Verdict
+from launchplane.odoo import LOG_LAYOUT
 from launchplane.record import CarriesASecret, Gate, Reply, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 from launchplane.slowness import Traffic
@@ -255,7 +258,10 @@ class TestSavedOutcome(TransactionCase):
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestAnswerBoundary(HttpCase):
-    def test_a_logged_request_keeps_its_timing_but_no_address_key_or_session(self) -> None:
+    def test_a_logged_request_names_its_page_and_timing_but_no_token_key_or_session(self) -> None:
+        # As the site starts: Odoo reads its log layout, then loads this module.
+        dictConfig(json.loads(LOG_LAYOUT) | {"disable_existing_loggers": False})
+        boundary.install()
         written = StringIO()
         handler = logging.StreamHandler(written)
         handler.setFormatter(logging.Formatter(" %(name)s: %(message)s"))
@@ -264,6 +270,10 @@ class TestAnswerBoundary(HttpCase):
         try:
             self.url_open("/auth_oauth/signin?access_token=drill-token", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
             self.url_open("/launchplane/seat", headers={"Authorization": f"Bearer {key}"})  # pyright: ignore[reportUnknownMemberType]
+            # Odoo writes the line just after it answers.
+            deadline = monotonic() + 5
+            while written.getvalue().count(" odoo.http.server: ") < 2 and monotonic() < deadline:
+                sleep(0.02)
         finally:
             logging.getLogger().removeHandler(handler)
         lines = [line for line in written.getvalue().splitlines() if " odoo.http.server: " in line]
@@ -271,9 +281,24 @@ class TestAnswerBoundary(HttpCase):
         for line in lines:
             traffic.count(line.encode())
         self.assertEqual((traffic.requests, traffic.unreadable), (len(lines), 0))
-        self.assertGreaterEqual(len(lines), 2)
-        for private in ("drill-token", "auth_oauth", key[:8], "S/", "B/"):
+        for page in ("GET /auth_oauth/signin HTTP", "GET /launchplane/seat HTTP"):
+            self.assertIn(page, "\n".join(lines))
+        for private in ("drill-token", "access_token", key[:8], "S/", "B/"):
             self.assertNotIn(private, "\n".join(lines))
+
+    def test_a_logged_page_hides_each_part_that_could_be_a_secret(self) -> None:
+        invented = "f1c9e0b2-5d3a-4e77-9a10-3b8f2c6d7e90"
+        for address, shown in (
+            ("POST /web/dataset/call_kw/res.users/read#res.users.read", "POST /web/dataset/call_kw/res.users/read#res.users.read"),
+            ("GET /odoo/launchplane-products/12?debug=1", "GET /odoo/launchplane-products/12"),
+            ("GET /lanes/sample-site/preview-7/ask", "GET /lanes/sample-site/preview-7/ask"),
+            (f"GET /my/ticket/4/{invented}", "GET /my/ticket/4/*"),
+            (f"GET /chat/9/{invented[:8]}?x=/{invented}#{invented}", "GET /chat/9/*"),
+            ("GET /meet/Zk3xQ_abcDEF", "GET /meet/*"),
+            ("- -", "- *"),
+        ):
+            with self.subTest(address=address):
+                self.assertEqual(boundary.page_of(f"{address} HTTP/1.1"), shown)
 
     def test_an_administrator_cannot_release_the_control_site_through_the_lane_api(self) -> None:
         admin = self.env.ref("base.user_admin")
