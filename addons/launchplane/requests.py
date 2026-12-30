@@ -12,6 +12,7 @@ from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
 from launchplane.down_alert import EASTERN
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
@@ -61,8 +62,8 @@ def wait_fingerprint(error: str) -> str:
 
 EXPECTED_WORK_SECONDS = 60
 BACKING_UP = "Backing up."
-# A normal backup takes a few minutes. One that hangs must still read as stuck.
-EXPECTED_BACKUP_SECONDS = 600
+# Our own backup takes a few minutes. The server's scheduled one covers every guest. One that hangs must still read as stuck.
+EXPECTED_BACKUPS = {BACKING_UP: timedelta(minutes=10), OTHER_BACKUP: timedelta(hours=2)}
 KEEPS_CRASHING = "The worker keeps stopping during this request. It tries again, with longer pauses. Check the worker's log."
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
@@ -402,8 +403,8 @@ class MoveRequest(models.Model):
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
                         deadline = row.retry_at
-                    elif reason == BACKING_UP:
-                        deadline = since + max(window, timedelta(seconds=EXPECTED_BACKUP_SECONDS))
+                    elif reason in EXPECTED_BACKUPS:
+                        deadline = since + max(window, EXPECTED_BACKUPS[reason])
                     elif actor in ("Director", "Launchplane") and not row.retry_at:
                         deadline = None
             row.wait_reason = reason or False
@@ -600,6 +601,14 @@ def invitation_check(row: MoveRequest) -> MoveRequest:
     answer: dict[str, Any] = row.sudo()["saved_answer"] or {}
     opening: dict[str, Any] = answer.get("release_review") or {}
     return row.sudo().browse(opening.get("check") or []).exists()
+
+
+# Only while nobody has to act and nothing on the site has changed yet.
+def waits_for_other_backup(row: MoveRequest) -> bool:
+    asked = row.sudo()
+    changed = asked.cancel_asked_at or asked.release_pause_observed_at or asked.release_switch_sent
+    waits = asked.stands == Stands.WORKING and asked["saved_error"] == OTHER_BACKUP and not changed
+    return bool(waits and asked.next_actor in (False, "Launchplane"))
 
 
 def release_check(row: MoveRequest) -> MoveRequest:

@@ -10,7 +10,7 @@ from launchplane.steps import Outcome
 from .backup_work import failed_to_reopen, never_switched
 from .people import who_acts
 from .recovery import eastern
-from .requests import MoveRequest, is_unopened_release
+from .requests import MoveRequest, is_unopened_release, waits_for_other_backup
 from .reviews import ReleaseReview
 from .store import waits_for_release_window
 
@@ -89,7 +89,7 @@ def is_held_up(move: MoveRequest) -> bool:
 
 
 def under_way_stage(move: MoveRequest) -> Stage:
-    if is_held_up(move):
+    if is_held_up(move) or waits_for_other_backup(move):
         return Stage.WAITING
     if is_scheduled(move):
         return Stage.SCHEDULED
