@@ -16,7 +16,6 @@ from tests.bed import (
     move_lane,
     needs_test_bed,
     odoo_directory,
-    odoo_shell,
     on_control,
     on_scratch,
     request_ended,
@@ -37,30 +36,6 @@ user = env["res.users"].with_context(no_reset_password=True).create({
 user.tour_enabled = False
 env.cr.commit()
 print(json.dumps(env["launchplane.product"].search([("name", "=", site)]).id))
-"""
-WHY = """
-from odoo.addons.launchplane import inventory
-from odoo.addons.launchplane.home import observe
-from odoo.addons.launchplane.recovery import hotfix_target, observed_move
-from odoo.addons.launchplane.requests import MoveRequest, records
-from odoo.addons.launchplane.store import RequestStore
-[site] = payload
-product = env["launchplane.product"].search([("name", "=", site)])
-model = records(env, MoveRequest)
-checks = observe(inventory.read_snapshot(env)).checks
-told = {"checks": [str(key) for key in checks], "use": product.production_use}
-for lane in ("testing", "production"):
-    check = checks.get((product.id, lane))
-    told[lane] = check and {"serving": check.serving, "active": check.active and [check.active.build, check.active.generation],
-        "address": check.address and [check.address.says, str(check.address.standing), check.address.error],
-        "findings": [each.sentence for each in check.lane.findings], "move": observed_move(model, product, lane, check).id}
-told["target"] = str(hotfix_target(model, product, checks.get((product.id, "testing"))))
-try:
-    live = observed_move(model, product, "production", checks.get((product.id, "production")))
-    told["accepted"] = RequestStore.checked_acceptance(live).id
-except Exception as error:
-    told["accepted"] = repr(error)
-print(json.dumps(told))
 """
 VIEWPORTS: dict[str, tuple[int, int, Literal["light", "dark"]]] = {
     "computer": (1440, 1000, "light"),
@@ -117,10 +92,27 @@ class SitePage:
                 (Path(PICTURES) / "unexpected.txt").write_text(page.locator("body").inner_text())
                 log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
                 (Path(PICTURES) / "odoo.log").write_text(log)
-                # Only the web reaches the reader of the servers.
-                (Path(PICTURES) / "why.json").write_text(odoo_shell(f"import json\npayload = [{self.site!r}]\n{WHY}"))
+                why = {"lanes": self.call(page, "launchplane.lane", "search_read", [[["product", "=", self.site]]])}
+                shown = [
+                    "site_progress",
+                    "site_hotfix",
+                    "site_hotfix_again",
+                    "site_testing",
+                    "site_retry",
+                    "site_update",
+                    "site_now",
+                ]
+                number = int(self.url.rpartition("/")[2])
+                context = {"site_reading": number, "site_update_reading": number}
+                why["site"] = self.call(page, "launchplane.product", "read", [[number], shown], context=context)
+                (Path(PICTURES) / "why.json").write_text(json.dumps(why, indent=1))
             raise
         return page
+
+    def call(self, page: Page, model: str, method: str, args: list[object], **more: object) -> object:
+        params = {"model": model, "method": method, "args": args, "kwargs": more}
+        reply = page.request.post(f"{LAUNCHPLANE_URL}/web/dataset/call_kw", data={"jsonrpc": "2.0", "params": params})
+        return reply.json()
 
     def picture(self, name: str) -> None:
         for size in VIEWPORTS if PICTURES else ():
