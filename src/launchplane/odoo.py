@@ -1007,8 +1007,8 @@ if any(not paired_file(item.store_fname) for item in attachments.search([("store
         commit = "" if check else "env.cr.commit()\n"
         return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 
-    def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.shell_for_testing(decisions, MODEL_CREDENTIALS + APPLY_TEST_SETTINGS + CLEAR_TEST_ACCESS)
+    def apply_testing(self, decisions: dict[str, object], lane: str = "testing") -> tuple[str, ...]:
+        return self.shell_for_testing(decisions, lane, MODEL_CREDENTIALS + APPLY_TEST_SETTINGS + CLEAR_TEST_ACCESS)
 
     def verify_test_service(self, name: str, service: TestService) -> tuple[str, ...]:
         proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
@@ -1038,9 +1038,9 @@ env.cr.rollback()
         self, target: LaneBuild, container: str, use: DataSetUse, generation: str, settings: dict[str, object], *, restored: bool
     ) -> tuple[Update, ...]:
         references = self.testing.private_references(settings)
-        scrub_check = self.check_testing_data(settings, restored=restored)
+        scrub_check = self.check_testing_data(settings, target.lane, restored=restored)
         steps = (
-            Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
+            Update(target, f"{container}-settings", use, self.apply_testing(settings, target.lane), generation, references),
             Update(target, f"{container}-scrub-check", use, scrub_check, generation, references, secret_scan=True),
         )
         if target.lane != "testing":
@@ -1057,14 +1057,14 @@ env.cr.rollback()
             for number, (command, endpoints) in enumerate(self.service_proofs(settings))
         )
 
-    def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+    def check_testing_data(self, decisions: dict[str, object], lane: str = "testing", *, restored: bool = False) -> tuple[str, ...]:
         clock = "from time import monotonic\nscan_deadline = monotonic() + 840\n"
         files = TESTING_FILES_CHECK if restored else ""
         checks = TESTING_CHECK.replace("{restored}", repr(restored))
-        return self.shell_for_testing(decisions, clock + files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
+        return self.shell_for_testing(decisions, lane, clock + files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
 
-    def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
-        rules = setting_rules(self.testing, decisions)
+    def shell_for_testing(self, decisions: dict[str, object], lane: str, script: str) -> tuple[str, ...]:
+        rules = setting_rules(self.testing, decisions, lane)
         return (
             "sh",
             "-c",
