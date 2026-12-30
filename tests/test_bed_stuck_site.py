@@ -251,8 +251,9 @@ def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) 
         assert not alerts(notices)
 
 
+# The bed has another live site that nothing checks, and Launchplane reports that one too.
 def alerts(notices: str) -> list[str]:
-    return [line for line in on_control(f"cat {notices}").splitlines() if line.strip()]
+    return [line for line in on_control(f"cat {notices}").splitlines() if "Example Shop" in line]
 
 
 def start_hotfix(site: Site, pages: SitePage) -> int:
@@ -287,7 +288,7 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     wait_for(lambda: bool(alerts(notices)), seconds=240)
     found = alerts(notices)
     assert len(found) == 1, found
-    assert "Example Shop" in found[0] and "Needs you" in found[0], found
+    assert "Needs you" in found[0], found
     pages.window("1-window", "before the Client approves it")
     in_worker(APPROVE, number, True)
     pages.window("2-window-approved", "live. Today's data stays.")
