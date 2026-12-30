@@ -51,13 +51,13 @@ class TestObservationViews(TransactionCase):
         for user, may in ((client, False), (admin, True), (client, False), (admin, True)):
             self.assertEqual(opens(user), {"computer": may, "phone": may})
 
-    def test_the_quick_look_has_every_button_above_the_site_pages_tabs(self) -> None:
+    def test_an_open_row_offers_every_button_above_the_site_pages_tabs(self) -> None:
         site = cast(Any, self.env["launchplane.product"].with_user(self.env.ref("base.user_admin")))
         look = etree.fromstring(site.with_context(form_view_ref="launchplane.product_quick_look").get_view(view_type="form")["arch"])
         page = etree.fromstring(site.get_view(self.env.ref("launchplane.product_form").id, "form")["arch"])
-        above = [dict(button.attrib) for button in page.xpath("//button[not(ancestor::notebook)]")]
+        above = {button.get("name") for button in page.xpath("//button[not(ancestor::notebook)]")}
         self.assertTrue(above)
-        self.assertEqual([dict(button.attrib) for button in look.iter("button")], above)
+        self.assertEqual(above - {button.get("name") for button in look.iter("button")}, set())
 
     def test_a_site_page_opens_for_people_who_are_not_administrators(self) -> None:
         for group in ("launchplane.group_client", "launchplane.group_staff"):

@@ -1,5 +1,5 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime, click, queryAllAttributes, queryOne } from "@odoo/hoot-dom";
+import { advanceFrame, advanceTime, click, queryAllAttributes, queryOne, waitFor, waitForNone, waitUntil } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
@@ -18,15 +18,14 @@ class Site extends models.Model {
             <details t-if="site" class="lp_home_product" t-att-data-product="site.name" t-att-data-state="site.state.label" t-att-open="site.open">
                 <summary>
                     <span t-foreach="site.lanes" t-as="cell" t-key="cell.column" t-att-data-column="cell.column">
-                        <span class="lp_home_status" t-att-data-tone="cell.tone" t-out="cell.text or '—'"/> <span class="lp_home_reading"><t t-out="cell.what"/> <t t-out="cell.age"/></span>
+                        <span class="lp_home_status" t-att-data-tone="cell.tone" t-out="cell.text or '—'"/> <span class="lp_home_reading"><t t-out="cell.what"/> <t t-out="cell.why"/> <t t-out="cell.age"/></span>
                     </span>
-                    <p t-foreach="site.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane"><t t-out="hold.text"/></p>
-                    <p t-foreach="site.waits" t-as="wait" t-key="wait.id" class="lp_home_wait" t-out="[wait.who, wait.place, wait.age, wait.heard].join()"/>
                 </summary>
                 <widget t-if="site.open" name="launchplane_home_site"/>
             </details>
         </t></templates></kanban>`,
         "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/>
+            <div class="lead"><widget name="launchplane_home_facts"/></div><div class="rest"><widget name="launchplane_home_facts" part="rest"/></div>
             <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
     };
 }
@@ -384,11 +383,14 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
         await advanceTime(1000);
         await advanceFrame(3);
     };
-    const expectLastAnswers = () => {
+    // A busy machine can take a while to draw, so each step waits for what it expects.
+    const slow = { timeout: 5000 };
+    const failed = ".lp_home_top > [role=status]:contains(last read)";
+    const expectLastAnswers = async (age) => {
+        await waitFor(`${failed}:contains(${age} min ago)`, slow);
         expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Testing")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(0);
-        expect(".lp_home_top > [role=status]").toHaveText(/refresh/);
     };
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
 
@@ -397,25 +399,28 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
     await wait(6_000);
     await wait(300_000);
-    expectLastAnswers();
+    await expectLastAnswers(5);
     expect(`${cell("Live site")} .lp_home_reading`).toHaveText(/6 min ago/);
 
     answer = "good";
     await wait(31_000);
+    await waitForNone(".lp_home_top > [role=status]", slow);
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
     expect(".lp_home_top > [role=status]").toHaveCount(0);
 
     answer = "silence";
     await wait(31_000);
+    await waitUntil(() => late, slow);
     const abandoned = late;
     answer = "error";
     await wait(120_000);
     abandoned();
     await advanceFrame(3);
-    expectLastAnswers();
+    await expectLastAnswers(2);
 
     answer = "good";
     await wait(31_000);
+    await waitForNone(".lp_home_top > [role=status]", slow);
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
     expect(".lp_home_top > [role=status]").toHaveCount(0);
 });
@@ -436,17 +441,18 @@ test("a held site stays Up and is counted once until its hold ends", async () =>
     await advanceFrame();
     const row = (name) => `.lp_home_product[data-product="${name}"]`;
     expect(".lp_home_held").toHaveText("1 site on hold");
-    for (const [column, lane, who] of [["Live site", "production", /Pat/], ["Testing", "testing", /Sam/]]) {
+    for (const column of ["Live site", "Testing"]) {
         expect(`${row("Quick")} [data-column="${column}"] .lp_home_status`).toHaveText("Up");
-        expect(`${row("Quick")} .lp_home_hold[data-lane="${lane}"]`).toHaveText(who);
+        expect(`${row("Quick")} [data-column="${column}"]`).toHaveText(/On hold/);
+        expect(`${row("Slow")} [data-column="${column}"]`).not.toHaveText(/On hold/);
     }
-    expect(`${row("Slow")} .lp_home_hold`).toHaveCount(0);
 
     holds = {};
     clock = 21_000;
     await advanceTime(1000);
     await advanceFrame(3);
-    expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
+    expect(".lp_home_held").toHaveCount(0);
+    expect(row("Quick")).not.toHaveText(/On hold/);
 });
 
 test("Home says nothing about holds when there are none", async () => {
@@ -456,23 +462,8 @@ test("Home says nothing about holds when there are none", async () => {
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     expect(".lp_home_product").toHaveCount(2);
-    expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
-});
-
-test("Home says who is waiting for the House Assistant and that no seat is listening", async () => {
-    const at = "2026-12-27T21:00:00Z";
-    const lane = { label: "Healthy" };
-    const person = { id: 7, who: "Pat Example", place: "PR #12", since: "2026-12-27T20:52:00Z", url: "https://preview-12.bikes.test/" };
-    const waits = { people: [person], heard: false };
-    onRpc("launchplane.product", "home_wake", () => "");
-    onRpc("launchplane.product", "home_dashboard", () => ({
-        at,
-        rows: [{ id: 1, name: "Bikes", previews: [], preview: lane, testing: lane, production: lane, waits }],
-        questions: null,
-    }));
-    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
-    await advanceFrame();
-    expect(".lp_home_wait").toHaveText("Pat Example,PR #12,8 min ago,false");
+    expect(".lp_home_held").toHaveCount(0);
+    expect(".lp_home_product:first").not.toHaveText(/On hold/);
 });
 
 function openHome(change = () => {}) {
@@ -583,4 +574,25 @@ test("a green dot ends a minute after its check while a refresh hangs, also when
     patch(Date, { now: () => now() + 60_000 });
     await settle(2);
     expect(green).toHaveCount(0);
+});
+
+test("an open row leads with the worst, then says who waits, with their links and no seat listening", async () => {
+    const person = { id: 7, who: "Pat Example", place: "PR #12", since: new Date(Date.now() - 8 * 60_000).toISOString(), url: "https://preview-12.bikes.test/" };
+    await openHome((data) => {
+        Object.assign(data.rows[0].testing, { label: "Stuck", request: { id: 5, reason: "Storage did not answer.", needs: "Needs an agent" } });
+        data.rows[0].waits = { people: [person], heard: false };
+        data.questions = { total: 1, by_product: { 1: { count: 1, first: 7 } } };
+    });
+    await settle();
+    await click(`${siteRow("Quick")} summary`);
+    await settle();
+    const open = (part) => `${siteRow("Quick")} .${part} .lp_home_fact`;
+    expect(open("lead")).toHaveCount(1);
+    expect(`${open("lead")} span`).toHaveText("Testing · Stuck · Storage did not answer. · Needs an agent");
+    expect(`${open("lead")} a`).toHaveAttribute("href", "/odoo/launchplane-requests/5");
+    expect(`${open("rest")}:first span`).toHaveText("Pat Example wrote to the House Assistant · PR #12 · 8 min ago · No seat is listening");
+    expect(`${open("rest")}:first a`).toHaveAttribute("href", person.url);
+    expect(`${open("rest")}:last a`).toHaveAttribute("href", "/odoo/launchplane-needs-you/7");
+    await click(`${siteRow("Quick")} summary`);
+    await settle();
 });

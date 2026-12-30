@@ -13,7 +13,7 @@
     .o_kanban_ghost { display: none; }
 
     .lp_home_top { display: grid; gap: 12px; padding: 20px var(--lp-side) !important; }
-    .lp_home_top > p, .lp_home_lines p { margin: 0; }
+    .lp_home_top > p { margin: 0; }
     .lp_home_heading { margin: 0; font-family: $lp-body-font; }
     .lp_home_tiles { display: grid !important; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 12px; }
 
@@ -57,9 +57,6 @@
         &[data-place="0"] { background: var(--lp-down-row); }
         > summary { list-style: none; cursor: pointer; }
         > summary::-webkit-details-marker { display: none; }
-        // The open form shows the same hold with the same button.
-        &:has(.o_form_view [name="site_hold"]) .lp_home_hold[data-lane="production"],
-        &:has(.o_form_view [name="site_testing_hold"]) .lp_home_hold[data-lane="testing"] { display: none; }
     }
 
     .o_kanban_record:nth-last-child(1 of :not(.o_kanban_ghost)) .lp_home_product {
@@ -76,6 +73,7 @@
 
         a { justify-self: start; max-width: 100%; color: var(--lp-strong); font: 600 16px $lp-heading-font; &:hover { text-decoration: underline; } }
         .small { font-size: 12px; }
+        .small > :not(:empty) ~ :not(:empty)::before { content: " · "; }
     }
 
     .lp_home_dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; }
@@ -88,28 +86,80 @@
     summary .badge { padding: 0 8px; font-size: 12px; font-weight: 600; line-height: 22px; }
     summary .rounded-pill { min-width: 40px; }
     .lp_home_reading { display: flex; align-items: baseline; gap: 6px; max-width: 100%; }
-    .lp_home_what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .badge + .lp_home_reading .lp_home_what, .lp_home_what:has(+ .lp_home_age:empty) { white-space: normal; }
-    .lp_home_what:empty, .lp_home_age:empty { display: none; }
+    .lp_home_what, .lp_home_reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    // The name gives way before the reason does.
+    .lp_home_reason { flex: none; max-width: calc(100% - 84px); }
+    .lp_home_what:not(:empty) + .lp_home_reason { margin-inline-start: -3px; }
+    .lp_home_what:not(:empty) + .lp_home_reason:not(:empty)::before { content: "· "; }
+    .lp_home_what:empty, .lp_home_reason:empty, .lp_home_age:empty { display: none; }
     .lp_home_age { flex: none; white-space: nowrap; }
 
-    .lp_home_lines {
-        display: grid;
-        gap: 6px;
-        padding: 0 16px 12px var(--lp-line) !important;
-        font-size: 13px;
+    .o_widget_launchplane_home_site {
+        // A kanban card makes its fields blocks. In a form they stand in a sentence.
+        --fieldWidget-display: inline-block;
+        --fieldWidget-margin-bottom: 0;
+        padding: 0 16px 18px calc(var(--lp-line) + 220px);
 
-        &:not(:has(p)) { display: none; }
-        p { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-        a { text-decoration: underline; }
+        .o_form_view, .o_content, .o_form_renderer, .o_kanban_renderer { height: auto; min-height: 0; padding: 0; overflow: visible; background: none; }
+        .o_form_sheet_bg, .o_form_sheet { min-height: 0; max-width: none; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; font-size: 13px; }
+        .o_form_sheet { display: grid; gap: 12px; > * { margin: 0 !important; } > div:not(:has(*)) { display: none; } }
+        .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: $lp-control-radius; font-size: 13px; font-weight: 600; }
+        .btn:not(.btn-primary, .btn-link) { border: 1px solid var(--lp-border); background: transparent; color: var(--lp-text); }
     }
 
-    .o_widget_launchplane_home_site {
-        padding: 0 16px 14px var(--lp-line);
+    .lp_home_open {
+        @each $tone in (danger, warning, secondary) {
+            &[data-tone="#{$tone}"] { --lp-box: var(--#{$prefix}#{$tone}-bg-subtle); --lp-said: var(--#{$prefix}#{$tone}-text-emphasis); }
+        }
 
-        .o_form_view, .o_content, .o_form_renderer { height: auto; min-height: 0; overflow: visible; background: none; }
-        .o_form_sheet_bg, .o_form_sheet { min-height: 0; max-width: none; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
-        .o_form_sheet > :last-child { margin-bottom: 0 !important; }
+        // The form's own release box tells about a release, when the person may see it. Then it leads.
+        .o_form_sheet:has([name="site_release_line"]) > .lp_home_box:has([data-release]) { display: none; }
+        &[data-tone="warning"]:has([data-release]) .o_form_sheet > .border:has([name="site_release_line"]) { border-color: var(--lp-said) !important; background: var(--lp-box); color: var(--lp-said); }
+    }
+
+    .lp_home_box {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 14px;
+        padding: 12px 14px;
+        border: 1px solid color-mix(in srgb, var(--lp-said, var(--lp-gray)) 30%, transparent);
+        border-radius: $lp-detail-radius;
+        background: var(--lp-box, var(--lp-gray-bg));
+        color: var(--lp-said, var(--lp-gray));
+        font-size: 14px;
+
+        // Nothing to say, so no box.
+        &:not(:has(.lp_home_fact, [name="site_progress"])) { display: none; }
+        // One Details is enough.
+        &:has(.lp_home_fact .btn) > [name="action_details"] { display: none; }
+    }
+
+    .lp_home_says { flex: 1 1 300px; }
+    .lp_home_fact { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; }
+    .o_widget_launchplane_home_facts:not(:has(p)) { display: none; }
+
+    .o_form_sheet > .lp_home_facts {
+        margin-inline: -8px !important;
+
+        .o_inner_group { gap: 0; padding-inline: 8px; }
+        .o_horizontal_separator { margin: var(--lp-title, 0) 0 4px !important; border: 0; box-shadow: none !important; color: var(--lp-muted); font: 600 12px / 16px $lp-body-font; text-transform: none !important; }
+
+        .o_cell, .o_kanban_record {
+            min-height: 0;
+            margin: 0 !important;
+            padding: 5px 0 !important;
+            border: solid var(--lp-divider) !important;
+            border-width: 1px 0 0 !important;
+            border-radius: 0;
+            background: none !important;
+            line-height: 16px;
+        }
+
+        --fieldWidget-display: block;
+
+        .o_cell:has(.o_kanban_record) { padding: 0 !important; border: 0 !important; }
+        .o_x2m_control_panel, .o_kanban_ghost { display: none; }
     }
 
     @include media-breakpoint-down(md) {
@@ -135,9 +185,13 @@
         .lp_home_heading { padding: 14px 0 8px; font-size: 12px; line-height: 16px; }
         .lp_home_name { grid-template-columns: 1fr auto; align-items: baseline; a { font: 600 15px $lp-body-font; } }
         .lp_home_columns { display: none !important; }
-        .lp_home_changed, .lp_home_asks, .lp_home_cell:not(:has(.badge)) { display: none; }
+        .lp_home_changed, .lp_home_about, .lp_home_grid:has(.lp_home_cell .badge) .lp_home_asks, .lp_home_cell:not(:has(.badge)) { display: none; }
+        .lp_home_name .small > :last-child::before { content: none !important; }
+        .lp_home_asks { order: 4; text-align: start !important; }
         .lp_home_grid { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px !important; }
         summary .lp_home_grid { min-height: 48px; }
+
+        .o_widget_launchplane_home_site { padding: 0 12px 12px; .btn { flex: 1 1 120px; min-height: 44px; } --lp-title: 10px; }
 
         .lp_home_product {
             margin-bottom: 8px;
@@ -158,7 +212,8 @@
 
             .badge { padding: 0 6px !important; line-height: 18px !important; }
             .lp_home_reading { display: contents; }
-            .lp_home_what { grid-area: 2 / 2 / auto / -1; }
+            .lp_home_what, .lp_home_reason { grid-area: 2 / 2 / auto / -1; max-width: 100%; }
+            .lp_home_what:not(:empty) + .lp_home_reason { grid-row: 3; margin: 0; &::before { content: none !important; } }
             .lp_home_age { grid-area: 1 / 3; font-size: 12px; }
         }
 
@@ -169,7 +224,7 @@
 
             .lp_home_grid { display: flex !important; gap: 8px; padding-block: 0 !important; }
             .lp_home_name { flex: 1; }
-            .lp_home_about, .lp_home_label, .lp_home_age, .lp_home_cell { display: none; }
+            .small, .lp_home_label, .lp_home_age, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }
         }

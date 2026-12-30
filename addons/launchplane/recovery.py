@@ -538,6 +538,9 @@ class SiteActions(models.Model):
             raise UserError(message)
         return open_form("launchplane.lane", lane.ids[0], "Testing")
 
+    def action_go_back(self) -> dict[str, Any]:
+        return self._recovery_dialog("rollback", self.env.context.get("back_to"))
+
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")
 
