@@ -131,27 +131,24 @@ class SitePage:
         expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
         return page
 
-    # A failure keeps what the page showed, what the Director's session reads and what the server said.
+    # A failure keeps what the requests and the server said, and then what the page showed.
     @contextmanager
     def explained(self) -> Generator[None]:
         try:
             yield
         except Exception:
-            if PICTURES and (page := self.shown):
+            if PICTURES:
                 folder, number = Path(PICTURES), int(self.url.rpartition("/")[2])
-                if (details := page.get_by_text("See technical details")).count():
-                    details.last.click()
-                page.screenshot(path=folder / "unexpected.png")
-                (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
-                shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
-                why = {
-                    "site": self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number}),
-                    "lanes": self.call(page, "launchplane.lane", "search_read", [[["product", "=", self.site]]]),
-                    "requests": ask("/requests")[1],
-                }
-                (folder / "why.json").write_text(json.dumps(why, indent=1))
-                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
+                rows = [row for kind in ask("/requests")[1].values() for row in kind if row["product"] == self.site]
+                (folder / "requests.json").write_text(json.dumps([reads(row["id"]) for row in rows], indent=1))
+                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 1500 odoo worker")
                 (folder / "odoo.log").write_text(log)
+                if (page := self.shown) and not page.is_closed():
+                    page.screenshot(path=folder / "unexpected.png")
+                    (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
+                    shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
+                    site = self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number})
+                    (folder / "why.json").write_text(json.dumps(site, indent=1))
             raise
 
     def call(self, page: Page, model: str, method: str, args: list[object], **more: object) -> object:
@@ -176,6 +173,7 @@ class SitePage:
             page = self.open(size, shows=shows)
             if size == "dark":
                 page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
+            expect(page.get_by_text("Checking…", exact=True)).to_be_hidden(timeout=30_000)
             page.wait_for_timeout(1500)
             page.screenshot(path=Path(PICTURES) / f"{name}-{size}.png", animations="disabled")
             page.context.close()

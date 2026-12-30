@@ -174,7 +174,7 @@ def test_a_bot_comes_back_by_itself_after_an_outage_and_a_cancel_ends_the_tries(
         wait_for(lambda: tries(first) > before and reads(first)["error"] == TRYING, seconds=400)
         assert live_copies(bot) == {old: "exited"}
         discord.comes_back()
-        wait_for(lambda: reads(first)["stands"] == "failed", seconds=900)
+        wait_for(lambda: reads(first)["stands"] == "failed", seconds=600)
         assert live_copies(bot) == {old: "running"}
         pages.picture("2-back", shows="Start hotfix")
 
