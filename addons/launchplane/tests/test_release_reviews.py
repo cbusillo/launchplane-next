@@ -5536,6 +5536,29 @@ class TestReleaseReviews(HttpCase):
             lanes.preview_source(self.proof.product)
         self.assertNotIsInstance(stopped.exception, act.Waiting)
 
+    def test_a_preview_waits_while_testing_has_work_in_hand_and_nothing_to_copy(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        product = self.proof.product
+        switching = LaneReading(product, "testing", LaneRoute(LoadedRoute("gone", RouteStatus.ENABLED), None))
+        asked = Asked(product=product, lane="testing", build=BUILD, work=Work.MOVE)
+        row = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "busy").id)
+
+        def ends_meanwhile(_scope: act.Scope) -> Mock:
+            row.write({"stands": Stands.DONE})
+            self.env.flush_all()
+            return Mock(lane=Mock(return_value=switching))
+
+        with (
+            patch("odoo.addons.launchplane.hosts.lane_host", return_value=None),
+            patch.object(lanes, "read", side_effect=ends_meanwhile),
+        ):
+            # Odoo's own version would undo the end of the request.
+            with TestCase.assertRaises(self, RefreshWaiting):
+                lanes.preview_source(product)
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.preview_source(product)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
+
     def test_preview_holds_testing_only_while_copying_its_files(self) -> None:
         host = Mock()
         lanes = BedLanes(host, Mock(), self.store)
