@@ -51,6 +51,12 @@ function humanAge(ms) {
     return `${amount} ${unit}${amount === 1 ? "" : "s"} ago`;
 }
 
+function timeOrDate(value) {
+    const date = new Date(value);
+    const isToday = date.toDateString() === new Date().toDateString();
+    return date.toLocaleString(undefined, isToday ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" });
+}
+
 // Rows stay open when someone comes back to Home.
 const opened = proxy(new Set());
 let [elapsed, wall, steady] = [0, Date.now(), performance.now()];
@@ -220,7 +226,7 @@ class HomeRows extends KanbanRenderer {
     }
 
     get oldestWake() {
-        return this.home.oldestWake ? humanAge(this.age(this.home.oldestWake)) : "";
+        return this.home.oldestWake ? this.ago(this.home.oldestWake) : "";
     }
 
     async refresh() {
@@ -399,20 +405,29 @@ class HomeRows extends KanbanRenderer {
         const held = this.rows().filter((row) => row.held).length;
         return [
             held && `${held} ${held === 1 ? "site" : "sites"} on hold`,
-            this.home.copied && `Copied from the live site ${this.home.copied}`,
+            this.home.copied && `Copied from the live site ${this.home.copied}. A copy can't check Testing or previews`,
         ].filter(Boolean).join(" · ");
     }
 
     get sinceTitle() {
-        const date = new Date(this.home.look.at);
-        const today = date.toDateString() === new Date().toDateString();
-        const format = today ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" };
-        return `Since ${date.toLocaleString(undefined, format)}`;
+        return `Since ${timeOrDate(this.home.look.at)}`;
     }
 
     age(value) {
         // A copy stands still at the moment it was taken.
         return this.home.at - Date.parse(value) + (this.home.copied ? 0 : this.home.now - this.home.received);
+    }
+
+    // While a site is down, its check time is when that began.
+    checked({ checked, observed }, label) {
+        if (!this.home.copied) {
+            return this.ago(checked);
+        }
+        return label === "Down" ? `since ${this.ago(checked)}` : `checked ${this.ago(observed || checked)}`;
+    }
+
+    ago(value) {
+        return this.home.copied ? timeOrDate(value) : humanAge(this.age(value));
     }
 
     cell(value, column) {
@@ -421,7 +436,7 @@ class HomeRows extends KanbanRenderer {
         const chip = rank({ label }) <= 3;
         const serving = label === "Release failed" && value.serving ? `Still up on ${value.serving}` : value.serving;
         const { text = label, tone } = statuses[label] || {};
-        const reason = stale ? `Checked ${humanAge(this.age(value["observed"]))}` : value.reason;
+        const reason = stale ? `Checked ${this.ago(value["observed"])}` : value.reason;
         const off = ["Not live", "Paused"].includes(label);
         const old = label === "Healthy" && !(value["observed"] && this.age(value["observed"]) < MINUTE);
         return {
@@ -432,9 +447,10 @@ class HomeRows extends KanbanRenderer {
             tone: tone && (old || this.home.failed) ? (chip ? "secondary" : "idle") : tone,
             chip,
             off,
-            what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || "—"),
+            // Nobody looked from a copy, which a dash would show as nothing there.
+            what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || (this.home.copied ? "" : "—")),
             why: reason,
-            age: value.checked && !stale && !off ? humanAge(this.age(value.checked)) : "",
+            age: value.checked && !stale && !off ? this.checked(value, label) : "",
         };
     }
 
@@ -498,7 +514,7 @@ class HomeRows extends KanbanRenderer {
             ...Object.entries(holds).map(([lane, text]) => ({ hold: true, text: say(lane === "testing" ? "Testing" : LIVE, text) })),
             ...incidents.map((id) => ({ text: "Server didn't answer a rejection · Needs you", ...request(id) })),
             ...(waits.people || []).map((wait) => ({
-                text: say(`${wait.who} wrote to the House Assistant`, wait.place, humanAge(this.age(wait.since)), !waits.heard && "No seat is listening"),
+                text: say(`${wait.who} wrote to the House Assistant`, wait.place, this.ago(wait.since), !waits.heard && "No seat is listening"),
                 href: wait.url, link: "Open", outside: true,
             })),
             ...(questions ? [{

@@ -120,11 +120,12 @@
                                         confirm-title="Pause updates?" confirm="No one, including your agents, can release, go back or apply keys until you resume. Hotfixes still work." confirm-label="Pause updates" cancel-label="Cancel"/>
                             </div>
                             <p invisible="site_read">Checking…</p>
+                            <field name="site_has_states" invisible="1"/>
                             <field name="site_updates" string="Version" mode="list,kanban" write="0" invisible="not site_read">
                                 <list create="0" edit="0" delete="0">
                                     <field name="site_title" string="Version" width="170px"/>
                                     <field name="site_note" string="Changes"/>
-                                    <field name="site_state" string="Status" width="170px" widget="badge" decoration-success="site_state == 'Running now'"/>
+                                    <field name="site_state" string="Status" column_invisible="not parent.site_has_states" width="170px" widget="badge" decoration-success="site_state == 'Running now'"/>
                                     <button name="action_back" type="object" string="Go back" class="btn-primary" invisible="id != parent.site_return"/>
                                     <button name="action_see_copy" type="object" string="Open testing" groups="base.group_system"
                                             invisible="id != parent.site_review or not parent.testing_address"/>
@@ -282,7 +283,10 @@
         <field name="name">launchplane.product.list</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <list create="0" delete="0"><field name="display_name" string="Site"/></list>
+            <list create="0" delete="0">
+                <field name="display_name" string="Site"/>
+                <field name="site_check" string="Live site" groups="base.group_system"/>
+            </list>
         </field>
     </record>
     <record id="action_products" model="ir.actions.act_window">

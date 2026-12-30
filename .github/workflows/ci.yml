@@ -30,6 +30,7 @@ jobs:
           curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
           test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
       - run: ./scripts/check-types
+      - run: uv run playwright install chromium --only-shell
       - run: uv run pytest --ignore=tests/test_bed_dns.py
       - name: Test the bed DNS wrapper
         run: uv run pytest tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
@@ -45,7 +46,6 @@ jobs:
         if: ${{ !cancelled() && steps.bed-report.outputs.artifact-id != '' }}
         run: ':'
       - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
-      - run: uv run playwright install chromium --only-shell
       - name: Open a failed release and run the screens' browser tests
         run: uv run python -m tests.home_release_browser
 
