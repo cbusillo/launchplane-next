@@ -1,7 +1,9 @@
 import re
 import unicodedata
+from collections.abc import Collection
 from dataclasses import dataclass
 from difflib import get_close_matches
+from enum import Enum, auto
 from http import HTTPStatus
 from pathlib import Path
 from typing import Literal, Self, cast
@@ -14,13 +16,19 @@ from .controllers import bearer_post, current, json_response
 from .people import is_seat
 
 NICKNAMES = "launchplane_nicknames"
-EMAIL_OR_PHONE = re.compile(r"[^\s@]+@[^\s@]+|\d(?:[\s().-]*\d){6,}")
+EMAIL_OR_PHONE = re.compile(r"[^\s@<(]+@[^\s@>)]+|\+?\d(?:\W*\d){6,}")
 CLOSE_ENOUGH = 0.75
 
 
+class Fit(Enum):
+    EXACT = auto()
+    NICKNAME = auto()
+    PART = auto()
+    CLOSE = auto()
+
+
 def shown(value: str | Literal[False]) -> str:
-    text = (value or "").strip()
-    return "" if EMAIL_OR_PHONE.search(text) else text
+    return EMAIL_OR_PHONE.sub("", value or "").strip(" <>(),;:-")
 
 
 def words(text: str) -> list[str]:
@@ -33,11 +41,10 @@ def split_nicknames(value: str | Literal[False]) -> list[str]:
     return [name for part in (value or "").split(",") if (name := part.strip())]
 
 
-def outside_id(contact: models.BaseModel, system: str) -> str:
-    for entry in contact["external_ids"]:
-        if entry["system_id"]["code"] == system and entry["resource"] == "default":
-            return str(entry["external_id"])
-    return ""
+# Merging two contacts keeps the second one's ID under another resource.
+def outside_ids(contact: models.BaseModel, system: str) -> list[str]:
+    entries = contact["external_ids"].filtered_domain([("system_id.code", "=", system)])
+    return (entries.filtered_domain([("resource", "=", "default")]) | entries).mapped("external_id")
 
 
 @dataclass(frozen=True)
@@ -45,56 +52,72 @@ class Person:
     contact: models.BaseModel
     name: str
     nicknames: list[str]
-    github: str
-    people_id: str
+    github: list[str]
+    people_ids: list[str]
 
     @classmethod
     def read(cls, contact: models.BaseModel) -> Self:
         return cls(
             contact=contact,
-            name=shown(contact["name"]),
-            nicknames=split_nicknames(contact[NICKNAMES]),
-            github=outside_id(contact, "github"),
-            people_id=outside_id(contact, "people"),
+            name=shown(contact["name"]) or "Unnamed contact",
+            nicknames=[name for each in split_nicknames(contact[NICKNAMES]) if (name := shown(each))],
+            github=outside_ids(contact, "github"),
+            people_ids=outside_ids(contact, "people"),
         )
 
-    def is_called(self, query: str) -> bool:
+    def is_identified_by(self, query: str) -> bool:
         asked = query.casefold()
-        if asked.startswith("people:"):
-            return asked == f"people:{self.people_id}".casefold() != "people:"
-        if asked.startswith("@"):
-            return asked == f"@{self.github}".casefold() != "@"
-        if "@" in asked:
-            return not set(email_normalize_all(query)).isdisjoint(email_normalize_all(self.contact["email"] or ""))
-        if asked in (self.people_id.casefold(), self.github.casefold()):
-            return True
-        return bool(words(query)) and any("".join(words(query)) == "".join(words(name)) for name in (self.name, *self.nicknames))
+        people_ids = [f"people:{each}".casefold() for each in self.people_ids]
+        github = [f"@{each}".casefold() for each in self.github]
+        if "@" in asked.removeprefix("@"):
+            emails = email_normalize_all(query)
+            return len(emails) == 1 and emails[0] in email_normalize_all(self.contact["email"] or "")
+        return bool({asked, f"@{asked}", f"people:{asked}"}.intersection(people_ids + github))
 
-    def is_nearly_called(self, query: str) -> bool:
-        known = words(" ".join((self.name, *self.nicknames)))
+    def fit(self, query: str) -> Fit | None:
+        if self.is_identified_by(query):
+            return Fit.EXACT
         asked = words(query)
-        return bool(asked) and all(get_close_matches(word, known, 1, CLOSE_ENOUGH) for word in asked)
+        if not asked or "@" in query or query.casefold().startswith("people:"):
+            return None
+        name = words(self.name)
+        if asked == name:
+            return Fit.EXACT
+        if asked in map(words, self.nicknames):
+            return Fit.NICKNAME
+        if set(asked) <= set(name):
+            return Fit.PART
+        known = name + words(" ".join(self.nicknames))
+        return Fit.CLOSE if all(get_close_matches(word, known, 1, CLOSE_ENOUGH) for word in asked) else None
 
     def describe(self) -> dict[str, object]:
         company = self.contact["commercial_partner_id"]
         products = self.contact.env["launchplane.product"].search([("client_id", "=", self.contact.id)])
         return {
             "name": self.name,
-            "call_them": next((name for each in self.nicknames if (name := shown(each))), self.name),
+            "call_them": next(iter(self.nicknames), self.name),
             "role": shown(self.contact["function"]),
             "company": shown(company["name"]) if company != self.contact else "",
-            "github": shown(self.github),
-            "client_of": products.mapped("name"),
+            "github": next(map(shown, self.github), ""),
+            "client_of": [shown(product["name"]) for product in products],
         }
 
 
+# Someone else's first name can be this person's nickname, so both are offered.
+def best_fits(fits: Collection[Fit]) -> set[Fit]:
+    if Fit.EXACT in fits:
+        return {Fit.EXACT, Fit.NICKNAME}
+    return {Fit.NICKNAME, Fit.PART} if Fit.NICKNAME in fits else {Fit.PART, Fit.CLOSE}
+
+
 def look_up(env: api.Environment, query: str) -> dict[str, object]:
-    contacts = env["res.partner"].sudo().search([("type", "=", "contact")])
-    people = [person for contact in contacts if (person := Person.read(contact)).name]
-    found = [person for person in people if person.is_called(query)]
-    near = not found and "@" not in query and not query.casefold().startswith("people:")
-    if near:
-        found = [person for person in people if person.is_nearly_called(query)]
+    fitting: dict[Fit, list[Person]] = {}
+    for contact in env["res.partner"].sudo().search([("type", "=", "contact")]):
+        person = Person.read(contact)
+        if fit := person.fit(query):
+            fitting.setdefault(fit, []).append(person)
+    found = [person for fit in best_fits(fitting) for person in fitting.get(fit, [])]
+    near = fitting.keys().isdisjoint({Fit.EXACT, Fit.NICKNAME})
     if not found:
         return {"status": "not_found"}
     if len(found) > 1:
@@ -118,7 +141,7 @@ class PeopleLookup(http.Controller):
 
 
 class ContactFacts(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     people_id: str
     nicknames: list[str] = []
@@ -153,8 +176,8 @@ def fill_contacts(env: api.Environment, path: Path | str) -> dict[str, list[str]
             results[facts.people_id] = ["no contact has this People ID"]
             continue
         done = results.setdefault(facts.people_id, [])
-        if facts.nicknames:
-            done.append(fill_nicknames(contact, facts.nicknames))
-        if facts.github:
-            done.append(fill_github(contact, facts.github))
+        if nicknames := split_nicknames(",".join(facts.nicknames)):
+            done.append(fill_nicknames(contact, nicknames))
+        if handle := facts.github.removeprefix("@"):
+            done.append(fill_github(contact, handle))
     return results

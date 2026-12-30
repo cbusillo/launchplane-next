@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import patch
 
 from odoo import fields, models
 from odoo.exceptions import AccessError
@@ -12,6 +13,7 @@ from odoo.tests import HttpCase, TransactionCase
 from pydantic import ValidationError
 from requests import Response
 
+from .. import people_lookup
 from ..people import SEAT
 from ..people_lookup import NICKNAMES, fill_contacts
 from .test_seats import api_key
@@ -105,6 +107,7 @@ class TestPeopleLookup(HttpCase):
             "people:",
             "@",
             "?!",
+            "Oda Lys",
         ):
             with self.subTest(who=who):
                 self.assertEqual(self._find(who), {"status": "not_found"})
@@ -114,7 +117,7 @@ class TestPeopleLookup(HttpCase):
         add_person(self.company, "Tamsin Marrowby", **{NICKNAMES: "Oda"})
         self.assertEqual(
             self._find("Oda"),
-            {"status": "ambiguous", "near_match": False, "names": ["Odalys Quillfeather", "Tamsin Marrowby"]},
+            {"status": "ambiguous", "near_match": False, "names": ["Oda Marrowby", "Odalys Quillfeather", "Tamsin Marrowby"]},
         )
         self.assertEqual(
             self._find("Marowby"), {"status": "ambiguous", "near_match": True, "names": ["Oda Marrowby", "Tamsin Marrowby"]}
@@ -129,9 +132,29 @@ class TestPeopleLookup(HttpCase):
             **{NICKNAMES: "peregrine@marrowby.example, Perry"},
         )
         found = self._find("peregrine@marrowby.example")
-        self.assertEqual((found["person"]["call_them"], found["person"]["role"]), ("Perry", ""))
+        self.assertEqual((found["person"]["call_them"], found["person"]["role"]), ("Perry", "Call"))
         add_person(self.company, "nameless@marrowby.example", email="nameless@marrowby.example")
-        self.assertEqual(self._find("nameless@marrowby.example"), {"status": "not_found"})
+        self.assertEqual(self._find("nameless@marrowby.example")["person"]["name"], "Unnamed contact")
+        add_person(self.company, "Thaddeus Marrowby (555/010/0177)", people_id="thaddeus")
+        self.assertEqual(self._find("thaddeus")["person"]["name"], "Thaddeus Marrowby")
+
+    def test_two_email_addresses_in_one_search_find_nobody(self) -> None:
+        self.assertEqual(self._find("stranger@marrowby.example, odalys@quillfeather.example"), {"status": "not_found"})
+
+    def test_an_id_kept_from_a_merged_contact_still_finds_the_person(self) -> None:
+        self.env["external.id"].create(
+            [
+                {
+                    "res_model": "res.partner",
+                    "res_id": self.odalys.id,
+                    "system_id": self.env.ref("launchplane.external_system_github").id,
+                    "resource": "alternate",
+                    "external_id": "odalys-old",
+                }
+            ]
+        )
+        found = self._find("@odalys-old")
+        self.assertEqual((found["status"], found["person"]["github"]), ("matched", "odalys-codes"))
 
     def test_only_a_seat_can_look_people_up(self) -> None:
         for group in ("launchplane.group_client", "launchplane.group_staff", "launchplane.group_turn_capture", "base.group_system"):
@@ -144,12 +167,13 @@ class TestPeopleLookup(HttpCase):
 
     def test_a_seat_reads_no_contact_or_external_id_through_json2(self) -> None:
         entry = self.odalys["external_ids"][:1]
-        for record, names in ((self.odalys, ["name", "email", NICKNAMES]), (entry, ["external_id"])):
+        private = ["name", "email", "phone", "street", "comment", "launchplane_private_notes", NICKNAMES]
+        for record, name in [*((self.odalys, name) for name in private), (entry, "external_id")]:
             for method, arguments in (
-                ("read", {"ids": record.ids, "fields": names}),
-                ("search_read", {"domain": [], "fields": names}),
+                ("read", {"ids": record.ids, "fields": [name]}),
+                ("search_read", {"domain": [], "fields": [name]}),
             ):
-                with self.subTest(model=record._name, method=method):  # pyright: ignore[reportPrivateUsage]
+                with self.subTest(model=record._name, field=name, method=method):  # pyright: ignore[reportPrivateUsage]
                     refused = self.url_open(  # pyright: ignore[reportUnknownMemberType]
                         f"/json/2/{record._name}/{method}",  # pyright: ignore[reportPrivateUsage]
                         headers=self.headers,
@@ -165,8 +189,12 @@ class TestPeopleLookup(HttpCase):
                 refused = self._ask(None, **body)
                 self.assertEqual(refused.status_code, HTTPStatus.UNPROCESSABLE_ENTITY, refused.text)
                 self.assertNotIn("status", refused.json())
-        without_database = cast(Any, root).nodb_routing_map.bind("").match("/people", method="POST")
-        self.assertEqual(without_database[0].func.__name__, "unavailable")
+        with patch.object(people_lookup, "look_up", side_effect=ValueError("odalys@quillfeather.example")):
+            failed = self._ask(None, who="Oda")
+        self.assertEqual(failed.status_code, HTTPStatus.INTERNAL_SERVER_ERROR)
+        self.assertNotIn("quillfeather", failed.text)
+        endpoint, arguments = cast(Any, root).nodb_routing_map.bind("").match("/people", method="POST")
+        self.assertEqual(endpoint(**arguments).status_code, HTTPStatus.SERVICE_UNAVAILABLE)
 
 
 class TestContactFill(TransactionCase):
@@ -194,18 +222,28 @@ class TestContactFill(TransactionCase):
             {"people_id": "peregrine", "nicknames": ["Falcon"], "github": "from-the-file"},
             {"people_id": "nobody-here", "nicknames": ["Ghost"]},
         ]
+        contacts = self.env["res.partner"].search_count([])
         self._fill(facts)
+        self.assertEqual(self.env["res.partner"].search_count([]), contacts)
         expected = [("Tam, Tammy", ["tamsin-codes"]), ("Perry", ["typed-here"])]
         self.assertEqual([self._facts(contact) for contact in (self.empty, self.typed)], expected)
-        self.empty.write({NICKNAMES: "Tamsy"})
-        again = self._fill(facts)
-        self.assertEqual(again["tamsin"], ["nicknames kept", "GitHub name kept"])
-        self.assertEqual(again["nobody-here"], ["no contact has this People ID"])
-        self.assertEqual(self._facts(self.empty), ("Tamsy", ["tamsin-codes"]))
+        rewritten = AssertionError("The second run wrote to a contact.")
+        partner, external = (self.env.registry[name] for name in ("res.partner", "external.id"))
+        with (
+            patch.object(partner, "write", side_effect=rewritten),
+            patch.object(external, "write", side_effect=rewritten),
+            patch.object(external, "create", side_effect=rewritten),
+        ):
+            self._fill(facts)
+        self.assertEqual([self._facts(contact) for contact in (self.empty, self.typed)], expected)
+
+    def test_a_blank_nickname_in_the_file_is_not_written(self) -> None:
+        self._fill([{"people_id": "tamsin", "nicknames": ["", " "]}])
+        self.assertFalse(self._facts(self.empty)[0])
 
     def test_filling_never_takes_a_github_name_from_another_contact(self) -> None:
-        result = self._fill([{"people_id": "tamsin", "github": "Typed-Here"}])
-        self.assertEqual(result["tamsin"], ["GitHub name is on another contact"])
+        result = self._fill([{"people_id": "tamsin", "github": " @Typed-Here "}])
+        self.assertTrue(result["tamsin"])
         self.assertEqual([self._facts(contact)[1] for contact in (self.empty, self.typed)], [[], ["typed-here"]])
 
     def test_a_file_with_private_details_is_refused_without_repeating_them(self) -> None:
