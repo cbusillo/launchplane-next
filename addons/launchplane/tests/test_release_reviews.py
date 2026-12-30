@@ -7281,6 +7281,29 @@ class TestReleaseReviews(HttpCase):
         )
         return source, reading
 
+    def _check_what_may_still_run(self, lane: LaneReading, pair: DataSet, origin: tuple[RunningInstance, object], fix: str) -> None:
+        def running(found: DataSet) -> DataSet:
+            servers = tuple(server.model_copy(update={"state": InstanceState.RUNNING}) for server in found.databases)
+            return found.model_copy(update={"databases": servers})
+
+        # The earlier version's own database may still run.
+        known = replace(lane, data_sets=(running(pair),))
+        self.assertEqual(release_reviews.release_origin(self.product, known, fix, hotfix=True), origin)
+        # Any other running part could still write, so it is never taken for that database.
+        other = running(pair.model_copy(update={"data_set": "another-data-set"}))
+        web = origin[0].model_copy(update={"state": InstanceState.RUNNING})
+        initializing = running(pair).model_copy(update={"initializer": "first-start"})
+        for refused in (
+            replace(lane, data_sets=(pair, other)),
+            replace(known, instances=(web,)),
+            replace(lane, data_sets=(initializing,)),
+        ):
+            with cast(TestCase, self).assertRaisesRegex(NeedsOperator, "production writers stopped"):
+                release_reviews.release_origin(self.product, refused, fix, hotfix=True)
+        unread = pair.model_copy(update={"storage_ready": False, "storage_error": "Read timed out."})
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "Couldn't read the site's storage"):
+            release_reviews.release_origin(self.product, replace(lane, data_sets=(unread,)), fix, hotfix=True)
+
     def test_a_second_hotfix_takes_the_failed_turn_only_after_the_writers_are_stopped(self) -> None:
         original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
@@ -7352,6 +7375,7 @@ class TestReleaseReviews(HttpCase):
             quiet = data.model_copy(update={"networks": (instance.HostNetwork(name="production", is_quiet=True),)})
             lane = replace(lane, data_sets=(quiet,))
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
+            self._check_what_may_still_run(lane, quiet, (stopped, pending.generation), fix)
             production.read.return_value.lane.return_value = lane
             pending.release_verdict = Verdict.COMMITTED
             self.assertEqual(release_reviews.review_baseline(self.env, self.product, observed, True).build, observed.baseline)
@@ -7995,6 +8019,39 @@ class TestReleaseReviews(HttpCase):
                                 else:
                                     self.assertEqual(bool(way_on["site_details"]), has_route)
                                     self.assertEqual(bool(way_on["site_requests"]), not has_route)
+
+    def test_a_closed_site_offers_its_own_update_again_and_knows_if_it_was_approved(self) -> None:
+        failed = self._rollback_fixture().original
+        self.product.production_use = LIVE
+        failed.write({"release_original": "source", "release_verdict": Verdict.NONE, "release_switch_sent": False})
+        failed.record_end(Stands.FAILED, {"error": "The storage could not be read."})
+        records(self.env, AttemptRecord).create({"request_id": failed.id, "ended": "failed", "ended_at": failed.ended_at})
+        values = {"product_id": self.product.id, "product": self.product.name, "lane": "production"}
+        lane = cast(LaneRecovery, self.env["launchplane.lane"].new(values))
+        key = str(self.product.name), "production"
+        address = WebAddressJudged(
+            web_address=instance.web_address_of(*key),
+            product=key[0],
+            lane=key[1],
+            sends_to_container=instance.BACK_SOON,
+            answers=False,
+            shows_back_soon_page=True,
+            maintenance_generation=str(failed.generation),
+            error=None,
+            says="",
+            standing=Standing.ON_PURPOSE,
+        )
+        same, other = HotfixTarget(str(failed.build), "update"), HotfixTarget(f"fixture@sha256:{'d' * 64}", "fix")
+        review = failed["release_review_id"]
+        for tested, buttons in ((same, (False, True)), (other, (True, False)), (None, (False, False))):
+            for temporary, decision in ((False, "accept"), (False, "reject"), (True, False)):
+                with self.subTest(tested=tested, temporary=temporary, decision=decision):
+                    review.write({"temporary_hotfix": temporary, "decision": decision})
+                    reading = self._production_recovery(lane, address, tested=tested)
+                    shown = sites.recovery_values(reading)
+                    self.assertEqual((shown["site_hotfix"], shown["site_hotfix_again"]), buttons)
+                    self.assertEqual(reading.again, review.changes if tested == same else "")
+                    self.assertEqual(reading.approved, decision == "accept")
 
     def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
         fixture = self._rollback_fixture()
