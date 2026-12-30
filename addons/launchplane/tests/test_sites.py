@@ -15,6 +15,8 @@ from launchplane.guest_backup import Archive, Verification
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
+from ..reports import LIVE, PRELAUNCH
+
 
 class TestSites(TransactionCase):
     def setUp(self) -> None:
@@ -186,13 +188,42 @@ class TestSites(TransactionCase):
                 guest.archives.side_effect = self.sites.GuestBackupError("No answer")
                 unread = self.sites.site_backups(self.env, self.site.id)
                 source.attached.connect.return_value.close.assert_called()
+        self.site.production_use = LIVE
+        host = self.env["launchplane.host"].browse(7)
         lines: list[str] = []
+        warned: list[bool] = []
         for reply in (found, failed, overdue, empty, unread):
-            with patch.multiple(self.sites, call_operation=MagicMock(return_value=reply)):
+            with patch.multiple(
+                self.sites,
+                call_operation=MagicMock(return_value=reply),
+                is_director_session=MagicMock(return_value=True),
+                production_backup_host=MagicMock(side_effect=lambda site: host if site == self.site else None),
+                default_host_record=MagicMock(return_value=host.browse()),
+            ):
                 lines.append(self.sites.last_backup(self.site, None))
+                [shown] = self.site.home_backups(host.id).values()
+            self.assertEqual(shown["backup_reason"], f"{lines[-1]}.", "Home and the site's page disagree.")
+            warned.append(bool(shown["backup_status"]))
+        self.assertEqual(warned, [False, True, True, True, True])
         at = datetime.fromtimestamp(newest.ctime, UTC)
         self.assertIn(self.recovery.eastern(at).removesuffix(" ET"), lines[0])
         self.assertEqual(len({line.split(" at ")[0].split(" today")[0] for line in lines}), len(lines))
+
+    def test_home_asks_for_backups_only_for_the_director_a_live_site_and_a_server_of_its_own(self) -> None:
+        own, main = (self.env["launchplane.host"].browse(number) for number in (7, 8))
+        asked = MagicMock(return_value={"backup_status": "", "backup_reason": "Backed up today"})
+        shown: list[bool] = []
+        for director, live, default in ((True, True, main), (False, True, main), (True, False, main), (True, True, own)):
+            self.site.production_use = LIVE if live else PRELAUNCH
+            with patch.multiple(
+                self.sites,
+                read_guest_backup=asked,
+                is_director_session=MagicMock(return_value=director),
+                production_backup_host=MagicMock(return_value=own),
+                default_host_record=MagicMock(return_value=default),
+            ):
+                shown.append(self.site.id in self.site.home_backups(own.id))
+        self.assertEqual(shown, [True, False, False, False])
 
     def test_practice_refresh_uses_normal_admission_and_preserves_the_hold(self) -> None:
         job = self.env["launchplane.request"].create(
