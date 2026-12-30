@@ -95,7 +95,9 @@ class HomeFacts extends Component {
         const { data } = this.props.record;
         const told = (fact) => (data["site_release"] && fact.request === data["site_release_request"]) || (fact.hold && "site_hold" in data);
         const facts = (this.env.homeSite()?.facts || []).filter((fact) => !told(fact));
-        return this.props.part === "rest" ? facts.slice(1) : facts.slice(0, 1);
+        // While an update can still be stopped, that leads the box.
+        const lead = data["site_stop"] ? 0 : 1;
+        return this.props.part === "rest" ? facts.slice(lead) : facts.slice(0, lead);
     }
 
     openQuestions() {

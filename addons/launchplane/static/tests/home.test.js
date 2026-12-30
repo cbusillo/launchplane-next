@@ -12,7 +12,8 @@ class Site extends models.Model {
     site_hold = fields.Char();
     site_release = fields.Char();
     site_release_request = fields.Integer();
-    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2, site_release: "failed", site_release_request: 5 }];
+    site_stop = fields.Boolean();
+    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2, site_release: "failed", site_release_request: 5 }, { id: 3, site_stop: true }];
     _views = {
         // What Home works out for a row, without the real view's layout.
         "kanban,launchplane.home_rows": /* language=XML */ `<kanban js_class="launchplane_home" can_open="0"><templates><t t-name="card">
@@ -26,7 +27,7 @@ class Site extends models.Model {
                 <widget t-if="site.open" name="launchplane_home_site"/>
             </details>
         </t></templates></kanban>`,
-        "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/><field name="site_release"/><field name="site_release_request"/>
+        "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/><field name="site_release"/><field name="site_release_request"/><field name="site_stop"/>
             <div class="lead"><widget name="launchplane_home_facts"/></div><div class="rest"><widget name="launchplane_home_facts" part="rest"/></div>
             <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
     };
@@ -673,6 +674,19 @@ test("an open row leads with the worst, then says who waits, with their links an
     expect(`${open("rest")}:first a`).toHaveAttribute("href", person.url);
     expect(`${open("rest")}:last a`).toHaveAttribute("href", "/odoo/launchplane-needs-you/7");
     await click(`${siteRow("Quick")} summary`);
+    await settle();
+});
+
+test("trouble elsewhere does not lead the box of an update that can still be stopped", async () => {
+    await openHome((data) => {
+        data.rows.push({ ...data.rows[0], id: 3, name: "Going back", testing: { lane: "testing", label: "Stuck", reason: "Setup incomplete" } });
+    });
+    await settle();
+    await click(`${siteRow("Going back")} summary`);
+    await settle();
+    expect(`${siteRow("Going back")} .o_form_view .lead .lp_home_fact`).toHaveCount(0);
+    expect(`${siteRow("Going back")} .o_form_view .rest .lp_home_fact`).toHaveText(/Setup incomplete/);
+    await click(`${siteRow("Going back")} summary`);
     await settle();
 });
 
