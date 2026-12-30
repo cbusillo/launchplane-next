@@ -74,6 +74,7 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 NEEDS_YOU = "Needs you. Open the site."
+NEEDS_AGENT = "Needs an agent."
 PAUSED_CHECK = "Production is intentionally paused."
 WORK_UNDER_WAY = "Update or maintenance."
 SHOWS_BACK_SOON = "Back soon page."
@@ -192,14 +193,14 @@ def checked_live_sites(env: api.Environment) -> set[int]:
     return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
 
 
-# None for a planned pause, an update or a site that waits for the Director, which says nothing about the worker.
+# None for a planned pause, an update or a site that waits for a person, which says nothing about the worker.
 def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
     at = row.observed if row else None
     if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
         return False
     if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
         return True
-    return False if check_unread(row.reason) and row.reason != NEEDS_YOU else None
+    return False if check_unread(row.reason) and row.reason not in (NEEDS_YOU, NEEDS_AGENT) else None
 
 
 def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
@@ -685,7 +686,7 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         if release_can_retry(move):
             reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
-            reason = "Needs an agent."
+            reason = NEEDS_AGENT
         else:
             reason = NEEDS_YOU
         reasons[move["product_id"].id] = reason

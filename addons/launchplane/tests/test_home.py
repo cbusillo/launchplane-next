@@ -1002,6 +1002,7 @@ class TestHome(TransactionCase):
             (paused, paused, False),
             (paused, updating, False),
             (paused, Result(Outcome.STUCK, home.NEEDS_YOU, at=now), False),
+            (paused, Result(Outcome.STUCK, home.NEEDS_AGENT, at=now), False),
         ):
             with self.subTest(one=one.reason or one.outcome, other=other.reason):
                 records(self.env, home.PublicCheck).search([]).unlink()
@@ -1125,9 +1126,19 @@ class TestHome(TransactionCase):
             site("Jobs fixture", **jobs_off, **committed): failed_releases.JOBS_OFF,
         }
         site("Overtaken fixture")
+        # Neither a later release that went back nor new keys replaced the failed one, so it still reports.
+        expected |= {site(name): failed_releases.EARLIER for name in ("Went back fixture", "New keys fixture")}
         products = {str(row["display_name"]): row for row in records(self.env, Product).search([])}
         overtaken = next(product for name, product in products.items() if name.startswith("Overtaken"))
         self._move(overtaken, release_verdict=Verdict.COMMITTED)
+        older_keys = self._move(self._product("Older keys")).id
+        laters: dict[str, dict[str, Any]] = {
+            "Went back fixture": {"stands": "failed", "failure_notified": True},
+            "New keys fixture": {"settings_source_id": older_keys},
+        }
+        for name, later in laters.items():
+            product = records(self.env, Product).search([("name", "=", name)])
+            self._move(product, release_verdict=Verdict.COMMITTED, **later)
         prelaunch = next(product for name, product in products.items() if name.startswith("Unchecked"))
         prelaunch.production_use = reports.PRELAUNCH
         late: dict[str, Any] = {"stands": "waiting", "ended_at": False, "waiting_for": "Release window", "waiting_since": ended}

@@ -314,8 +314,8 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
     wait_for(lambda: any("is back" in each for each in alerts(notices)), seconds=180)
-    # Housekeeping runs every minute. The first try, which this version replaced, must not report itself now.
-    time.sleep(150)
+    # Failed releases are reported every 30 seconds. This version replaced the first try, so that one stays silent.
+    time.sleep(90)
     told = alerts(notices)
     assert len(told) == 2 and "is back" in told[1], told
     assert site.answers == SAYS[NEW]
