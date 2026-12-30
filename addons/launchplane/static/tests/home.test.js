@@ -503,6 +503,16 @@ test("a held site stays Up and is counted once until its hold ends", async () =>
     expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
 });
 
+test("the week's number shows once Home has one", async () => {
+    let week = "";
+    await openHome((data) => { data.week = week; });
+    await settle();
+    expect("[aria-label=Overview]").not.toHaveText(/Last 7 days/);
+    week = "99.98%";
+    await settle(21);
+    expect("[aria-label=Overview]").toHaveText(/Last 7 days\s*99.98%/);
+});
+
 test("Home says nothing about holds when there are none", async () => {
     patch(performance, { now: () => 0 });
     onRpc("launchplane.product", "home_wake", () => "");

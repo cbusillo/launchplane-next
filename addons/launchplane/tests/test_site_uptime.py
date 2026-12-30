@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import MagicMock, patch
 
 from lxml import etree
 from odoo import fields, models
@@ -9,7 +10,8 @@ from odoo.tests import TransactionCase
 
 from launchplane.down_alert import Outcome
 
-from .. import home
+from .. import home, site_uptime
+from ..reports import LIVE, PRELAUNCH
 from ..requests import LaneRegistration, records
 
 UP, DOWN, UNCHECKED = "up", "down", "unchecked"
@@ -106,6 +108,39 @@ class TestSiteUptime(TransactionCase):
                         self.site.public_address = "https://moved.example.com"
                     self._checks(120, 2, outcome, reason)
                     self.assertEqual(self._lasted(), [(state, "2 min"), (state, "1 min")])
+
+    def _week(self, seconds: int) -> tuple[str, dict[str, str]]:
+        now = self.start + timedelta(seconds=seconds)
+        with patch.object(site_uptime, "datetime", MagicMock(now=MagicMock(return_value=now))):
+            shown = self.site.with_user(self.admin).home_dashboard()
+        return shown["week"], next(row.get("week", {}) for row in shown["rows"] if row["id"] == self.site.id)
+
+    def test_the_week_dips_where_the_site_was_down_and_never_rounds_up_to_whole(self) -> None:
+        self.site.production_use = LIVE
+        day, step = 86400, home.PUBLIC_CHECK_INTERVAL
+        steps = {0: Outcome.HEALTHY, day: Outcome.DOWN, day + step: Outcome.HEALTHY, 2 * day: Outcome.HEALTHY}
+        with (
+            patch.object(home, "CHECK_FRESHNESS", timedelta(days=2)),
+            patch.object(site_uptime, "CHECK_FRESHNESS", timedelta(days=2)),
+        ):
+            for at, outcome in steps.items():
+                self._check(at, outcome)
+            every, week = self._week(2 * day)
+        self.assertEqual(every, "99.98%")
+        self.assertIn(every, week["label"])
+        heights = [float(point.split(",")[1]) for point in week["line"].split()]
+        self.assertEqual((len(heights), sum(height > min(heights) for height in heights)), (4, 1))
+
+    def test_time_nobody_checked_is_left_out_of_the_week_and_a_site_that_is_not_live_has_none(self) -> None:
+        self.site.production_use = LIVE
+        self._check(0, Outcome.HEALTHY)
+        self._check(home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
+        self._check(86400, Outcome.STUCK, home.HOST_UNREAD)
+        self._check(86400 + home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
+        every, week = self._week(2 * 86400)
+        self.assertEqual((every, len(week["line"].split())), ("100%", 1))
+        self.site.production_use = PRELAUNCH
+        self.assertEqual(self._week(2 * 86400), ("", {}))
 
     def test_an_administrator_reads_the_history_and_nobody_changes_it(self) -> None:
         self._check(0, Outcome.HEALTHY)

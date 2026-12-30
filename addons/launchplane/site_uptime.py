@@ -9,7 +9,7 @@ from odoo.http import request
 from launchplane.down_alert import Outcome
 
 from .controllers import current
-from .home import CHECK_FRESHNESS, JOBS_OFF, HomeProduct, PublicCheck
+from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck
 from .reports import LIVE, Product
 from .requests import records
 
@@ -66,10 +66,15 @@ def percent(share: float) -> str:
     return f"{int(share * 10000) / 100:g}%"
 
 
+# Drawn to scale, a few minutes down would not show. Any time down dips at least 2 pixels.
 def week_line(spans: Spans, since: datetime) -> str:
     step = WEEK / HALF_DAYS
     shares = [(part, share_up(spans, since + step * part, since + step * (part + 1))) for part in range(HALF_DAYS)]
-    return " ".join(f"{part * 72 / (HALF_DAYS - 1):.1f},{24 - share * 11:.1f}" for part, share in shares if share is not None)
+    return " ".join(
+        f"{part * 72 / (HALF_DAYS - 1):.1f},{13 + (max(2, 11 * (1 - share)) if share < 1 else 0):.1f}"
+        for part, share in shares
+        if share is not None
+    )
 
 
 class UptimeRow(models.Model):
@@ -111,7 +116,7 @@ class SiteUptime(models.Model):
     @api.readonly
     def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
         shown: dict[str, Any] = super().home_dashboard(last_look)
-        if "watch" in shown or (request and current.session.uid != self.env.uid):
+        if request and current.session.uid != self.env.uid:
             return shown
         now = datetime.now(UTC).replace(tzinfo=None)
         live = records(self.env, Product).search([("production_use", "=", LIVE)])
