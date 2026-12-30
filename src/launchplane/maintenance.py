@@ -18,6 +18,7 @@ from launchplane.plan import (
     route_step,
     sentences,
     unread_route,
+    was_page_just_read_again,
 )
 from launchplane.plan import (
     background_service_step as reconcile_background_service,
@@ -155,11 +156,15 @@ STILL_BACK_SOON: Final = "The web address still shows the back soon page."
 
 
 # Whether this call started a part that reads stopped again, the host cannot show, so it is asked of what the call has done.
-def background_service_step(judged: Judgement, done: tuple[Event, ...]) -> Action | Stop | None:
+def background_service_step(
+    judged: Judgement, done: tuple[Event, ...], missing: StartBackgroundService | None = None
+) -> Action | Stop | None:
     findings = judged.about_background_services()
     if not findings:
         return None
     first = findings[0]
+    if first.kind == Kind.NO_BACKGROUND_SERVICE and missing is not None and missing not in done:
+        return missing
     if first.kind not in STARTED_AGAIN:
         return Stop(
             f"The background service is not one ending maintenance can start: {first.sentence}. {changes_so_far(done)} "
@@ -232,7 +237,8 @@ def bring_back(
             "Beginning maintenance again stops what was started."
         )
     deferred_jobs = judged.requires_production_services(product)
-    background = None if deferred_jobs else background_service_step(judged, done)
+    missing = own_background_service(lane, instance, product, use)
+    background = None if deferred_jobs else background_service_step(judged, done, missing)
     return (
         background
         or rest_step(judged, instance, done, deferred_jobs=deferred_jobs)
@@ -248,20 +254,37 @@ def bring_back(
     )
 
 
+# Only the settings the instance was made with say how its background service starts.
+def own_background_service(
+    lane: LaneReading, instance: RunningInstance, product: Product, use: DataSetUse | None
+) -> StartBackgroundService | None:
+    if (
+        not instance.build
+        or not isinstance(instance.generation, str)
+        or not product.matches_revision(instance.settings_revision, lane.lane)
+    ):
+        return None
+    target = LaneBuild(
+        product=lane.product,
+        lane=lane.lane,
+        build=instance.build,
+        run=product.run_for(lane.lane),
+        settings_revision=instance.settings_revision,
+    )
+    return StartBackgroundService(target, instance.container, use, product.background_command(lane.lane), instance.generation)
+
+
 def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) -> Action | Stop | None:
     lane = judged.lane
     serving = lane.active
     if serving is None or lane.route.in_maintenance:
         return Stop("The original production route is unconfirmed. Its scheduled jobs are stopped.")
     if failure := lane.web_address_failure:
-        if not any(isinstance(event, ReadPageAgain) and event.once for event in done):
+        if not was_page_just_read_again(done):
             return ReadPageAgain(failure.why, once=True)
         return Stop(f"The original production route failed its public check. Its scheduled jobs are stopped. {failure.why}")
-    if (
-        not serving.build
-        or not isinstance(serving.generation, str)
-        or not product.matches_revision(serving.settings_revision, lane.lane)
-    ):
+    start = own_background_service(lane, serving, product, None)
+    if start is None:
         return Stop("Production must confirm the serving build and settings before it can resume scheduled jobs.")
     earlier = judged.control_roles.earlier if judged.control_roles is not None else None
     if earlier is not None and earlier.container == serving.container:
@@ -269,15 +292,7 @@ def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) ->
     use = prepared(judged, serving.data_set, None, product, done)
     if not isinstance(use, DataSetUse):
         return use or Stop("Production scheduled jobs need the serving instance's paired data.")
-    target = LaneBuild(
-        product=lane.product,
-        lane=lane.lane,
-        build=serving.build,
-        run=product.run_for(lane.lane),
-        settings_revision=serving.settings_revision,
-    )
-    start = StartBackgroundService(target, serving.container, use, product.background_command(lane.lane), serving.generation)
-    return reconcile_background_service(judged, start, done)
+    return reconcile_background_service(judged, replace(start, use=use), done)
 
 
 def decide_end(

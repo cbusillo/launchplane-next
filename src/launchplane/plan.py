@@ -610,6 +610,11 @@ def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
     )
 
 
+# One wrong answer about a page never decides anything. Each failure gets its own second look.
+def was_page_just_read_again(done: tuple[Event, ...]) -> bool:
+    return bool(done) and isinstance(done[-1], ReadPageAgain)
+
+
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         jobs_started = jobs_require_service(move, serving)
@@ -618,7 +623,7 @@ def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | N
         only_winner = move.lane.instances == (serving,) and not move.first_production and not reopened
         if failure.unconfirmed or ((jobs_started or only_winner) and move.backup_registration is not None):
             return ReadPageAgain(failure.why, once=move.backup_registration is not None)
-        if (jobs_started or move.placed_data) and not any(isinstance(event, ReadPageAgain) for event in move.done):
+        if not was_page_just_read_again(move.done):
             return ReadPageAgain(failure.why, once=True)
         if move.gate.verdict is Verdict.COMMITTED:
             why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"

@@ -1847,7 +1847,8 @@ class Lanes:
                 return steps.CheckRefused(action.to, refusal)
             closed = self.proxy.read().route_of(action.web_address)
             host = closed.public_host or action.web_address
-            if failure := self.proxy.why_web_address_fails(host, BACK_SOON):
+            # A refusal here stops a good site, so one missed answer is asked again.
+            if self.proxy.why_web_address_fails(host, BACK_SOON) and (failure := self.proxy.why_web_address_fails(host, BACK_SOON)):
                 return steps.CheckRefused(action.to, failure.why)
             if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
                 return steps.CheckRefused(action.to, "The gate could not confirm the checked site. The route stays closed.")
