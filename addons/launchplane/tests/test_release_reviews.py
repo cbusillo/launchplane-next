@@ -7230,7 +7230,7 @@ class TestReleaseReviews(HttpCase):
         )
         return source, reading
 
-    def _check_what_may_still_run(self, lane: LaneReading, pair: DataSet, origin: tuple[RunningInstance, str], fix: str) -> None:
+    def _check_what_may_still_run(self, lane: LaneReading, pair: DataSet, origin: tuple[RunningInstance, object], fix: str) -> None:
         def running(found: DataSet) -> DataSet:
             servers = tuple(server.model_copy(update={"state": InstanceState.RUNNING}) for server in found.databases)
             return found.model_copy(update={"databases": servers})
