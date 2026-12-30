@@ -495,13 +495,15 @@ class TestReleaseReviews(HttpCase):
             with self.subTest(claimed=claimed), cast(TestCase, self).assertRaisesRegex(Refused, escape(RELEASES_ITSELF)):
                 asking.create(ask)
 
-        stuck = self._as_self_release().create(
-            ask | {"work": Work.RESTART, "stands": Stands.WORKING, "needs_operator": True, "waiting_for": "Director"}
-        )
+        self.env["launchplane.lane.registration"].create([{"product_id": self.product.id, "name": "production"}])
+        stuck = self._as_self_release().create(ask | {"work": Work.RESTART, "needs_operator": True, "waiting_for": "Director"})
         site = records(self.env, HomeProduct).browse(self.product.ids).with_user(self._director())
         with cast(TestCase, self).assertRaisesRegex(UserError, escape(RELEASES_ITSELF)):
             site.restart_web()
         self.assertTrue(stuck.needs_operator)
+        stuck.write({"needs_operator": False, "waiting_for": False})
+        self.assertNotIn(stuck.id, [row.id for row in self.store.next_up()])
+        self.assertIsNone(self.store.take_up(stuck.ids[0]))
 
     def _serving_control(self) -> RunningInstance:
         product = self.product

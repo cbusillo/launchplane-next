@@ -21,7 +21,7 @@ from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, Proxy, ReleaseRecov
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, position_at_switch
-from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control
+from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control, is_own_production
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
@@ -2089,7 +2089,7 @@ class RequestStore:
                 lambda row: row.stands == Stands.WORKING or not works_on_a_copy(str(row.work)) or self.ready_for_turn(row, now)
             )
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
-            ready = [row for row in heads if not is_host_control_request(row) and self.ready_for_turn(row, now)]
+            ready = [row for row in heads if not is_own_production(row.product, row.lane) and self.ready_for_turn(row, now)]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             held_back = self.held_back_after_crashes(env, now)
             requests = [readable_request(row) for row in ready if row not in held_back]
@@ -2188,7 +2188,11 @@ class RequestStore:
 
     def passes_over(self, row: MoveRequest) -> bool:
         try:
-            return is_host_control_request(row) or another_production_request_goes_first(row) or self.end_overtaken_check(row)
+            return (
+                is_own_production(row.product, row.lane)
+                or another_production_request_goes_first(row)
+                or self.end_overtaken_check(row)
+            )
         except ProductError as error:
             self.wait_for_administrator(row, str(error))
             return True
