@@ -167,6 +167,8 @@ class Users(models.Model):
         linked.flush_recordset()
         roles = {"group_ids": [fields.Command.set(director["group_ids"].ids)], "action_id": director["action_id"].id}
         users.create(identity | roles | {"name": claims["name"], "login": claims["preferred_username"]})
+        # Left for later, the new account's picture would be saved as nobody, which fails.
+        users.env.flush_all()
 
     def _normalize_authentik_validation(self, validation: dict[str, Any]) -> dict[str, Any]:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast

@@ -7,7 +7,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 
-from odoo import models
+from odoo import api, models
 from odoo.addons.authentik_sso.tests.fixtures.id_tokens import AuthentikSigner, application_claims
 from odoo.exceptions import AccessDenied, AccessError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -104,9 +104,11 @@ class TestClientSignin(TransactionCase):
     def _signin(self, invitation: str | None = None, /, **claims: object) -> str:
         users: Any = self.env["res.users"]
         validation = {"sub": "new-company-subject", "name": "Provider display name", "groups": ["Launchplane Clients"], **claims}
-        return users._auth_oauth_signin(
-            self.provider.id, validation, {"access_token": "fixture-only", "state": json.dumps({"t": invitation})}
-        )
+        state = {"access_token": "fixture-only", "state": json.dumps({"t": invitation})}
+        # On the real page nobody is signed in, and what is still to be saved when a savepoint ends is saved as nobody.
+        nobody: Any = api.Environment
+        with patch.object(self.env.transaction, "default_env", nobody(self.env.cr, None, {})):
+            return users._auth_oauth_signin(self.provider.id, validation, state)
 
     def test_first_verified_signin_uses_one_named_contact_across_products(self) -> None:
         partners = self.env["res.partner"]
