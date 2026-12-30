@@ -308,11 +308,10 @@ class TestClientQuestions(ClientBarCase):
         change, release = 2 * self.change.ids[0], 2 * self.review.ids[0] + 1
         self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
         with patch.object(client_questions, "send_decision") as sent:
-            for question, button in ((change, "action_retry"), (release, "action_retry"), (change, "action_release_now")):
+            for question, button in ((change, "action_retry"), (release, "action_retry"), (change, "action_change_time")):
                 self.assertIn("error", self._call("launchplane.client.question", button, [question]), button)
             forged: dict[str, Any] = {"question": change, "kind": "release", "decision": "release_now"}
-            window = self._call("launchplane.client.answer", "create", [forged])["result"]
-            self.assertIn("error", self._call("launchplane.client.answer", "action_send", window, context={"reason": "Now"}))
+            self.assertIn("error", self._call("launchplane.client.answer", "create", [forged]))
             sent.assert_not_called()
         self.env.invalidate_all()
         self.assertFalse(self.change.finished or self.review.decision)

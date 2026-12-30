@@ -22,7 +22,6 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
 from odoo import api, fields, http, models
@@ -58,7 +57,14 @@ from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
-from launchplane.guest_backup import GuestArchiveDamaged, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
+from launchplane.guest_backup import (
+    OTHER_BACKUP,
+    GuestArchiveDamaged,
+    GuestBackup,
+    GuestBackupError,
+    GuestBackupTaskFailed,
+    GuestSnapshotPending,
+)
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -120,15 +126,18 @@ from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
+    client_bar,
     control_request,
     event_intake,
     hotfix,
+    late_releases,
     moves,
     operations,
     preview_idle,
     production_secrets,
     recovery,
     release_reviews,
+    release_schedule,
     release_start,
     requests,
     rollback,
@@ -310,8 +319,10 @@ class TestReleaseReviews(HttpCase):
     def _sign_in(self, user: models.BaseModel) -> None:
         self.authenticate(user["login"], user["login"])  # pyright: ignore[reportUnknownMemberType]
 
-    def _post(self, decision: str, *, reason: str = "", token: bool = True, number: int | None = None) -> Response:
-        data = {"decision": decision, "reason": reason}
+    def _post(
+        self, decision: str, *, reason: str = "", token: bool = True, number: int | None = None, release_at: datetime | None = None
+    ) -> Response:
+        data = {"decision": decision, "reason": reason} | ({"release_at": str(release_at)} if release_at else {})
         if token:
             data["csrf_token"] = self.csrf_token()
         return self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -345,18 +356,17 @@ class TestReleaseReviews(HttpCase):
     def _record(self, number: int | None = None) -> dict[str, Any]:
         asked = [2 * (number or self.number) + 1]
         shown = ["headline", "state", "told", "said", "details", "source_link"]
-        offered = ["can_agree", "can_refuse", "can_release_now", "can_retry", "can_undo"]
+        offered = ["can_agree", "can_refuse", "can_change_time", "can_retry", "can_undo"]
         return self._call("launchplane.client.question", "read", asked, shown + offered)["result"][0]
 
     def _press(self, button: str, number: int | None = None) -> dict[str, Any]:
         return self._call("launchplane.client.question", button, [2 * (number or self.number) + 1])
 
     def _window(self, answer: str, number: int | None = None) -> dict[str, Any]:
-        button = {"accept": "action_agree", "reject": "action_refuse"}.get(answer, "action_release_now")
+        button = {"accept": "action_agree", "reject": "action_refuse"}[answer]
         opened = self._press(button, number)["result"]
-        return self._call("launchplane.client.answer", "read", [opened["res_id"]], ["means", "possible", "can_release_now"])[
-            "result"
-        ][0]
+        shown = ["means", "start", "starts", "hours", "night_at", "pick_at", "replaces"]
+        return self._call("launchplane.client.answer", "read", [opened["res_id"]], shown)["result"][0]
 
     def _send(self, window: dict[str, Any], reason: str = "") -> dict[str, Any]:
         # As Odoo's form does: it saves the window first, then presses the button with what was typed.
@@ -391,53 +401,57 @@ class TestReleaseReviews(HttpCase):
                     self.assertEqual(record["said"] or "", reason)
                 review.write({"decision": False, "reason": False})
 
-    def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
-        contact = self.client["partner_id"]
-        contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id, "tz": "America/New_York"})
-        self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading),
-        ):
-            opening = (datetime.now(UTC) + timedelta(days=1)).replace(hour=22, minute=0, second=0, microsecond=123456)
-            with patch.object(ReleaseReview, "_release_at", return_value=opening):
-                scheduled = self._window("accept")
-            self.assertTrue(scheduled["can_release_now"])
-            local = opening.astimezone(ZoneInfo("America/New_York"))
-            self.assertIn(local.strftime("%I:%M %p").lstrip("0"), scheduled["means"])
-            contact.write({"launchplane_release_calendar_id": False})
-            now = self._window("accept")
-            self.assertIn("right away", now["means"])
-            self.assertEqual((now["possible"], now["can_release_now"]), (True, False))
-            self.assertIn(BUILD, self._record()["details"])
-            self._accept_immediate_release()
+    def _busy_all_day(self) -> None:
+        day = {"hour_from": 0, "hour_to": 24}
+        calendar = self.env["resource.calendar"].create(
+            {"name": "Always open", "attendance_ids": [fields.Command.create({"dayofweek": str(n), **day}) for n in range(7)]}
+        )
+        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "America/New_York"})
 
-    def test_calendar_without_a_release_window_disables_plain_accept_but_keeps_the_reasoned_override(self) -> None:
-        self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+    def test_accept_offers_the_night_first_only_while_the_site_is_busy(self) -> None:
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
-            patch.object(ReleaseReview, "_release_at", side_effect=Refused("No release window.")),
         ):
-            accept = self._window("accept")
-            sooner = self._window("release_now")
-        self.assertEqual((accept["possible"], accept["can_release_now"]), (False, True))
-        self.assertIn("Exactly this version", sooner["means"])
+            quiet = self._window("accept")
+            self.assertEqual((quiet["start"], quiet["hours"]), ("now", False))
+            self.assertIn("right away", quiet["starts"])
+            self._busy_all_day()
+            busy = self._window("accept")
+            self.assertEqual((busy["start"], busy["hours"]), ("night", "during"))
+            self.assertIn("2:00 AM", busy["starts"].replace("\u202f", " "))
+            self._call("launchplane.client.answer", "write", [busy["id"]], {"start": "now"})
+            self.assertNotIn("error", self._send(busy))
+        self.env.invalidate_all()
+        row = records(self.env, ReleaseReview).browse(self.number)._request()  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(row.release_at)
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
 
-    def test_after_hours_plain_accept_says_it_starts_now_and_needs_no_override(self) -> None:
-        self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+    def test_an_accepted_release_waits_for_the_time_in_the_window(self) -> None:
         self._sign_in(self.client)
-        outside = datetime.now(UTC) - timedelta(seconds=5)
+        self._busy_all_day()
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
-            patch.object(ReleaseReview, "_release_at", return_value=outside),
         ):
-            accept = self._window("accept")
-        self.assertEqual((accept["possible"], accept["can_release_now"]), (True, False))
-        self.assertIn("Exactly this version goes live right away", accept["means"])
-        self.assertIn("offline", accept["means"])
+            window = self._window("accept")
+            self.assertNotIn("error", self._send(window))
+        self.env.invalidate_all()
+        row = records(self.env, ReleaseReview).browse(self.number)._request()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(str(row.release_at), window["night_at"])
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertEqual(row.retry_at, row.release_at)
+
+    def test_a_repeated_accept_with_another_time_is_not_answered_as_if_it_counted(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+            at = cast(datetime, row.release_at)
+            self.assertEqual(self._post("accept", release_at=at).status_code, 200)
+            self.assertEqual(self._post("accept", release_at=at + timedelta(hours=1)).status_code, 409)
+            self.assertEqual(self._post("accept").status_code, 409)
+        self.assertEqual(row.release_at, at)
 
     def test_control_cancel_waits_for_the_gate_before_ending_the_request(self) -> None:
         original = self._serving_control()
@@ -709,18 +723,7 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(row.wait_reason)
             self.assertIn(client_time(self.client["partner_id"], release), row.client_progress or "")
 
-    def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
-        self.client["partner_id"].write({"launchplane_release_any_time": True})
-        self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading),
-        ):
-            accept = self._window("accept")
-            self.assertEqual((accept["possible"], accept["can_release_now"]), (True, False))
-            self._accept_immediate_release()
-
-    def test_measured_pause_is_plain_text_alongside_after_hours_acceptance(self) -> None:
+    def test_the_accept_window_says_how_long_the_site_was_offline_last_time(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         previous = review["baseline_id"]
         previous.stands = Stands.WORKING
@@ -734,81 +737,20 @@ class TestReleaseReviews(HttpCase):
         previous.stands = Stands.DONE
         self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
         self._sign_in(self.client)
-        opening = started + timedelta(hours=1)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
-            patch.object(ReleaseReview, "_release_at", return_value=opening),
         ):
             measured_before = self._window("accept")
             previous.release_pause_seconds = 0
             ordinary = self._window("accept")
         self.assertIn(f"{measured} seconds", measured_before["means"])
         self.assertNotIn(f"{measured} seconds", ordinary["means"])
-        for shown in (measured_before, ordinary):
-            self.assertIn(client_time(self.client["partner_id"], opening), shown["means"])
-            self.assertEqual((shown["possible"], shown["can_release_now"]), (True, True))
-
-    def _accept_immediate_release(self) -> None:
-        accepted = self._post("accept")
-        self.assertEqual(accepted.status_code, 202, accepted.text)
-        row = records(self.env, MoveRequest).browse(accepted.json()["request"])
-        now = datetime.now(UTC)
-        self.assertEqual(self.store.release_window(str(row.generation), now), now)
-
-    def test_client_hours_follow_the_calendar_timezone_and_keep_the_request_waiting(self) -> None:
-        calendar = self.env["resource.calendar"].create(
-            {
-                "name": "Fixture business hours",
-                "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
-            }
-        )
-        contact = self.client["partner_id"]
-        contact.write({"launchplane_release_calendar_id": calendar.id, "tz": False})
-        review = records(self.env, ReleaseReview).browse(self.number)
-        during = datetime(2026, 12, 7, 17, tzinfo=UTC)
-        after = datetime(2026, 12, 7, 22, tzinfo=UTC)
-        self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
-        contact["tz"] = "America/Los_Angeles"
-        self.assertEqual(review._release_at(during), after + timedelta(hours=3))  # pyright: ignore[reportPrivateUsage]
-        contact["tz"] = "America/New_York"
-        self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(review._release_at(after), after)  # pyright: ignore[reportPrivateUsage]
-        row = records(self.env, MoveRequest).create(
-            {"product": self.product.name, "lane": "production", "work": Work.MOVE, "release_review_id": review.id}
-        )
-        self.assertTrue(self.store.wait_for_release_hours(row, during.replace(tzinfo=None)))
-        self.assertEqual(row.retry_at, after.replace(tzinfo=None))
-        self.assertFalse(row["attempt_ids"])
-
-    def test_client_release_now_requires_and_records_the_reason(self) -> None:
-        self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", side_effect=self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading),
-        ):
-            self.assertEqual(self._post("release_now").status_code, 422)
-            accepted = self._post("release_now", reason="The store is closed early today.")
-        self.assertIn(accepted.status_code, (200, 202), accepted.text)
-        review = records(self.env, ReleaseReview).browse(self.number)
-        self.assertTrue(review.release_now)
-        self.assertEqual(review["decided_by_id"], self.client)
-        self.assertEqual(review.reason, "The store is closed early today.")
-        calendar = self.env["resource.calendar"].create(
-            {"name": "Open Monday", "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})]}
-        )
-        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
-        during = datetime(2026, 12, 7, 12, tzinfo=UTC)
-        row = review._request()  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(self.store.release_window(str(row.generation), during), during)
 
     def _accept_scheduled_release(self) -> MoveRequest:
-        opening = datetime.now(UTC) + timedelta(hours=2)
-        with (
-            patch.object(release_reviews, "observe", return_value=self.reading),
-            patch.object(ReleaseReview, "_release_at", return_value=opening),
-        ):
-            accepted = self._post("accept")
+        picked = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=2)
+        with patch.object(release_reviews, "observe", return_value=self.reading):
+            accepted = self._post("accept", release_at=picked)
         self.assertEqual(accepted.status_code, 202, accepted.text)
         return records(self.env, MoveRequest).browse(accepted.json()["request"])
 
@@ -833,7 +775,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
             row = self._accept_scheduled_release()
-        row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        row.release_at = row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
         taken = self.store.take_up(row.ids[0])
         if taken is None:
             raise AssertionError("The worker did not take the release.")
@@ -864,46 +806,141 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row["rollback_to_id"], fixture.target)
         self.assertIsNotNone(self.store.take_up(row.ids[0]))
 
-    def test_client_can_bring_forward_the_same_accepted_release_with_a_saved_reason(self) -> None:
+    def _change_time(self, **values: object) -> dict[str, Any]:
+        opened = self._press("action_change_time")
+        if "error" in opened:
+            return opened
+        window = [opened["result"]["res_id"]]
+        self._call("launchplane.release.schedule", "write", window, values)
+        return self._call("launchplane.release.schedule", "action_save", window)
+
+    def test_whoever_accepted_can_move_their_release_or_start_it_now(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
             row = self._accept_scheduled_release()
             review: ReleaseReview = row["release_review_id"]
-            accepted_at = review["decided_at"]
-            generation = str(row.generation)
-            proof = self.store.accepted_release(generation)
-            self.assertIsNotNone(proof)
-            self.assertTrue(row.retry_at)
-            self.assertTrue(self._record()["can_release_now"])
-            self.assertIn("error", self._send(self._window("release_now"), " "))
-            reason = "The store closed early."
-            with patch.object(release_reviews, "observe") as observe:
-                self.assertEqual(self._post("release_now", reason="  ").status_code, 422)
-                with patch.object(process_secrets, "secrets_seen", return_value=frozenset({"fixture-secret-value"})):
-                    self.assertEqual(self._post("release_now", reason="Contains fixture-secret-value").status_code, 422)
-                response = self._post("release_now", reason=reason)
-                observe.assert_not_called()
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()["request"], row.id)
-            self.assertEqual(response.json()["reason"], reason)
-            self.assertEqual(review.reason, reason)
-            self.assertEqual(review["decided_by_id"], self.client)
-            self.assertEqual(review["decided_at"], accepted_at)
-            self.assertEqual(self.store.accepted_release(generation), proof)
-            self.assertFalse(row.retry_at)
-            self.assertFalse(row.waiting_for)
-            calendar = self.env["resource.calendar"].create(
-                {
-                    "name": "Open Monday",
-                    "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
-                }
-            )
-            self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
-            during = datetime(2026, 12, 7, 12, tzinfo=UTC)
-            self.assertEqual(self.store.release_window(generation, during), during)
-            self.assertIsNotNone(self.store.take_up(row.ids[0]))
-            self.assertEqual(self._post("release_now", reason=reason).status_code, 200)
-            self.assertEqual(self._post("release_now", reason="A different reason.").status_code, 409)
+            decided = (review["decided_at"], review["decided_by_id"], self.store.accepted_release(str(row.generation)))
+            self.assertTrue(self._record()["can_change_time"])
+            later = cast(datetime, row.release_at) + timedelta(days=1)
+            self.assertNotIn("error", self._change_time(start="pick", pick_at=str(later)))
+            self.env.invalidate_all()
+            self.assertEqual((row.release_at, row.retry_at, row.waiting_for), (later, later, "Release window"))
+            self.assertIsNone(self.store.take_up(row.ids[0]))
+            past = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=1)
+            self.assertIn("error", self._change_time(start="pick", pick_at=str(past)))
+            self.assertNotIn("error", self._change_time(start="now"))
+        self.env.invalidate_all()
+        self.assertEqual((row.release_at, row.retry_at, row.waiting_for), (False, False, False))
+        kept = (review["decided_at"], review["decided_by_id"], self.store.accepted_release(str(row.generation)))
+        self.assertEqual(kept, decided)
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        self.assertFalse(self._record()["can_change_time"])
+
+    def test_the_time_cannot_change_once_the_release_started_even_from_an_open_window(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        window = [self._press("action_change_time")["result"]["res_id"]]
+        started = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(seconds=1)
+        row.write({"release_at": started, "retry_at": started})
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        self._call("launchplane.release.schedule", "write", window, {"start": "now"})
+        self.assertIn("error", self._call("launchplane.release.schedule", "action_save", window))
+        self.assertIn("error", self._press("action_change_time"))
+        self.env.invalidate_all()
+        self.assertEqual((row.stands, row.release_at), (Stands.WORKING, started))
+
+    def test_starting_now_still_waits_for_a_hold(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        self.product.write({"releases_held": True})
+        self.assertNotIn("error", self._change_time(start="now"))
+        self.assertTrue(self._record()["can_change_time"], "The worker hasn't looked at it yet.")
+        self.env.invalidate_all()
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self.assertEqual((row.stands, row.error), (Stands.WAITING, RELEASE_HELD))
+        self.assertTrue(self._record()["can_change_time"], "It hasn't started, so its time can still change.")
+        later = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=5)
+        self.assertNotIn("error", self._change_time(start="pick", pick_at=str(later)))
+        self.env.invalidate_all()
+        self.assertEqual((row.release_at, row.retry_at), (later, later))
+
+    def test_an_older_window_never_undoes_a_newer_choice_of_time(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        older = [self._press("action_change_time")["result"]["res_id"]]
+        later = cast(datetime, row.release_at) + timedelta(days=1)
+        self.assertNotIn("error", self._change_time(start="pick", pick_at=str(later)))
+        self._call("launchplane.release.schedule", "write", older, {"start": "now"})
+        self.assertIn("error", self._call("launchplane.release.schedule", "action_save", older))
+        self.env.invalidate_all()
+        self.assertEqual(row.release_at, later)
+
+    def test_a_key_cannot_change_when_a_release_goes_live(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        window = [self._press("action_change_time")["result"]["res_id"]]
+        with patch.object(release_schedule, "has_browser_session", return_value=False):
+            self.assertIn("error", self._press("action_change_time"))
+            self.assertIn("error", self._call("launchplane.release.schedule", "action_save", window))
+        self.assertTrue(row.release_at)
+
+    def test_a_client_cannot_read_another_sites_hours_through_the_window(self) -> None:
+        self._sign_in(self.client)
+        hidden = self.product.copy({"name": "someone-elses", "client_id": self.other["partner_id"].id})
+        created = self._call("launchplane.client.answer", "create", [{"question": 1, "decision": "accept", "product_id": hidden.id}])
+        read = self._call("launchplane.client.answer", "read", created["result"], ["starts", "hours"])
+        self.assertIn("error", read)
+
+    def test_asking_again_keeps_the_time_the_client_picked_while_it_is_ahead(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        review: ReleaseReview = row["release_review_id"]
+        self.store.cancel(row.ids[0], self.env.uid)
+        row.ended_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1)
+        for picked, expected in (
+            (row.release_at, row.release_at),
+            (datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1), False),
+        ):
+            row.release_at = picked
+            intent = self._testing_request(BUILD)
+            intent.record_end(Stands.DONE)
+            with self.subTest(expected=expected):
+                release_reviews.retry_accepted_release(self.store, review, intent)
+                again = review._request()  # pyright: ignore[reportPrivateUsage]
+                self.assertNotEqual(again, row)
+                self.assertEqual(again.release_at, expected)
+            again.write({"stands": Stands.REPLACED, "release_review_id": False})
+
+    def test_asking_twice_for_the_same_time_is_one_release(self) -> None:
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        at = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
+        asked = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=BUILD,
+            release_changes="New invoice layout",
+            release_at=at,
+        )
+        scope = (self.product.ids[0], director["partner_id"].id)
+        first = self.store.admit(asked, director.ids[0], "first", release_scope=scope)
+        self.assertEqual(first.release_at, at)
+        self.assertEqual(self.store.admit(asked, director.ids[0], "second", release_scope=scope).id, first.id)
+        self.assertEqual(self.store.admit(asked, director.ids[0], "first", release_scope=scope).id, first.id)
+        other = asked.model_copy(update={"release_at": at + timedelta(hours=1)})
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(other, director.ids[0], "third", release_scope=scope)
+
+    def test_a_picked_time_never_holds_up_testing(self) -> None:
+        intent = self._testing_request(BUILD)
+        intent.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        self.assertIsNotNone(self.store.take_up(intent.ids[0]))
 
     def _kept_acceptance(self, review: ReleaseReview) -> ReleaseReview:
         return records(self.env, ReleaseReview).search([("reopened_review_id", "=", review.id)]).ensure_one()
@@ -938,10 +975,9 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "observe", return_value=self.reading),
         ):
             first = self._accept_scheduled_release()
-            self.assertEqual(self._post("release_now", reason="We closed early.").status_code, 200)
             self.assertEqual(self._post("reject", reason="Not this week.").status_code, 200)
             kept = self._kept_acceptance(review)
-            self.assertEqual((kept.release_now, kept.reason), (True, "We closed early."))
+            self.assertEqual((kept.decision, kept["decided_by_id"]), ("accept", self.client))
             reopened = self._post("undo_rejection").json()["review"]
             shown = current_review(records(self.env, ReleaseReview), self.product, self.client["partner_id"])
             self.assertEqual((shown.id, shown.decision), (reopened, False))
@@ -1030,66 +1066,76 @@ class TestReleaseReviews(HttpCase):
             self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
             refused()
 
-    def test_started_release_hides_release_now_and_refuses_a_stale_form(self) -> None:
-        self._sign_in(self.client)
-        with patch.object(release_reviews, "call_operation", self._socket):
-            row = self._accept_scheduled_release()
-            row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
-            taken = self.store.take_up(row.ids[0])
-            if taken is None:
-                raise AssertionError("The worker did not take the scheduled release.")
-            opening = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
-            with patch.object(self.store, "next_release_at", return_value=opening):
-                self.store.leave_open(taken.attempt, "Wait for business hours.", waiting_for="Release window")
-            self.assertFalse(self._record()["can_release_now"])
-            self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
-            review: ReleaseReview = row["release_review_id"]
-            self.assertFalse(review.release_now)
-            self.assertEqual(row.retry_at, opening.replace(tzinfo=None))
+    def _newer_review(self) -> tuple[ReleaseReview, ReleaseReading]:
+        build = f"fixture@sha256:{'d' * 64}"
+        tested = self._testing_request(build, requested=False)
+        tested.write({"stands": Stands.DONE, "release_verdict": "committed", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+        self._passed(self.backup, build)
+        reading = replace(self.reading, proof=replace(self.proof, build=build), testing=str(tested.generation))
+        with patch.object(release_reviews, "observe", return_value=reading):
+            number = release_reviews.prepare_review(self.env, self.product, build, "Newer version")
+        review = records(self.env, ReleaseReview).browse(number)
+        review.emailed_at = datetime.now(UTC).replace(tzinfo=None)
+        return review, reading
 
-    def test_the_accepting_client_can_advance_an_unstarted_replacement(self) -> None:
+    def test_a_newer_version_takes_a_planned_releases_time_when_the_client_says_yes(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
-            row = self._accept_scheduled_release()
-            row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
-            taken = self.store.take_up(row.ids[0])
-            if taken is None:
-                raise AssertionError("The worker did not take the scheduled release.")
-            original = self.production_source.container
-            row.release_original = original
-            self.store.end(
-                taken.attempt,
-                Stands.FAILED,
-                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": NOT_FINISHED},
-                NOT_FINISHED,
-                decided=Verdict.NONE,
-            )
-            retry: MoveRequest = row["replaced_by_id"]
-            opening = datetime.now(UTC) + timedelta(hours=1)
-            with patch.object(ReleaseReview, "_release_at", return_value=opening):
-                self.assertIsNone(self.store.take_up(retry.ids[0]))
-            window = self._window("release_now")
-            self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
-            self.assertNotIn("error", self._send(window, "We closed early."))
-            self.env.invalidate_all()
-            self.assertFalse(retry.retry_at)
-            self.assertEqual(row.stands, Stands.FAILED)
+            planned = self._accept_scheduled_release()
+            newer, reading = self._newer_review()
+            with patch.object(release_reviews, "observe", return_value=reading):
+                self.assertEqual(self._post("accept", number=newer.ids[0]).status_code, 409, "Nobody agreed to replace it.")
+                self.assertEqual(planned.stands, Stands.WAITING)
+                window = self._window("accept", newer.ids[0])
+                self.assertEqual((window["start"], window["pick_at"]), ("pick", str(planned.release_at)))
+                self.assertIn(client_time(self.client["partner_id"], cast(datetime, planned.release_at)), window["means"])
+                self.assertNotIn("error", self._send(window))
+        self.env.invalidate_all()
+        row = newer._request()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((row.stands, row.release_at, row.retry_at), (Stands.WAITING, planned.release_at, planned.release_at))
+        self.assertEqual((planned.stands, planned["replaced_by_id"]), (Stands.REPLACED, row))
+        self.assertIsNone(self.store.take_up(planned.ids[0]))
 
-    def test_release_now_cannot_override_a_hold_or_be_used_by_another_account(self) -> None:
+    def test_a_window_with_the_old_time_never_replaces_a_release_that_was_moved(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            planned = self._accept_scheduled_release()
+            newer, reading = self._newer_review()
+            with patch.object(release_reviews, "observe", return_value=reading):
+                window = self._window("accept", newer.ids[0])
+                planned.release_at = cast(datetime, planned.release_at) + timedelta(days=1)
+                self.assertIn("error", self._send(window))
+        self.env.invalidate_all()
+        self.assertEqual((planned.stands, newer.decision), (Stands.WAITING, False))
+
+    def test_a_planned_release_that_changed_behind_the_window_is_never_replaced(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            planned = self._accept_scheduled_release()
+            newer, reading = self._newer_review()
+            with patch.object(release_reviews, "observe", return_value=reading):
+                window = self._window("accept", newer.ids[0])
+                planned.write({"release_at": False, "retry_at": False})
+                self.assertIsNotNone(self.store.take_up(planned.ids[0]))
+                self.assertIn("error", self._send(window))
+        self.env.invalidate_all()
+        self.assertEqual((planned.stands, newer.decision), (Stands.WORKING, False))
+
+    def test_nobody_else_can_change_when_a_clients_release_goes_live(self) -> None:
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
             row = self._accept_scheduled_release()
-            opening = row.retry_at
-            self.product.write({"releases_held": True})
-            self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 409)
-            self.product.write({"releases_held": False})
-            self._sign_in(self.other)
-            self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 404)
-            self.other.write({"partner_id": self.client["partner_id"].id})
-            self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 409)
-            review: ReleaseReview = row["release_review_id"]
-            self.assertFalse(review.release_now)
-            self.assertEqual(row.retry_at, opening)
+        at = row.release_at
+        self._sign_in(self.other)
+        self.assertIn("error", self._press("action_change_time"))
+        self.other.write({"partner_id": self.client["partner_id"].id})
+        self.assertFalse(self._record()["can_change_time"])
+        self.assertIn("error", self._press("action_change_time"))
+        forged = {"request_id": row.id, "product_id": self.product.id, "start": "now"}
+        window = self._call("launchplane.release.schedule", "create", [forged])["result"]
+        self.assertIn("error", self._call("launchplane.release.schedule", "action_save", window))
+        self.env.invalidate_all()
+        self.assertEqual(row.release_at, at)
 
     def _finish_testing(self, row: MoveRequest, reading: ReleaseReading | Exception, *, done: bool = True) -> None:
         taken = self.store.take_up(row.ids[0])
@@ -1583,6 +1629,39 @@ class TestReleaseReviews(HttpCase):
         row = self._testing_request(BUILD, lane="production")
         self.assertTrue(requests.is_unopened_release(row))
         return row
+
+    def test_one_yes_never_leads_to_two_releases(self) -> None:
+        admin = self._director()
+        self.product.write({"client_id": admin["partner_id"].id})
+        first = self._request_release_again("planned")
+        first.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        self._open_release(first, self.reading)
+        asked = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=f"fixture@sha256:{'d' * 64}",
+            release_changes="Newer",
+            release_at=cast(datetime, first.release_at).replace(tzinfo=UTC),
+        )
+        agreed = asked.model_copy(update={"release_replaces": first.id})
+        director, scope = admin.ids[0], (self.product.ids[0], admin["partner_id"].id)
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(asked, director, "unasked", release_scope=scope)
+        first.write({"attempt_ids": [fields.Command.create({})]})
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(agreed, director, "too-late", release_scope=scope)
+        first["attempt_ids"].unlink()
+        self.assertEqual(first.stands, Stands.WAITING)
+        newer = records(self.env, MoveRequest).browse(self.store.admit(agreed, director, "agreed", release_scope=scope).id)
+        self.assertEqual((first.stands, first["replaced_by_id"], newer.stands), (Stands.REPLACED, newer, Stands.WAITING))
+        self.assertIsNone(self.store.take_up(first.ids[0]))
+        self.assertEqual(
+            self.store.admit(agreed, director, "agreed", release_scope=scope).id, newer.id, "A repeated yes is one release."
+        )
+        newer.record_end(Stands.CANCELLED)
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.admit(agreed, director, "gone", release_scope=scope)
 
     def test_a_hotfix_goes_ahead_of_a_release_that_has_not_opened(self) -> None:
         _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
@@ -3141,10 +3220,7 @@ class TestReleaseReviews(HttpCase):
         accepted = AcceptedRelease(proof, RequestStore.description(self.product), str(self.production_source.build), retry=False)
         lanes = BedLanes(Mock(), Mock(), self.store)
         backup = Mock()
-        with (
-            patch.object(self.store, "release_permission", return_value=None),
-            patch.object(lanes, "require_release_window"),
-        ):
+        with patch.object(self.store, "release_permission", return_value=None):
             with cast(TestCase, self).assertRaisesRegex(Stopped, "fresh production data"):
                 lanes.require_release_start(accepted, self.production_source, "release", backup)
             backup.assert_not_called()
@@ -3512,23 +3588,15 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=reading),
         ):
-            answer = self._post("accept", number=review.ids[0])
+            after = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+            answer = self._post("accept", number=review.ids[0], release_at=after.replace(tzinfo=None))
         self.assertEqual(answer.status_code, 202, answer.text)
         release = records(self.env, MoveRequest).browse(answer.json()["request"])
         self.assertEqual(release.build, BUILD)
         self.assertFalse(release["accepted_backup_id"])
-        calendar = self.env["resource.calendar"].create(
-            {
-                "name": "Fixture business hours",
-                "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
-            }
-        )
-        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
-        during = datetime(2026, 12, 7, 12, tzinfo=UTC)
-        after = datetime(2026, 12, 7, 17, tzinfo=UTC)
         later = f"fixture@sha256:{'c' * 64}"
         with patch("odoo.addons.launchplane.store.datetime") as clock:
-            clock.now.return_value = during
+            clock.now.return_value = after - timedelta(minutes=1)
             self.assertIsNone(self.store.take_up(release.ids[0]))
         self._testing_request(later).write({"stands": Stands.DONE})
         with patch("odoo.addons.launchplane.store.datetime") as clock:
@@ -3539,17 +3607,11 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The accepted website release could not be read.")
         self.assertEqual(accepted.invitation.build, BUILD)
         check = Mock(side_effect=RefreshWaiting("Waiting for its checked PBS backup.", "Launchplane"))
-        with patch.object(self_move, "datetime") as executor_clock:
-            executor_clock.now.return_value = during
-            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
-                lanes.require_release_start(accepted, active, str(release.generation), check)
-            check.assert_not_called()
-            executor_clock.now.return_value = after
-            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
-                lanes.require_release_start(accepted, active, str(release.generation), check)
-            check.assert_called_once()
-            check.side_effect = None
-            self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
+        with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+            lanes.require_release_start(accepted, active, str(release.generation), check)
+        check.assert_called_once()
+        check.side_effect = None
+        self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
 
     def test_checked_backup_does_not_close_production_while_another_guest_backs_up(self) -> None:
         facts = self.snapshot.facts
@@ -3568,8 +3630,162 @@ class TestReleaseReviews(HttpCase):
         ):
             serving = self.production_source
             lanes.require_guest_release_backup(guest, target, lane, serving, self.proof.registration, Mock(generation="release"))
-        self.assertEqual(waiting.exception.actor, "Launchplane")
+        self.assertEqual((waiting.exception.actor, str(waiting.exception)), ("Launchplane", OTHER_BACKUP))
         guest.snapshot.assert_not_called()
+
+    def test_a_planned_release_that_meets_another_backup_waits_says_why_and_goes_on_by_itself(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.release_at = row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        accepted = self.store.accepted_release(str(row.generation))
+        self.assertIsNotNone(accepted)
+        lane = LaneReading(str(self.product.name), "production", LaneRoute(None, None))
+        target = LaneBuild(product=lane.product, lane=lane.lane, build=BUILD)
+        active = self.production_source.model_copy(update={"data_set": None})
+        guest = Mock(spec=GuestBackup)
+        guest.start_backup.return_value = None
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        for _ in range(2):
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                raise AssertionError("The worker did not try the release again.")
+            with cast(TestCase, self).assertRaises(RefreshWaiting) as waiting:
+                lanes.require_guest_release_backup(guest, target, lane, active, self.product.ids[0], Mock(generation=row.generation))
+            self.store.leave_open(taken.attempt, str(waiting.exception), waiting_for=waiting.exception.actor)
+            row.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+            row.invalidate_recordset()
+            with patch.object(requests, "executor_running", return_value=True):
+                self.assertFalse(row.overdue, "An hour of another backup is not a stuck release.")
+                self.assertIn(OTHER_BACKUP, self._record()["details"])
+                self.assertEqual(self._record()["state"], "Waiting")
+                self.assertEqual(client_bar.accepted_stage(row["release_review_id"]), ("backup", None))
+            with patch.object(requests, "executor_running", return_value=False):
+                row.invalidate_recordset()
+                self.assertNotIn(OTHER_BACKUP, self._record()["details"], "A stopped worker is what holds it up now.")
+            row.retry_at = False
+        guest.snapshot.assert_not_called()
+        self.assertFalse(row.release_pause_observed_at or row.release_switch_sent)
+        guest.start_backup.return_value = self.snapshot
+        guest.storage_busy.return_value = False
+        guest.snapshot.return_value = None
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release again.")
+        lanes.require_guest_release_backup(guest, target, lane, active, self.product.ids[0], Mock(generation=row.generation))
+        guest.check_snapshot.assert_called_once()
+        self.store.end_other_backup(taken.attempt)
+        row.invalidate_recordset()
+        self.assertNotIn(OTHER_BACKUP, self._record()["details"], "The backup ended, so nothing says it is in the way.")
+
+    def _planned_release(self, *, late: timedelta) -> MoveRequest:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.release_at = row.retry_at = datetime.now(UTC).replace(tzinfo=None) - late
+        return row
+
+    def _set_aside_late(self) -> None:
+        self.env.invalidate_all()
+        late_releases.set_aside_late_releases(Mock(cursor=lambda: nullcontext(self.env.cr)), datetime.now(UTC))
+        self.env.invalidate_all()
+
+    def test_a_planned_release_starts_up_to_an_hour_late_and_not_after(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=59))
+        on_time = row.release_at
+        self._set_aside_late()
+        self.assertFalse(requests.was_set_aside(row))
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61)
+        self.assertIsNone(self.store.take_up(row.ids[0]), "The worker refuses it even before housekeeping has looked.")
+        row.release_at = on_time
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    def test_a_pause_after_the_first_try_does_not_let_a_late_release_start(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release.")
+        self.store.leave_open(taken.attempt, RELEASE_HELD, waiting_for="Control administrator")
+        row.write({"release_at": datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61), "retry_at": False})
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self._set_aside_late()
+        self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
+
+    def test_a_try_that_crashed_before_doing_anything_does_not_start_late(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61)
+        with patch.object(self.store, "held_back_after_crashes", return_value=row.browse()):
+            self.assertIsNone(self.store.take_up(row.ids[0]))
+        self._set_aside_late()
+        self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
+
+    def test_a_late_release_names_the_work_that_was_ahead_of_it(self) -> None:
+        row = self._planned_release(late=timedelta(hours=2))
+        ahead = {"product": row.product, "product_id": self.product.id, "lane": "production", "lane_id": row["lane_id"].id}
+        records(self.env, MoveRequest).create(ahead | {"work": Work.RESTART, "stands": "working"})
+        self._set_aside_late()
+        self.assertEqual(row.error, f"{requests.LATE} Other work on the site was still running.")
+
+    def test_now_starts_however_long_it_waited(self) -> None:
+        row = self._planned_release(late=timedelta(hours=9))
+        row.release_at = False
+        self._set_aside_late()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    @patch.object(requests, "executor_running", new=Mock(return_value=True))
+    def test_a_late_release_says_why_and_starts_once_a_new_time_is_picked(self) -> None:
+        row = self._planned_release(late=timedelta(hours=2))
+        review = row["release_review_id"]
+        for held, why in ((True, "Updates were paused."), (False, "")):
+            with self.subTest(why=why):
+                row.write({"error": False, "waiting_for": False})
+                self.product.releases_held = held
+                self._set_aside_late()
+                self.assertEqual(row.error, f"{requests.LATE} {why}".strip())
+        self.assertEqual((row.next_actor, row.overdue), ("Client", False))
+        self.assertEqual(client_bar.accepted_stage(review), ("late", None))
+        self.assertEqual(self._record()["state"], "Didn't start")
+        self.assertIn("Pick a new time.", release_reviews.under_way_line(review, row))
+        self.assertFalse(row["attempt_ids"])
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        row.failure_notified = True
+        seen = {"request_id": row.id, "product_id": self.product.id, "seen_at": row.release_at, "start": "now"}
+        with patch.object(release_schedule, "accepted_by_reader", return_value=True):
+            cast(release_schedule.ReleaseSchedule, self.env["launchplane.release.schedule"].create(seen)).action_save()
+        self.assertFalse(row.failure_notified, "If it's late again, that is news again.")
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    @patch.object(requests, "executor_running", new=Mock(return_value=True))
+    def test_a_late_release_behind_another_backup_stops_only_before_its_own_work(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release.")
+        row.release_backup_task = "UPID:own-backup"
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=90)
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "It isn't stopped in the middle of a try.")
+        self.store.leave_open(taken.attempt, BACKING_UP, waiting_for="Launchplane")
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "Its own backup is its own work.")
+        row.write({"error": OTHER_BACKUP})
+        begun = records(self.env, EventRecord).create(
+            {"attempt_id": taken.attempt, "saved_did": "make the database volume of the data set copy"}
+        )
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "It has begun, so it finishes.")
+        begun.saved_did = "check deployment capacity for small"
+        self._set_aside_late()
+        waiting = row["replaced_by_id"]
+        self.assertEqual((row.stands, waiting.stands), ("replaced", "waiting"))
+        self.assertEqual(waiting.error, f"{requests.LATE} Another backup was still running.")
+        self.assertFalse(waiting.release_backup_task, "A backup from before the new time must not count for it.")
+        self.assertTrue(release_schedule.has_open_time(waiting))
+        self.assertIsNone(self.store.take_up(waiting.id))
+        waiting.release_at = False
+        self.assertIsNotNone(self.store.take_up(waiting.id))
 
     def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
         active = self.production_source.model_copy(update={"data_set": None})
@@ -4491,7 +4707,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "observe", return_value=self.reading),
         ):
             self.assertTrue(self._record()["can_agree"])
-            self._accept_immediate_release()
+            self.assertEqual(self._post("accept").status_code, 202)
         self.assertEqual(queued.stands, Stands.WAITING)
         queued.retry_at = False
         self.assertIsNone(self.store.take_up(queued.ids[0]))
@@ -5882,13 +6098,6 @@ class TestReleaseReviews(HttpCase):
                 release_reviews.prepare_review(self.env, self.product, newer, "Newer unanswered review")
             check.side_effect = None
             check.reset_mock()
-            with (
-                patch.object(self.store, "release_window", return_value=datetime.now(UTC) + timedelta(hours=1)),
-                cast(TestCase, self).assertRaises(RefreshWaiting) as window,
-            ):
-                lanes.require_release_start(accepted, self.production_source, str(row.generation), check)
-            self.assertEqual(window.exception.actor, "Release window")
-            check.assert_not_called()
             self.assertEqual(lanes.require_release_start(accepted, self.production_source, str(row.generation), check), self.proof)
             lanes.verify_release_copy(Mock(switching=True, facts=self.snapshot.facts), self.proof, check)
             tested.assert_called_with(self.proof)
@@ -7203,14 +7412,10 @@ class TestReleaseReviews(HttpCase):
         ):
             accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
             accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
-            scheduled = self.store.keep_accepted(accepted, reading.proof, self.client.ids[0])
-            attempt = self.store.take_up(scheduled.ids[0])
-            if attempt is None:
-                raise AssertionError("The planned release was not taken up.")
-            scheduled_at = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
-            with patch.object(self.store, "next_release_at", return_value=scheduled_at):
-                self.store.leave_open(attempt.attempt, "Waiting for after hours.", waiting_for="Release window")
-            self.assertEqual(scheduled.retry_at, scheduled_at.replace(tzinfo=None))
+            scheduled_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=2)
+            scheduled = self.store.keep_accepted(accepted, reading.proof, self.client.ids[0], release_at=scheduled_at)
+            self.assertIsNone(self.store.take_up(scheduled.ids[0]))
+            self.assertEqual(scheduled.retry_at, scheduled_at)
             self.assertEqual(hotfix.hotfix_from_session(self.env(user=self.client.ids[0], su=False), values).status, 403)
             self.product.write({"releases_held": True})
             self.assertEqual(hotfix.hotfix_from_session(actor, values).status, 409)
@@ -7235,15 +7440,7 @@ class TestReleaseReviews(HttpCase):
             accepted_hotfix = self.store.accepted_release(str(row.generation))
             self.assertIsNotNone(accepted_hotfix)
             self.assertTrue(accepted_hotfix and accepted_hotfix.temporary_hotfix)
-            calendar = self.env["resource.calendar"].create(
-                {
-                    "name": "Fixture business hours",
-                    "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
-                }
-            )
-            self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
-            during = datetime(2026, 12, 7, 12, tzinfo=UTC)
-            self.assertFalse(self.store.wait_for_release_hours(row, during.replace(tzinfo=None)))
+            self.assertFalse(row.release_at)
             notice.assert_not_called()
             self._sign_in(self.client)
             with patch.object(release_reviews, "call_operation", side_effect=self._socket):
@@ -7918,8 +8115,6 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
         self.assertIsNone(self.store.release_permission(str(row.generation)))
         self.assertIsNotNone(self.store.release_permission(str(original.generation)))
-        now = datetime.now(UTC)
-        self.assertEqual(self.store.release_window(str(row.generation), now), now)
         accepted = self.store.accepted_release(str(row.generation))
         if accepted is None or not isinstance(accepted.invitation, RollbackProof):
             raise AssertionError("The rollback did not retain the earlier production receipt.")

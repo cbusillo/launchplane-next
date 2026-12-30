@@ -30,6 +30,7 @@ from launchplane.act import (
     recover_deferred_backup,
     release_backup_check,
     release_can_start,
+    require_idle_storage,
     settle,
     taken_and_told,
 )
@@ -58,6 +59,7 @@ from launchplane.docker_answers import (
 )
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import (
+    OTHER_BACKUP,
     REQUEST_TIMEOUT,
     GuestArchiveDamaged,
     GuestBackup,
@@ -544,6 +546,8 @@ class BedLanes(Lanes):
                     or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
 
+                self.store.end_other_backup(witness.attempt)
+
             def may_switch() -> str | None:
                 current = production.read(Scope(lane=(target.product, target.lane), storage=False))
                 return self.old_site_refusal(source, current.lane(target.product, target.lane), accepted) or forward()
@@ -576,6 +580,7 @@ class BedLanes(Lanes):
                     save_deferral=save_wait,
                     release_reopening=recovery.reopening,
                     resume_backup=recovery.resume if reopened else None,
+                    check_idle=None if route.in_maintenance else partial(require_idle_storage, source),
                     original=original,
                     original_instance=(
                         serving
@@ -757,7 +762,7 @@ class BedLanes(Lanes):
             guest = self.bind_legacy_storage(source, accepted_layout(parts, proof))
             guest.snapshot_volumes()
             if not paused and guest.storage_busy():
-                raise RefreshWaiting("The release is waiting for storage jobs. The legacy site still serves.", "Launchplane")
+                raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         self.check_release_backup(
@@ -1136,7 +1141,7 @@ class BedLanes(Lanes):
                 site_state,
             )
             if snapshot or facts.data_set:
-                check_release_storage(guest, facts, in_maintenance=in_maintenance, site_state=site_state)
+                check_release_storage(guest, facts, in_maintenance=in_maintenance)
         except GuestBackupTaskFailed:
             raise
         except (GuestBackupError, OSError) as error:
@@ -1264,7 +1269,6 @@ class BedLanes(Lanes):
             and (serving is None or not invitation.snapshot.is_from_production(serving))
         ):
             raise Stopped("Production changed after this version was checked on its data. Request the release again.")
-        self.require_release_window(generation)
         check_host_backup()
         proof = invitation
         if isinstance(invitation, InvitationBackup) and (invitation.snapshot is not None or untested):
@@ -1274,17 +1278,7 @@ class BedLanes(Lanes):
             )
             if serving is None or proof.snapshot is None or not proof.snapshot.is_from_production(serving):
                 raise Stopped("Production changed after this version was checked on its data. Request the release again.")
-        self.require_release_window(generation)
         return proof
-
-    def require_release_window(self, generation: str) -> None:
-        now = datetime.now(UTC)
-        try:
-            opening = self.store.release_window(generation, now)
-        except Refused as error:
-            raise RefreshWaiting(str(error), "Control administrator") from error
-        if opening > now:
-            raise RefreshWaiting(f"After hours release waits until {opening.strftime('%Y-%m-%d %H:%M UTC')}.", "Release window")
 
     def require_tested_release(
         self,

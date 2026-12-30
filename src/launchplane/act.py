@@ -21,7 +21,9 @@ from launchplane.docker_answers import CommandResult, ContainerHostError, Contai
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import (
+    OTHER_BACKUP,
     GuestBackup,
+    GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
     GuestSnapshotPending,
@@ -602,16 +604,27 @@ def check_guest_release_backup(
     result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
     if isinstance(result, str):
         record_task(result)
+    if result is None and not task:
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
     if not isinstance(result, Snapshot):
         reason = f"The release is waiting for its PBS backup. {site_state}"
         raise RefreshWaiting(reason, "Launchplane")
     return result
 
 
-def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+def require_idle_storage(host: ContainerHost) -> None:
+    try:
+        guest = host.open_guest_backup()
+        busy = guest is not None and guest.storage_busy()
+    except (GuestBackupError, OSError) as error:
+        raise RefreshWaiting(str(error), "Storage operator") from error
+    if busy:
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
+
+
+def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool) -> None:
     if facts.data_set and not in_maintenance and guest.storage_busy():
-        reason = f"The release is waiting for storage jobs. {site_state}"
-        raise RefreshWaiting(reason, "Launchplane")
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
     if not facts.data_set:
         name = facts.snapshot_name
         try:
@@ -920,6 +933,7 @@ class Lanes:
         save_deferral: Callable[[BackupRefusal], None] = lambda _refusal: None,
         release_reopening: Callable[[BackupRefusal], None] = lambda _refusal: None,
         resume_backup: Callable[[], None] | None = None,
+        check_idle: Callable[[], None] | None = None,
         original: Product | None = None,
         testing_settings_change: bool = False,
         original_instance: RunningInstance | None = None,
@@ -1058,6 +1072,7 @@ class Lanes:
                     by,
                     check_host_backup,
                     resume_backup,
+                    check_idle,
                     control=write_barrier is not None,
                     control_permission=control_permission,
                 )
@@ -1606,6 +1621,7 @@ class Lanes:
         by: Witness,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
+        check_idle: Callable[[], None] | None,
         *,
         control: bool,
         control_permission: Callable[[str], str | None] | None,
@@ -1614,6 +1630,9 @@ class Lanes:
         self.check_release_close(by.generation, permission)
         if check_host_backup is not None:
             check_host_backup()
+        # Preparing the build can take long enough for the server's own backup to begin.
+        if check_idle is not None:
+            check_idle()
         if resume_backup is not None:
             resume_backup()
         self.check_release_close(by.generation, permission)
