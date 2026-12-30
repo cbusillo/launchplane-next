@@ -75,6 +75,12 @@ class TestSites(TransactionCase):
             self.assertFalse(row["site_live"])
             self.assertIn(self.recovery.eastern(self.now).removesuffix(" ET"), row["site_check"])
             up = row["site_check"].split()[0]
+            check.write({"outcome": Outcome.STUCK, "reason": "Server didn't answer."})
+            unread = site._last_check()
+            for reason in (self.sites.PAUSED_CHECK, self.sites.SHOWS_BACK_SOON, self.sites.WORK_UNDER_WAY, self.sites.NEEDS_YOU):
+                check.reason = reason
+                self.assertNotEqual(site._last_check(), unread, reason)
+            check.outcome = Outcome.HEALTHY
             check.observed = self.now - timedelta(days=1)
             self.assertNotIn(up, site._last_check())
             check.observed = self.now
