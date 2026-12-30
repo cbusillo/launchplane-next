@@ -70,6 +70,10 @@ def credential_samples() -> dict[str, tuple[str, str | None]]:
     }
 
 
+def plain(value: object) -> str:
+    return " ".join(str(etree.HTML(str(value)).xpath("string()")).split())
+
+
 def copy_sample(value: str, stream: LineCounter) -> None:
     stream.write((value + "\n").encode())
 
@@ -323,6 +327,109 @@ class TestDecisions(TransactionCase):
         state = str(question.with_user(self.agent)["waiting_on"])
         self.assertEqual(self.questions.search([("waiting_on", "=", state)]) & question, question)
         return state
+
+    def _newer(self, older: models.BaseModel, **values: object) -> decisions.Question:
+        choices = [CHOICES[0], CHOICES[1] | {"keeps": True}]
+        about = {
+            "subject": "Use the long name after all?",
+            "choices": choices,
+            "replaces_id": older.id,
+            "replaces_why": "Clients ask.",
+        }
+        return self.questions.create(self._question_values(**(about | values)))
+
+    def _in_force(self) -> set[int]:
+        self.env.invalidate_all()
+        # noinspection PyProtectedMember
+        return set(records(self.env, decisions.Decision).sudo()._in_force().ids)  # pyright: ignore[reportPrivateUsage]
+
+    def _press_seen(self, question: models.BaseModel, action: str, *args: object, **context: object) -> None:
+        self.env.invalidate_all()
+        self._press(question, action, *args, older_id=question.with_user(self.director)["older_id"].id, **context)
+
+    def test_only_an_answer_that_replaces_takes_the_older_decision_out_of_force_and_changing_it_back_restores_it(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        newer = self._newer(older)
+        self.assertEqual(self._in_force(), {older.id})
+        self._press_seen(newer, "action_choose", 1)
+        kept = newer["current_id"]
+        self.assertEqual(self._in_force(), {older.id, kept.id})
+        self._press_seen(newer, "action_choose", 0, changing=True)
+        replacing = newer["current_id"]
+        self.assertEqual(self._in_force(), {replacing.id})
+        # noinspection PyProtectedMember
+        told = replacing.sudo()._describe()["replaced"]
+        self.assertEqual(
+            (told["question"], told["answer"], told["why"]), (self.question["subject"], older["reading"], "Clients ask.")
+        )
+        with TestCase.assertRaises(self, UserError) as refused:
+            self._press_seen(self.question, "action_choose", 1, changing=True)
+        self.assertIn("replaced this one", str(refused.exception))
+        self._press_seen(newer, "action_choose", 1, changing=True)
+        self.assertEqual(self._in_force(), {older.id, newer["current_id"].id})
+        self._press_seen(self.question, "action_choose", 1, changing=True)
+        self.assertEqual(self._in_force(), {self.question["current_id"].id, newer["current_id"].id})
+
+    def test_a_question_follows_the_older_answer_to_the_one_now_in_force(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        first = self.question["current_id"]
+        slow, quick = self._newer(first), self._newer(first)
+        self._press_seen(self.question, "action_choose", 1, changing=True)
+        self.env.invalidate_all()
+        self.assertEqual(slow["older_id"], self.question["current_id"])
+        seen = slow["older_id"].id
+        self._press_seen(quick, "action_choose", 0)
+        with TestCase.assertRaises(self, UserError):
+            self._press(slow, "action_choose", 0, older_id=seen)
+        self.assertEqual(self._in_force(), {quick["current_id"].id})
+        self._press_seen(slow, "action_choose", 0)
+        self.assertEqual(self._in_force(), {slow["current_id"].id})
+        self.assertEqual(quick.with_user(self.director)["replaced_by_id"], slow["current_id"])
+
+    def test_a_reading_replaces_only_when_it_says_so_and_he_confirms_it(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        for replaces, left in ((False, True), (True, False)):
+            newer = self._newer(older)
+            self._write(newer, "ok, but only for clients")
+            turn = records(self.env, decisions.Turn).sudo().search([("question_id", "=", newer.id)])
+            reading: dict[str, object] = {"question_id": newer.id, "reading": "The long name, for Clients.", "turn_id": turn.id}
+            with TestCase.assertRaises(self, ValidationError):
+                self.decisions.create(reading)
+            self.decisions.create(reading | {"replaces": replaces})
+            self.assertIn(older.id, self._in_force())
+            told = "replaces it" if replaces else "keeps it"
+            self.assertIn(told, plain(newer.with_user(self.director)["older_note"]))
+            self._press_seen(newer, "action_confirm_reading")
+            self.assertEqual(older.id in self._in_force(), left)
+
+    def test_the_page_shows_what_an_answer_would_replace_and_then_what_it_did(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        note = plain(newer.with_user(self.director)["older_note"])
+        for part in (
+            "This would replace",
+            "Use the short name",
+            str(self.question["subject"]),
+            "Clients ask.",
+            "Keep both keeps it.",
+        ):
+            self.assertIn(part, note)
+        with TestCase.assertRaises(self, AccessError):
+            newer.with_user(self.agent).read(["older_note"])
+        self._press_seen(newer, "action_choose", 0)
+        self.env.invalidate_all()
+        self.assertIn("This replaced", plain(newer.with_user(self.director)["older_note"]))
+        self.assertIn("Replaced on", plain(self.question.with_user(self.director)["older_note"]))
+
+    def test_a_question_that_names_an_older_decision_says_why_and_which_choice_keeps_it(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        every = [choice | {"keeps": True} for choice in CHOICES]
+        for values in ({"replaces_why": ""}, {"choices": CHOICES}, {"choices": every}, {"replaces_id": False}):
+            with self.subTest(values=values), TestCase.assertRaises(self, ValidationError):
+                self._newer(older, **values)
 
     def test_a_question_that_breaks_the_form_is_refused_with_every_problem_at_once(self) -> None:
         broken = self._question_values(

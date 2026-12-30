@@ -24,8 +24,20 @@ from .requests import records
 
 DIRECTOR = "launchplane.group_director"
 CAPTURE = "launchplane.group_turn_capture"
-QUESTION_FIELDS = {"subject", "why", "choices", "senior", "you_do", "due", "checked", "product_id", "step"}
-PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
+QUESTION_FIELDS = {
+    "subject",
+    "why",
+    "choices",
+    "senior",
+    "you_do",
+    "due",
+    "checked",
+    "product_id",
+    "step",
+    "replaces_id",
+    "replaces_why",
+}
+PROPOSAL_FIELDS = {"question_id", "reading", "turn_id", "replaces"}
 TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered"), ("withdrawn", "Withdrawn")]
 REFUSED_MESSAGE = "This looks like it has a secret in it. Remove it and send again."
 POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
@@ -217,7 +229,8 @@ class Question(models.Model):
     choices = fields.Json(
         required=True,
         help='Two to four choices, each {"label": short button name, "outcome": what happens if he picks it, '
-        'including any lasting cost, "recommended": true on exactly one, "reason": why, on the recommended one}.',
+        'including any lasting cost, "recommended": true on exactly one, "reason": why, on the recommended one}. '
+        'With replaces_id, add "keeps": true to each choice that leaves the older decision as it is.',
     )
     senior = fields.Text(
         "A senior developer would say",
@@ -229,6 +242,17 @@ class Question(models.Model):
     checked = fields.Char("What I checked", help="One line on what the seat checked. Links are allowed.")
     product_id = fields.Many2one("launchplane.product", ondelete="restrict", help="A seat can send the product's name.")
     step = fields.Char()
+    replaces_id = fields.Many2one(
+        "launchplane.decision",
+        ondelete="restrict",
+        help="Only when an answer here would replace a decision made under another question: its id from GET /decisions.",
+    )
+    replaces_why = fields.Text(
+        "What changed", help="With replaces_id: what changed since the older decision, and what replacing it costs."
+    )
+    older_id = fields.Many2one("launchplane.decision", compute="_compute_older", ondelete="restrict")
+    replaced_by_id = fields.Many2one("launchplane.decision", compute="_compute_older", ondelete="restrict")
+    older_note = fields.Html(compute="_compute_older_note", sanitize=False, groups=DIRECTOR)
     decision_ids = fields.One2many("launchplane.decision", "question_id")
     current_id = fields.Many2one("launchplane.decision", compute="_compute_current", ondelete="restrict")
     answer = fields.Text(related="current_id.reading")
@@ -304,6 +328,26 @@ class Question(models.Model):
             decided = question._decisions("decided")
             question["current_id"] = decided[-1].sudo(False) if decided else False
 
+    @api.depends("replaces_id", "decision_ids.state")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_older(self) -> None:
+        for question in self:
+            # The older answer may have changed since the seat named it, so this follows it to the one in force.
+            older = newer = records(self.env, Decision).sudo().browse(question.sudo()["replaces_id"].ids)
+            while newer:
+                older = older.browse(newer["question_id"]["current_id"].ids)
+                newer = older._replacement()  # pyright: ignore[reportPrivateUsage]
+                if newer["question_id"] == question:
+                    break
+            answer = records(self.env, Decision).sudo().browse(question["current_id"].ids)
+            question["older_id"] = older.sudo(False)
+            question["replaced_by_id"] = answer._replacement().sudo(False)  # pyright: ignore[reportPrivateUsage]
+
+    @api.depends("older_id", "replaced_by_id", "current_id", "reading_id")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    @api.depends_context("tz")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_older_note(self) -> None:
+        for question in self:
+            question.older_note = older_note(question)
+
     @api.depends("create_uid", "create_date")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_source(self) -> None:
         for question in self:
@@ -366,10 +410,23 @@ class Question(models.Model):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Fix this question before asking:\n- %s", "\n- ".join(problems)))  # pyright: ignore[reportUnknownMemberType]
             refuse_secrets(self.env, *words_of(values), str(values.get("step") or ""))
+            if replaces := values.get("replaces_id"):
+                self._check_replaces(replaces)
         vals_list = [self._with_product(tidy(values)) for values in vals_list]
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+
+    def _check_replaces(self, number: object) -> None:
+        decisions = records(self.env, Decision).sudo()
+        older = decisions.browse(number if type(number) is int else []).exists()
+        product = older["question_id"]["product_id"]
+        if older["state"] != "decided" or (product and not can_work_on(self.env, product.id)):
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("This account cannot access the requested Launchplane record."))  # pyright: ignore[reportUnknownMemberType]
+        if older not in decisions._in_force():  # pyright: ignore[reportPrivateUsage]
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("That decision is no longer in force. Read the decisions in force again."))  # pyright: ignore[reportUnknownMemberType]
 
     def _with_product(self, values: dict[str, Any]) -> dict[str, Any]:
         product = values.get("product_id")
@@ -482,14 +539,26 @@ class Question(models.Model):
         self.ensure_one()
         self.check_access("read")
         # Writing the row, not only locking it, makes a withdrawal that started earlier retry and see the answer.
-        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = %s", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
-        self.invalidate_recordset(["decision_ids", "current_id", "reading_id", "waiting_on", "withdrawn"])
+        # The older decision's question is written too, so nobody changes or replaces that decision meanwhile.
+        rows = [self.ids[0], *self["older_id"].sudo()["question_id"].ids]
+        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = ANY(%s)", (rows,))  # pyright: ignore[reportUnknownMemberType]
+        self.invalidate_recordset()
+        self._refuse_replaced()
+        if (self["older_id"].id or False) != self._from_page("older_id"):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         if (self["current_id"].id or False) != self._from_page("current_id"):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         if (self["reading_id"].id or False) != self._from_page("reading_id"):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+
+    def _refuse_replaced(self) -> None:
+        if newer := self["replaced_by_id"].sudo():
+            # noinspection PyProtectedMember
+            refusal = self.env._("The answer to “%s” replaced this one. Change it there.", newer["question_id"]["subject"])  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(refusal)
 
     def _check_choice_open(self) -> None:
         # An answer stays until he chooses Change answer, or a new reading asks him again.
@@ -507,7 +576,7 @@ class Question(models.Model):
         if not picked:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
-        records(self.env, Decision)._decide(self, picked[0].label)  # pyright: ignore[reportPrivateUsage]
+        records(self.env, Decision)._decide(self, picked[0].label, replaces=not picked[0].keeps)  # pyright: ignore[reportPrivateUsage]
         return True
 
     def action_confirm_reading(self) -> bool:
@@ -516,7 +585,7 @@ class Question(models.Model):
         if not reading:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
-        records(self.env, Decision)._decide(self, str(reading.reading), reading)  # pyright: ignore[reportPrivateUsage]
+        records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=bool(reading["replaces"]))  # pyright: ignore[reportPrivateUsage]
         return True
 
     def action_write_back(self, text: object) -> bool:
@@ -542,6 +611,10 @@ class Decision(models.Model):
     confirmed_by = fields.Many2one("res.users", ondelete="restrict")
     confirmed_at = fields.Datetime()
     predecessor_id = fields.Many2one("launchplane.decision", "Replaces", ondelete="restrict")
+    replaces = fields.Boolean(help="On a question that names an older decision: whether his words replace it.")
+    overturned_id = fields.Many2one(
+        "launchplane.decision", "Replaces under another question", ondelete="restrict", index="btree_not_null"
+    )
     message_id = fields.Many2one("mail.message", ondelete="restrict")
 
     _first = models.UniqueIndex("(question_id) WHERE state = 'decided' AND predecessor_id IS NULL")
@@ -551,10 +624,16 @@ class Decision(models.Model):
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
         if any(set(values) - PROPOSAL_FIELDS for values in vals_list):
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("A seat submits only the question, its reading and the turn it read."))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("A seat submits only the question, its reading, the turn it read and whether it replaces."))  # pyright: ignore[reportUnknownMemberType]
         rows = self.browse()
         for values in vals_list:
             question = self._question_read(values)
+            question._refuse_replaced()  # pyright: ignore[reportPrivateUsage]
+            older = question["older_id"].sudo()
+            if ("replaces" in values) != bool(older) or type(values.get("replaces", False)) is not bool:
+                # noinspection PyProtectedMember
+                refusal = self.env._("Send replaces, true or false, only when the question names an older decision.")  # pyright: ignore[reportUnknownMemberType]
+                raise ValidationError(refusal)
             turn_id = values.get("turn_id")
             turn = self.env["launchplane.turn"].sudo().browse(turn_id if type(turn_id) is int else []).exists()
             if not turn or turn["question_id"] not in (question, question.browse()):
@@ -563,7 +642,8 @@ class Decision(models.Model):
             reading = str(values.get("reading") or "")
             refuse_secrets(self.env, reading)
             # noinspection PyProtectedMember
-            message = question._log(self.env._("I took that as: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+            line = self.env._("I took that as: %s", reading) + self._effect(older, replaces=values.get("replaces") is True)  # pyright: ignore[reportUnknownMemberType]
+            message = question._log(line)  # pyright: ignore[reportPrivateUsage]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
         return rows
@@ -577,16 +657,26 @@ class Decision(models.Model):
         question.check_access("read")
         return question
 
-    def _decide(self, question: Question, reading: str, proposal: Self | None = None) -> Self:
+    def _effect(self, older: models.BaseModel, *, replaces: bool) -> str:
+        if not older:
+            return ""
+        # noinspection PyProtectedMember
+        told = self.env._("It replaces “%s”.") if replaces else self.env._("“%s” stays.")  # pyright: ignore[reportUnknownMemberType]
+        return "\n" + told % older["reading"]
+
+    def _decide(self, question: Question, reading: str, proposal: Self | None = None, *, replaces: bool = False) -> Self:
+        older = question["older_id"].sudo()
         values: dict[str, object] = {
             "state": "decided",
             "reading": reading,
             "predecessor_id": question["current_id"].id or False,
+            "overturned_id": older.id if replaces else False,
             "confirmed_by": self.env.uid,
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        answered = question._log(self.env._("Answered: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+        line = self.env._("Answered: %s", reading) + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
+        answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
@@ -594,24 +684,80 @@ class Decision(models.Model):
         values["message_id"] = answered
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
+    # The answer now in force under another question that replaced this decision. Only a question's latest answer counts,
+    # so changing it to one that keeps the older decision puts that one back in force.
+    def _replacement(self) -> Self:
+        newer = self.search([("state", "=", "decided"), ("overturned_id", "in", self.ids)])
+        return newer.filtered(lambda row: row["question_id"]["current_id"].id == row.id)[:1]
+
     @api.model
     def _in_force(self) -> Self:
         decided = self.search([("state", "=", "decided")], order="confirmed_at desc, id desc")
-        return decided - decided["predecessor_id"]
+        latest = decided - decided["predecessor_id"]
+        return latest - latest["overturned_id"]
 
-    def _answer(self) -> dict[str, str]:
+    def _answer(self) -> dict[str, object]:
         decided_at: datetime = self["confirmed_at"]
-        return {"answer": str(self.reading), "decided_at": decided_at.replace(tzinfo=UTC).isoformat()}
+        return {
+            "question": self["question_id"]["subject"],
+            "answer": str(self.reading),
+            "decided_at": decided_at.replace(tzinfo=UTC).isoformat(),
+        }
 
     def _describe(self) -> dict[str, object]:
-        question, replaced = self["question_id"], self["predecessor_id"]
+        question, overturned = self["question_id"], self["overturned_id"]
+        replaced = overturned or self["predecessor_id"]
+        why = question["replaces_why"] if overturned else None
         return {
-            "question": question["subject"],
+            "id": self.ids[0],
             **self._answer(),
             "product": question["product_id"]["name"] or None,
             "step": question["step"] or None,
-            "replaced": replaced._answer() if replaced else None,
+            "replaced": replaced._answer() | {"why": why} if replaced else None,
         }
+
+
+def _day(decision: models.BaseModel) -> str:
+    # noinspection PyStringConversionWithoutDunderMethod
+    return format_datetime(decision.env, decision["confirmed_at"], tz=str(decision.env.tz), dt_format="MMM d, yyyy")
+
+
+def older_note(question: Question) -> Markup | bool:
+    newer, older, answer = (question[name].sudo() for name in ("replaced_by_id", "older_id", "current_id"))
+    if newer:
+        link = Markup('<a href="/odoo/launchplane-needs-you/%s">%s</a>') % (newer["question_id"].id, newer["question_id"]["subject"])
+        return _note(Markup("<strong>Replaced</strong> on %s by “%s”, your answer to %s") % (_day(newer), newer["reading"], link))
+    if not older or (question["withdrawn"] and not answer):
+        return False
+    asked = Markup("“%s”, your answer of %s to “%s”") % (older["reading"], _day(older), older["question_id"]["subject"])
+    changed = Markup("<strong>What changed:</strong> %s") % question["replaces_why"]
+    if answer and not question["reading_id"]:
+        if answer["overturned_id"]:
+            return _note(Markup("<strong>This replaced</strong> %s") % asked, changed)
+        return _note(Markup("<strong>Still in force:</strong> %s") % asked)
+    lines = [Markup("<strong>This would replace</strong> %s") % asked]
+    if words := older["turn_id"]["text"]:
+        lines.append(Markup("<strong>Your words then:</strong> %s") % words)
+    lines.append(Markup("<strong>Why it was asked:</strong> %s") % older["question_id"]["why"])
+    lines.append(changed)
+    if reading := question["reading_id"]:
+        lines.append(
+            Markup("<strong>That's right</strong> replaces it.")
+            if reading["replaces"]
+            else Markup("<strong>That's right</strong> keeps it.")
+        )
+    else:
+        keeping = Markup(" or ").join(
+            Markup("<strong>%s</strong>") % row.label for row in choices_of(question["choices"]) if row.keeps
+        )
+        lines.append(Markup("%s keeps it.") % keeping)
+    return _note(*lines)
+
+
+def _note(*lines: Markup) -> Markup:
+    return Markup('<div class="border-start border-3 border-warning ps-3 my-3">%s</div>') % Markup("").join(
+        Markup('<p class="mb-1">%s</p>') % line for line in lines
+    )
 
 
 class DecisionsController(http.Controller):
