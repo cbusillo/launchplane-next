@@ -26,7 +26,7 @@
 
         &[aria-pressed="true"] { border-color: var(--lp-link); background: var(--lp-nav-on); }
         .small { display: block; margin-bottom: 4px; color: var(--lp-muted); font-size: 12px; line-height: 14px; }
-        .h2 { display: block; color: var(--lp-strong); font: 600 min(28px, 165cqi / var(--lp-letters, 1)) / 36px $lp-heading-font; white-space: nowrap; }
+        .h2 { display: block; color: var(--lp-strong); font: 600 clamp(13px, calc(165cqi / var(--lp-letters, 1)), 28px) / 36px $lp-heading-font; white-space: nowrap; }
     }
 
     .lp_home_grid {
