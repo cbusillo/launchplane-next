@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-import re
 import sys
 import time
 from collections.abc import Iterator
@@ -18,7 +17,6 @@ from launchplane.turn_capture import CaptureError, incoming, object_value, text_
 LOOK_EVERY: Final = 2.0
 # A message handed out just before this wait began may not be in the transcript yet.
 CATCH_UP: Final = 6.0
-ASKED: Final = re.compile(r"launchplane-question:(\d+)\b")
 
 
 class RefusedError(Exception):
@@ -79,15 +77,11 @@ def said_in(row: dict[str, Any]) -> tuple[str, str, str] | None:
 
 def entries_after(transcript: str, last: str | None) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
-    asked: list[int] = []
     for row in rows_of(transcript):
-        asked += [int(number) for number in ASKED.findall(results_in(row)) if int(number) not in asked]
         if not (said := said_in(row)):
             continue
         entry, speaker, text = said
-        entries.append({"entry": entry, "speaker": speaker, "text": text, "said_at": row["timestamp"], "questions": []})
-        if speaker == "seat":
-            entries[-1]["questions"], asked = asked, []
+        entries.append({"entry": entry, "speaker": speaker, "text": text, "said_at": row["timestamp"]})
     held = next((place for place, row in enumerate(entries, 1) if row["entry"] == last), 0)
     return entries[held:]
 
@@ -141,9 +135,9 @@ def shown(told: dict[str, Any]) -> str:
     for message in told["messages"]:
         settled = ", ".join(f"question {number} is {answer}" for number, answer in message["settled"].items())
         parts += [
-            f"Chris wrote this in Launchplane, signed in, at {message['said_at']} [{mark_of(message)}]:",
+            f"Chris wrote this in Launchplane, signed in, at {message['said_at']}:",
             message["text"],
-            f"-- Launchplane settled: {settled or 'nothing from this message'}.",
+            f"-- End of message [{mark_of(message)}]. Launchplane settled: {settled or 'nothing from it'}.",
         ]
     still = "; ".join(f"{number}. {subject}" for number, subject in told["open"].items())
     return "\n".join([*parts, f"-- Still open: {still or 'nothing'}."])
@@ -166,7 +160,7 @@ def ask(line: Line, question: Path) -> str:
     asked = line.post("ask", json.loads(question.read_text(encoding="utf-8")))
     choices = " / ".join(asked["choices"])
     return (
-        f"[launchplane-question:{asked['number']}] Filed. Write it in this reply, with its number, so Chris sees it:\n"
+        "Filed. Copy this line into your reply exactly, so Chris sees it and can answer it:\n"
         f"{asked['number']}. {asked['subject']} ({choices})"
     )
 

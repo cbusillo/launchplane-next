@@ -19,7 +19,6 @@ class EntryInput(BaseModel):
     speaker: str = Field(pattern="^(director|seat)$")
     text: str = Field(min_length=1)
     said_at: str
-    questions: list[int]
 
 
 class CopyInput(BaseModel):
@@ -52,7 +51,7 @@ class SeatChatController(http.Controller):
             data = CopyInput.model_validate(values)
         except ValidationError:
             return refused("The copied entries are malformed.", HTTPStatus.BAD_REQUEST)
-        entries = [Entry(row.entry, row.speaker, row.text, row.said_at, row.questions) for row in data.entries]
+        entries = [Entry(row.entry, row.speaker, row.text, row.said_at) for row in data.entries]
         try:
             last = chat._copy_from_terminal(data.session, entries)  # pyright: ignore[reportPrivateUsage]
         except SecretScanUnavailable:

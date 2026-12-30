@@ -23,16 +23,9 @@ def returned(text: str) -> dict[str, Any]:
     return {"uuid": f"r-{text}", "type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
 
 
-def test_each_question_goes_with_the_turn_that_filed_it() -> None:
-    rows = transcript(
-        returned("[launchplane-question:1] Filed."),
-        returned("[launchplane-question:2] Filed."),
-        turn("working", "Let me look.", stop="tool_use"),
-        turn("first", "News, 1 and 2."),
-        returned("[launchplane-question:3] Filed."),
-        turn("second", "One more, 3."),
-    )
-    assert [(row["entry"], row["questions"]) for row in entries_after(rows, None)] == [("first", [1, 2]), ("second", [3])]
+def test_only_how_a_turn_ends_is_copied() -> None:
+    rows = transcript(turn("working", "Let me look.", stop="tool_use"), turn("first", "News."), turn("second", "More."))
+    assert [row["entry"] for row in entries_after(rows, None)] == ["first", "second"]
     assert [row["entry"] for row in entries_after(rows, "first")] == ["second"]
 
 

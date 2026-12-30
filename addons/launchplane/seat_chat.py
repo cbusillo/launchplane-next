@@ -32,7 +32,6 @@ class Entry(NamedTuple):
     speaker: str
     text: str
     said_at: str
-    questions: list[int]
 
 
 class ChatTurn(models.Model):
@@ -63,7 +62,7 @@ class SeatChat(models.Model):
         if chat := self.sudo().search([("seat_id", "=", seat.id)], limit=1):
             return chat
         director: Any = self.with_user(self._director()).sudo()
-        chat = cast(Self, director._get_or_create_chat([seat["partner_id"].id]))
+        chat = cast(Self, director._get_or_create_chat([seat["partner_id"].id]).with_env(self.sudo().env))
         chat["seat_id"] = seat
         return chat
 
@@ -95,7 +94,7 @@ class SeatChat(models.Model):
         self._make_overlapping_calls_retry()
         message: Any = parent.message_post(**kwargs)
         said = message.date.replace(tzinfo=UTC).isoformat()
-        turn = self._keep(message, "launchplane", f"chat-{self.ids[0]}", Entry(str(message.id), "director", text, said, []))
+        turn = self._keep(message, "launchplane", f"chat-{self.ids[0]}", Entry(str(message.id), "director", text, said))
         self._settle(turn, message.parent_id)
         return message
 
@@ -149,12 +148,13 @@ class SeatChat(models.Model):
             ),
         )
         turn = self._keep(message, "claude_code", session, entry)
-        asked = self._questions(("chat_number", "in", entry.questions), ("chat_message_id", "=", False))
-        asked.write({"chat_message_id": message.id})
-        if by_director:
-            self._settle(turn, message.browse())
-            if nothing_waits:
-                self._reached(message)
+        if not by_director:
+            shown = self._questions(("chat_message_id", "=", False)).filtered(lambda row: row["subject"] in entry.text)
+            shown.write({"chat_message_id": message.id})
+            return
+        self._settle(turn, message.browse())
+        if nothing_waits:
+            self._reached(message)
 
     def _questions(self, *more: tuple[str, str, object]) -> Question:
         return records(self.env, Question).sudo().search([("chat_id", "=", self.id), *more], order="chat_number")
