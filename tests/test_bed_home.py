@@ -1,0 +1,193 @@
+import re
+import secrets
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+from playwright.sync_api import Browser, Page, expect
+
+from tests.bed import (
+    LAUNCHPLANE_URL,
+    ask,
+    move_lane,
+    needs_test_bed,
+    odoo_directory,
+    on_control,
+    on_scratch,
+    request_ended,
+    wait_for,
+)
+from tests.test_bed_planned_release import NEW, OLD, SAYS, Site, in_worker
+from tests.test_bed_stuck_site import DIRECTOR, PICTURES, RANDOM_KEY, SECOND, begun, in_database, optional_bed_fixture, web_of
+from tests.test_bed_stuck_site import browser as browser
+from tests.test_bed_stuck_site import site as site
+
+pytestmark = [
+    needs_test_bed,
+    pytest.mark.isolated_bed(shared_as="home_go_back"),
+    optional_bed_fixture(not SECOND, reason="needs a second server for Testing"),
+]
+SHOP = "Example Shop"
+
+
+class Home:
+    def __init__(self, browser: Browser, site: Site) -> None:
+        account = {"login": f"director-{uuid4().hex[:6]}", "password": secrets.token_urlsafe()}
+        in_worker(DIRECTOR, *account.values(), site.name)
+        context = browser.new_context(viewport={"width": 1440, "height": 1000}, timezone_id="America/New_York")
+        context.add_init_script(RANDOM_KEY)
+        params = {"db": "launchplane_odoo", **account}
+        signed_in = context.request.post(f"{LAUNCHPLANE_URL}/web/session/authenticate", data={"jsonrpc": "2.0", "params": params})
+        assert signed_in.json().get("result", {}).get("uid"), "The Director could not sign in."
+        self.page: Page = context.new_page()
+        self.said: list[str] = []
+        self.began = time.monotonic()
+        self.page.on("pageerror", lambda error: self.note(f"PAGE ERROR {error}"))
+        self.page.goto(f"{LAUNCHPLANE_URL}/odoo/launchplane-home", wait_until="domcontentloaded")
+        self.row = self.page.locator(f'details[data-product="{SHOP}"]')
+        self.live = self.row.locator('[data-column="Live site"]')
+        # A reload would lose this.
+        self.page.evaluate("window.sameHome = true")
+
+    def note(self, line: str) -> None:
+        self.said.append(f"{time.monotonic() - self.began:6.1f} s  {line}")
+
+    def watch(self, reached: Callable[[], bool], seconds: float) -> None:
+        last = ""
+        until = time.monotonic() + seconds
+        while True:
+            parts = [
+                self.live.inner_text(),
+                *self.row.locator(".lp_home_box:visible, [name=site_release_line]:visible").all_inner_texts(),
+            ]
+            shown = " | ".join(" ".join(part.split()) for part in parts)
+            if shown != last:
+                self.note(shown)
+                last = shown
+            if reached():
+                return
+            assert time.monotonic() < until, f"Home did not get there in {seconds} s. It said: {self.said[-12:]}"
+            self.page.wait_for_timeout(500)
+
+    def is_up(self) -> bool:
+        return self.live.locator(".bg-success").count() == 1
+
+    def picture(self, name: str) -> None:
+        if PICTURES:
+            self.page.screenshot(path=Path(PICTURES) / f"home-{name}.png", animations="disabled", full_page=True)
+
+    def open(self) -> None:
+        if self.row.get_attribute("open") is None:
+            self.row.locator("summary").click(position={"x": 150, "y": 50})
+        expect(self.row.locator(".o_form_view")).to_be_visible(timeout=30_000)
+
+
+def running_database(site: Site) -> str:
+    [name] = on_scratch(f"docker ps --filter name=^/{site.name}-production-database- --format '{{{{.Names}}}}'").split()
+    return name
+
+
+def visitors_get(site: Site) -> str:
+    try:
+        return site.answers
+    except Exception as error:  # noqa: BLE001 any failure is what a visitor would meet
+        return f"nothing ({type(error).__name__})"
+
+
+def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Site, browser: Browser) -> None:
+    home = Home(browser, site)
+    try:
+        go_back(site, home)
+    except Exception:
+        home.picture("unexpected")
+        if PICTURES:
+            (Path(PICTURES) / "home-unexpected.txt").write_text(home.page.locator("body").inner_text())
+            log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 500 odoo worker")
+            (Path(PICTURES) / "odoo.log").write_text(log)
+        raise
+    finally:
+        if PICTURES:
+            (Path(PICTURES) / "home-said.txt").write_text("\n".join(home.said) + "\n")
+
+
+def go_back(site: Site, home: Home) -> None:
+    page, row = home.page, home.row
+    in_database(running_database(site), "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('before the update')")
+    status, tested = move_lane(site.name, "testing", NEW)
+    assert status == 200, tested
+    home.watch(home.is_up, 120)
+    home.open()
+    home.note("--- update from the open row")
+    row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
+    window = page.get_by_role("dialog")
+    window.get_by_role("textbox").fill("Fix the checkout.")
+    window.get_by_role("button", name="Start").click()
+    update = begun(site, set())
+    home.watch(lambda: ask(f"/requests/{update}")[1]["stands"] not in ("waiting", "working"), 400)
+    ended = request_ended(update, seconds=60)
+    assert ended["stands"] == "done", ended
+    assert site.answers == SAYS[NEW]
+    home.watch(home.is_up, 120)
+    in_database(running_database(site), "INSERT INTO kept VALUES ('after the update')")
+
+    home.open()
+    backed_up = row.get_by_text(re.compile(r"Backed up today at \d+:\d\d [AP]M"))
+    expect(backed_up).to_be_visible(timeout=90_000)
+    said = backed_up.inner_text()
+    home.note(f"backup line: {said}; the update began {ended['attempts'][0]['began_at']}")
+    eastern = ZoneInfo("America/New_York")
+    began = datetime.fromisoformat(ended["attempts"][0]["began_at"]).astimezone(eastern).replace(second=0, microsecond=0)
+    clock = datetime.strptime(said.rsplit(" at ", 1)[1], "%I:%M %p").time()  # noqa: DTZ007 only the clock is read
+    taken = datetime.combine(began.date(), clock, eastern)
+    assert began <= taken <= began + timedelta(minutes=5), said
+    home.picture("1-updated")
+
+    web = web_of(site)
+    home.note("--- the new version breaks")
+    on_scratch(
+        f"echo Broken > /tmp/broken.conf && docker cp /tmp/broken.conf {web}:/usr/local/apache2/conf/httpd.conf "
+        f"&& docker restart {web} >/dev/null"
+    )
+    wait_for(lambda: visitors_get(site) != SAYS[NEW], seconds=30)
+    home.note(
+        f"visitors get: {visitors_get(site)}; the web part is {on_scratch(f'docker inspect --format {{{{.State.Status}}}} {web}').strip()}"
+    )
+    home.watch(lambda: "Down" in home.live.inner_text(), 180)
+    home.open()
+    press = row.get_by_role("button", name="Go back")
+    expect(press).to_be_visible(timeout=90_000)
+    expect(row.get_by_text("An earlier version is ready.")).to_be_visible()
+    home.picture("2-down")
+
+    home.note("--- Go back, then Cancel, then Go back")
+    press.click()
+    window = page.get_by_role("dialog")
+    expect(window.get_by_text("Today's data stays.")).to_be_visible()
+    home.note(f"window: {' '.join(window.inner_text().split())}")
+    page.wait_for_timeout(500)
+    home.picture("3-window")
+    window.get_by_role("button", name="Cancel").click()
+    assert not [each for each in ask("/requests")[1]["unfinished"] if each["product"] == site.name], "Cancel started something."
+    press.click()
+    page.get_by_role("dialog").get_by_role("button", name="Go back").click()
+    back = begun(site, {update})
+    page.wait_for_timeout(3000)
+    home.picture("4-going-back")
+    home.watch(lambda: ask(f"/requests/{back}")[1]["stands"] not in ("waiting", "working"), 400)
+    ended = request_ended(back, seconds=60)
+    home.note(f"request ended {ended['stands']}; visitors get: {visitors_get(site)}")
+    assert ended["stands"] == "done", ended
+    home.watch(home.is_up, 120)
+    home.picture("5-back")
+
+    assert page.evaluate("window.sameHome === true"), "Home was loaded again."
+    assert site.answers == SAYS[OLD]
+    words = in_database(running_database(site), "SELECT string_agg(word, ', ' ORDER BY word) FROM kept")
+    home.note(f"data now: {words}")
+    assert words == "after the update, before the update"
+    assert "first version" in home.live.inner_text().lower(), home.live.inner_text()
+    assert not [line for line in home.said if "PAGE ERROR" in line], home.said
