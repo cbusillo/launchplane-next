@@ -69,7 +69,8 @@ for name in names:
     generation = new_generation()
     with closing(host_connection(host_row).connect(process_secrets)) as host:
         proxy = ProductionStorage.for_registration(product).proxy(host)
-        target = LaneBuild(product=name, lane="production", build=build, settings_revision=plain.settings_revision)
+        bot = plain.single_instance
+        target = LaneBuild(product=name, lane="production", build=build, settings_revision=plain.settings_revision, published=bot)
         moved = Lanes(host, proxy, lambda _name: plain).move(target, generation, 1, Witness(generation=generation, attempt=1))
     assert moved.outcome == "switched", moved
     now = fields.Datetime.now()

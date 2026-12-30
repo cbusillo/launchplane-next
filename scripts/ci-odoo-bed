@@ -124,7 +124,7 @@ test_started=$SECONDS
 status=0
 plugins=()
 if [[ $group == public-odoo-* ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
-if [[ -n $second ]]; then
+if grep -qE 'test_bed_(stuck_site|bot)' "$out/reports.args"; then
     uv run playwright install --with-deps chromium
     export LAUNCHPLANE_PICTURES=$out
 fi

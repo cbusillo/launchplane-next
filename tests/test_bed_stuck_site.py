@@ -171,9 +171,9 @@ class SitePage:
             window.get_by_role("button", name="Cancel").click()
             page.context.close()
 
-    def picture(self, name: str) -> None:
+    def picture(self, name: str, *, shows: str = AGAIN) -> None:
         for size in VIEWPORTS if PICTURES else ():
-            page = self.open(size)
+            page = self.open(size, shows=shows)
             if size == "dark":
                 page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
             page.wait_for_timeout(1500)

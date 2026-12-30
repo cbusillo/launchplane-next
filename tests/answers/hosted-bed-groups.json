@@ -241,6 +241,9 @@
   "isolated-6": [
     "tests/test_bed_stuck_site.py::test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page"
   ],
+  "isolated-7": [
+    "tests/test_bed_bot.py::test_a_bot_comes_back_by_itself_after_an_outage_and_a_cancel_ends_the_tries"
+  ],
   "production-release-preflight": [
     "tests/test_bed_production_release.py::test_tip_release_keeps_data_and_recovers_before_activation"
   ],
