@@ -162,6 +162,16 @@ def database_of(site: Site) -> str:
     return on_scratch(f"docker ps -a --filter name=^/{site.name}-production-database- --format '{{{{.Names}}}}'").split()[0]
 
 
+def web_of(site: Site) -> str:
+    marks = f"--filter label=launchplane.product={site.name} --filter label=launchplane.lane=production"
+    [web] = [
+        name
+        for name in on_scratch(f"docker ps {marks} --format '{{{{.Names}}}}'").split()
+        if not name.startswith(f"{site.name}-production-database-")
+    ]
+    return web
+
+
 def in_database(database: str, statement: str) -> str:
     return on_scratch(f'docker exec {database} psql -XAt -U postgres -d app -c "{statement}"').strip()
 
@@ -197,8 +207,9 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
     status, tested = move_lane(site.name, "testing", NEW)
     assert status == 200, tested
-    # Neither the new version nor the old one passes its check, so the site stays closed.
-    hold(f"refuse.proxy.check_instance?only={site.name}-production")
+    # The new version can't start this time, and the old one never again, so the site stays closed.
+    old = web_of(site)
+    hold(f"refuse.host.start_instance?only={site.name}-production")
     try:
         live = pages.open(shows="Start hotfix")
         live.get_by_role("button", name="Start hotfix").click()
@@ -206,9 +217,11 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
         window.get_by_role("textbox").fill("Fix the checkout.")
         window.get_by_role("button", name="Start").click()
         number = begun(site, set())
+        wait_for(lambda: on_scratch(f"docker inspect --format '{{{{.State.Status}}}}' {old}").strip() == "exited", seconds=120)
+        on_scratch(f"echo Broken > /tmp/broken.conf && docker cp /tmp/broken.conf {old}:/usr/local/apache2/conf/httpd.conf")
         wait_for(lambda: reads(number)["next_actor"] == "Director" or reads(number)["stands"] == "failed", seconds=400)
     finally:
-        let_go("refuse.proxy.check_instance")
+        let_go("refuse.host.start_instance")
 
     page = pages.open()
     expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
