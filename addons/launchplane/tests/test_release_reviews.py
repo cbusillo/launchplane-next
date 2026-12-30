@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from unittest import TestCase
 from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
@@ -219,6 +219,10 @@ class RollbackFixture:
     target: MoveRequest
     reading: ReleaseReading
     active: RunningInstance
+
+
+class SignsIn(Protocol):
+    def _check_credentials(self, credential: dict[str, str], env: dict[str, bool]) -> object: ...
 
 
 class TestReleaseReviews(HttpCase):
@@ -5291,6 +5295,30 @@ class TestReleaseReviews(HttpCase):
         self._apply_testing_update()
         self.assertFalse(admin["oauth_access_token"] or admin["authentik_session_key"] or attachment["access_token"])
         self.assertEqual(bytes(attachment["raw"]), b"Keep this file")
+
+    def test_people_keep_their_password_and_second_factor_on_a_copy_and_nothing_else_passes_as_one(self) -> None:
+        person = self.env["res.users"].create({"name": "Pat Example", "login": "pat@example.invalid", "password": "live-password"})
+        second_factor = "JBSWY3DPEHPK3PXP"
+        run = self.env.cr.execute  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        run("UPDATE res_users SET totp_secret = %s WHERE id = %s", [second_factor, person.id])
+        run("UPDATE res_users SET password = '', totp_secret = '' WHERE id = %s", [self.env.ref("base.public_user").id])
+        run("SELECT password FROM res_users WHERE id = %s", [person.id])
+        stored = self.env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
+        self._apply_testing_update()
+        run("SELECT password, totp_secret FROM res_users WHERE id = %s", [person.id])
+        self.assertEqual(self.env.cr.fetchone(), (*(stored or ()), second_factor))  # pyright: ignore[reportUnknownMemberType]
+        signed_in = cast(SignsIn, cast(object, person.with_user(person)))
+        # noinspection PyProtectedMember
+        signed_in._check_credentials({"type": "password", "password": "live-password"}, {"interactive": True})  # pyright: ignore[reportPrivateUsage]
+        for plant in (
+            "UPDATE res_users SET password = '$pbkdf2-sha512$sk_live_fixture0123456789' WHERE id = %s",
+            "UPDATE res_users SET totp_secret = 'sk_live_fixture0123456789' WHERE id = %s",
+        ):
+            with self.subTest(plant), self.env.cr.savepoint() as planted:
+                run(plant, [person.id])
+                with TestCase.assertRaisesRegex(self, SystemExit, "res.users"):
+                    self._apply_testing_update()
+                planted.rollback()
 
     def test_a_testing_update_forgets_delivery_keys_but_preserves_the_guest_message_and_read_state(self) -> None:
         guest = self.env["mail.guest"].create([{"name": "Fixture guest"}])
