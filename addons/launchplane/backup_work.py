@@ -167,6 +167,9 @@ def release_can_retry(row: MoveRequest) -> bool:
     return row.stands == Stands.WORKING and row.needs_operator and row.waiting_for == "Director"
 
 
+STORAGE_UNREAD = "Couldn't read the site's storage. Try again."
+
+
 def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, RunningInstance]:
 
     generation = lane.route.installed_by.partition(" ")[0]
@@ -180,6 +183,8 @@ def closed_release(product: Product, lane: LaneReading) -> tuple[MoveRequest, Ru
     original = stopped_winner(lane, row) if current else stopped_release_source(lane, str(row.release_original))
     if isinstance(original, Stop):
         raise NeedsOperator(original.reason)
+    if any(data.storage_error for data in lane.data_sets):
+        raise RefreshWaiting(STORAGE_UNREAD, "Launchplane")
     if any(not data.overlay_offline for data in lane.data_sets):
         raise NeedsOperator("Production storage has an unfinished copy. Open the failed release request.")
     if current:

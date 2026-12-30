@@ -73,9 +73,14 @@ def can_replace_unhealthy_web(lane: LaneReading) -> bool:
     )
 
 
+# Only the database server of the earlier version may still run. Nothing writes to it, and the release that takes over stops it.
 def stopped_release_source(lane: LaneReading, container: str) -> RunningInstance | Stop:
     route = lane.route
-    if not lane.in_maintenance or not is_loaded_as_written(route) or not route.installed_by:
+    if (
+        not (route.in_maintenance and route.sends_visitors_to == BACK_SOON and route.back_soon_runs)
+        or not is_loaded_as_written(route)
+        or not route.installed_by
+    ):
         return Stop("Check that visitors see the maintenance page before starting another hotfix.")
     active = next((part for part in lane.instances if part.container == container), None)
     source = lane.data_set(active.data_set) if active else None
@@ -93,7 +98,8 @@ def stopped_release_source(lane: LaneReading, container: str) -> RunningInstance
         return Stop("Launchplane can't identify the earlier version and its production database.")
     if (
         any(part.state != InstanceState.STOPPED for part in (*lane.instances, *lane.background_services))
-        or any(not data.writers_stopped for data in lane.data_sets)
+        or source.initializer
+        or any(not data.writers_stopped for data in lane.data_sets if data != source)
         or any(not network.is_quiet for data in lane.data_sets for network in data.networks)
     ):
         return Stop("Launchplane could not confirm all production writers stopped. Check the request before trying again.")
