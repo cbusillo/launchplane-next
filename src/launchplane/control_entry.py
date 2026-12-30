@@ -198,6 +198,11 @@ def backup_binding() -> GuestBackup:
 def publish_source(control: InstalledControl) -> None:
     if STATE.exists():
         return
+    try:
+        serving = control.serving()
+    except Waiting, Stopped:
+        SOURCE.unlink(missing_ok=True)
+        raise
     at = datetime.now(UTC)
     docker_facts = TypeAdapter(dict[str, object]).validate_python(control.host.system_information())
     source = ControlSource(
@@ -206,7 +211,7 @@ def publish_source(control: InstalledControl) -> None:
         docker=str(docker_facts.get("ID") or ""),
         hostname=str(docker_facts.get("Name") or ""),
         filesystem=control.host.lane_storage().filesystem(),
-        serving=control.serving(),
+        serving=serving,
     )
     save_control_file(SOURCE, source.model_dump_json(), mode=0o644)
 

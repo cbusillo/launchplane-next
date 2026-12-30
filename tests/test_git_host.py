@@ -27,6 +27,7 @@ from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     BuildNotPublished,
+    CannotComment,
     GitHostError,
     NotABuild,
     ProductionBuild,
@@ -470,6 +471,13 @@ def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeyp
     pull.head.repo = SimpleNamespace(id=43, full_name=FORK)
     assert not publish_preview_comment(REPOSITORY, pull.number, "Awake")
     assert issues.update_comment.call_count == 1
+
+
+def test_an_app_that_can_only_read_is_told_apart_from_a_git_host_that_did_not_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    for status, expected in ((422, CannotComment), (502, RequestFailed)):
+        monkeypatch.setattr("launchplane.git_host.app_client", MagicMock(side_effect=RequestFailed(MagicMock(status_code=status))))
+        with pytest.raises(expected):
+            publish_preview_comment(REPOSITORY, 7, "Awake")
 
 
 def test_publication_rechecks_the_exact_repository_head_attempt_and_change(

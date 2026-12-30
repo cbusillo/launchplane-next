@@ -9,7 +9,8 @@ from launchplane.guest_backup import GuestBackup, GuestBinding
 from launchplane.host_backup import STATUS_DIRECTORY
 from launchplane.instance import RunningInstance
 
-SERVING_FILE: Final = "launchplane-serving.json"
+# No backup status file can have this name.
+SERVING_FILE: Final = "launchplane.serving.json"
 
 
 # Launchplane is not connected to its own server, so that server says what it runs. The word soon expires.

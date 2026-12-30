@@ -121,7 +121,21 @@ def linked_change_body(repository: str, source_link: str) -> str | None:
 PREVIEW_COMMENT: Final = "<!-- launchplane-preview -->"
 
 
+class CannotComment(GitHostError):
+    pass
+
+
 def publish_preview_comment(repository: str, number: int, body: str, *, create: bool = True) -> bool:
+    try:
+        return write_preview_comment(repository, number, body, create=create)
+    except GitHubException as error:
+        # GitHub's answer when an App asks for a right it was not given.
+        if refusal_status(error) == HTTPStatus.UNPROCESSABLE_ENTITY:
+            raise CannotComment(f"Launchplane's GitHub App can only read {repository}.") from None
+        raise
+
+
+def write_preview_comment(repository: str, number: int, body: str, *, create: bool) -> bool:
     owner, name = repository.split("/")
     with app_client(repository, "comment") as client:
         change = client.rest.pulls.get(owner, name, number).parsed_data

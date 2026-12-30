@@ -80,7 +80,7 @@ install_files() {
         install -m 0644 "$unit" "/etc/systemd/system/${unit##*/}.new" &&
             mv "/etc/systemd/system/${unit##*/}.new" "/etc/systemd/system/${unit##*/}" || return
     done
-    systemctl daemon-reload || return
+    systemctl daemon-reload && systemctl enable --now launchplane-control-source.timer || return
     refresh_door "$revision" || return
     mv "$files" "$files.done" && rm -rf "$files.done"
 }

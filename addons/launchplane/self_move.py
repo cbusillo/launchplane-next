@@ -369,7 +369,9 @@ class BedLanes(Lanes):
             self.require_another_server(source.docker)
             guest = control_backup(EXECUTOR_FILES, source.hostname)
             guest.bind_data_volume(source.filesystem)
-        except (GuestBackupError, ContainerHostError, OSError, ValueError) as error:
+        except RefreshWaiting:
+            raise
+        except (GuestBackupError, ContainerHostError, OSError, ValueError, Stopped) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         with closing(guest.session):
             yield guest
@@ -1500,7 +1502,13 @@ class BedLanes(Lanes):
 
     def new_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         product = self.operation_product(target.product, generation)
-        if product.odoo is None or (source := self.preview_source(target.product, witness)) is None:
+        if product.odoo is None:
+            return None
+        source = self.preview_source(target.product, witness)
+        if source is None:
+            # An existing preview keeps its data, so one opened on an empty site would never show the live site's.
+            if self.has_live_data(target.product):
+                raise RefreshWaiting("Testing has no copy of the live data yet. Refresh Testing first.", "Testing operator")
             return None
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
@@ -1518,6 +1526,10 @@ class BedLanes(Lanes):
                 return action
 
         return self.restore_copy(prepared, product, generation, attempt, witness, source, take)
+
+    def has_live_data(self, name: str) -> bool:
+        with self.store.transaction() as env:
+            return self.store.registration(env, name)["production_use"] != PRELAUNCH
 
     def restore_copy(
         self,
