@@ -429,6 +429,8 @@ class TestDecisions(TransactionCase):
             with self.subTest(groupby=groupby):
                 self.assertCountEqual(opened, [[asked.id], [self.question.id]])
                 self.assertEqual(opened, [group["id:array_agg"] for group in groups])
+            if groupby == "waiting_on":
+                self.assertEqual({group[groupby] for group in groups if group["id:array_agg"] == [asked.id]}, {"you"})
 
     def test_each_old_link_opens_the_questions_it_used_to(self) -> None:
         with_seat, answered, withdrawn = self.questions.create([self._question_values()] * 3)
@@ -444,6 +446,7 @@ class TestDecisions(TransactionCase):
             ("launchplane-answered", answered | withdrawn),
         ):
             action = self.env["ir.actions.act_window"].search([("path", "=", path)])
+            self.assertFalse(action["domain"])
             picked = [filters[key.removeprefix("search_default_")] for key in literal_eval(str(action["context"]))]
             opened = {number for domain in picked for number in self.questions.search(fields.Domain(domain)).ids}
             with self.subTest(path=path):

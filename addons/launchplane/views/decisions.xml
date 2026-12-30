@@ -17,8 +17,8 @@
             <kanban js_class="launchplane_question_kanban" create="false">
                 <templates>
                     <t t-name="card">
-                        <div class="d-flex justify-content-between text-muted small">
-                            <field name="product_id"/>
+                        <div class="d-flex gap-2 text-muted small">
+                            <field name="product_id" class="me-auto"/>
                             <field name="waiting_on"/>
                             <field name="since" widget="launchplane_time_or_date"/>
                         </div>
@@ -82,6 +82,7 @@
         <field name="name">Questions</field>
         <field name="res_model">launchplane.question</field>
         <field name="view_mode">list,kanban,form</field>
+        <field name="domain" eval="False"/>
         <field name="path">launchplane-needs-you</field>
         <field name="context">{"search_default_you": True}</field>
         <field name="help" type="html"><p class="o_view_nocontent_smiling_face">Nothing needs you</p></field>
@@ -90,6 +91,7 @@
         <field name="name">Questions</field>
         <field name="res_model">launchplane.question</field>
         <field name="view_mode">list,kanban,form</field>
+        <field name="domain" eval="False"/>
         <field name="path">launchplane-with-a-seat</field>
         <field name="context">{"search_default_seat": True}</field>
     </record>
@@ -97,6 +99,7 @@
         <field name="name">Questions</field>
         <field name="res_model">launchplane.question</field>
         <field name="view_mode">list,kanban,form</field>
+        <field name="domain" eval="False"/>
         <field name="path">launchplane-answered</field>
         <field name="context">{"search_default_answered": True, "search_default_withdrawn": True}</field>
     </record>

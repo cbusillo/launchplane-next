@@ -1,6 +1,5 @@
-import { expect, test } from "@odoo/hoot";
+import { expect, mockDate, test } from "@odoo/hoot";
 import { queryAllTexts } from "@odoo/hoot-dom";
-import { mockDate } from "@odoo/hoot-mock";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { defineModels, fields, models, mountView } from "@web/../tests/web_test_helpers";
 import "@launchplane/recovery/time_or_date";
