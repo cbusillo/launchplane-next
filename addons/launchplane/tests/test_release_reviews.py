@@ -5301,6 +5301,7 @@ class TestReleaseReviews(HttpCase):
         second_factor = "JBSWY3DPEHPK3PXP"
         run = self.env.cr.execute  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         run("UPDATE res_users SET totp_secret = %s WHERE id = %s", [second_factor, person.id])
+        run("UPDATE res_users SET password = '', totp_secret = '' WHERE id = %s", [self.env.ref("base.public_user").id])
         run("SELECT password FROM res_users WHERE id = %s", [person.id])
         stored = self.env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
         self._apply_testing_update()
@@ -5310,7 +5311,7 @@ class TestReleaseReviews(HttpCase):
         # noinspection PyProtectedMember
         signed_in._check_credentials({"type": "password", "password": "live-password"}, {"interactive": True})  # pyright: ignore[reportPrivateUsage]
         for plant in (
-            "UPDATE res_users SET password = 'sk_live_fixture0123456789' WHERE id = %s",
+            "UPDATE res_users SET password = '$pbkdf2-sha512$sk_live_fixture0123456789' WHERE id = %s",
             "UPDATE res_users SET totp_secret = 'sk_live_fixture0123456789' WHERE id = %s",
         ):
             with self.subTest(plant), self.env.cr.savepoint() as planted:

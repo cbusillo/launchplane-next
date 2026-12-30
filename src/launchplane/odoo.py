@@ -299,7 +299,7 @@ def approved_fields(declarations):
 
 # People sign in to a copy with their own password and second factor. Each is let through only as Odoo stores it.
 peoples_sign_in = {
-    ("res_users", "password"): r"^[$]pbkdf2-sha512[$]",
+    ("res_users", "password"): r"^[$]pbkdf2-sha512[$][0-9]+[$][A-Za-z0-9./]+[$][A-Za-z0-9./]+$",
     ("res_users", "totp_secret"): r"^[A-Z2-7]+=*$",
 }
 
@@ -341,7 +341,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
                 "access_token IS DISTINCT FROM coalesce(partner_id::text, substring(access_token from '^[0-9a-f]{32}$'))"
             ))
         elif pair in peoples_sign_in:
-            tests.setdefault(table, []).append(SQL("(%s !~ %s)", column, peoples_sign_in[pair]))
+            tests.setdefault(table, []).append(SQL("(%s <> '' AND %s !~ %s)", column, column, peoples_sign_in[pair]))
         elif pair not in approved and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
