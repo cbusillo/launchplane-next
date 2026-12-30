@@ -1,3 +1,6 @@
+import json
+import os
+import subprocess
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
@@ -6,6 +9,7 @@ from typing import Final
 
 from docker.errors import NotFound
 
+from launchplane.act import run_update
 from launchplane.adoption import backing_path, environment, read_container
 from launchplane.container_host import ContainerHost
 from launchplane.control_entry import control_guest
@@ -24,11 +28,13 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
 from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
-from launchplane.odoo import FILES_PATH, Odoo
+from launchplane.odoo import FILES_PATH, READ_ADDON_SCOPE, Odoo
 from launchplane.product import Product
 from launchplane.proxy import PROXY_NAME, TraefikProxy
+from launchplane.steps import ReadOdooUpdate, Update
 from launchplane.storage import OVERLAY_IMAGE
 from launchplane.telling import NOBODY
+from launchplane.updating import MODULE_UPDATE_SUFFIX, updated_modules
 
 LANE: Final = "production"
 OWNER: Final = f"{PRODUCT}/{LANE}"
@@ -132,16 +138,28 @@ env.cr.commit()
         raise ContainerHostRefused(reason)
 
 
+# The installed site's updates left out addons the image brings. Here they change the copy only.
+def update_pair(host: ContainerHost, build: LaneBuild, generation: str) -> None:
+    read = host.read_odoo_update(ReadOdooUpdate(build, USE.database_container))
+    command = Odoo.update_command(updated_modules(PRODUCT, read.modules or ()))
+    refused = run_update(host, Update(build, f"{WEB}{MODULE_UPDATE_SUFFIX}", USE, command, generation), NOBODY)
+    if refused is not None:
+        reason = f"The copied control site could not be updated to the build it serves. {refused.report}"
+        raise ContainerHostRefused(reason)
+
+
 def adopt(host: ContainerHost, proxy: TraefikProxy, installed: InstalledSite) -> None:
     clear(host)
     pair = stopped_control_pair(host, installed.database, installed.web)
     generation = new_generation()
     place_pair(host, pair, generation)
+    update_pair(host, lane_build(installed.build), generation)
     host.start_instance(lane_build(installed.build), WEB, USE, generation)
     proxy.start()
     proxy.await_steady_http(WEB, CONTROL.health_path, CONTROL.port)
-    if not host.run_in(WEB, list(ODOO.check)).succeeded:
-        reason = "The copied control site did not pass its database and attachment checks."
+    checked = host.run_in(WEB, list(ODOO.check))
+    if not checked.succeeded:
+        reason = f"The copied control site did not pass its database and attachment checks. {checked.output.strip()}"
         raise ContainerHostRefused(reason)
     register(host, installed.build, generation)
     answer = proxy.switch(ADDRESS, generation, 1, WEB, CONTROL.port, events=True, public_host=installed.hostname)
@@ -175,7 +193,20 @@ def lane_build(build: str) -> LaneBuild:
     return LaneBuild(product=PRODUCT, lane=LANE, build=build, settings_revision=CONTROL.settings_revision, run=CONTROL.run_for(LANE))
 
 
+# The update before the adoption covers what every later release updates.
+def addons_to_update(installed: str) -> str:
+    read = [sys.executable, "-c", READ_ADDON_SCOPE, ODOO.addon_paths, installed]
+    found: dict[str, list[str]] = json.loads(subprocess.run(read, capture_output=True, check=True, text=True).stdout)  # noqa: S603
+    if found["missing"]:
+        print(f"The requested build is missing installed addons: {', '.join(found['missing'])}.", file=sys.stderr)  # noqa: T201
+        sys.exit(os.EX_DATAERR)
+    return ",".join(updated_modules(PRODUCT, tuple(found["updates"])))
+
+
 def main() -> None:
+    if sys.argv[1:2] == ["addons"]:
+        print(addons_to_update(sys.argv[2]))  # noqa: T201 The update reads the names.
+        return
     host = control_guest()
     try:
         match sys.argv[1:]:
