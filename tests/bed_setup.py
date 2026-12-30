@@ -110,6 +110,27 @@ atomic(Path(sys.argv[1]), sys.stdin.buffer.read())
     on_bed(control, f"cd {DEPLOY} && {shlex.join(['python3', '-c', command, path])}", given=value)
 
 
+def show_overlap(control: list[str], slug: str, verify: str) -> None:
+    unit = "launchplane-host-renewal.service"
+    root = f"{DEPLOY}/tls/hosts/{slug}"
+    look = (
+        f"stat -c 'folder %a' {root}/generations; cat {root}/renewal.json 2>&1; echo; "
+        f"docker exec launchplane-odoo-odoo-1 sh -c 'id -u; cat /run/launchplane/tls/hosts/{slug}/current/cert.pem' 2>&1 | head -3; "
+        f"({verify}) 2>&1; echo verify=$?"
+    )
+    said = on_bed(
+        control,
+        f"systemctl stop launchplane-host-renewal.timer; mkdir -p /run/systemd/system/{unit}.d; "
+        f"printf '[Service]\\nExecStartPost=/bin/sleep 20\\n' > /run/systemd/system/{unit}.d/hold.conf; systemctl daemon-reload; "
+        f"systemctl start --no-block {unit}; until [ $(systemctl show -P SubState {unit}) = start-post ]; do sleep 0.2; done; "
+        f"echo A-running-renewal-has-read-its-servers; cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}; "
+        f"systemctl start {unit}; echo B-joined; {look}; "
+        f"rm -r /run/systemd/system/{unit}.d; systemctl daemon-reload; systemctl start {unit}; echo C-next-renewal; {look}; "
+        f"journalctl -u {unit} -n 12 -o short-iso --no-pager",
+    )
+    raise RuntimeError("OVERLAP\n" + said)
+
+
 def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str, scratch_ip: str = "") -> str:
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
@@ -122,6 +143,8 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
         if scratch_ip:
             command.extend(["30", scratch_ip])
         subprocess.run(command, stdout=sys.stderr, check=True)  # noqa: S603
+        if name == "testing-server":
+            show_overlap(control, slug, verify)
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
