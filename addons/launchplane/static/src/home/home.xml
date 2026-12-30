@@ -16,9 +16,8 @@
                 <p t-if="this.oldestWake" class="lp_home_wake text-muted">Unread GitHub change · <t t-out="this.oldestWake"/></p>
                 <p t-if="this.home.questions?.total === null" role="status" class="text-muted">Questions unavailable</p>
                 <t t-if="this.home.at">
-                    <t t-set="held" t-value="this.rows().filter((row) => row.holds.length).length"/>
+                    <t t-set="held" t-value="this.rows().filter((row) => row.held).length"/>
                     <t t-set="mine" t-value="this.rows().filter((row) => row.place &lt;= 1).length"/>
-                    <p t-if="held" class="lp_home_held fw-bold"><t t-out="held"/> <t t-out="held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <section class="lp_home_tiles d-flex flex-wrap" aria-label="Overview">
                         <button type="button" class="lp_home_tile btn btn-light text-start" t-att-aria-pressed="this.home.onlyMine ? 'true' : 'false'" t-on-click="this.showMine">
                             <span class="small fw-bold">Needs you</span> <span class="h2 m-0" t-attf-class="{{this.tiles[0].tone === 'danger' ? 'text-danger-emphasis' : ''}}" t-out="mine or 'Nothing'"/>
@@ -27,6 +26,7 @@
                             <span class="small fw-bold" t-out="tile.title"/> <span t-attf-class="h2 m-0 text-{{tile.tone}}-emphasis" t-out="tile.value"/>
                         </div>
                     </section>
+                    <p t-if="held" class="lp_home_held text-muted"><t t-out="held"/> <t t-out="held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <p t-if="!this.home.rows.length" class="text-muted">No sites</p>
                 </t>
             </div>
@@ -36,8 +36,21 @@
         </xpath>
     </t>
 
+    <t t-name="launchplane.HomeFacts">
+        <p t-foreach="this.facts" t-as="fact" t-key="fact_index" class="lp_home_fact mb-0" t-att-data-release="fact.release ? '' : undefined">
+            <span t-out="fact.text"/>
+            <a t-if="fact.href" class="btn btn-secondary" t-att-href="fact.href" t-att-target="fact.outside ? '_blank' : undefined" t-att-rel="fact.outside ? 'noopener' : undefined" t-out="fact.link"/>
+            <button t-elif="fact.link" type="button" class="btn btn-secondary" t-on-click="this.openQuestions" t-out="fact.link"/>
+        </p>
+    </t>
+
     <t t-name="launchplane.HomeSite">
-        <p t-if="this.state.failed" role="status" class="text-muted">Couldn't open. Try again.</p>
-        <View t-else="" t-props="this.form"/>
+        <div class="lp_home_open" t-att-data-tone="this.site()?.facts[0]?.tone || this.site()?.tone">
+            <t t-if="this.state.failed">
+                <p role="status" class="text-muted">Couldn't open. Try again.</p>
+                <HomeFacts record="this.props.record"/><HomeFacts record="this.props.record" part="'rest'"/>
+            </t>
+            <View t-else="" t-props="this.form"/>
+        </div>
     </t>
 </templates>

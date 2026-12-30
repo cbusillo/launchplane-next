@@ -15,7 +15,7 @@
                                     <div class="lp_home_name col-md-3">
                                         <span t-if="site and site.changed" class="lp_home_dot lp_home_changed bg-primary" role="img" t-att-title="site.changed" t-att-aria-label="site.changed"/>
                                         <a t-attf-href="/odoo/launchplane-home/launchplane-products/{{record.id.raw_value}}" class="h5 m-0 text-truncate" t-out="site ? site.name : record.display_name.value"/>
-                                        <span t-if="site" class="small text-muted"><t t-out="site.stage"/><span class="lp_home_about"><t t-if="site.stage and site.about"> · </t><t t-out="site.about"/></span></span>
+                                        <span t-if="site" class="small text-muted"><span class="lp_home_about" t-out="site.stage"/><span class="lp_home_about"><t t-out="site.about"/></span><span t-out="site.client"/></span>
                                     </div>
                                     <t t-if="site">
                                         <div t-foreach="site.lanes" t-as="cell" t-key="cell.column" t-attf-class="lp_home_cell {{cell.column === 'Live site' ? 'col-md-4' : 'col-md-2'}}" t-att-data-column="cell.column" t-att-data-tone="cell.tone">
@@ -24,7 +24,8 @@
                                             <span t-elif="cell.off" class="lp_home_state small text-muted"><span class="lp_home_dot bg-secondary"/> <t t-out="cell.text"/></span>
                                             <span class="lp_home_reading">
                                                 <span t-if="cell.label === 'Healthy' and cell.column === 'Live site'" t-attf-class="lp_home_dot bg-{{cell.tone === 'healthy' ? 'success' : 'secondary'}}" role="img" t-att-title="cell.tone === 'healthy' ? 'Up' : 'Was up'" t-att-aria-label="cell.tone === 'healthy' ? 'Up' : 'Was up'"/>
-                                                <span class="lp_home_what" t-out="cell.what"/>
+                                                <span class="lp_home_what" t-att-title="cell.what" t-out="cell.what"/>
+                                                <span class="lp_home_reason" t-att-title="cell.why" t-out="cell.why"/>
                                                 <span class="lp_home_age text-muted" t-out="cell.age"/>
                                             </span>
                                             <svg t-if="cell.column === 'Live site' and site.week" t-attf-class="lp_home_week d-none d-md-block text-{{cell.tone === 'danger' ? 'danger' : ['healthy', 'warning', 'info'].includes(cell.tone) ? 'success' : 'secondary'}}" width="72" height="26" viewBox="0 0 72 26" role="img" t-att-aria-label="site.week.label">
@@ -33,32 +34,9 @@
                                             </svg>
                                         </div>
                                         <div class="lp_home_asks col-md-1 text-end">
-                                            <span t-if="site.asks" t-attf-class="badge rounded-pill bg-{{site.tone}}-subtle text-{{site.tone}}-emphasis" role="img" t-attf-aria-label="Needs you: {{site.asks}}" t-out="site.asks"/>
+                                            <span t-if="site.asks" t-attf-class="badge rounded-pill bg-{{site.tone}}-subtle text-{{site.tone}}-emphasis" role="img" t-attf-aria-label="Needs you: {{site.asks}}"><span class="d-md-none">Needs you · </span><t t-out="site.asks"/></span>
                                         </div>
                                     </t>
-                                </div>
-                                <div t-if="site" class="lp_home_lines px-2">
-                                    <p t-foreach="site.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane">
-                                        <span class="text-muted" t-out="hold.place"/> <span t-out="hold.text"/>
-                                        <button t-if="site.canEndHolds and hold.lane === 'testing'" name="action_end_testing_hold" type="object" string="End hold" class="btn btn-sm btn-secondary"
-                                                confirm-title="End hold?" confirm="Agents can change the version on Testing again, and its data can be refreshed." confirm-label="End hold" cancel-label="Cancel"/>
-                                        <button t-elif="site.canEndHolds" name="action_resume" type="object" string="Resume" class="btn btn-sm btn-secondary"
-                                                confirm-title="Resume updates?" confirm="New versions, going back and key changes can go ahead again." confirm-label="Resume" cancel-label="Cancel"/>
-                                    </p>
-                                    <p t-foreach="site.requests" t-as="cell" t-key="cell.lane">
-                                        <span class="text-muted" t-out="cell.column === 'Preview' ? cell.name : cell.column"/> <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/> <span class="text-muted" t-out="cell.request.needs"/>
-                                    </p>
-                                    <p t-foreach="site.incidents" t-as="incident" t-key="incident">
-                                        <a t-attf-href="/odoo/launchplane-requests/{{incident}}">Server didn't answer a rejection</a> <span class="text-muted">Needs you</span>
-                                    </p>
-                                    <p t-foreach="site.waits" t-as="wait" t-key="wait.id" class="lp_home_wait">
-                                        <a t-att-href="wait.url" target="_blank" rel="noopener"><t t-out="wait.who"/> wrote to the House Assistant</a>
-                                        <span class="text-muted"><t t-out="wait.place"/> · <t t-out="wait.age"/><t t-if="!wait.heard"> · No seat is listening</t></span>
-                                    </p>
-                                    <p t-if="site.questions">
-                                        <a t-if="site.questions.count === 1" t-attf-href="/odoo/launchplane-needs-you/{{site.questions.first}}">Questions</a>
-                                        <button t-else="" name="action_questions" type="object" string="Questions" class="btn btn-link p-0"/>
-                                    </p>
                                 </div>
                             </summary>
                             <widget t-if="site and site.open" name="launchplane_home_site"/>

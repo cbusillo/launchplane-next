@@ -75,8 +75,6 @@ class HomeCard extends KanbanRecord {
             card.addEventListener("toggle", ({ target }) => opened[target.open ? "add" : "delete"](this.props.record.resId), true);
             // Odoo's list takes the space bar to select a card. Here it opens a row or presses a button.
             card.addEventListener("keydown", (ev) => { if (ev.key === " ") { ev.stopPropagation(); } });
-            // A button's own press must not open or close its row too.
-            card.addEventListener("click", (ev) => { if (ev.target.closest("summary button")) { ev.preventDefault(); } });
         });
     }
 
@@ -87,14 +85,32 @@ class HomeCard extends KanbanRecord {
     }
 }
 
-// The site page's own form without its title and tabs.
+// What needs doing on one site, the worst first. That one leads the box, the rest go under it.
+class HomeFacts extends Component {
+    static template = "launchplane.HomeFacts";
+    props = useProps({ part: t.string().optional("lead"), record: t.any() });
+
+    get facts() {
+        const facts = this.env.homeSite()?.facts || [];
+        return this.props.part === "rest" ? facts.slice(1) : facts.slice(0, 1);
+    }
+
+    openQuestions() {
+        const { resModel, resId } = this.props.record;
+        return this.env.services.action.doActionButton({ type: "object", name: "action_questions", resModel, resId });
+    }
+}
+registry.category("view_widgets").add("launchplane_home_facts", { component: HomeFacts, extractProps: ({ attrs }) => ({ part: attrs.part }) });
+
+// The top of the site page's own form, laid out for a row.
 class HomeSite extends Component {
     static template = "launchplane.HomeSite";
-    static components = { View };
+    static components = { HomeFacts, View };
 
     setup() {
-        const { record } = useProps({ record: t.any() });
-        useSubEnv({ config: getDefaultConfig() });
+        const { record } = this.props = useProps({ record: t.any() });
+        this.site = () => record.model.home.sites().get(record.resId);
+        useSubEnv({ config: getDefaultConfig(), homeSite: this.site });
         this.form = {
             type: "form", resModel: record.resModel, resId: record.resId, display: { controlPanel: false },
             context: { form_view_ref: "launchplane.product_quick_look" },
@@ -412,7 +428,8 @@ class HomeRows extends KanbanRenderer {
             tone: tone && (old || this.home.failed) ? (chip ? "secondary" : "idle") : tone,
             chip,
             off,
-            what: [column === "Preview" ? value.name : serving, reason].filter(Boolean).join(" · ") || (chip || off ? "" : text || "—"),
+            what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || "—"),
+            why: reason,
             age: value.checked ? humanAge(this.age(value.checked)) : "",
         };
     }
@@ -433,34 +450,57 @@ class HomeRows extends KanbanRenderer {
         const production = this.cell(live, LIVE);
         const testing = this.cell(row.testing, "Testing");
         const lanes = [preview, testing, production];
-        const requests = [...previews, testing, production].filter(({ request }) => request);
+        for (const [cell, hold] of [[testing, holds.testing], [production, holds.production]]) {
+            cell.why ||= hold && "On hold";
+        }
+        const all = [...previews, testing, production];
         const state = worst(lanes);
         const questions = this.home.questions?.by_product[row.id];
         const people = waits.people || [];
         const down = production.label === "Down";
-        const asks = (questions?.count || 0) + incidents.length + people.length + requests.filter(({ request }) => request.needs === "Needs you").length;
+        const asks = (questions?.count || 0) + incidents.length + people.length + all.filter(({ request }) => request?.needs === "Needs you").length;
         return {
             id: row.id,
             name: row.name,
             stage: row.stage,
-            about: [row.kind, row.client].filter(Boolean).join(" · "),
+            about: row.kind,
+            client: row.client,
             changed: row.changed && this.sinceTitle.replace("Since ", "Changed since "),
             lanes,
-            requests,
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
             production,
             week: production.label !== "Not live" && row.week,
-            incidents,
-            questions,
-            waits: people.map((wait) => ({ ...wait, age: humanAge(this.age(wait.since)), heard: waits.heard })),
-            holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
-            canEndHolds: this.home.canEndHolds,
+            held: Boolean(holds.testing || holds.production),
+            facts: this.facts(all, incidents, waits, questions),
             asks: asks || (down ? 1 : 0),
             // Down first, then what waits for the person looking, then other trouble. Order, count and filter all use this.
             place: down ? 0 : asks ? 1 : lanes.some((cell) => cell.chip && rank(cell) !== 2) ? 2 : 3,
             open: opened.has(row.id),
         };
+    }
+
+    facts(cells, incidents, waits, questions) {
+        const say = (...parts) => parts.filter(Boolean).join(" · ");
+        const request = (id) => ({ href: `/odoo/launchplane-requests/${id}`, link: "Details" });
+        const trouble = cells.filter((cell) => cell.request || (cell.chip && rank(cell) !== 2)).sort((a, b) => rank(a) - rank(b));
+        return [
+            ...trouble.map((cell) => ({
+                tone: cell.tone,
+                release: ["Release failed", "Deploying", "Scheduled"].includes(cell.label),
+                text: say(cell.column, cell.text, cell.what, cell.why, cell.request?.reason !== "Details" && cell.request?.reason, cell.age, cell.request?.needs),
+                ...(cell.request ? request(cell.request.id) : {}),
+            })),
+            ...incidents.map((id) => ({ text: "Server didn't answer a rejection · Needs you", ...request(id) })),
+            ...(waits.people || []).map((wait) => ({
+                text: say(`${wait.who} wrote to the House Assistant`, wait.place, humanAge(this.age(wait.since)), !waits.heard && "No seat is listening"),
+                href: wait.url, link: "Open", outside: true,
+            })),
+            ...(questions ? [{
+                text: questions.count === 1 ? "A question waits for you" : `${questions.count} questions wait for you`,
+                href: questions.count === 1 && `/odoo/launchplane-needs-you/${questions.first}`, link: "Questions",
+            }] : []),
+        ];
     }
 
     shownSites() {

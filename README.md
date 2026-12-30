@@ -266,6 +266,8 @@ Send the settings to change to `POST /lanes/<product>/testing/settings`. A JSON 
 
 For staff sign-in, declare test OAuth providers under `odoo.testing.sign_in_providers`, keyed by the installed provider's Odoo external ID. Each declaration gives the test client ID, authorization and validation URLs, and optionally a data URL and scope. The validation and data URLs need matching approved HTTPS destinations with their test IP addresses. Set `sign_in_provider` to the approved external ID. The private copy clears copied login tokens and enables only that provider. The testing web part can reach its approved sign-in destinations after switching.
 
+Each preview has its own web address, and a sign-in application accepts only the addresses it lists. To let people sign in to previews, add `preview_client_id` beside `client_id`: the client ID of an application that accepts `https://pr-<number>.<the product's preview address>/auth_oauth/signin` and is open to the same groups as Testing's. From its next version, a preview uses the sign-in Testing runs, through that application. It gets a way out to the sign-in server only. It takes none of Testing's keys, scheduled actions or services. Without `preview_client_id`, previews have no sign-in.
+
 For the testing-access trial, a service declaration combines a destination, the parts that need it, its test settings and a read-only account check. On a disposable product, add a named entry under `odoo.testing.services` and enable it through testing settings, for example `{"store":true}`. Refresh testing to apply it.
 
 ```json
