@@ -1098,7 +1098,7 @@ def test_only_launchplanes_own_copies_let_a_seats_session_in() -> None:
     opened = {
         (product, lane): SESSION_PATH in events_rule_written_for(web_address_of(product, lane))
         for product in (CONTROL_PRODUCT, "another")
-        for lane in ("testing", "preview-7", "production")
+        for lane in ("testing", "preview-7", "production", "staging", "preview-0")
     }
     assert {lane for lane, is_open in opened.items() if is_open} == {(CONTROL_PRODUCT, "testing"), (CONTROL_PRODUCT, "preview-7")}
 

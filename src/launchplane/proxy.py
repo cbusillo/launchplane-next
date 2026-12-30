@@ -40,6 +40,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
     events_port_for,
+    is_routine_lane,
     lane_at_address,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
@@ -248,7 +249,12 @@ def events_rule(host: str, *, sessions: bool = False) -> str:
 # A seat's running session reaches Launchplane's own Testing and previews. The live site has its own door, which stays closed.
 def takes_sessions(web_address: str) -> bool:
     lane = lane_at_address(web_address)
-    return bool(lane) and lane[0] == CONTROL_PRODUCT and lane[1] != "production"
+    return bool(lane) and lane[0] == CONTROL_PRODUCT and is_routine_lane(lane[1])
+
+
+# A copy that was opened before sessions could reach it keeps its route until its next switch.
+def session_forms(web_address: str) -> set[bool]:
+    return {False, takes_sessions(web_address)}
 
 
 def probe_rule(host: str, events: bool) -> str:
@@ -467,14 +473,9 @@ def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
         return ()
 
 
-# A copy that was opened before sessions could reach it keeps its route until its next switch.
-def known_events_rules(web_address: str, host: str) -> set[str]:
-    return {events_rule(host), events_rule(host, sessions=takes_sessions(web_address))}
-
-
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
     host = host_rule(address, main[0].public_host, main[0].alias) if main else ""
-    if len(main) != 1 or main[0].private or router.rule not in known_events_rules(address, host):
+    if len(main) != 1 or main[0].private or router.rule not in {events_rule(host, sessions=form) for form in session_forms(address)}:
         raise ProxyError(f"The websocket route for {address} does not match its web route.")
     [web] = main
     if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
@@ -527,7 +528,7 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
-                for sessions in {False, takes_sessions(web_address)}
+                for sessions in session_forms(web_address)
             ):
                 return WrittenRoute(
                     found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host, alias
