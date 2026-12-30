@@ -238,7 +238,7 @@ def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site
 def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) -> None:
     pages = SitePage(browser, site)
     with pages.explained(), bed_file("discord-notices") as notices:
-        status, tested = move_lane(site.name, "testing", OLD)
+        status, tested = move_lane(site.name, "testing", site.other_build)
         assert status == 200, tested
         held = f"before.proxy.check_instance?only={site.name}-production"
         hold(held)
@@ -314,6 +314,6 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
     wait_for(lambda: len(alerts(notices)) > 1, seconds=180)
-    assert [each == alert for each in alerts(notices)] == [True, False], alerts(notices)
+    assert ["Needs you" in each for each in alerts(notices)] == [True, False], alerts(notices)
     assert site.answers == SAYS[NEW]
     assert in_database(database_of(site), "SELECT word FROM kept") == "today"

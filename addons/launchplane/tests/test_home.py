@@ -790,9 +790,11 @@ class TestHome(TransactionCase):
             self.assertTrue(home.check_unread(waiting.reason))
             self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
         # Closed with nobody to wait for is a pause on purpose, or a release under Testing's server. Both stay quiet.
-        paused = home.managed_check(MagicMock(), check, 1, now)
-        self.assertEqual(paused.reason, home.PAUSED_CHECK)
-        self.assertFalse(home.check_unread(paused.reason))
+        for on_purpose in (check, replace(check, paused=True)):
+            waits = home.NEEDS_YOU if on_purpose.paused else ""
+            paused = home.managed_check(MagicMock(), on_purpose, 1, now, waiting=waits)
+            self.assertEqual(paused.reason, home.PAUSED_CHECK)
+            self.assertFalse(home.check_unread(paused.reason))
 
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
@@ -998,6 +1000,7 @@ class TestHome(TransactionCase):
             (paused, Result(Outcome.STUCK, home.LANE_UNVERIFIED, at=now), True),
             (paused, paused, False),
             (paused, updating, False),
+            (paused, Result(Outcome.STUCK, home.NEEDS_YOU, at=now), False),
         ):
             with self.subTest(one=one.reason or one.outcome, other=other.reason):
                 records(self.env, home.PublicCheck).search([]).unlink()

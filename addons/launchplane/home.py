@@ -190,14 +190,14 @@ def checked_live_sites(env: api.Environment) -> set[int]:
     return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
 
 
-# None for a planned pause or an update, which says nothing about the worker.
+# None for a planned pause, an update or a site that waits for the Director, which says nothing about the worker.
 def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
     at = row.observed if row else None
     if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
         return False
     if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
         return True
-    return False if check_unread(row.reason) else None
+    return False if check_unread(row.reason) and row.reason != NEEDS_YOU else None
 
 
 def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
@@ -625,11 +625,12 @@ def managed_check(
     if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
-    # A release runs under Testing's server, so production's own can look paused while a stuck release waits for a person.
-    if waiting and not address_down(check):
-        return ManagedCheck(Outcome.STUCK, waiting, check.at)
-    if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
+    stuck = waiting and not address_down(check)
+    # A release runs under Testing's server. When production has its own, it shows only Back soon, as for a planned pause.
+    if not lane.a_move_is_at_work and (check.paused or (lane.in_maintenance and not stuck)):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
+    if stuck:
+        return ManagedCheck(Outcome.STUCK, waiting, check.at)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:
