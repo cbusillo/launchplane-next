@@ -48,6 +48,9 @@ VIEWPORTS: dict[str, tuple[int, int, Literal["light", "dark"]]] = {
     "phone": (390, 844, "light"),
     "dark": (1440, 1000, "dark"),
 }
+# Browsers give this only to a page behind https, as an installed site is.
+RANDOM_KEY = """crypto.randomUUID ??= () => "10000000-1000-4000-8000-100000000000".replace(
+    /[018]/g, (digit) => (digit ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (digit / 4)))).toString(16));"""
 AGAIN = "Try this update again"
 THERE = "The data is still there."
 
@@ -65,8 +68,7 @@ def site() -> Site:
 @pytest.fixture(scope="module")
 def browser() -> Generator[Browser]:
     with sync_playwright() as playwright:
-        # The confirmation windows need a secure page, as the installed site is.
-        opened = playwright.chromium.launch(args=[f"--unsafely-treat-insecure-origin-as-secure={LAUNCHPLANE_URL}"])
+        opened = playwright.chromium.launch()
         yield opened
         opened.close()
 
@@ -82,6 +84,7 @@ class SitePage:
         width, height, scheme = VIEWPORTS[size]
         context = self.browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme)
         context.add_cookies([{"name": "color_scheme", "value": scheme, "url": LAUNCHPLANE_URL}])
+        context.add_init_script(RANDOM_KEY)
         signed_in = context.request.post(
             f"{LAUNCHPLANE_URL}/web/session/authenticate",
             data={"jsonrpc": "2.0", "params": {"db": "launchplane_odoo", **self.account}},
