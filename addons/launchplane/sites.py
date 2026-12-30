@@ -23,7 +23,7 @@ from .description import product_description
 from .holds import product_holds
 from .home import (
     HomeProduct,
-    copied_state,
+    copied_at,
     describe_backup,
     fresh_observation,
     latest_public_checks,
@@ -208,12 +208,10 @@ class Site(models.Model):
         number = self.ids[0]
         target = production_targets(self.env).get(number)
         row = latest_public_checks(self.env, [number]).get(number)
-        if is_test_copy():
-            return copied_state(row)
         if not target or not row or not same_target(row, target) or not row.observed:
             return "Not checked"
         at = recovery.eastern(row.observed).removesuffix(" ET")
-        if not fresh_observation(row.observed, datetime.now(UTC)):
+        if not fresh_observation(row.observed, copied_at(self.env) or datetime.now(UTC)):
             return f"Checks stopped at {at}"
         restarted = self._last_restart().ended_at
         if isinstance(restarted, datetime) and row.observed < restarted:

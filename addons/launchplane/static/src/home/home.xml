@@ -23,9 +23,10 @@
                             <span class="small fw-bold">Needs you</span> <span class="h2 m-0" t-attf-class="{{this.tiles[0].tone === 'danger' ? 'text-danger-emphasis' : ''}}" t-out="mine or 'Nothing'"/>
                         </button>
                         <div t-foreach="this.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
-                            <span class="small fw-bold" t-out="tile.title"/> <span t-attf-class="h2 m-0 text-{{tile.tone}}-emphasis" t-out="tile.value"/>
+                            <span class="small fw-bold" t-out="tile.title"/> <span t-attf-class="h2 m-0 text-{{tile.tone}}-emphasis" t-attf-style="--lp-letters: {{tile.value.length}}" t-out="tile.value"/>
                         </div>
                     </section>
+                    <p t-if="this.home.copied" class="text-muted">Copied from the live site <t t-out="this.home.copied"/></p>
                     <p t-if="held" class="lp_home_held text-muted"><t t-out="held"/> <t t-out="held === 1 ? 'site' : 'sites'"/> on hold</p>
                     <p t-if="!this.home.rows.length" class="text-muted">No sites</p>
                 </t>
