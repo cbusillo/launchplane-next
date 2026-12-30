@@ -1240,7 +1240,7 @@ def read_title(host: MergeHost, change: Change) -> str:
 
 
 def note_title(note: str | None) -> str:
-    return read_change(first_line(note or "")).text
+    return read_change(LIST_MARKER.sub("", first_line(note or ""))).text
 
 
 def change_label(review: MergeReceipt) -> str:

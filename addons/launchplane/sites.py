@@ -167,6 +167,7 @@ class Site(models.Model):
     site_restart_state = fields.Char(compute="_compute_check", groups="base.group_system")
     site_read = fields.Boolean(compute="_compute_site")
     site_updates = fields.Many2many("launchplane.request", compute="_compute_site")
+    site_has_states = fields.Boolean(compute="_compute_site")
     site_review = fields.Integer(compute="_compute_site")
     site_work = fields.Char(compute="_compute_site")
     site_decide = fields.Boolean(compute="_compute_site")
@@ -276,6 +277,7 @@ class Site(models.Model):
                 shown = [number for number in (values["site_running"], values["site_return"]) if number]
                 values["site_updates"] |= records(self.env, MoveRequest).browse(shown)
             site.update(values)
+            site.site_has_states = any(row["site_state"] for row in site["site_updates"])
 
     @api.depends_context("site_update_reading", "uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_update(self) -> None:
@@ -397,12 +399,13 @@ class SiteUpdate(models.Model):
                 row.site_title = recovery.day_and_time(recovery.went_live(job))[1]
                 row.site_note = "Resize" if plan.memory_mib else "Restart"
                 continue
-            row.site_title = recovery.version_date(job.sudo())
+            version = recovery.version_date(job.sudo())
+            row.site_title = recovery.day_and_time(recovery.went_live(job))[1] if row["rollback_to_id"] else version
             note = release_title(recovery.version_source(job.sudo())) if director else row._told_client()
             if review := row._open_review():
                 note = note_title(str(review.changes)) or note
             if row["rollback_to_id"]:
-                note = f"Back to {note or f'the {row.site_title} version'}"
+                note = f"{'Went back' if job.stands == Stands.DONE else 'Back'} to the version from {version}"
             elif job.sudo()["settings_source_id"]:
                 note = "Key change"
             row.site_note = note

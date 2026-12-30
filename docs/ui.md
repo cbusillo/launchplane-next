@@ -83,7 +83,7 @@ The question page follows the shape the Director tried on December 21, 2026:
 
 From about 1200 pixels wide, the question and its answer buttons sit on the left and the conversation with its box on the right, each kept to about 75 characters a line. The conversation and its box stay in view while a long question scrolls, and the conversation scrolls on its own, opening at the newest message. Narrower screens keep one column. This is CSS only.
 
-In the box, Enter sends on a computer and Shift+Enter or Alt+Enter starts a new line; Cmd+Enter and Ctrl+Enter send too. On a phone-sized screen, return starts a new line and **Send** sends. Nothing is sent while an input method is composing, when the box is empty, or a second time while a message is sending, and the cursor stays in the box.
+In the box, Enter sends on a computer or tablet and Shift+Enter or Alt+Enter starts a new line; Cmd+Enter and Ctrl+Enter send too. On a phone, return starts a new line and **Send** sends. Nothing is sent while an input method is composing, when the box is empty, or a second time while a message is sending, and the cursor stays in the box.
 
 The answer area and the box are a small view widget, `launchplane_answer_box`, placed twice: once for the answer and once for the box. A native form cannot keep **Change answer** open without storing a status, and it saves the record before a button runs, which the Director cannot do. The widget checks for new messages every 5 seconds while the page is in view and reloads only when one arrived, so a seat's reply appears without a reload. Each open question page costs one small read every 5 seconds, and nothing while the page is hidden. After a change, its buttons ignore taps for 1.5 seconds so nothing new lands under a finger.
 
@@ -130,6 +130,12 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
 
+## The icon on a phone's home screen
+
+Add to Home Screen gives Launchplane's own icon and name, and opens it as an app at Home. Testing and previews are called LP Testing and LP Preview, and their icons carry a yellow band with TEST or PREVIEW. The name and the icon come from which site it is, because a copy is made from the live site's data.
+
+All sizes are drawn from one plane by `scripts/draw-icons`, which needs `rsvg-convert`. Phones often ask for these files without the sign-in, so [the front door](../deploy/odoo/production/door.conf) lets out the manifest and the icons it lists, and nothing beside them. It never passes a sign-in along with them.
+
 ## Capture a screen
 
 With Docker Compose running, install the headless browser once with `uv run playwright install chromium`. Then run:
@@ -139,6 +145,14 @@ uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
 Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
+
+To check a page on Launchplane's own Testing or a preview before the Director gets its link, open it as the agent:
+
+```sh
+uv run python -m tests.screenshot_copy https://launchplane-testing.shinycomputers.com/odoo/launchplane-home --output /path/to/private/task-evidence
+```
+
+It signs in through Authentik as `launchplane-watch-viewer` and saves the same three pictures. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
 
 ## Launchplane theme
 

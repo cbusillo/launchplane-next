@@ -16,6 +16,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, syn
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
 HOME = "launchplane-home"
+READY = {HOME: ".lp_home_cell:visible", "seat": '[name="launchplane_seat_product_ids"]'}
 FIXTURE_LOGIN = "screenshot-fixture"
 VIEWPORTS: dict[str, ViewportSize] = {
     "desktop": {"width": 1440, "height": 1000},
@@ -354,8 +355,7 @@ def main() -> None:
     view = {"home": HOME, "seat": "seat"}.get(requested.casefold(), requested)
     if view != "seat" and not re.fullmatch(r"launchplane-[a-z0-9-]+(/[0-9]+)?", view):
         parser.error("Use Home, Seat, or a launchplane-* view name from its /odoo/ URL.")
-    defaults = {HOME: ".lp_home_cell", "seat": '[name="launchplane_seat_product_ids"]'}
-    ready = args.ready or defaults.get(view, ".o_action")
+    ready = args.ready or READY.get(view, ".o_action")
     args.output.mkdir(parents=True, exist_ok=True)
     password = secrets.token_hex()
     with (
