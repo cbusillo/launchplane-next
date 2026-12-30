@@ -306,9 +306,12 @@ class Question(models.Model):
             return {}
         for model in ("mail.message", "launchplane.decision", "launchplane.question"):
             self.env[model].flush_model()
-        found: object = self.env.execute_query(SQL(LATEST_MESSAGES, ids, ids))  # pyright: ignore[reportUnknownMemberType]
+        query = SQL(LATEST_MESSAGES, ids, ids)
         # noinspection PyUnnecessaryCast
-        rows = cast(list[tuple[int, int | None, int | None, int | None, int | None, int | None, bool]], found)
+        rows = cast(
+            list[tuple[int, int | None, int | None, int | None, int | None, int | None, bool]],
+            self.env.execute_query(query),  # pyright: ignore[reportUnknownMemberType]
+        )
         return {row[0]: whose_turn(*row[1:]) for row in rows}
 
     def _decisions(self, state: str) -> list[Decision]:
