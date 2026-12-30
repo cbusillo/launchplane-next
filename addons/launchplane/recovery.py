@@ -465,7 +465,6 @@ class LaneRecovery(models.Model):
         handover = (
             product.production_use == LIVE
             and fresh is not None
-            and (fresh.lane.in_maintenance or holds_current_data(closed))
             and not any(finding.kind == Kind.NOT_QUIET for finding in fresh.lane.findings)
             and can_hand_over_closed_release(closed)
             and (not pending or pending.ids == closed.ids)

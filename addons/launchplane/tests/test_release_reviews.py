@@ -7226,6 +7226,29 @@ class TestReleaseReviews(HttpCase):
         )
         return source, reading
 
+    def _check_what_may_still_run(self, lane: LaneReading, pair: DataSet, origin: tuple[RunningInstance, str], fix: str) -> None:
+        def running(found: DataSet) -> DataSet:
+            servers = tuple(server.model_copy(update={"state": InstanceState.RUNNING}) for server in found.databases)
+            return found.model_copy(update={"databases": servers})
+
+        # The earlier version's own database may still run.
+        known = replace(lane, data_sets=(running(pair),))
+        self.assertEqual(release_reviews.release_origin(self.product, known, fix, hotfix=True), origin)
+        # Any other running part could still write, so it is never taken for that database.
+        other = running(pair.model_copy(update={"data_set": "another-data-set"}))
+        web = origin[0].model_copy(update={"state": InstanceState.RUNNING})
+        initializing = running(pair).model_copy(update={"initializer": "first-start"})
+        for refused in (
+            replace(lane, data_sets=(pair, other)),
+            replace(known, instances=(web,)),
+            replace(lane, data_sets=(initializing,)),
+        ):
+            with cast(TestCase, self).assertRaisesRegex(NeedsOperator, "production writers stopped"):
+                release_reviews.release_origin(self.product, refused, fix, hotfix=True)
+        unread = pair.model_copy(update={"storage_ready": False, "storage_error": "Read timed out."})
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "Couldn't read the site's storage"):
+            release_reviews.release_origin(self.product, replace(lane, data_sets=(unread,)), fix, hotfix=True)
+
     def test_a_second_hotfix_takes_the_failed_turn_only_after_the_writers_are_stopped(self) -> None:
         original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
@@ -7297,6 +7320,7 @@ class TestReleaseReviews(HttpCase):
             quiet = data.model_copy(update={"networks": (instance.HostNetwork(name="production", is_quiet=True),)})
             lane = replace(lane, data_sets=(quiet,))
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
+            self._check_what_may_still_run(lane, quiet, (stopped, pending.generation), fix)
             production.read.return_value.lane.return_value = lane
             pending.release_verdict = Verdict.COMMITTED
             self.assertEqual(release_reviews.review_baseline(self.env, self.product, observed, True).build, observed.baseline)
