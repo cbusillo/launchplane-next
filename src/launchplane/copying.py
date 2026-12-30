@@ -138,6 +138,8 @@ def begin_step(copying: Copying, *, release_copy: bool = False, replacing_unheal
             found = [finding for finding in found if finding.kind != Kind.PUBLIC_PAGE]
         else:
             return steps.ReadPageAgain(failure.why)
+    if source is not None and (again := plan.read_storage_again(source, found)):
+        return again
     if active is None or source is None or len(lane.instances) != 1 or found:
         why = (
             plan.sentences(found) or f"it has {len(lane.instances)} instances, and must have one, receiving visitors, on a data set"
@@ -149,8 +151,8 @@ def begin_step(copying: Copying, *, release_copy: bool = False, replacing_unheal
 def prepare_copy(copying: Copying, source: DataSet, *, release_copy: bool) -> steps.Action | Stop:
     lane, copy = copying.lane, copying.copy
     source = copying.inspect(source)
-    if source.storage_error:
-        return Stop(f"Storage could not be read before copying {source.data_set}: {source.storage_error}")
+    if again := plan.read_storage_again(source, []):
+        return again
     if not source.storage_ready or not copying.has_expected_volumes(source):
         return Stop(f"The data set {source.data_set} is not mounted on storage that can take a snapshot. The route has not changed.")
     name = copying.fresh if copy is None else copy.data_set
@@ -172,7 +174,8 @@ def copy_step(copying: Copying) -> steps.Action | Wait:
     apart = {subject for each in others for subject in subjects_of(each)}
     found = [each for each in copying.judged.findings if each.kind not in LOGIN_KINDS and each.subject not in apart]
     if found:
-        return GiveUp(f"The lane is not stopped as it must be for its data to be copied: {plan.sentences(found)}.")
+        why = f"The lane is not stopped as it must be for its data to be copied: {plan.sentences(found)}."
+        return plan.read_storage_again(source, found) or GiveUp(why)
     source = copying.inspect(source)
     if source.storage_error or copy.storage_error:
         return Wait(f"Storage could not verify the copy of {source.data_set}: {source.storage_error or copy.storage_error}")

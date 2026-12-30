@@ -66,6 +66,7 @@ from launchplane.steps import (
     ReadPageAgain,
     RemovalRefused,
     RemoveLogins,
+    Reread,
     Result,
     Retire,
     RetireOutcome,
@@ -231,6 +232,13 @@ def lane_data_set(lane: LaneReading, fresh: str) -> str | Stop:
     return names[0] if names else fresh
 
 
+# A read that failed says nothing of the data, so it is asked again. Anything else found wrong still stops the call.
+def read_storage_again(found: DataSet, findings: list[Finding]) -> Reread | None:
+    if found.storage_error is None or any((each.subject, each.kind) != (found.data_set, Kind.UNREAD) for each in findings):
+        return None
+    return Reread(f"The storage of {found.data_set} could not be read: {found.storage_error}")
+
+
 def step_toward_ready(
     found: DataSet, kinds: set[Kind], lane: LaneReading, database: Database, generation: str | None, limit: Limit | None
 ) -> Action:
@@ -281,7 +289,7 @@ def prepared(
     beyond = [finding for finding in findings if finding.kind not in MADE_READY]
     # Nothing in a data set is made or started while it has a problem no step puts right.
     if beyond:
-        return Stop(
+        return read_storage_again(found, beyond) or Stop(
             f"The data set {found.data_set} is not as it must be, and fixing it is not Launchplane's to choose: "
             f"{sentences(beyond)}. {changes_so_far(done)}"
         )

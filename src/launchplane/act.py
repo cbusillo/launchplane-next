@@ -730,6 +730,15 @@ def writer_generations(barrier: ControlWriteBarrier | None, witness: Witness, ea
 
 
 # A receipt another release left, or one that cannot be read, still means the door is closed.
+# From here the earlier build cannot come back, so the route stays on the new one and the next attempt goes on from it.
+def is_open_to_new_writes(barrier: ControlWriteBarrier | None) -> bool:
+    try:
+        receipt = barrier.receipt() if barrier is not None else None
+    except BarrierUnproven:
+        return False
+    return receipt is not None and receipt.phase == "checked"
+
+
 def is_door_closed_by(barrier: ControlWriteBarrier | None) -> bool:
     if barrier is None:
         return False
@@ -1309,7 +1318,7 @@ class Lanes:
             waiting = isinstance(error, Waiting | ContainerHostError | ProxyError)
             try:
                 writers = writer_generations(barrier, witness, earlier)
-                self.isolate_control_lane(target, witness, writers, close_route=not waiting)
+                self.isolate_control_lane(target, witness, writers, close_route=not (waiting or is_open_to_new_writes(barrier)))
             except (Stopped, ContainerHostError, ProxyError) as failure:
                 raise NeedsOperator(
                     f"The control site is behind its closed door, and its background service could not be confirmed stopped: "
