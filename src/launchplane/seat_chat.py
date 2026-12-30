@@ -130,10 +130,11 @@ class Line:
         transcript = self.copy()
         told = self.post("waiting", {})
         read = "\n".join(results_in(row) for row in rows_of(transcript))
-        reached = list(takewhile(lambda message: mark_of(message) in read, told["messages"]))
+        unread = [message for message in told["messages"] if mark_of(message) not in read]
+        reached = list(takewhile(lambda message: message not in unread, told["messages"]))
         if reached:
             self.post("reached", {"message": reached[-1]["id"]})
-        return told | {"messages": [message for message in told["messages"] if message not in reached]}
+        return told | {"messages": unread}
 
 
 def shown(told: dict[str, Any]) -> str:

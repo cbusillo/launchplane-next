@@ -183,7 +183,10 @@ class SeatChat(models.Model):
         """File a question, or return the same one when an earlier try's answer was lost."""
         self._lock()
         kept = tidy(values)
-        if same := self._open().filtered(lambda row: (row["subject"], row["choices"]) == (kept.get("subject"), kept.get("choices"))):
+        asked = (kept.get("subject"), kept.get("choices"), kept.get("step") or False, kept.get("product_id") or False)
+        if same := self._open().filtered(
+            lambda row: (row["subject"], row["choices"], row["step"] or False, row["product_id"].id or False) == asked
+        ):
             return same[0]
         last = self._questions([])[-1:]["chat_number"] or 0
         question = records(self.env(su=False), Question).create([values]).sudo()

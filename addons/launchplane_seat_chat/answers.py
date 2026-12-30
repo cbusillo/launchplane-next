@@ -1,7 +1,7 @@
 import re
 from collections.abc import Mapping, Sequence
 
-NUMBER = re.compile(r"[q#]?(\d+)[\s.:)=-]+")
+NUMBER = re.compile(r"[q#]?(\d+)[\s.:)]+")
 BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+)?(?=[q#]?\d|$)")
 ENDS = re.compile(r"$|[\s,;.!]")
 

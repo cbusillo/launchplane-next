@@ -17,7 +17,7 @@ YES_NO = [
 
 class TestPlainAnswers(TransactionCase):
     def test_only_a_message_that_is_nothing_but_numbered_answers_settles_anything(self) -> None:
-        choices = {1: ["Yes", "No"], 2: ["Ship it", "Wait 2 weeks"], 3: ["Yes, both", "No"]}
+        choices = {1: ["Yes", "No"], 2: ["Ship it", "Wait 2 weeks"], 3: ["Yes, both", "No"], 5: ["-5", "5"]}
         for text, expected in {
             "1 yes 2 wait 2 weeks": {1: "Yes", 2: "Wait 2 weeks"},
             "1. Yes, and 2: ship it.": {1: "Yes", 2: "Ship it"},
@@ -30,6 +30,7 @@ class TestPlainAnswers(TransactionCase):
             "1 yes 2 ship it, wait, swap those": {},
             "1 yes 1 no": {},
             "4 yes": {},
+            "5 -5": {5: "-5"},
             "1 yesterday": {},
         }.items():
             with self.subTest(text=text):
@@ -85,11 +86,13 @@ class TestSeatChat(TransactionCase):
         self._writes("Yes", parent_id=self.chat._questions([("chat_number", "=", 1)])["chat_message_id"].id)
         self.assertEqual(self._answers(), {1: "No"})
 
-    def test_a_question_asked_again_with_other_choices_is_a_new_one(self) -> None:
+    def test_only_the_very_same_question_is_taken_as_already_asked(self) -> None:
         first = self._ask("Paint it?")
         self.assertEqual(self._ask("Paint it?"), first)
-        values = Asking._question_values(subject="Paint it?")
-        self.assertNotEqual(self.chat.with_user(self.seat).sudo()._ask(values)["chat_number"], first)
+        for other in ({}, {"choices": YES_NO, "step": "42"}):
+            with self.subTest(other=other):
+                values = Asking._question_values(subject="Paint it?", **other)
+                self.assertNotEqual(self.chat.with_user(self.seat).sudo()._ask(values)["chat_number"], first)
 
     def test_a_later_message_does_not_replace_an_answer(self) -> None:
         self._says("turn-1", "seat", "1. Paint it?", self._ask("Paint it?"))
