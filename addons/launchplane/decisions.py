@@ -283,6 +283,7 @@ class Question(models.Model):
     conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=f"{DIRECTOR},{AGENT}")
     brief = fields.Html(compute="_compute_brief", sanitize=False)
     source = fields.Char(compute="_compute_source")
+    mine = fields.Boolean(compute="_compute_mine", search="_search_mine", help="Whether the seat that reads this asked it.")
 
     @api.model
     def production_secret_reminders(self) -> dict[str, object]:
@@ -366,6 +367,16 @@ class Question(models.Model):
     def _compute_older_note(self) -> None:
         for question in self:
             question.older_note = older_note(question)
+
+    @api.depends("create_uid")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    @api.depends_context("uid")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_mine(self) -> None:
+        for question in self:
+            question.mine = question.sudo()["create_uid"].id == self.env.uid
+
+    def _search_mine(self, operator: str, _value: object) -> object:
+        # Odoo turns every yes-or-no search into this one, or its opposite.
+        return [("create_uid", "=", self.env.uid)] if operator == "in" else NotImplemented
 
     @api.depends("create_uid", "create_date")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_source(self) -> None:

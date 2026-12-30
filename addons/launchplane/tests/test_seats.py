@@ -403,6 +403,12 @@ class TestSeats(HttpCase):
             )
             self.assertEqual(created.status_code, HTTPStatus.OK, created.text)
             [number] = created.json()
+            for headers, mine in ((self.empty_headers, True), (self.headers, False)):
+                for asked in (True, False):
+                    rows = self._rpc(
+                        "launchplane.question", "search_read", headers=headers, domain=[["mine", "=", asked]], fields=["mine"]
+                    ).json()
+                    self.assertEqual(rows, [{"id": number, "mine": mine}] if asked is mine else [])
             missing = self._rpc("launchplane.question", "read", ids=[number + 100000], fields=["subject"])
             self.assertEqual(missing.status_code, HTTPStatus.FORBIDDEN)
             note = self._rpc(
