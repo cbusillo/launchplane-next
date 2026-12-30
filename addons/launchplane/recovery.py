@@ -40,7 +40,7 @@ from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import BACKING_UP, MoveRequest, records, waits_for_other_backup
-from .reviews import ReleaseReview
+from .reviews import ReleaseReview, standing_yes
 from .rollback import signed_in_director
 from .store import RequestStore, set_testing_hold
 
@@ -362,16 +362,6 @@ CLOSED_UPDATE = "The update that closed the site."
 REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
 
 
-def accepted_by_client(row: MoveRequest) -> bool:
-    review = row["release_review_id"]
-    return bool(
-        not review.temporary_hotfix
-        and review.decision == "accept"
-        and review.build == row.build
-        and review["client_id"] == row["product_id"]["client_id"]
-    )
-
-
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:  # noqa: FBT001, RUF100
     rollback = bool(row["rollback_to_id"])
     if maintenance and rollback and retry_pending(row):
@@ -515,7 +505,7 @@ class LaneRecovery(models.Model):
             str(closed["release_review_id"].changes or CLOSED_UPDATE)
             if handover and hotfix and hotfix.build == closed.build
             else "",
-            accepted_by_client(closed),
+            bool(standing_yes(closed)),
         )
 
 
