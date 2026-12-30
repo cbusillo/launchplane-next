@@ -26,6 +26,8 @@ PrivateVariables = Annotated[dict[PrivateVariable, SecretName], AfterValidator(r
 HOST_NAME: Final = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
 SCHEDULED_JOBS: Final = "scheduled_jobs"
 SIGN_IN_PROVIDER: Final = "sign_in_provider"
+# The Odoo parameters that make a chosen sign-in provider the one Odoo uses. A preview takes these with the sign-in.
+SIGN_IN_PARAMETERS: Final = frozenset({"authentik_sso.provider_name"})
 PUBLIC_CONNECTION_SETTINGS: Final = frozenset({"shopify.shop_url_key"})
 CREDENTIAL: Final = (
     r"(^|[._-])(?:key|tokens?|secrets?|pass(?:word|wd|phrase)?|pwd|auth(?:token|key|secret)?|session[._-]?id|"
@@ -87,6 +89,8 @@ class TestService(BaseModel, extra="forbid", frozen=True):
 
 class TestSignIn(BaseModel, extra="forbid", frozen=True):
     client_id: str = Field(min_length=1)
+    # The sign-in application that accepts the product's preview addresses. Without it, previews have no sign-in.
+    preview_client_id: str = Field(default="", exclude_if=lambda client: not client)
     auth_endpoint: str
     validation_endpoint: str
     data_endpoint: str = ""
@@ -110,6 +114,10 @@ class TestSignIn(BaseModel, extra="forbid", frozen=True):
         if not self.auth_endpoint or not self.validation_endpoint:
             raise ValueError("Testing sign-in needs authorization and validation endpoints.")
         return self
+
+    def for_lane(self, lane: str) -> dict[str, str] | None:
+        client = self.client_id if lane == "testing" else self.preview_client_id
+        return self.model_dump(exclude={"preview_client_id"}) | {"client_id": client} if client else None
 
     def backend_addresses(self) -> set[tuple[str, int]]:
         return {
@@ -211,9 +219,19 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
         references = self.credential_references(decisions)
         return {variable: references[name] for name, variable in self.credential_variables(decisions).items()}
 
-    def commands_for(self, decisions: dict[str, object]) -> dict[str, object]:
+    # What a preview takes from Testing's settings: the sign-in, and nothing that holds a key, runs a job or opens a service.
+    def preview_sign_in(self, testing: dict[str, object]) -> dict[str, object]:
+        name = testing.get(SIGN_IN_PROVIDER)
+        provider = self.sign_in_providers.get(name) if isinstance(name, str) else None
+        if provider is None or not provider.preview_client_id:
+            return {}
+        named = {key: testing[key] for key in SIGN_IN_PARAMETERS & testing.keys() if testing[key] in self.parameters.get(key, ())}
+        return {SIGN_IN_PROVIDER: name} | named
+
+    def commands_for(self, decisions: dict[str, object], lane: str = "testing") -> dict[str, object]:
         self.check(decisions)
-        sign_in = decisions.get(SIGN_IN_PROVIDER)
+        name = decisions.get(SIGN_IN_PROVIDER)
+        sign_in = self.sign_in_providers[name].for_lane(lane) if isinstance(name, str) else None
         parameters = {name: value for name, value in decisions.items() if name in self.parameters}
         for service in self.enabled_services(decisions).values():
             parameters.update(service.parameters)
@@ -226,7 +244,7 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
             "credentials": self.credential_variables(decisions),
             "credential_pattern": CREDENTIAL,
             "jobs": self.approved_jobs(decisions),
-            "sign_in": self.sign_in_providers[sign_in].model_dump() | {"xml_id": sign_in} if isinstance(sign_in, str) else None,
+            "sign_in": sign_in | {"xml_id": name} if sign_in else None,
             "anonymize": self.anonymize,
             "safe_fields": self.safe_fields,
         }
@@ -239,5 +257,5 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
         return tuple(endpoint for endpoint in self.endpoints if (endpoint.hostname.lower(), endpoint.port) in addresses)
 
 
-def setting_rules(policy: TestingPolicy, decisions: dict[str, object]) -> str:
-    return f"settings = json.loads({json.dumps(policy.commands_for(decisions))!r})"
+def setting_rules(policy: TestingPolicy, decisions: dict[str, object], lane: str) -> str:
+    return f"settings = json.loads({json.dumps(policy.commands_for(decisions, lane))!r})"

@@ -469,13 +469,20 @@ class MoveRequest(models.Model):
 
 
 def applied_settings_request(request: MoveRequest) -> MoveRequest:
-    if request.work == Work.REFRESH:
+    is_preview = bool(PREVIEW.fullmatch(request.lane or ""))
+    if request.work == Work.REFRESH or (is_preview and request.work == Work.MOVE):
         return request
+    return last_settings_request(request["lane_id"], is_preview=is_preview)
+
+
+def last_settings_request(lane: LaneRegistration, *, is_preview: bool = False) -> MoveRequest:
     source = fields.Domain("work", "=", Work.REFRESH)
-    if request.lane == "testing":
+    if is_preview:
+        source |= fields.Domain("work", "=", Work.MOVE)
+    elif lane.name == "testing":
         source |= fields.Domain("testing_settings_move", "=", True)
-    lane = fields.Domain([("lane_id", "=", request["lane_id"].id), ("release_verdict", "=", Verdict.COMMITTED)])
-    return request.search(lane & source, order="ended_at desc, id desc", limit=1)
+    committed = fields.Domain([("lane_id", "=", lane.id), ("release_verdict", "=", Verdict.COMMITTED)])
+    return records(lane.env, MoveRequest).search(committed & source, order="ended_at desc, id desc", limit=1)
 
 
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:

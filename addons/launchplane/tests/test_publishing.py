@@ -68,6 +68,43 @@ class TestPublishing(TransactionCase):
         )
         self.assertEqual(applied_to_lane(new), {"choice": "last"})
 
+    def test_a_preview_takes_the_sign_in_testing_runs_and_keeps_it_when_it_wakes(self) -> None:
+        provider = {
+            "client_id": "testing-app",
+            "preview_client_id": "preview-app",
+            "auth_endpoint": "https://id.example.test/authorize/",
+            "validation_endpoint": "https://id.example.test/userinfo/",
+        }
+        testing = {
+            "parameters": {"feed.mode": ["sandbox"]},
+            "endpoints": [{"hostname": "id.example.test", "address": "192.0.2.40"}],
+            "sign_in_providers": {"fixture.staff": provider},
+        }
+        odoo = ODOO_DESCRIPTION["odoo"] | {"testing": testing}
+        self.site["description"] = ODOO_DESCRIPTION | {"odoo": odoo}
+        sign_in = {"sign_in_provider": "fixture.staff"}
+        self.assertEqual(self._preview_settings(self._preview_request("preview-6")), {})
+
+        refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
+        records(self.env, store.MoveRequest).browse(refresh.id).record_end(
+            Stands.DONE,
+            {"release_verdict": Verdict.COMMITTED, "applied_settings": sign_in | {"feed.mode": "sandbox"}},
+        )
+        opened = self._preview_request("preview-7")
+        self.assertEqual(self._preview_settings(opened), sign_in)
+        opened.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
+        self.assertEqual(self._preview_settings(self._preview_request("preview-7", Work.END_MAINTENANCE)), sign_in)
+
+    def _preview_request(self, lane: str, work: Work = Work.MOVE) -> request_model.MoveRequest:
+        asked = Asked(product="site", lane=lane, work=work, run=17 if work == Work.MOVE else None)
+        description = self.store.description(self.site)
+        return self.store.new_request(
+            self.env, asked, self.site, description, self.env.uid, self.image, event=True, agent_move=False
+        )
+
+    def _preview_settings(self, request: request_model.MoveRequest) -> dict[str, object]:
+        return self.store.product_for_move(str(request.generation)).testing_settings
+
     def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
         with patch.object(git_host, "published_build", return_value=self.image):
             first = self.store.admit(self.asked, self.env.user["id"], "first")

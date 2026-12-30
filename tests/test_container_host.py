@@ -349,6 +349,25 @@ def test_new_testing_routes_are_loaded_before_the_network_is_returned(private: b
     assert not proxy.answers
 
 
+@pytest.mark.parametrize(("lane", "connected"), [("testing", True), ("preview-7", True), ("production", False), ("", False)])
+def test_only_a_test_site_is_connected_to_an_approved_testing_service(
+    monkeypatch: pytest.MonkeyPatch, lane: str, connected: bool
+) -> None:
+    docker = RecordingDocker()
+    site = RecordingContainer("site", {LANE_LABEL: lane}, [], {})
+    docker.containers.by_name["site"] = site
+    host = ContainerHost(docker.as_client(), "test")
+    opened = Mock(return_value=egress_name("site"))
+    monkeypatch.setattr(host, "ensure_egress", opened)
+    monkeypatch.setattr(host.client.networks, "get", Mock(), raising=False)
+    if connected:
+        host.connect_testing_website("site", ())
+    else:
+        with pytest.raises(ContainerHostRefused, match="only to Testing and previews"):
+            host.connect_testing_website("site", ())
+    assert opened.called == connected
+
+
 def network(
     internal: bool, options: dict[str, str] | None, name: str = DATA_SET_NETWORK, labels: dict[str, str] | None = None
 ) -> dict[str, object]:

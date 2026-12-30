@@ -362,7 +362,11 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
         mounts += control.mounts
     egress = egress_name(instance.container)
     if (of.product and of.product.single_instance) or (
-        serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks
+        serves
+        and of.lane.lane != "production"
+        and of.product
+        and of.product.run.testing_web_endpoints
+        and egress in instance.networks
     ):
         networks.add(egress)
     return [

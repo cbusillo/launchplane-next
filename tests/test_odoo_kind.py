@@ -12,11 +12,11 @@ from pydantic import ValidationError
 
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import SITE_LANE_VARIABLE, Mount, Run
-from launchplane.job_egress import egress_revision, routes_for
+from launchplane.job_egress import egress_name, egress_revision, routes_for
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
 from launchplane.product import BackgroundService, Product
-from launchplane.steps import Check, Outcome
+from launchplane.steps import Check, MaintenanceOutcome, Outcome
 from launchplane.test_settings import TestEndpoint as Endpoint
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.test_settings import TestService as Service
@@ -70,6 +70,103 @@ def test_one_enabled_service_applies_its_settings_and_opens_only_the_needed_part
     assert not policy.private_references({})
     with pytest.raises(ValueError, match=r"outside.example"):
         described.with_testing_settings({"outside.example": True})
+
+
+def signed_in_testing(**provider: str) -> Product:
+    assert TK.odoo is not None
+    testing = Policy.model_validate(
+        {
+            "parameters": {"authentik_sso.provider_name": ["Test staff"], "feed.mode": ["sandbox"]},
+            "credentials": {"feed.api_key": ["feed-test"]},
+            "jobs": ["fixture.feed"],
+            "endpoints": [{"hostname": "id.example", "address": "192.0.2.40"}],
+            "sign_in_providers": {
+                "fixture.staff": {
+                    "client_id": "testing-app",
+                    "auth_endpoint": "https://id.example/authorize/",
+                    "validation_endpoint": "https://id.example/userinfo/",
+                }
+                | provider
+            },
+        }
+    )
+    return TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"testing": testing})})
+
+
+ON_TESTING: dict[str, object] = {
+    "sign_in_provider": "fixture.staff",
+    "authentik_sso.provider_name": "Test staff",
+    "feed.mode": "sandbox",
+    "feed.api_key": "feed-test",
+    "scheduled_jobs": True,
+}
+
+
+def test_a_preview_takes_testings_sign_in_and_none_of_its_keys_jobs_or_other_settings() -> None:
+    described = signed_in_testing(preview_client_id="preview-app")
+    assert described.odoo is not None
+    policy = described.odoo.testing
+    taken = policy.preview_sign_in(ON_TESTING)
+    assert taken == {"sign_in_provider": "fixture.staff", "authentik_sso.provider_name": "Test staff"}
+    preview = described.with_testing_settings(taken)
+    assert [each.hostname for each in preview.run.testing_web_endpoints] == ["id.example"]
+    assert preview.jobs_for("preview-7") is None
+    assert not policy.private_references(taken)
+    commands = policy.commands_for(taken, "preview-7")
+    assert commands["sign_in"] == {
+        "client_id": "preview-app",
+        "auth_endpoint": "https://id.example/authorize/",
+        "validation_endpoint": "https://id.example/userinfo/",
+        "data_endpoint": "",
+        "scope": "openid profile email",
+        "xml_id": "fixture.staff",
+    }
+    assert commands["jobs"] == ()
+    on_testing = policy.commands_for(ON_TESTING)["sign_in"]
+    assert isinstance(on_testing, dict)
+    assert on_testing["client_id"] == "testing-app"
+    assert not policy.preview_sign_in({})
+
+
+def test_a_preview_never_uses_testings_sign_in_application() -> None:
+    described = signed_in_testing()
+    assert described.odoo is not None
+    policy = described.odoo.testing
+    assert not policy.preview_sign_in(ON_TESTING)
+    assert policy.commands_for({"sign_in_provider": "fixture.staff"}, "preview-7")["sign_in"] is None
+
+
+def test_adding_a_preview_sign_in_keeps_what_testing_and_production_already_passed() -> None:
+    before, after = signed_in_testing(), signed_in_testing(preview_client_id="preview-app")
+    for lane in ("testing", "production"):
+        assert after.matches_revision(before.settings_revision_for(lane), lane)
+    assert not after.matches_revision(before.settings_revision_for("preview-7"), "preview-7")
+
+
+@pytest.mark.parametrize("lane", ["testing", "preview-7"])
+def test_a_site_reaches_its_sign_in_server_and_still_does_after_a_pause(lane: str) -> None:
+    described = signed_in_testing(preview_client_id="preview-app")
+    product = described.with_testing_settings({"sign_in_provider": "fixture.staff"})
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, product)
+    moved = lanes.move(BUILD_A.model_copy(update={"lane": lane}), EARLIER, 1)
+    web = moved.container_receiving_visitors
+    assert moved.outcome == Outcome.SWITCHED
+    assert web is not None
+    assert egress_name(web) in proxy.host.instances[web].networks
+    assert all(proxy.host.networks[name] for name in proxy.host.instances[web].networks)
+    lanes.begin_maintenance(BUILD_A.product, lane)
+    assert lanes.end_maintenance(BUILD_A.product, lane).outcome == MaintenanceOutcome.ENDED
+    assert proxy.loaded_to(moved.web_address) == web
+
+
+def test_production_never_gets_the_testing_sign_in_route() -> None:
+    product = signed_in_testing(preview_client_id="preview-app").with_testing_settings({"sign_in_provider": "fixture.staff"})
+    proxy = PretendProxy(PretendHost())
+    moved = lanes_on(proxy, product).move(BUILD_A.model_copy(update={"lane": "production"}), EARLIER, 1)
+    web = moved.container_receiving_visitors
+    assert web is not None
+    assert egress_name(web) not in proxy.host.instances[web].networks
 
 
 def test_dns_rotation_changes_new_routes_without_changing_the_approved_destination(monkeypatch: pytest.MonkeyPatch) -> None:

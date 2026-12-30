@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from hashlib import sha256
 from ipaddress import IPv4Address
-from typing import Self
+from typing import Any, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -11,6 +11,7 @@ from launchplane.instance import (
     BOT_SETTINGS_NAME,
     BOT_STATE,
     DEFAULT_HTTP_PORT,
+    PREVIEW,
     SITE_LANE_VARIABLE,
     OdooJobs,
     Run,
@@ -187,9 +188,11 @@ class Product(BaseModel, extra="forbid", frozen=True):
         )
 
     def revision(self, *, exclude_unset: bool, lane: str = "production") -> str:
-        facts = self.model_dump(
-            mode="json", exclude={"publisher", "bridge", "production_alias", SIZE_SETTING}, exclude_unset=exclude_unset
-        )
+        exclude: dict[str, Any] = dict.fromkeys(("publisher", "bridge", "production_alias", SIZE_SETTING), True)
+        # Only a preview uses its own sign-in application, so adding one leaves what Testing and production already passed.
+        if not PREVIEW.fullmatch(lane):
+            exclude["odoo"] = {"testing": {"sign_in_providers": {"__all__": {"preview_client_id"}}}}
+        facts = self.model_dump(mode="json", exclude=exclude, exclude_unset=exclude_unset)
         if self.jobs_for("testing") is not None:
             facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):

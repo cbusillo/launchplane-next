@@ -141,7 +141,7 @@ def resolve(env: api.Environment, reading: Reading, products: set[int] | None) -
         elif isinstance(route := lane.route.file, WrittenRoute) and route.by and route.container == target:
             row = rows.get((*key, route.by.partition(" ")[0]))
         description = descriptions.get(product_id) if product_id else None
-        if key[1] == "testing":
+        if key[1] != "production":
             description = testing_description(description, row)
         if active and isinstance(description, Product):
             path = description.health_path

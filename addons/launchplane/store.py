@@ -114,6 +114,7 @@ from .requests import (
     is_routine_lane,
     is_unopened_release,
     keeps_crashing,
+    last_settings_request,
     readable_links,
     records,
     release_bound,
@@ -1986,6 +1987,7 @@ class RequestStore:
             registration.placement_only = False
         settings: dict[str, object] = registration["settings"] or {}
         sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
+        own = sizing | (self.preview_sign_in(product, description) if PREVIEW.fullmatch(asked.lane) else {})
         return records(env, MoveRequest).create(
             asked.model_dump(mode="json")
             | {
@@ -2003,11 +2005,20 @@ class RequestStore:
                 "testing_settings_move": testing_selection is not None,
                 "applied_settings": testing_selection
                 if testing_selection is not None
-                else sizing
+                else own
                 if asked.lane != "production" and asked.work == Work.MOVE
                 else {},
             }
         )
+
+    # Whoever may sign in to Testing as it runs now may sign in to a preview made now.
+    @staticmethod
+    def preview_sign_in(product: ProductRecord, description: Product) -> dict[str, object]:
+        lanes = records(product.env, LaneRegistration)
+        testing = lanes.search([("product_id", "=", product.id), ("name", "=", "testing")], limit=1)
+        if not testing or description.odoo is None:
+            return {}
+        return description.odoo.testing.preview_sign_in(last_settings_request(testing)["applied_settings"] or {})
 
     def matches_host(self, assigned: int | bool) -> bool:
         return assigned == (self.host_id or False) or (self.default and assigned is False)

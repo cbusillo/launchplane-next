@@ -329,10 +329,13 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
     return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
 
 
+def is_test_lane(lane: str) -> bool:
+    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
+
+
 # Only Testing and previews learn where Launchplane is, so no release bar or House Assistant can call it from the live site.
 def site_environment(lane: str) -> dict[str, str]:
-    is_test_site = lane == "testing" or PREVIEW.fullmatch(lane)
-    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if is_test_site else None
+    origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if is_test_lane(lane) else None
     return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
 
 
@@ -1645,8 +1648,8 @@ class ContainerHost:
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
         with attempting(f"Connecting the approved testing services to {container}", self.address):
             part = self.client.containers.get(container)
-            if part.labels.get(LANE_LABEL) != "testing":
-                raise ContainerHostRefused("Service connections through this helper belong only to testing. Use a testing lane.")
+            if not is_test_lane(part.labels.get(LANE_LABEL, "")):
+                raise ContainerHostRefused("Service connections through this helper belong only to Testing and previews.")
             network = self.client.networks.get(self.ensure_egress(container, approved))
             if network.name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
                 network.connect(part)  # pyright: ignore[reportUnknownMemberType]
