@@ -6,8 +6,18 @@ from markupsafe import Markup
 from odoo.tools import plaintext2html
 
 # What fits the Director's approved example with room to spare.
-LIMITS = {"subject": 120, "why": 500, "senior": 400, "you_do": 200, "checked": 300, "label": 40, "outcome": 300, "reason": 300}
-TEXTS = ("subject", "why", "senior", "you_do", "checked")
+LIMITS = {
+    "subject": 120,
+    "why": 500,
+    "senior": 400,
+    "you_do": 200,
+    "checked": 300,
+    "replaces_why": 500,
+    "label": 40,
+    "outcome": 300,
+    "reason": 300,
+}
+TEXTS = ("subject", "why", "senior", "you_do", "checked", "replaces_why")
 ONE_LINE = ("subject", "checked")
 # A commit hash (lowercase, with digits and letters), #123, "PR 12", "question 12" or Q1234.
 REFERENCES = re.compile(
@@ -21,6 +31,7 @@ class Choice(NamedTuple):
     outcome: str
     recommended: bool
     reason: str
+    keeps: bool
 
 
 def text_of(data: dict[str, Any], key: str) -> str:
@@ -34,7 +45,14 @@ def choices_of(value: object) -> list[Choice]:
     # noinspection PyUnnecessaryCast
     datas = [cast(dict[str, Any], row) if isinstance(row, dict) else {} for row in rows]
     return [
-        Choice(position, text_of(data, "label"), text_of(data, "outcome"), data.get("recommended") is True, text_of(data, "reason"))
+        Choice(
+            position,
+            text_of(data, "label"),
+            text_of(data, "outcome"),
+            data.get("recommended") is True,
+            text_of(data, "reason"),
+            data.get("keeps") is True,
+        )
         for position, data in enumerate(datas)
     ]
 
@@ -44,6 +62,7 @@ def tidy(values: dict[str, Any]) -> dict[str, Any]:
     choices = [
         {"label": row.label, "outcome": row.outcome, "recommended": row.recommended}
         | ({"reason": row.reason} if row.recommended else {})
+        | ({"keeps": True} if row.keeps else {})
         for row in choices_of(values.get("choices"))
     ]
     return values | texts | ({"choices": choices} if "choices" in values else {})
@@ -56,6 +75,16 @@ def words_of(values: dict[str, Any]) -> list[str]:
 
 def too_long(name: str, value: str) -> str | None:
     return f"{name} is {len(value)} characters; keep it to {LIMITS[name]}." if len(value) > LIMITS[name] else None
+
+
+def replacing_problems(values: dict[str, Any], choices: list[Choice]) -> list[str]:
+    keeping = sum(choice.keeps for choice in choices)
+    if not values.get("replaces_id"):
+        return ["replaces_why and keeps go with replaces_id."] if keeping or text_of(values, "replaces_why") else []
+    problems = [] if text_of(values, "replaces_why") else ["replaces_why is required with replaces_id."]
+    if not 0 < keeping < len(choices):
+        problems.append("Set keeps on each choice that leaves the older decision as it is, and on no other.")
+    return problems
 
 
 def brief_problems(values: dict[str, Any]) -> list[str]:
@@ -72,6 +101,7 @@ def brief_problems(values: dict[str, Any]) -> list[str]:
         problems.append(f"choices has {len(choices)}; give two to four.")
     if sum(choice.recommended for choice in choices) != 1:
         problems.append("Mark exactly one choice recommended.")
+    problems += replacing_problems(values, choices)
     if len({choice.label.casefold() for choice in choices}) != len(choices):
         problems.append("Give each choice its own label.")
     for choice in choices:

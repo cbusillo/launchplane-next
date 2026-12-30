@@ -468,29 +468,70 @@ class TestSeats(HttpCase):
         for headers in (self.headers, self.empty_headers):
             read = self.url_open("/decisions", headers=headers)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(read.status_code, HTTPStatus.OK, read.text)
+            found = read.json()["decisions"]
+            self.assertEqual([row.pop("id") for row in found], [row["current_id"].id for row in (changed, settled)])
             self.assertEqual(
-                read.json(),
-                {
-                    "decisions": [
-                        {
+                found,
+                [
+                    {
+                        "question": "Which name?",
+                        "answer": "Shorten it",
+                        "decided_at": "2026-12-29T21:03:00+00:00",
+                        "product": "sample-one",
+                        "step": None,
+                        "replaced": {
                             "question": "Which name?",
-                            "answer": "Shorten it",
-                            "decided_at": "2026-12-29T21:03:00+00:00",
-                            "product": "sample-one",
-                            "step": None,
-                            "replaced": {"answer": "Keep it", "decided_at": "2026-12-29T21:01:00+00:00"},
+                            "answer": "Keep it",
+                            "decided_at": "2026-12-29T21:01:00+00:00",
+                            "why": None,
                         },
-                        {
-                            "question": "Which day?",
-                            "answer": "Friday",
-                            "decided_at": "2026-12-29T21:02:00+00:00",
-                            "product": None,
-                            "step": "Fixture",
-                            "replaced": None,
-                        },
-                    ]
-                },
+                    },
+                    {
+                        "question": "Which day?",
+                        "answer": "Friday",
+                        "decided_at": "2026-12-29T21:02:00+00:00",
+                        "product": None,
+                        "step": "Fixture",
+                        "replaced": None,
+                    },
+                ],
             )
+
+    def test_a_seat_names_only_a_decision_in_force_on_a_product_it_holds(self) -> None:
+        choices = [
+            {"label": "Two hours", "outcome": "People stay signed in.", "recommended": True, "reason": "It is asked for."},
+            {"label": "Keep it", "outcome": "Nothing changes."},
+        ]
+        about: dict[str, object] = {"why": "It matters.", "senior": "Check it.", "choices": choices}
+        newer = about | {
+            "subject": "Raise the timeout?",
+            "step": "Fixture",
+            "replaces_why": "People complain.",
+            "choices": [choices[0], choices[1] | {"keeps": True}],
+        }
+
+        def ask(older: object) -> Response:
+            return self._rpc("launchplane.question", "create", vals_list=[newer | {"replaces_id": older}])
+
+        with patch("odoo.addons.launchplane.decisions.transcript_matches", return_value=False):
+            questions = records(self.env, Question).create(
+                [
+                    about | {"subject": "Held?", "product_id": self.first.id},
+                    about | {"subject": "Not held?", "product_id": self.second.id},
+                ]
+            )
+            # noinspection PyProtectedMember
+            held, unheld = (records(self.env, Decision)._decide(question, "Yes") for question in questions)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(ask(held.id).status_code, HTTPStatus.OK)
+            hidden, missing = ask(unheld.id), ask(held.ids[0] + 100000)
+            self.assertEqual((hidden.status_code, hidden.json()), (missing.status_code, missing.json()))
+            self.assertEqual(hidden.status_code, HTTPStatus.FORBIDDEN)
+            questions.invalidate_recordset()
+            # noinspection PyProtectedMember
+            records(self.env, Decision)._decide(questions[0], "No")  # pyright: ignore[reportPrivateUsage]
+            late = ask(held.id)
+        self.assertEqual(late.status_code, HTTPStatus.UNPROCESSABLE_ENTITY)
+        self.assertIn("not in force", late.text)
 
     def test_only_a_seats_own_key_opens_the_seat_address_or_the_decisions(self) -> None:
         role = self.env.ref("launchplane.group_client")
