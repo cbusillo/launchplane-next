@@ -36,7 +36,23 @@
     </t>
     <t t-inherit="mail.Discuss" t-inherit-mode="extension">
         <xpath expr="//ResizablePanel" position="attributes">
-            <attribute name="t-if" add="!(this.store.discuss.hides_chat_list and this.store.discuss.thread?.channel?.is_seat_chat)" separator=" and "/>
+            <attribute name="t-if" add="this.store.discuss.showsChatList" separator=" and "/>
+        </xpath>
+    </t>
+    <t t-inherit="mail.DiscussContent" t-inherit-mode="extension">
+        <xpath expr="//Thread/../.." position="attributes">
+            <attribute name="t-if">!hasActivePanel or (!this.ui.isSmall and this.store.discuss.fitsQuestions)</attribute>
+        </xpath>
+        <xpath expr="//Thread/.." position="before">
+            <QuestionsBar t-if="!this.store.discuss.fitsQuestions" channel="this.thread.channel" open="() => this.openQuestions()"/>
+        </xpath>
+        <xpath expr="//div[hasclass('o-mail-DiscussContent-panelContainer')]" position="attributes">
+            <attribute name="t-att-class">{ 'w-100': this.ui.isSmall or !this.store.discuss.fitsQuestions, 'lp_chat_covered': !this.store.discuss.fitsQuestions }</attribute>
+        </xpath>
+    </t>
+    <t t-inherit="mail.ActionPanel.content" t-inherit-mode="extension">
+        <xpath expr="//button" position="attributes">
+            <attribute name="t-if">this.props.close and (this.env.inChatWindow or this.env.hasPreviousActionPanel?.() or (this.env.inDiscussApp and !this.store.discuss.fitsQuestions))</attribute>
         </xpath>
     </t>
     <t t-inherit="mail.ChatWindow" t-inherit-mode="extension">

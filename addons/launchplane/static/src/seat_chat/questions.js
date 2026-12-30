@@ -2,16 +2,18 @@ import { AnswerBox } from "@launchplane/answer_box/answer_box";
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { ChatWindow } from "@mail/core/common/chat_window";
 import { registerThreadAction } from "@mail/core/common/thread_actions";
+import { Discuss } from "@mail/core/public_web/discuss_app/discuss_app";
 import { DiscussApp } from "@mail/core/public_web/discuss_app/discuss_app_model";
 import { DiscussContent } from "@mail/core/public_web/discuss_content";
 import { ActionPanel } from "@mail/discuss/core/common/action_panel";
 import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
-import { Component, markup, onWillDestroy, proxy, t, useOnChange, usePlugin, useProps } from "@odoo/owl";
+import { Component, markup, onMounted, onWillDestroy, proxy, t, useOnChange, usePlugin, useProps } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
 import { useService } from "@web/core/utils/hooks";
 import { patch } from "@web/core/utils/patch";
 
 const ACTION = "launchplane-questions";
+const CHAT_AND_QUESTIONS_WIDTH = 780;
 const LINK = { fields: {} };
 const SHOWN = {
     subject: {}, why: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
@@ -91,17 +93,21 @@ class QuestionsPanel extends Component {
         this.props = useProps({ channel: t.object(), close: t.function().optional() });
         this.list = useChatQuestions(this.props.channel.id);
         this.markup = markup;
-        this.ui = useService("ui");
-        if (!this.ui.isSmall) {
+        this.discuss = useService("mail.store").discuss;
+        if (!this.coversChat) {
             this.list.state.back = null;
         }
         this.list.remember(this.props.channel.thread);
         this.list.load({ fresh: true });
     }
 
+    get coversChat() {
+        return Boolean(this.env.inChatWindow) || !this.discuss.fitsQuestions;
+    }
+
     showInChat(row) {
         this.list.showInChat(this.props.channel.thread, row);
-        if (this.ui.isSmall) {
+        if (this.coversChat) {
             this.props.close?.();
         }
     }
@@ -136,9 +142,9 @@ registerThreadAction(ACTION, {
 
 registerThreadAction("launchplane-chat-list", {
     condition: ({ channel, owner }) => channel?.is_seat_chat && owner.isDiscussContent && !owner.ui.isSmall,
-    icon: ({ store }) => (store.discuss.hides_chat_list ? "left_panel_open" : "left_panel_close"),
-    name: ({ store }) => (store.discuss.hides_chat_list ? _t("Show chats") : _t("Hide chats")),
-    onSelected: ({ store }) => (store.discuss.hides_chat_list = !store.discuss.hides_chat_list),
+    icon: ({ store }) => (store.discuss.showsChatList ? "left_panel_close" : "left_panel_open"),
+    name: ({ store }) => (store.discuss.showsChatList ? _t("Hide chats") : _t("Show chats")),
+    onSelected: ({ store }) => store.discuss.toggleChatList(),
     sequence: 1,
     sequenceGroup: 10,
 });
@@ -146,7 +152,41 @@ registerThreadAction("launchplane-chat-list", {
 patch(DiscussApp.prototype, {
     setup() {
         super.setup(...arguments);
+        this.width = Infinity;
         this.hides_chat_list = this.localStorage(false);
+        this.opensChatListAnyway = false;
+    },
+    get hasSeatChat() {
+        return Boolean(this.thread?.channel?.is_seat_chat);
+    },
+    get fitsChatList() {
+        return this.width - this.sidebarWidth >= CHAT_AND_QUESTIONS_WIDTH;
+    },
+    get showsChatList() {
+        return !this.hasSeatChat || (this.fitsChatList ? !this.hides_chat_list : this.opensChatListAnyway);
+    },
+    get fitsQuestions() {
+        return !this.hasSeatChat || this.width - (this.showsChatList ? this.sidebarWidth : 0) >= CHAT_AND_QUESTIONS_WIDTH;
+    },
+    toggleChatList() {
+        if (this.fitsChatList) {
+            this.hides_chat_list = !this.hides_chat_list;
+        } else {
+            this.opensChatListAnyway = !this.opensChatListAnyway;
+        }
+    },
+    measure(width) {
+        this.width = width;
+        this.opensChatListAnyway &&= !this.fitsChatList;
+    },
+});
+
+patch(Discuss.prototype, {
+    setup() {
+        super.setup();
+        const observer = new ResizeObserver(([entry]) => this.store.discuss.measure(entry.contentRect.width));
+        onMounted(() => observer.observe(this.root()));
+        onWillDestroy(() => observer.disconnect());
     },
 });
 
@@ -164,13 +204,17 @@ patch(DiscussChannel.prototype, {
     },
 });
 
+Object.assign(DiscussContent.components, { QuestionsBar });
 patch(DiscussContent.prototype, {
     setup() {
         super.setup(...arguments);
         useOnChange(
-            () => [this.thread?.channel?.is_seat_chat && !this.ui.isSmall && this.thread.localId],
-            (chat) => chat && openQuestions(this)
+            () => [this.thread?.channel?.is_seat_chat && !this.ui.isSmall && this.thread.localId, this.store.discuss.fitsQuestions],
+            (chat, fits) => chat && (fits ? openQuestions(this) : this.threadActions.activeAction?.actionPanelClose())
         );
+    },
+    openQuestions() {
+        openQuestions(this);
     },
 });
 

@@ -1,3 +1,5 @@
+import { isPhone } from "@launchplane/answer_box/answer_box";
+import { Composer } from "@mail/core/common/composer";
 import { Store } from "@mail/core/common/store_service";
 import { patch } from "@web/core/utils/patch";
 
@@ -9,5 +11,14 @@ patch(Store.prototype, {
             params.post_data.body = body;
         }
         return params;
+    },
+});
+
+patch(Composer.prototype, {
+    onKeydown(ev) {
+        if (this.props.composer.thread?.channel?.is_seat_chat) {
+            this.isMobileOS = isPhone();
+        }
+        return super.onKeydown(ev);
     },
 });
