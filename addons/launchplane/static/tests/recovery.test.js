@@ -126,16 +126,16 @@ test("ending a Testing hold asks about the new version again, even right after t
         check: () => "Up · Checked 3:00 PM ET",
         update: () => {
             asked++;
-            return { site_update: "", site_update_seen: false, site_update_request: 0 };
+            return { site_update: `Answer ${asked}`, site_update_seen: false, site_update_request: 0 };
         },
     });
     Site._records = [{ ...Site._records[0], site_testing_hold: "On hold" }];
     await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
-    for (const [hold, times] of [[false, 2], ["On hold", 3]]) {
+    for (const [hold, answer] of [[false, "Answer 2"], ["On hold", "Answer 3"]]) {
         MockServer.env["launchplane.product"].write([1], { site_testing_hold: hold });
         await advanceTime(31_000);
         await animationFrame();
-        expect(asked).toBe(times);
+        expect(".o_field_widget[name=site_update]").toHaveText(answer);
     }
 });
 
