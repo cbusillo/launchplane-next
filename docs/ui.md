@@ -130,6 +130,12 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
 
+## The icon on a phone's home screen
+
+Add to Home Screen gives Launchplane's own icon and name, and opens it as an app at Home. Testing and previews are called LP Testing and LP Preview, and their icons carry a yellow band with TEST or PREVIEW. The name and the icon come from which site it is, because a copy is made from the live site's data.
+
+All sizes are drawn from one plane by `scripts/draw-icons`, which needs `rsvg-convert`. Phones often ask for these files without the sign-in, so [the front door](../deploy/odoo/production/door.conf) lets out the manifest and the icons it lists, and nothing beside them. It never passes a sign-in along with them.
+
 ## Capture a screen
 
 With Docker Compose running, install the headless browser once with `uv run playwright install chromium`. Then run:
