@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from threading import Event
 from typing import cast
+from urllib.parse import urljoin
 
 from docker.errors import DockerException
 from githubkit.exception import GitHubException
@@ -471,11 +472,12 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
-        from .merges import client_review, note_title, read_preview, review_note
+        from .merges import client_review, note_title, page_to_look_at, read_preview, review_note
 
         preview = read_preview(current.env, row, number)
         if preview.build:
-            return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
+            page = urljoin(public_lane_url(preview.address), page_to_look_at(row, number))
+            return http.request.redirect(page, local=False)  # pyright: ignore[reportUnknownMemberType]
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
         pending = pending_preview_move(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]

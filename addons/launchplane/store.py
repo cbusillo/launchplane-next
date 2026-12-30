@@ -177,6 +177,8 @@ def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -
     lanes = records(env, LaneRegistration)
     if not keep:
         lanes = lanes.sudo()
+        # It may be about this hold. The next look at main saves a new one if something else is in the way.
+        product.sudo()["testing_refused"] = False
     # noinspection PyProtectedMember
     return lanes._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
 

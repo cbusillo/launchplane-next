@@ -2516,6 +2516,30 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     assert any(update.testing_endpoints for update in configured)
 
 
+@pytest.mark.parametrize("addons", [("tk_website",), ()])
+def test_the_build_that_wrote_copied_data_removes_its_keys_before_a_new_build_updates_and_cleans_it(addons: tuple[str, ...]) -> None:
+    assert TK.odoo is not None
+    testing = Policy.model_validate(
+        {"retired_columns": {"res_partner": ["old_note"]}, "anonymize": {"res.partner": {"comment": ""}}}
+    )
+    odoo = TK.odoo.model_copy(update={"testing": testing})
+    move = Mock(spec=Move, product=TK, target=BUILD_B, generation=GENERATION, fresh=FreshNames("replacement", "copy"))
+    use = DataSetUse("copy", "quiet-copy", "copied-db", "copied-files")
+    move.done = (steps.ReadOdooUpdate(BUILD_B, use.database_container, addons),)
+
+    def cleaning(wrote: str) -> list[tuple[tuple[str, ...], str]]:
+        found = refreshing.steps_on_copy(move, Mock(facts=Mock(lane="production", build=wrote)), use, odoo)
+        final = odoo.prepare_testing(BUILD_B, "replacement-preview-source", use, GENERATION, {}, restored=True)
+        return [(step.command, step.target.build) for step in found if isinstance(step, Update) and step not in final]
+
+    check = odoo.check_data([])
+    keys_only = odoo.without_declarations().scrub
+    assert keys_only != odoo.scrub
+    update = [(odoo.update_command(addons), BUILD_B.build)] if addons else []
+    assert cleaning(BUILD_A.build) == [(keys_only, BUILD_A.build), (check, BUILD_A.build), *update, (odoo.scrub, BUILD_B.build)]
+    assert cleaning(BUILD_B.build) == [(odoo.scrub, BUILD_B.build), (check, BUILD_B.build)]
+
+
 @pytest.mark.parametrize("private", [True, False])
 def test_a_private_copy_stops_where_a_refresh_would_switch(monkeypatch: pytest.MonkeyPatch, private: bool) -> None:
     move = Mock(done=())
