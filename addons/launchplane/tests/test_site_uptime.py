@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest import TestCase
@@ -128,8 +129,9 @@ class TestSiteUptime(TransactionCase):
             every, week = self._week(2 * day)
         self.assertEqual(every, "99.98%")
         self.assertIn(every, week["label"])
-        heights = [float(point.split(",")[1]) for point in week["line"].split()]
+        heights = [float(height) for height in re.findall(r",([\d.]+)", week["line"])]
         self.assertEqual((len(heights), sum(height > min(heights) for height in heights)), (4, 1))
+        self.assertEqual(week["line"].count("M"), 1)
 
     def test_time_nobody_checked_is_left_out_of_the_week_and_a_site_that_is_not_live_has_none(self) -> None:
         self.site.production_use = LIVE
@@ -137,8 +139,9 @@ class TestSiteUptime(TransactionCase):
         self._check(home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
         self._check(86400, Outcome.STUCK, home.HOST_UNREAD)
         self._check(86400 + home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
+        self._check(86400 + 2 * home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
         every, week = self._week(2 * 86400)
-        self.assertEqual((every, len(week["line"].split())), ("100%", 1))
+        self.assertEqual((every, week["line"].count("M")), ("100%", 2), "Unchecked days must leave a break in the line.")
         self.site.production_use = PRELAUNCH
         self.assertEqual(self._week(2 * 86400), ("", {}))
 

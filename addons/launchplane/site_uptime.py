@@ -55,26 +55,28 @@ def week_spans(env: api.Environment, products: list[int], since: datetime) -> di
     return spans
 
 
-def share_up(spans: Spans, start: datetime, end: datetime) -> float | None:
+def time_up(spans: Spans, start: datetime, end: datetime) -> tuple[timedelta, timedelta]:
     seen = [(up, min(stop, end) - max(begin, start)) for up, begin, stop in spans if begin < end and stop > start]
-    total = sum((span for _, span in seen), timedelta())
-    return sum((span for up, span in seen if up), timedelta()) / total if total else None
+    return sum((span for up, span in seen if up), timedelta()), sum((span for _, span in seen), timedelta())
 
 
 # Rounded down, so a week with a short outage never reads 100%.
-def percent(share: float) -> str:
-    return f"{int(share * 10000) / 100:g}%"
+def percent(spans: Spans, now: datetime) -> str:
+    up, checked = time_up(spans, now - WEEK, now)
+    return f"{up * 10000 // checked / 100:g}%" if checked else ""
 
 
-# Drawn to scale, a few minutes down would not show. Any time down dips at least 2 pixels.
+# Half a day at a time, with a break where nobody checked. To scale, a few minutes down would not show, so any time down dips.
 def week_line(spans: Spans, since: datetime) -> str:
     step = WEEK / HALF_DAYS
-    shares = [(part, share_up(spans, since + step * part, since + step * (part + 1))) for part in range(HALF_DAYS)]
-    return " ".join(
-        f"{part * 72 / (HALF_DAYS - 1):.1f},{13 + (max(2, 11 * (1 - share)) if share < 1 else 0):.1f}"
-        for part, share in shares
-        if share is not None
-    )
+    line, drawing = "", False
+    for part in range(HALF_DAYS):
+        up, checked = time_up(spans, since + step * part, since + step * (part + 1))
+        if checked:
+            drop = max(2, 11 * (1 - up / checked)) if up < checked else 0
+            line += f"{'L' if drawing else 'M'}{part * 72 / (HALF_DAYS - 1):.1f},{13 + drop:.1f}h0"
+        drawing = bool(checked)
+    return line
 
 
 class UptimeRow(models.Model):
@@ -119,11 +121,10 @@ class SiteUptime(models.Model):
         if request and current.session.uid != self.env.uid:
             return shown
         now = datetime.now(UTC).replace(tzinfo=None)
-        live = records(self.env, Product).search([("production_use", "=", LIVE)])
+        # Whoever may open Home sees these, also the watch viewer, who can't read the records.
+        live = records(self.env(su=True), Product).search([("production_use", "=", LIVE)])
         spans = week_spans(self.env, live.ids, now - WEEK)
         for row in shown["rows"]:
-            seen = spans.get(row["id"], [])
-            if (share := share_up(seen, now - WEEK, now)) is not None:
-                row["week"] = {"line": week_line(seen, now - WEEK), "label": f"{percent(share)} up in the last 7 days"}
-        every = share_up([span for site in spans.values() for span in site], now - WEEK, now)
-        return shown | {"week": percent(every) if every is not None else ""}
+            if share := percent(seen := spans.get(row["id"], []), now):
+                row["week"] = {"line": week_line(seen, now - WEEK), "label": f"{share} up in the last 7 days"}
+        return shown | {"week": percent([span for site in spans.values() for span in site], now)}
