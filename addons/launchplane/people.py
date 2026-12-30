@@ -3,12 +3,20 @@ from urllib.parse import urlsplit
 
 from odoo import api, fields, models
 
+from launchplane.instance import TEST_KEY, is_test_copy
+
 from .reports import ARCHIVED_TOO
 from .reports import Product as ProductRecord
 from .requests import records
 
 SEAT = "launchplane.group_agent"
 SEAT_SCOPE = "launchplane"
+
+
+def seat_scope() -> str:
+    return TEST_KEY if is_test_copy() else SEAT_SCOPE
+
+
 # These act by themselves, so nobody is needed.
 AUTOMATIC = {"Lane worker", "Preview worker", "Launchplane", "Git host", "Release window"}
 

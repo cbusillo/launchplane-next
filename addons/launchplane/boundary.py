@@ -26,12 +26,12 @@ from werkzeug.wrappers import Request
 
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_secrets import HostSecrets
-from launchplane.instance import is_test_copy
+from launchplane.instance import TEST_KEY, is_test_copy
 from launchplane.record import Gate, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
 
-from .operations import OperationsUnavailable, call_operation
-from .people import SEAT_SCOPE, can_work_on, is_seat
+from .operations import ApiKeys, OperationsUnavailable, call_operation
+from .people import SEAT_SCOPE, can_work_on, is_seat, seat_scope
 
 if TYPE_CHECKING:
     from .controllers import RoutedRequest
@@ -48,6 +48,12 @@ type HistoryChecks = dict[HistoryKey, bool]
 MASK_LIST = TypeAdapter(frozenset[tuple[int, str]])
 ADMISSION_READ_SECONDS = 15
 HISTORY_MODELS = {"launchplane.request", "launchplane.attempt", "launchplane.event"}
+ONLY_TEST_KEYS = (
+    "This copy doesn't take this key. Testing and previews take only a seat's test key, from the file that ends in .test. "
+    "If you sent that one, this copy is older than the key: refresh Testing, or delete this preview so it opens again."
+)
+A_TEST_KEY = "This is a seat's test key. It works only on Testing and previews. Send the seat's own key here."
+UNKNOWN_KEY = "Launchplane doesn't take this key. It was replaced, its seat was turned off, or it was never made here."
 RPC_DENIALS = {
     "odoo.exceptions.AccessError": "This account cannot access the requested Launchplane record.",
     "odoo.exceptions.AccessDenied": "This account cannot access the requested Launchplane record.",
@@ -467,12 +473,13 @@ class IrHttp(models.AbstractModel):
         # noinspection PyUnnecessaryCast
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
         json2 = routing.get("bearer_scope") == "rpc" and incoming.path.startswith("/json/2/")
+        for_seats = dict(routing, bearer_scope=seat_scope())
         try:
-            super()._auth_method_bearer(routing)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            super()._auth_method_bearer(for_seats if routing.get("bearer_scope") == SEAT_SCOPE else routing)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         except Unauthorized:
             if not json2 or "Authorization" not in incoming.headers:
                 raise
-            super()._auth_method_bearer(dict(routing, bearer_scope=SEAT_SCOPE))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            super()._auth_method_bearer(for_seats)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
             if not is_seat(request.env):
                 raise
         if is_seat(request.env) and not json2 and routing.get("bearer_scope") != SEAT_SCOPE:
@@ -501,6 +508,8 @@ class IrHttp(models.AbstractModel):
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
         if incoming.path.startswith("/json/2/") and is_seat(request.env):
             return seat_rpc_error(exception, incoming.path)
+        if isinstance(exception, Unauthorized) and (key := bearer_key(incoming)):
+            return refused_key(cast(api.Environment, request.env), key)
         if incoming.path.lstrip("/").partition("/")[0] in {"decisions", "lanes", "launchplane", "people", "requests", "running"}:
             status = getattr(exception, "code", None) or getattr(exception, "http_status", HTTPStatus.INTERNAL_SERVER_ERROR)
             return request.make_json_response(  # pyright: ignore[reportUnknownMemberType]
@@ -511,6 +520,24 @@ class IrHttp(models.AbstractModel):
         if isinstance(response, http.Response) and (model := launchplane_model()):
             clean_rpc_response(response, model)
         return response  # pyright: ignore[reportUnknownVariableType]
+
+
+def bearer_key(incoming: Request) -> str:
+    kind, _, key = incoming.headers.get("Authorization", "").partition(" ")
+    return key.strip() if kind.lower() == "bearer" else ""
+
+
+def refused_key(env: api.Environment, key: str) -> http.Response:
+    keys = cast(ApiKeys, cast(object, env["res.users.apikeys"].sudo()))  # pyright: ignore[reportUnknownMemberType]
+    if is_test_copy():
+        message = ONLY_TEST_KEYS
+    # noinspection PyProtectedMember
+    elif keys._check_credentials(scope=TEST_KEY, key=key):  # pyright: ignore[reportPrivateUsage]
+        message = A_TEST_KEY
+    else:
+        message = UNKNOWN_KEY
+    body = {"error": message}
+    return request.make_json_response(body, status=HTTPStatus.UNAUTHORIZED, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
 
 
 def seat_rpc_error(error: Exception, path: str) -> http.Response:
