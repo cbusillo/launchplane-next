@@ -7,7 +7,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from html.parser import HTMLParser
 from importlib.resources import files
@@ -122,6 +122,8 @@ INSTANCE_HEADER: Final = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS: Final = 2
 POLL_SECONDS: Final = 0.5
 HEARTBEAT_SECONDS: Final = 90
+# The proxy closes the connection of a visitor who has asked for nothing this long. It is Traefik's own default.
+VISITOR_GONE: Final = timedelta(minutes=3)
 
 
 class ProxyError(Exception):
@@ -275,6 +277,18 @@ def lane_visits(log: str, public_hosts: Mapping[str, tuple[str, str]]) -> dict[t
         if lane and at.tzinfo is not None:
             visits[lane] = max(at.astimezone(UTC), visits.get(lane, at))
     return visits
+
+
+# An open Odoo page holds a connection to the events port, even while its reader clicks nothing.
+def has_open_page(host: ContainerHost, web_address: str, routes: ProxySeen) -> bool:
+    route, web = routes.route_of(web_address), routes.sends_visitors_to().get(web_address)
+    if web in (None, BACK_SOON) or not route.events or not isinstance(route.file, WrittenRoute):
+        return False
+    port, established = f":{events_port_for(route.file.port):04X}", "01"
+    table = host.run_in(web, ["sh", "-c", "cat /proc/net/tcp*"])
+    if not table.succeeded:
+        raise ProxyError("The open pages of a preview could not be read.")
+    return any(row[1].endswith(port) and row[3] == established for line in table.output.splitlines() if len(row := line.split()) > 3)
 
 
 def route_body(

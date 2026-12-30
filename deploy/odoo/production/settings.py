@@ -92,6 +92,10 @@ def door_template(settings: Settings) -> str:
 
 
 def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "") -> None:
+    current = Path(".env")
+    if current.is_file() and "production/adopted.yaml" in current.read_text():
+        reason = "This control site was adopted. Release it with production/control-move."
+        raise SystemExit(reason)
     origin = settings["web_base_url"]
     nginx = legacy_revision_response(door_template(settings), revision)
     write_file(Path("private/production-sign-in.json"), json.dumps(settings))
@@ -107,7 +111,6 @@ def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "")
     nginx = configure_watch(watch_slot, variables, nginx) if watch_slot else render_ports(nginx, 0)
     variables["LAUNCHPLANE_DOOR_CONFIG"] = sha256(nginx.encode()).hexdigest()
     write_file(Path("private/production-door.conf"), nginx)
-    current = Path(".env")
     if current.is_file():
         for line in current.read_text().splitlines():
             key, _, value = line.partition("=")

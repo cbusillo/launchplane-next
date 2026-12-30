@@ -222,12 +222,14 @@ def test_local_odoo_copy_requires_the_source_file_bytes(
 
 
 @pytest.mark.parametrize("fault", ["missing", "damaged", "none"])
-@pytest.mark.parametrize("file_path", [ATTACHMENT, RELATION])
+@pytest.mark.parametrize(("file_path", "files"), [(ATTACHMENT, True), (RELATION, True), (RELATION, False)])
 def test_testing_restore_checks_file_bytes_before_finishing(
-    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, fault: str, file_path: Path
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, fault: str, file_path: Path, files: bool
 ) -> None:
     root = Path(copy_storage.root)
     source = write_copy_source(root)
+    if not files:
+        shutil.rmtree(source / "files")
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w", format=tarfile.PAX_FORMAT) as packed:
         packed.add(source, arcname="plain")
@@ -243,7 +245,7 @@ def test_testing_restore_checks_file_bytes_before_finishing(
             generation=GENERATION,
             build="shop:one",
             settings_revision="one",
-            files=True,
+            files=files,
         ),
     )
     folder = root / "target" / "incoming"

@@ -33,7 +33,7 @@ from ..hosts import Host, HostRecord, lane_host
 from ..operations import Call, Operation, Reply, authentication, perform_for_actor
 from ..reports import LIVE, Product
 from ..requests import LaneRegistration, MoveRequest, records
-from ..store import RequestStore, check_preview_limit, reserved_previews
+from ..store import RequestStore, reserved_previews
 from .test_boundary import reader_key
 
 
@@ -323,20 +323,30 @@ class TestPlacement(HttpCase):
         self.assertEqual(request["applied_settings"], {SIZE_SETTING: size.model_dump()})
         self.assertEqual(description.with_testing_settings(store.move_settings(request)).testing_settings, {})
 
-    def test_placing_empty_previews_does_not_reserve_slots_or_enqueue_close_checks(self) -> None:
+    def test_a_closed_change_is_followed_to_each_server_unless_work_on_it_has_not_ended(self) -> None:
+        from ..event_intake import follow_preview
+
+        product, source, target = self.product.ids[0], self.source.ids[0], self.target.ids[0]
+        for server in (source, target):
+            follow_preview(self.env, product, "preview-41", server)
+            lane = self.registrations.search([("product_id", "=", product), ("name", "=", "preview-41")])
+            self.assertEqual(lane["host_id"].id, server)
+        work = {"product": self.product.name, "product_id": product, "lane": "preview-41", "work": Work.MOVE}
+        records(self.env, MoveRequest).create(work)
+        follow_preview(self.env, product, "preview-41", source)
+        self.assertEqual(lane["host_id"], self.target)
+
+    def test_placing_empty_previews_does_not_enqueue_close_checks(self) -> None:
         for number in range(1, 7):
             self.assertEqual(self.assign(f"preview-{number}").status_code, 200)
         settings_only = self.registrations.create({"product_id": self.product.id, "name": "preview-20", "host_id": self.source.id})
-        for slots in (False, True):
-            self.assertEqual(reserved_previews(self.env, self.product.ids[0], slots=slots), {str(settings_only.name)})
-
-        check_preview_limit(self.env, self.product, "preview-6")
+        self.assertEqual(reserved_previews(self.env, self.product.ids[0]), {str(settings_only.name)})
         store = RequestStore(self.env.registry, Gate(process_secrets), host_id=self.target.ids[0])
         asked = Asked(product=str(self.product.name), lane="preview-6", work=Work.MOVE, build="fixture")
         store.new_request(
             self.env, asked, self.product, store.description(self.product), self.agent_id, "fixture", event=False, agent_move=True
         )
-        self.assertEqual(reserved_previews(self.env, self.product.ids[0], slots=True), {str(settings_only.name), asked.lane})
+        self.assertEqual(reserved_previews(self.env, self.product.ids[0]), {str(settings_only.name), asked.lane})
 
     def _preview_server(self) -> str | None:
         host = lane_host(self.env, str(self.product.name), "preview-6")

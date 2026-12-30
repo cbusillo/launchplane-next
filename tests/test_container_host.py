@@ -9,11 +9,12 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from typing import NoReturn, cast
-from unittest.mock import Mock
+from typing import Literal, NoReturn, cast
+from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError, NotFound
+from docker.models.containers import Container
 from requests import ReadTimeout, Response
 
 from launchplane import container_host, job_egress, overlay_copy, storage
@@ -205,6 +206,89 @@ def test_only_a_plain_websites_production_gets_its_private_values(tmp_path: Path
         environment, secrets = start(lane, None)
         assert "MAIL_KEY" not in environment
         assert not secrets
+
+
+def test_each_part_of_a_website_with_a_database_gets_only_its_own_files_from_one_version_and_testing_never_a_live_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    website = Product.model_validate(
+        {
+            "database": {"image": "postgres:18"},
+            "production_settings": {"KEY": "site", "ADDRESS": "address"},
+            "background_service": {"command": ["work"], "production_settings": {"KEY": "job"}},
+        }
+    )
+    for setting, folder, words in (
+        ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", "production", "operator"),
+        ("LAUNCHPLANE_ODOO_SETTINGS_DIR", "next", "saved"),
+        ("LAUNCHPLANE_TEST_SETTINGS_DIR", "testing", "test"),
+    ):
+        monkeypatch.setenv(setting, str(tmp_path / words))
+        files = tmp_path / words / TARGET.product / folder
+        files.mkdir(parents=True)
+        for name in ("site", "job", "address"):
+            (files / name).write_text(f"{words}-{name}")
+    (tmp_path / "test" / TARGET.product / "testing" / "address").unlink()
+
+    def start(lane: str, bundle: str | None) -> tuple[dict[str, str], ...]:
+        docker = RecordingDocker()
+        host = database_made(docker)
+        host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+        monkeypatch.setattr(host.images, "ensure", Mock())
+        run = website.model_copy(update={"odoo_bundle": bundle}).run_for(lane)
+        target = TARGET.model_copy(update={"lane": lane, "run": run})
+        host.prepare_build(target)
+        host.start_instance(target, WEB, LINK)
+        host.start_background_service(target, WEB, LINK, ["work"], GENERATION)
+        parts = [given_to(docker, part) for part in (WEB, BACKGROUND_SERVICE)]
+        assert {part["KEY"] for part in parts if "KEY" in part} <= ContainerHost(docker.as_client(), "test").read_secrets()
+        return tuple({key: part[key] for key in ("KEY", "ADDRESS") if key in part} for part in parts)
+
+    for version, words in ((None, "operator"), ("next", "saved")):
+        web = {"KEY": f"{words}-site", "ADDRESS": f"{words}-address"}
+        assert start("production", version) == (web, {"KEY": f"{words}-job"})
+        assert start("testing", version) == ({"KEY": "test-site"}, {"KEY": "test-job"})
+        assert start("preview-1", version) == ({}, {})
+    (tmp_path / "saved" / TARGET.product / "next" / "job").unlink()
+    with pytest.raises(ContainerHostRefused, match="job"):
+        start("production", "next")
+
+
+@pytest.mark.parametrize("use", [None, LINK], ids=["no database", "database"])
+def test_a_websites_destination_check_gets_the_key_no_visitor_network_and_only_its_declared_way_out(
+    use: DataSetUse | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", str(tmp_path))
+    files = tmp_path / TARGET.product / "next"
+    files.mkdir(parents=True)
+    (files / "job").write_text("fixture-job")
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}))
+    monkeypatch.setattr(host, "ensure_egress", Mock(return_value="way-out"))
+    made: list[container_host.RunOptions] = []
+    create = host.create
+
+    def note_and_create(asked: container_host.RunOptions) -> Container:
+        made.append(asked)
+        return create(asked)
+
+    monkeypatch.setattr(host, "create", note_and_create)
+    run = replace(TARGET.run, odoo_bundle="next", private_variables={"JOB_KEY": "job"})
+    target = TARGET.model_copy(update={"lane": "production", "run": run})
+    endpoint = Endpoint(hostname="mail.example")
+    step = Update(target, f"{WEB}-destination-0", use, ("check",), GENERATION)
+    step = replace(step, testing_endpoints=(endpoint,), private_destination="job")
+
+    assert host.run_once(step).output == ""
+
+    [options] = made
+    assert options.environment["JOB_KEY"] == "fixture-job"
+    assert set(options.networks) == {*([use.network] if use else []), "way-out"}
+    assert options.command == ["check"]
+    assert "remove" in docker.containers.by_name[step.container].calls
+    host.run_once(replace(step, testing_endpoints=()))
+    assert set(made[-1].networks) == {use.network if use else container_host.NO_NETWORK}
 
 
 def test_a_missing_private_value_stops_a_plain_website_before_anything_starts(
@@ -559,6 +643,28 @@ def test_private_scan_installs_its_binary_and_shared_rules_before_start_and_remo
     assert installed.files == files
     assert all(installed.calls.index(f"write {name}") < installed.calls.index("start") for name in files)
     assert installed.removed
+
+
+@pytest.mark.parametrize("stage", ["clean", "check"])
+def test_a_websites_check_is_read_to_its_first_line_and_its_cleaner_not_at_all(
+    monkeypatch: pytest.MonkeyPatch, stage: Literal["clean", "check"]
+) -> None:
+    printed = ["accounts.email", *map(str, range(100))]
+
+    def logs(_container: object, *, stderr: bool = True, tail: int = 0) -> bytes:
+        assert stage == "check"
+        return "\n".join([*printed, *(["a warning"] if stderr else [])][-tail:]).encode()
+
+    monkeypatch.setattr(RecordingContainer, "logs", logs)
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [
+        ExecResult(0, json.dumps(RULES_AS_READ).encode()),
+        ExecResult(0, b"[]"),
+        ExecResult(0),
+    ]
+    step = Update(TARGET, f"{WEB}-{stage}", LINK, (stage,), GENERATION, website_copy=stage)
+    assert host.run_once(step).output.splitlines() == (printed if stage == "check" else [])
 
 
 def given_to(docker: RecordingDocker, holder: str) -> dict[str, str]:
@@ -1002,6 +1108,24 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
     assert restored.storage_ready and restored.storage_error is None
 
 
+def test_a_bed_storage_loss_reaches_the_storage_read_of_a_whole_look(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    clone = DataSet(product="shop", lane="testing", data_set="clone", volumes=("clone",), networks=(), databases=())
+    folders = Mock(return_value=[overlay_copy.FolderRead("shop/testing", None, "")])
+    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [clone])))
+    monkeypatch.setattr(container_host, "ThreadPoolExecutor", odoo_probe.LaneThreads)
+    monkeypatch.setattr(storage.Storage, "inventory_folders", folders)
+    monkeypatch.setattr(ContainerHost, "read_folder_data", odoo_probe.lose_inventory(ContainerHost.read_folder_data))
+    monkeypatch.setattr(holds, "HOLDS", tmp_path)
+    (tmp_path / "lose-inventory").write_text("testing.shop.test/clone")
+
+    with odoo_probe.working.set("testing.shop.test"):
+        [lost] = host.read().data_sets
+        [reread] = host.read().data_sets
+
+    assert lost.storage_error and reread.storage_error is None
+
+
 @pytest.mark.parametrize("failure_before_read", [True, False])
 def test_an_inventory_group_failure_keeps_completed_groups_without_further_reads(
     monkeypatch: pytest.MonkeyPatch, failure_before_read: bool
@@ -1102,6 +1226,22 @@ def test_a_secret_is_noted_before_the_reading_fails_over_the_container_that_hold
     docker.containers.create("shop:a", name="odd", labels=labels, environment=LOGIN, volumes={}, restart_policy={"Name": ""})
     host = ContainerHost(docker.as_client(), "test")
     with pytest.raises(ContainerHostError, match="part cache"):
+        host.read()
+    assert host.secrets_seen() == {LOGIN["PGPASSWORD"]}
+
+
+def test_one_container_docker_will_not_describe_leaves_the_others_secrets_known() -> None:
+    docker = RecordingDocker()
+    docker.containers.create("shop:a", name="gone", labels=DATA_SET_LABELS, environment={})
+    holding_a_login(docker, WEB)
+    host = ContainerHost(docker.as_client(), "test")
+
+    def describe(name: str) -> object:
+        if name == "gone":
+            raise APIError("No such container")
+        return docker.api.inspect_container(name)
+
+    with patch.object(host, "describe", side_effect=describe), pytest.raises(ContainerHostError, match="refused to describe"):
         host.read()
     assert host.secrets_seen() == {LOGIN["PGPASSWORD"]}
 

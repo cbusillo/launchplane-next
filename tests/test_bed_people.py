@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 import requests
 
-from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, ask, move_lane, odoo_shell, on_scratch, wait_for
+from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, ask, forget_site, move_lane, odoo_shell, on_scratch, wait_for
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 CLIENT_INVENTORY_LIMIT_SECONDS = 20
@@ -341,9 +341,9 @@ def test_replacement_registration_cannot_read_the_old_host_resources() -> None:
         models = ("launchplane.lane", "launchplane.instance", "launchplane.data.set")
         original_ids = {model: rpc(first, model, "search", [domain])["result"] for model in models}
         assert all(len(ids) == 1 for ids in original_ids.values())
+        forget_site(name)
         odoo_shell(
-            f'products = env["launchplane.product"]\nproducts.browse({old["product"]:d}).unlink()\n'
-            f'products.create({{"name": {name!r}, "client_id": {people["second"]["partner"]:d}, '
+            f'env["launchplane.product"].create({{"name": {name!r}, "client_id": {people["second"]["partner"]:d}, '
             f'"responsible_id": {people["staff"]["user"]:d}}})\nenv.cr.commit()'
         )
         assert rpc(second, "launchplane.product", "search_count", [[["name", "=", name]]])["result"] == 1
@@ -526,9 +526,9 @@ def test_a_replacement_description_cannot_change_which_build_staff_see_serving()
         product, lane = person["login"], "database-watch"
         container = on_scratch(f"docker ps -q --filter label=launchplane.build={image}").strip()
         on_scratch(f"docker exec {container} touch /tmp/private-root")
+        forget_site(product)
         odoo_shell(
-            f'products = env["launchplane.product"]\nproducts.browse({person["product"]:d}).unlink()\n'
-            f'products.create({{"name": {product!r}, "description": {{"health_path": "/replacement"}}, '
+            f'env["launchplane.product"].create({{"name": {product!r}, "description": {{"health_path": "/replacement"}}, '
             f'"client_id": {people["second"]["partner"]:d}, "responsible_id": {people["staff"]["user"]:d}}})\nenv.cr.commit()'
         )
         visit = f"curl -ksS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"

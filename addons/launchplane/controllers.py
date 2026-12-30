@@ -20,6 +20,7 @@ from .boundary import HistoryChecks, history_for_request, process_secrets
 from .client import is_client
 from .inventory import InventoryUnavailable, read_running
 from .people import is_director, is_watch_viewer
+from .reports import product_named
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
 RELEASE_REVISION = Path("/opt/project/revision")
@@ -105,14 +106,42 @@ def product_form_path(env: api.Environment, number: int) -> str:
     return f"/odoo/{action['path']}/{number}"
 
 
+# A Client with one site starts on it. With more, the list says which one waits for them.
+def client_home(env: api.Environment) -> str:
+    sites = env["launchplane.product"].search([], limit=2)
+    if len(sites) == 1:
+        return product_form_path(env, sites.ids[0])
+    return f"/odoo/{env.ref('launchplane.action_products').sudo()['path']}"
+
+
+# Under its site, so Odoo's own way back leads there.
+def question_path(product: models.BaseModel, number: int) -> str:
+    action = product.env.ref("launchplane.action_client_questions").sudo()
+    return f"{product_form_path(product.env, product.ids[0])}/{action['path']}/{number}"
+
+
+def open_question(number: int) -> http.Response:
+    env = current.env
+    question = env["launchplane.client.question"].search([("id", "=", number)])
+    if not question and not prefers_html():
+        return json_response({"error": "Review unavailable."}, HTTPStatus.NOT_FOUND)
+    path = question_path(question["product_id"], number) if question else client_home(env)
+    return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": path})
+
+
 class Launchplane(http.Controller):
+    # Links to the lists that were here before are still in people's messages.
+    @http.route(["/release-reviews", "/change-reviews"], type="http", auth="user", methods=["GET"])
+    def open_home(self) -> http.Response:
+        return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": client_home(current.env)})
+
     @http.route(CONTROL_PRODUCT_PAGE, type="http", auth="user", methods=["GET"], readonly=True)
     def control_product(self) -> http.Response:
         env = current.env
         products = env["launchplane.product"]
         if not products.has_access("read"):
             raise NotFound()
-        product = products.search([("name", "=", CONTROL_PRODUCT)], limit=1)
+        product = product_named(env, CONTROL_PRODUCT)
         if not product:
             raise NotFound()
         return http.Response(status=303, headers={"Location": product_form_path(env, product.ids[0])})

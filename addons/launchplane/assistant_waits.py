@@ -30,7 +30,7 @@ from .executor import executor_running
 from .hosts import lane_host
 from .people import is_seat
 from .preview_idle import preview_link
-from .reports import Product
+from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, is_routine_lane, records
 from .sizing_status import serving_lane
 from .store import RequestStore
@@ -158,7 +158,7 @@ def lane_of_origin(env: api.Environment, origin: str) -> LaneRegistration:
     if address.scheme != "https" or not host:
         return lanes.browse()
     if own := lane_at_address(host):
-        product, lane = records(lanes.env, Product).search([("name", "=", own[0])]), own[1]
+        product, lane = product_named(lanes.env, own[0]), own[1]
     else:
         label, _, parent = host.partition(".")
         lane = label.replace("pr-", "preview-", 1)

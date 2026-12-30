@@ -1,27 +1,25 @@
 from typing import cast
 
 from lxml import etree
+
+# noinspection PyProtectedMember
 from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 
-CONTACT_ID_GROUPS = "launchplane.group_staff,launchplane.group_director,base.group_system"
+CONTACT_STAFF_GROUPS = "launchplane.group_staff,launchplane.group_director,base.group_system"
 
 
 class Contact(models.Model):
     _name = "res.partner"
     _inherit = ("res.partner", "external.id.mixin")
 
-    external_ids = fields.One2many(groups=CONTACT_ID_GROUPS)
-    external_ids_count = fields.Integer(groups=CONTACT_ID_GROUPS)
+    external_ids = fields.One2many(groups=CONTACT_STAFF_GROUPS)
+    external_ids_count = fields.Integer(groups=CONTACT_STAFF_GROUPS)
+    comment = fields.Html(groups=CONTACT_STAFF_GROUPS)
     launchplane_private_notes = fields.Text(string="Private notes", groups="launchplane.group_director", copy=False)
     launchplane_release_calendar_id = fields.Many2one(
         "resource.calendar", string="Business hours", groups="base.group_system", ondelete="restrict", copy=False
-    )
-    launchplane_release_any_time = fields.Boolean(string="Any time", groups="base.group_system", copy=False)
-    _release_hours = models.Constraint(
-        "CHECK (NOT launchplane_release_any_time OR launchplane_release_calendar_id IS NULL)",
-        "Choose business hours or Any time, not both.",
     )
 
     @api.model
@@ -32,14 +30,16 @@ class Contact(models.Model):
             super()._get_view(view_id, view_type, **options),  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         )
         for page in architecture.iterfind(".//page[@name='external_ids']"):
-            page.set("groups", CONTACT_ID_GROUPS)
+            page.set("groups", CONTACT_STAFF_GROUPS)
             ids_list = page.find("field[@name='external_ids']/list")
             if ids_list is not None:
                 etree.SubElement(
                     ids_list, "field", name="launchplane_profile_url", widget="url", invisible="not launchplane_profile_url"
                 )
+        for page in architecture.iterfind(".//page[@name='internal_notes']"):
+            page.set("groups", CONTACT_STAFF_GROUPS)
         for button in architecture.iterfind(".//button[@name='action_view_external_ids']"):
-            button.set("groups", CONTACT_ID_GROUPS)
+            button.set("groups", CONTACT_STAFF_GROUPS)
         return architecture, view
 
 

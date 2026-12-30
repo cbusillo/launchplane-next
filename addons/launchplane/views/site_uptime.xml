@@ -1,0 +1,71 @@
+<odoo>
+    <record id="uptime_list" model="ir.ui.view">
+        <field name="name">launchplane.public.check.list</field>
+        <field name="model">launchplane.public.check</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0">
+                <field name="observed" string="When" width="190px"/>
+                <field name="state" width="130px" widget="badge" decoration-danger="state == 'down'"/>
+                <field name="reason" string="Why"/>
+                <field name="lasted" width="130px"/>
+            </list>
+        </field>
+    </record>
+    <record id="uptime_kanban" model="ir.ui.view">
+        <field name="name">launchplane.public.check.kanban</field>
+        <field name="model">launchplane.public.check</field>
+        <field name="arch" type="xml">
+            <kanban create="0" edit="0" delete="0" can_open="0">
+                <templates><t t-name="card">
+                    <div class="d-flex align-items-center justify-content-between gap-2">
+                        <field name="observed" class="fw-bold"/>
+                        <field name="state" widget="badge" decoration-danger="state == 'down'"/>
+                    </div>
+                    <field name="reason"/>
+                    <field name="lasted" class="text-muted"/>
+                </t></templates>
+            </kanban>
+        </field>
+    </record>
+    <record id="uptime_search" model="ir.ui.view">
+        <field name="name">launchplane.public.check.search</field>
+        <field name="model">launchplane.public.check</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="reason" string="Why"/>
+                <filter name="down" string="Down" domain="[('state', '=', 'down')]"/>
+                <filter name="unchecked" string="Not checked" domain="[('state', '=', 'unchecked')]"/>
+                <filter name="up" string="Up" domain="[('state', '=', 'up')]"/>
+                <separator/>
+                <filter name="when" string="When" date="observed"/>
+            </search>
+        </field>
+    </record>
+    <record id="action_uptime" model="ir.actions.act_window">
+        <field name="name">Uptime</field>
+        <field name="res_model">launchplane.public.check</field>
+        <field name="view_mode">list,kanban</field>
+        <field name="domain">[('product_id', '=', active_id), ('latest', '=', False)]</field>
+        <field name="help" type="html"><p class="o_view_nocontent_empty_folder">No checks yet</p></field>
+    </record>
+    <record id="product_uptime_form" model="ir.ui.view">
+        <field name="name">launchplane.product.uptime.form</field>
+        <field name="model">launchplane.product</field>
+        <field name="inherit_id" ref="product_form"/>
+        <field name="arch" type="xml">
+            <page name="server" position="before">
+                <page class="px-1 px-md-3 text-wrap" string="Uptime" name="uptime" groups="base.group_system">
+                    <button name="%(action_uptime)d" type="action" string="Filter" class="btn-secondary mb-2"/>
+                    <field name="site_uptime" mode="list,kanban">
+                        <list create="0" edit="0" delete="0" no_open="1">
+                            <field name="observed" string="When" width="190px"/>
+                            <field name="state" width="130px" widget="badge" decoration-danger="state == 'down'"/>
+                            <field name="reason" string="Why"/>
+                            <field name="lasted" width="130px"/>
+                        </list>
+                    </field>
+                </page>
+            </page>
+        </field>
+    </record>
+</odoo>

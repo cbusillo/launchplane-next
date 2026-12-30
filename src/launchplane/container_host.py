@@ -3,7 +3,6 @@ import hmac
 import json
 import os
 import re
-import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Iterator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -12,9 +11,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
+from math import ceil
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
@@ -24,6 +24,7 @@ from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
+from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
@@ -42,6 +43,7 @@ from launchplane.data_set import (
     SET_UP_PATH,
     SET_UP_SCRIPT,
     THROWAWAY_PASSWORD_VARIABLE,
+    Ask,
     login_of,
     psql_command,
     server_environment,
@@ -54,6 +56,7 @@ from launchplane.docker_answers import (
     DOCKER_CONTAINER_DETAILS,
     DOCKER_IMAGE_DETAILS,
     DOCKER_NETWORK,
+    DOCKER_NETWORK_LIST,
     DOCKER_SYSTEM_TIME,
     DOCKER_VOLUME_LIST,
     EVENTS_LABEL,
@@ -67,10 +70,12 @@ from launchplane.docker_answers import (
     QUIET_GATEWAY_MODE,
     RELEASE_COPY_LABEL,
     SETTINGS_LABEL,
+    UNFINISHED_LABEL,
     CommandResult,
     ContainerHostError,
     ContainerHostRefused,
     DockerContainerDetails,
+    DockerContainerSummary,
     DockerVolumeSummary,
     InventoryDeadline,
     Listed,
@@ -141,10 +146,10 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import SERVER
+from launchplane.odoo import FOUND_EMPTY, JOBS_COMMAND, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
-from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
+from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
@@ -155,6 +160,8 @@ WRITE_POSITION: Final = re.compile(r"(\S+ \d+)\|(\d+\.\d+)\|(\d+)")
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
 DATABASE_CHECKS_AT_ONCE: Final = 6
+# Docker's client keeps ten connections, and the proxy is read beside these.
+DESCRIPTIONS_AT_ONCE: Final = 8
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
@@ -167,6 +174,11 @@ def state_binding(private: dict[str, str]) -> str:
     return hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256").hex()
 
 
+CONTROL_COMMANDS: Final[Mapping[ControlRoleName, tuple[str, ...]]] = {
+    "worker": (SERVER, "lane_worker"),
+    "reader": (SERVER, "lane_worker", "--host-operations"),
+    "jobs": JOBS_COMMAND,
+}
 BOT_SETTINGS_LABEL: Final = "launchplane.bot-settings"
 BOT_INPUTS: Final = (
     "DISCORD_BLUE_GUILD_ID",
@@ -202,6 +214,7 @@ type RestartPolicy = Literal["always", "unless-stopped", "on-failure", "no"]
 # Docker starts a container with this policy again when it crashes, and not one that was stopped through Docker.
 STAYS_STOPPED_WHEN_STOPPED: Final[RestartPolicy] = "unless-stopped"
 STOPPED: Final = ("created", "exited", "dead")
+DATABASE_LOST: Final = ("OperationalError", "InterfaceError", "server closed the connection", "terminating connection")
 ALWAYS_RUNS: Final[RestartPolicy] = "always"
 # Docker never starts a container with this policy again, whatever becomes of it or of the host.
 RUNS_ONCE: Final[RestartPolicy] = "no"
@@ -349,43 +362,20 @@ def helper_options(helper: HelperContainer) -> RunOptions:
 
 
 async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
-    api = host.client.api
-    options = {
-        "address": host.address,
-        "version": api.api_version,
-        "cert": api.cert,
-        "verify": api.verify,
-        "container": container,
-        "command": command,
-        "restricted": host.restricted,
-    }
-    starting = asyncio.create_task(
-        asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "launchplane.address_check",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    )
+    # Nothing can stop the thread a check runs in, so Docker's client gives up on an answer that is not in by the deadline.
+    host.client.api.timeout = max(1, ceil(deadline - time.monotonic()))
+    checker = ThreadPoolExecutor(max_workers=1)
     try:
-        child = await asyncio.shield(starting)
-        output, error = await child.communicate(json.dumps(options).encode())
-    except asyncio.CancelledError:
-        child = await starting
-        with suppress(ProcessLookupError):
-            child.kill()
-        await child.wait()
-        raise
+        answer = await asyncio.get_running_loop().run_in_executor(checker, host.run_in, container, command)
+    finally:
+        checker.shutdown(wait=False, cancel_futures=True)
     inventory_time_left(deadline, "checking web addresses")
-    if child.returncode:
-        raise ContainerHostError(error.decode(errors="replace").strip() or "Docker did not finish checking the web address.")
-    code, page = json.loads(output)
-    return CommandResult(code, page)
+    return answer
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
+# Docker's own name for being on no network at all.
+NO_NETWORK: Final = "none"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -402,6 +392,22 @@ def odoo_bundle_root() -> Path:
     return Path(os.getenv("LAUNCHPLANE_ODOO_SETTINGS_DIR", "/run/launchplane/odoo-private-settings")).resolve()
 
 
+class PreviewRoom(NamedTuple):
+    free: int
+    sites: dict[tuple[str, str], int]
+    # What each running preview holds, and since when it runs.
+    awake: dict[tuple[str, str], tuple[int, datetime]]
+
+
+def lane_of(container: Container) -> tuple[str, str] | None:
+    product, lane = (container.labels.get(label) for label in (PRODUCT_LABEL, LANE_LABEL))
+    return (product, lane) if product and lane else None
+
+
+def is_web(container: Container) -> bool:
+    return container.labels.get(PART_LABEL, "web") == "web"
+
+
 def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> str:
     if container.labels.get(ODOO_PRIVATE_VOLUME):
         return ""
@@ -413,6 +419,11 @@ def with_private_variables(options: RunOptions, private: dict[str, str]) -> RunO
         return options
     labels = options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))}
     return replace(options, environment=options.environment | private, labels=labels)
+
+
+# 128 and up is a signal from outside. Odoo itself ends with 255, also when it only lost its database.
+def was_interrupted(code: int, log: str) -> bool:
+    return code == 0 or 128 <= code < 255 or (code == 255 and any(error in log for error in DATABASE_LOST))
 
 
 class ContainerHost:
@@ -433,6 +444,7 @@ class ContainerHost:
         self.clock = clock
         self.restricted = restricted
         self.control_roles: ControlRoles | None = None
+        self.earlier_control_roles: ControlRoles | None = None
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
@@ -475,6 +487,10 @@ class ContainerHost:
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
+        # A closed client leaves its connections to the garbage collector, and a streamed answer over TLS keeps them from it.
+        adapter = HTTPAdapter()
+        adapter.poolmanager.pools.dispose_func = lambda pool: pool.close()
+        client.api.mount("https://", adapter)
         return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
     def close(self) -> None:
@@ -494,6 +510,16 @@ class ContainerHost:
                 marks = [marks, SECRET_VARIABLES_LABEL] if isinstance(marks, str) else [*marks, SECRET_VARIABLES_LABEL]
             return self.client.api.containers(all=True, filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         return self.client.api.volumes(filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    # The changes whose previews have anything on this server, running or not, whoever remembers them.
+    def previews_of(self, product: str) -> set[int]:
+        with attempting(f"Listing the previews of {product}", self.address):
+            containers = container_summaries(self.list_marked("containers", product))
+            volumes = checked(DOCKER_VOLUME_LIST, self.list_marked("volumes", product), "volume list").volumes or []
+            networks = checked(DOCKER_NETWORK_LIST, self.list_networks(), "network list")
+        marks = [each.labels or {} for each in (*containers, *volumes, *networks)]
+        lanes = (PREVIEW.fullmatch(str(each.get(LANE_LABEL))) for each in marks if each.get(PRODUCT_LABEL) == product)
+        return {int(lane[1]) for lane in lanes if lane}
 
     def list_networks(self) -> object:
         return self.client.api.networks()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -539,14 +565,39 @@ class ContainerHost:
     def room_left(self, replacing: str) -> Limit:
         return unclaimed(*self.deployment_capacity(replacing))
 
+    # Another site's next version starts beside the one that serves, so what each of them holds is kept free once more.
+    def room_for_previews(self) -> PreviewRoom:
+        with attempting("Reading the room on the server", self.address):
+            room, used = self.container_use()
+            marked: list[Container] = self.client.containers.list(all=True, ignore_removed=True, filters={"label": PRODUCT_LABEL})
+        sites: dict[Lane, int] = {}
+        awake: dict[Lane, tuple[int, datetime]] = {}
+        for container, (limit, _) in used:
+            lane = lane_of(container)
+            if lane and PREVIEW.fullmatch(lane[1]):
+                started = datetime.fromisoformat(container.attrs["State"]["StartedAt"])
+                held, earlier = awake.get(lane, (0, started))
+                awake[lane] = held + limit.memory, max(earlier, started)
+            elif lane:
+                sites[lane] = sites.get(lane, 0) + limit.memory
+        webs = [each for each in marked if (lane := lane_of(each)) and not PREVIEW.fullmatch(lane[1]) and is_web(each)]
+        if {lane_of(each) for each in webs} - {lane_of(each) for each, _ in used if is_web(each)}:
+            raise ContainerHostError("A site on this server is stopped, so the room it needs is not known.")
+        free = unclaimed(room, [limit for _, limit in used]).memory - sum(sites.values())
+        return PreviewRoom(free, sites, awake)
+
     def deployment_capacity(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Limit, bool]]]:
+        room, used = self.container_use(replacing)
+        return room, [limit for _, limit in used]
+
+    def container_use(self, replacing: str | None = None) -> tuple[Limit, list[tuple[Container, tuple[Limit, bool]]]]:
         with attempting("Reading deployment capacity", self.address):
             host = HostCapacity.model_validate(self.system_information())
-            containers = self.client.containers.list(ignore_removed=True)
+            listed: list[Container] = self.client.containers.list(ignore_removed=True)
+            containers = [item for item in listed if item.id != replacing]
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
-                use = partial(charged_for, host)
-                observed = list(readers.map(use, (item for item in containers if item.id != replacing)))
-        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
+                observed = list(readers.map(partial(charged_for, host), containers))
+        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), list(zip(containers, observed, strict=True))
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):
@@ -608,12 +659,14 @@ class ContainerHost:
         instances = [
             self.held_to_its_build(each, images[each.container]) if needs_details(each) else each for each in on_host.instances
         ]
-        if storage and selected:
-            self.require_inventory_time()
-            checked_sets = self.read_storage([data_sets[index] for index in selected], volumes)
-            for index, checked_pair in zip(selected, checked_sets, strict=True):
-                data_sets[index] = checked_pair
-        self.probe_databases(data_sets, selected, held)
+        found_sets = [data_sets[index] for index in selected]
+        with ThreadPoolExecutor(max_workers=1) as beside:
+            folders = beside.submit(self.read_storage, found_sets, volumes) if storage and selected else None
+            self.probe_databases(data_sets, selected, held)
+        if folders:
+            for index, stored in zip(selected, folders.result(), strict=True):
+                probed = data_sets[index]
+                data_sets[index] = stored.model_copy(update={"databases": probed.databases, "commit_seen": probed.commit_seen})
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
@@ -704,13 +757,18 @@ class ContainerHost:
     def described(self, lane: Lane | str | None, *, secrets_only: bool = False) -> Listed:
         listed = self.list_marked("containers", lane, secrets_only=secrets_only)
         summaries = container_summaries(listed)
-        details: dict[str, DockerContainerDetails] = {}
-        for summary in summaries:
+
+        def describe(summary: DockerContainerSummary) -> tuple[str, DockerContainerDetails]:
             self.require_inventory_time()
             answer = self.describe_listed(summary.name)
-            details[summary.name] = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
-            self.secrets.note(secrets_of(summary, details[summary.name]))
-        return Listed(summaries, details)
+            details = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
+            self.secrets.note(secrets_of(summary, details))
+            return summary.name, details
+
+        # Leaving the block waits for every description, so a failed one still leaves the others' secrets noted.
+        with ThreadPoolExecutor(max_workers=DESCRIPTIONS_AT_ONCE) as readers:
+            reads = [readers.submit(describe, summary) for summary in summaries]
+        return Listed(summaries, dict(read.result() for read in reads))
 
     # Asked before an answer is made that reads nothing else, so that answer too is cleaned of what every container holds.
     @observing()
@@ -963,7 +1021,8 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
-        self.read_private_variables(target, target.run.private_variables)
+        for variables in (target.run.private_variables, target.run.background_variables):
+            self.read_private_variables(target, variables)
         if (jobs := target.run.jobs) is not None:
             self.read_private_variables(target, jobs.settings)
 
@@ -1210,7 +1269,13 @@ class ContainerHost:
         variable = "LAUNCHPLANE_REGISTRY_PASSWORD"
         private = {variable: environment[variable]} if environment.get(variable) else {}
         marked = with_private_variables(options, private)
-        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts)
+        command = self.control_web_command(marked) if name == "odoo" and marked.limit is None else marked.command
+        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts, command=command)
+
+    # As many processes as the installed web's own command starts.
+    def control_web_command(self, options: RunOptions) -> list[str]:
+        processors = HostCapacity.model_validate(self.system_information()).cpu_count
+        return [f"--workers={2 * processors + 1}" if word == "--workers=1" else word for word in options.command or []]
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
     # on the data set's network alone, where no visitor is sent. Once it has ended and answered, it is removed.
@@ -1220,19 +1285,29 @@ class ContainerHost:
             as_instance = self.instance_options(target, container, use, update.generation, "update")
             if update.setting_secrets:
                 as_instance = with_private_variables(as_instance, self.read_testing_secrets(target, update.setting_secrets))
-            once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
+            if update.private_destination:
+                private = self.read_private_variables(target, target.run.private_variables)
+                as_instance = with_private_variables(as_instance, private)
+            networks: dict[str, list[str]] = {} if use is None else {use.network: []}
+            once = replace(as_instance, networks=networks or {NO_NETWORK: []}, command=[*update.command], restart=RUNS_ONCE)
             if update.testing_endpoints and target.lane != "testing" and not update.private_destination:
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
             if update.secret_scan and update.testing_endpoints:
                 raise ContainerHostRefused("A stored secret scan needs an isolated network.")
             try:
                 if update.testing_endpoints:
-                    network = self.ensure_egress(container, update.testing_endpoints)
-                    once = replace(once, networks=once.networks | {network: []})
+                    outside = self.ensure_egress(container, update.testing_endpoints)
+                    once = replace(once, networks=networks | {outside: []})
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-                output = "" if update.private_destination else visible_log_tail(ran).strip()
+                if update.private_destination or update.website_copy == "clean":
+                    output = ""
+                elif update.website_copy == "check":
+                    # It names what is left on its standard output, and none of it may be cut off.
+                    output = ran.logs(stderr=False).decode(errors="replace").strip()
+                else:
+                    output = visible_log_tail(ran).strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
@@ -1319,7 +1394,7 @@ class ContainerHost:
             if not committed:
                 if committed is False and login in self.logins.read_logins(database):
                     self.logins.remove(database, [login], by)
-                self.set_aside(step)
+                self.set_aside(step, unfinished=self.install_began(name))
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():
             raise ContainerHostRefused(f"The first start of {pair} failed. The pair was set aside. {refusal}")
@@ -1342,14 +1417,21 @@ class ContainerHost:
             raise ContainerHostError(f"Reading the first-start commit in {database} failed: {result.output}")
         return result.output.strip() == "t"
 
-    def set_aside(self, step: Initialize) -> None:
-        self.mark_set_aside(step.target.product, step.target.lane, step.found.data_set, step.found.first_start_generation)
+    # The install says so itself once it found nothing in the pair. Without that line the pair may hold somebody's data.
+    def install_began(self, name: str) -> bool:
+        writer = self.find_container(name)
+        return writer is not None and FOUND_EMPTY in writer.logs().decode(errors="replace").splitlines()
 
-    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None) -> None:
+    def set_aside(self, step: Initialize, *, unfinished: bool = False) -> None:
+        found, target = step.found, step.target
+        self.mark_set_aside(target.product, target.lane, found.data_set, found.first_start_generation, unfinished=unfinished)
+
+    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None, *, unfinished: bool = False) -> None:
         labels = data_set_labels(product, lane, pair) | stamp_of(generation)
         labels[PART_LABEL] = "set-aside"
+        unfinished_label = {UNFINISHED_LABEL: "true"} if unfinished else {}
         with attempting(f"Setting aside the data set {pair}", self.address):
-            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels)
+            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels | unfinished_label)
         if not labels.items() <= (marker.attrs.get("Labels") or {}).items():
             raise ContainerHostError(f"The set-aside marker of {pair} has conflicting labels. Its data was left alone.")
 
@@ -1371,9 +1453,11 @@ class ContainerHost:
             writer.reload()
             if writer.status in STOPPED:
                 code = writer.wait()["StatusCode"]
-                if 0 < code < 128:
-                    return writer.logs(tail=LOG_TAIL_LINES).decode(errors="replace") or f"Initializer exited {code}."
-                return None
+                log = writer.logs().decode(errors="replace")
+                said = "\n".join(log.splitlines()[-LOG_TAIL_LINES:]) or f"Initializer exited {code}."
+                if code and was_interrupted(code, log):
+                    by.tell(f"The first install in {found.data_set} was interrupted", said)
+                return None if was_interrupted(code, log) else said
             by.hold()
             if by.cancel_asked():
                 writer.stop(timeout=RETIRE_GRACE_SECONDS)
@@ -1396,6 +1480,7 @@ class ContainerHost:
         name = background_service_container_of(instance)
         options = part_options(target, name, "background-service", networks, command)
         with attempting(f"Starting the background service of the instance {instance}", self.address):
+            options = with_private_variables(options, self.read_private_variables(target, target.run.background_variables))
             if (jobs := target.run.jobs) is not None:
                 if target.lane != jobs.lane or use is None or use.files is None:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
@@ -1421,16 +1506,13 @@ class ContainerHost:
                 name = control_background_name(instance, role)
                 if self.find_container(name) is not None:
                     continue
-                command = [SERVER, "lane_worker"]
-                if role == "reader":
-                    command.append("--host-operations")
                 shape = self.control_roles.role(role)
                 options = self.instance_options(target, name, use, generation, "background-service")
                 marked = replace(
                     options,
                     labels=options.labels | {INSTANCE_LABEL: instance},
                     networks={network: [] for network in (use.network, *shape.networks)},
-                    command=command,
+                    command=[*CONTROL_COMMANDS[role]],
                 )
                 self.run_part(self.with_control_role(marked, role), use, lambda _on: self.logins.given_to(instance), by)
 
@@ -1448,23 +1530,22 @@ class ContainerHost:
             return
         with attempting("Checking the installed control roles", self.address):
             web = self.client.containers.get(serving)
-            expected = (
-                earlier.networks
-                if earlier is not None and earlier.container == serving
-                else self.control_roles.role("odoo").networks
-            )
+            checks, expected = self.control_roles, self.control_roles.role("odoo").networks
+            if earlier is not None and earlier.container == serving:
+                checks, expected = self.earlier_control_roles or self.control_roles, earlier.networks
             if not set(expected) <= web.attrs["NetworkSettings"]["Networks"].keys():
                 reason = "The control web role has not joined its installed network."
                 raise ContainerHostRefused(reason)
             for role in BACKGROUND_ROLES:
                 name = control_background_name(serving, role)
                 part = self.find_container(name)
-                check = self.control_roles.role(role).healthcheck
+                check = checks.role(role).healthcheck
                 if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
                     reason = f"The control {role} has not joined the serving build."
                     raise ContainerHostRefused(reason)
-                self.await_control_role(name, role, check)
-            self.await_control_role(serving, "reader", self.control_roles.role("reader").healthcheck)
+                if role != "jobs":
+                    self.await_control_role(name, role, check)
+            self.await_control_role(serving, "reader", checks.role("reader").healthcheck)
 
     def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
         empty = f"The installed control {role} has no health check."
@@ -1498,7 +1579,9 @@ class ContainerHost:
         if target.lane == "production" and target.run.odoo_bundle is not None:
             values = self.odoo_private_values(target, names=settings.values())
             return {variable: values[name].decode() for variable, name in settings.items()}
-        return self.read_private_inputs(target.product, target.lane, dict(settings)) if settings else {}
+        # Testing may do without a value, such as a payment key. A live site may not.
+        optional = tuple(settings) if target.lane == "testing" else ()
+        return self.read_private_inputs(target.product, target.lane, dict(settings), optional=optional) if settings else {}
 
     def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
@@ -1973,7 +2056,7 @@ class ContainerHost:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
                 self.storage.remove(found)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
-            for volume in (*found.volumes, *found.files):
+            for volume in (*found.volumes, *found.files, *([found.set_aside] if found.unfinished and found.set_aside else [])):
                 with suppress(NotFound):
                     self.client.volumes.get(volume).remove()
 
@@ -2029,6 +2112,11 @@ class ContainerHost:
         with attempting(f"Reading which lane {container} says it is on", self.address):
             details = checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}")
         return variable_value(details.config.environment or [], SITE_LANE_VARIABLE)
+
+    def read_log_since(self, container: str, since: datetime) -> str:
+        with attempting(f"Reading the log of {container}", self.address):
+            found = self.find_container(container)
+            return found.logs(since=since).decode(errors="replace") if found is not None else ""
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):
@@ -2092,6 +2180,24 @@ class ContainerHost:
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         with attempting(f"Running {command[0]} in {container}", self.address):
             return self.command_result_in(container, command)
+
+    # Each of the `columns` by name, with the query that reads it. The values pass through the scanner and are kept nowhere.
+    def columns_with_keys(self, database: str, columns: list[tuple[str, str]]) -> list[str]:
+        def read(query: str, scanner: LineCounter) -> None:
+            made = self.client.api.exec_create(database, psql_command(Ask(query)))  # pyright: ignore[reportUnknownMemberType]
+            asked = made["Id"]
+            for output, _ in self.client.api.exec_start(asked, stream=True, demux=True):
+                scanner.write(output or b"")
+            if self.client.api.exec_inspect(asked)["ExitCode"] != 0:
+                unread = "A column of the copy could not be read."
+                raise SecretScanUnavailable(unread)
+
+        with attempting(f"Scanning the copy in {database} for keys", self.address):
+            try:
+                found = scan_fields(columns, read, binary=GITLEAKS, config=SCANNER_CONFIG, timeout=RUN_ONCE_DEADLINE_SECONDS)
+            except SecretScanUnavailable as error:
+                raise ContainerHostRefused(str(error)) from None
+        return sorted({finding.field for finding in found})
 
     def command_result_in(self, container: str, command: list[str]) -> CommandResult:
         if self.restricted:

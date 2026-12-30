@@ -1,5 +1,6 @@
 import time
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
@@ -20,7 +21,9 @@ from launchplane.docker_answers import CommandResult, ContainerHostError, Contai
 from launchplane.gate import ALREADY, LOST, GateAddressTaken, GateRouteChanged
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import (
+    OTHER_BACKUP,
     GuestBackup,
+    GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
     GuestSnapshotPending,
@@ -64,8 +67,7 @@ from launchplane.judge import (
     judge,
     web_addresses_judged,
 )
-from launchplane.odoo import DestinationCheck
-from launchplane.product import Product, ProductError
+from launchplane.product import DestinationChecks, Product, ProductError
 from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy, kind_check_failure
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
@@ -101,6 +103,7 @@ from launchplane.telling import (
     told,
 )
 from launchplane.test_settings import TestEndpoint
+from launchplane.website_copy import refuse_what_was_left
 
 HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
@@ -117,6 +120,7 @@ class InstanceHost(Protocol):
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read_odoo_update(self, action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate: ...
     def run_in(self, container: str, command: list[str], /) -> CommandResult: ...
+    def columns_with_keys(self, database: str, columns: list[tuple[str, str]], /) -> list[str]: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
     def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
@@ -387,7 +391,9 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
         except ContainerHostRefused:
             confirmed = False
         return None if confirmed else steps.UpdateRefused(action.container, private_check_failure(action.private_destination))
-    database = action.use.database_container
+    if action.website_copy:
+        return refuse_what_was_left(host, action, host.run_once(action, by))
+    database = action.on_data.database_container
     saved = stored_fields(host, database, before=True) if action.keep_fields else None
     if saved == {}:
         return steps.StorageRefused(action.container, "Couldn't check what people saved before the update.")
@@ -598,16 +604,27 @@ def check_guest_release_backup(
     result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
     if isinstance(result, str):
         record_task(result)
+    if result is None and not task:
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
     if not isinstance(result, Snapshot):
         reason = f"The release is waiting for its PBS backup. {site_state}"
         raise RefreshWaiting(reason, "Launchplane")
     return result
 
 
-def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+def require_idle_storage(host: ContainerHost) -> None:
+    try:
+        guest = host.open_guest_backup()
+        busy = guest is not None and guest.storage_busy()
+    except (GuestBackupError, OSError) as error:
+        raise RefreshWaiting(str(error), "Storage operator") from error
+    if busy:
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
+
+
+def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool) -> None:
     if facts.data_set and not in_maintenance and guest.storage_busy():
-        reason = f"The release is waiting for storage jobs. {site_state}"
-        raise RefreshWaiting(reason, "Launchplane")
+        raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
     if not facts.data_set:
         name = facts.snapshot_name
         try:
@@ -752,7 +769,6 @@ class Lanes:
         self.read_cancels = read_cancels
         self.read_working = read_working
 
-    # The containers are read before the proxy, so what is secret on the host is known before anything can be said of it.
     @observing()
     def read(
         self,
@@ -767,11 +783,14 @@ class Lanes:
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
         read_at = datetime.now(UTC)
-        if scope.lane and not scope.storage:
-            on_host = self.host.read_for_move(scope.lane)
-        else:
-            on_host = self.host.read(scope.lane) if scope.parts else None
-        reading = Reading(read_at, self.proxy.read(), on_host)
+        with ThreadPoolExecutor(max_workers=1) as beside:
+            # Leaving the block waits for the containers, so what is secret is known before a proxy error is told.
+            routes = beside.submit(self.proxy.read) if scope.parts and scope.lane is None else None
+            if scope.lane and not scope.storage:
+                on_host = self.host.read_for_move(scope.lane)
+            else:
+                on_host = self.host.read(scope.lane) if scope.parts else None
+        reading = Reading(read_at, routes.result() if routes else self.proxy.read(), on_host)
         if select is not None:
             reading = select(reading)
         if not scope.web_addresses:
@@ -914,6 +933,7 @@ class Lanes:
         save_deferral: Callable[[BackupRefusal], None] = lambda _refusal: None,
         release_reopening: Callable[[BackupRefusal], None] = lambda _refusal: None,
         resume_backup: Callable[[], None] | None = None,
+        check_idle: Callable[[], None] | None = None,
         original: Product | None = None,
         testing_settings_change: bool = False,
         original_instance: RunningInstance | None = None,
@@ -922,7 +942,7 @@ class Lanes:
         public_address: str | None = None,
         previous_public_host: str | Literal[False] | None = False,
         check_website: bool = True,
-        destination_checks: dict[str, DestinationCheck] | None = None,
+        destination_checks: DestinationChecks | None = None,
         destination_refusal: str | None = None,
         settings_only: bool = False,
         requested_rollback: bool = False,
@@ -1052,6 +1072,7 @@ class Lanes:
                     by,
                     check_host_backup,
                     resume_backup,
+                    check_idle,
                     control=write_barrier is not None,
                     control_permission=control_permission,
                 )
@@ -1600,6 +1621,7 @@ class Lanes:
         by: Witness,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
+        check_idle: Callable[[], None] | None,
         *,
         control: bool,
         control_permission: Callable[[str], str | None] | None,
@@ -1608,6 +1630,9 @@ class Lanes:
         self.check_release_close(by.generation, permission)
         if check_host_backup is not None:
             check_host_backup()
+        # Preparing the build can take long enough for the server's own backup to begin.
+        if check_idle is not None:
+            check_idle()
         if resume_backup is not None:
             resume_backup()
         self.check_release_close(by.generation, permission)

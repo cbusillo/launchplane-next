@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -6,6 +7,8 @@ from http import HTTPStatus
 from itertools import count
 from pathlib import Path
 from threading import Event
+from types import MappingProxyType
+from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -30,9 +33,10 @@ from launchplane.workflow import Publisher
 
 from .boundary import process_secrets
 from .controllers import current, json_response
-from .hosts import lane_host
+from .hosts import lane_host, waiting_hosts
+from .preview_idle import pending_preview_move
 from .reports import Product
-from .requests import PREVIEW, MoveRequest, records
+from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import (
     EventAdmission,
     EventUnchanged,
@@ -50,6 +54,7 @@ WAKE_RETRY = timedelta(minutes=5)
 TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
+APPROVED_CHANGE = "Waiting to merge a change its Client approved."
 _logger = logging.getLogger(__name__)
 
 
@@ -149,7 +154,11 @@ def wake_reason(env: api.Environment, repository: str) -> str:
 
 
 def oldest_wake(env: api.Environment) -> datetime | None:
-    found = records(env, SourceWake).sudo().search([("reason", "!=", SLEEPING_PREVIEW)], order="create_date, id", limit=1)
+    found = (
+        records(env, SourceWake)
+        .sudo()
+        .search([("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE])], order="create_date, id", limit=1)
+    )
     return found["create_date"] if found else None
 
 
@@ -226,6 +235,35 @@ def open_preview_publication(
         return None
 
 
+# A preview can outlive its record, so every server is asked which changes it holds a preview of.
+def previews_on_servers(registry: Registry, product: str) -> dict[int, list[int]]:
+    holders: dict[int, list[int]] = {}
+    with registry.cursor() as cr:
+        targets = waiting_hosts(api.Environment(cr, SUPERUSER_ID, {}), set(), set())
+    for target in targets:
+        try:
+            host = target.connect(process_secrets, reading=True)
+            with closing(host.client):
+                for number in host.previews_of(product):
+                    holders.setdefault(number, []).append(cast(int, target.id))
+        except ContainerHostError as error:
+            _logger.warning("Could not look for forgotten previews of %s on %s: %s", product, target.name, error)
+    return holders
+
+
+# A lane is retired on the server its record names, so the record visits each server that holds the preview in turn.
+# While work there has not ended it stays, and the retirement is asked for where it is.
+def follow_preview(env: api.Environment, product: int, lane: str, server: int | None) -> None:
+    if server is None:
+        return
+    lanes = records(env, LaneRegistration)
+    known = lanes.search([("product_id", "=", product), ("name", "=", lane)])
+    if not known:
+        lanes.create([{"product_id": product, "name": lane, "host_id": server}])
+    elif known["host_id"].id != server and not pending_preview_move(env, product, lane):
+        known.write({"host_id": server})
+
+
 def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -236,9 +274,10 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         product, product_id = str(record.name), record.ids[0]
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
         bot = RequestStore.is_bot(record)
+    holders = {} if bot else previews_on_servers(registry, product)
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
+        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot, holders=holders)
 
 
 def listed_previews(git: EventSource, registered: set[int], waiting: list[str]) -> PreviewChanges:
@@ -258,9 +297,10 @@ def reconcile_publications(
     stopped: Event,
     *,
     previews: bool = True,
+    holders: Mapping[int, list[int]] = MappingProxyType({}),
 ) -> str:
     waiting: list[str] = []
-    changes = listed_previews(git, registered, waiting) if previews else PreviewChanges([], set(), set())
+    changes = listed_previews(git, registered.union(holders), waiting) if previews else PreviewChanges([], set(), set())
     waiting.extend(f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed))
     sleeping = False
 
@@ -278,12 +318,20 @@ def reconcile_publications(
             waiting.append(str(error) if isinstance(error, Refused) else f"Waiting for a readable host for {lane}.")
 
     for number in sorted(changes.closed):
-        deliver(f"preview-{number}", None)
-    own_changes = (row for row in changes.opened if row.same_repository)
-    for change in sorted(own_changes, key=lambda row: (row.number in registered, row.number)):
+        for server in holders.get(number, [None]):
+            with registry.cursor() as cr:
+                follow_preview(api.Environment(cr, SUPERUSER_ID, {}), product_id, f"preview-{number}", server)
+            deliver(f"preview-{number}", None)
+    for change in (row for row in changes.opened if row.same_repository):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)
     return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
+
+
+def waits_to_merge(registry: Registry, wake: Wake, stopped: Event) -> bool:
+    from .approved_merges import merge_approved_changes
+
+    return merge_approved_changes(registry, wake.repository, wake.repository_id, stopped)
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:
@@ -303,6 +351,8 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
                 except (ValueError, ValidationError, IntegrityError) as error:
                     _logger.error("Source event processing failed (%s). The lane worker will continue.", type(error).__name__)
                     reason = "Waiting for the source event to be checked."
+                if waits_to_merge(registry, wake, stopped) and reason in ("", SLEEPING_PREVIEW):
+                    reason = APPROVED_CHANGE
                 finish_wake(registry, wake, reason)
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")
@@ -363,6 +413,23 @@ def keep_refusal(registry: Registry, number: int, reason: str) -> None:
                 _logger.warning("Product %s did not get its newest build on Testing. %s", number, reason)
 
 
+# A newer version can give way when its preview goes to sleep, so a preview that woke or stayed awake is looked at again.
+def has_changed_sleep(env: api.Environment, product: int) -> bool:
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+    changed = [
+        ("lane", "=like", "preview-%"),
+        ("work", "in", [Work.BEGIN_MAINTENANCE, Work.END_MAINTENANCE]),
+        ("ended_at", ">", since),
+    ]
+    return bool(records(env, MoveRequest).search_count([("product_id", "=", product), *changed], limit=1))
+
+
+# Launchplane does not follow an archived site, so one that was just edited may have come back.
+def was_just_edited(product: Product) -> bool:
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2 * TESTING_INTERVAL)
+    return bool(product.search_count([("id", "in", product.ids), ("write_date", ">", since)], limit=1))
+
+
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
@@ -384,7 +451,10 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
         except (ContainerHostError, ProductError, RecordError, Refused) as error:
             _logger.warning("Could not ask for a check of the version on Testing of product %s. %s", number, error)
         try:
-            if previews:
+            with registry.cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                due = previews or has_changed_sleep(env, number) or was_just_edited(records(env, Product).browse(number))
+            if due:
                 wake_previews(registry, number)
         except (GitHostError, IntegrityError, ProductError) as error:
             _logger.warning("Could not look at the previews of product %s. %s", number, error)
@@ -404,7 +474,9 @@ def run_testing_updates(registry: Registry, stopped: Event) -> None:
 def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .client_asks import continue_asks
     from .client_email import send_waiting_emails
+    from .failed_releases import report_failed_releases
     from .home import report_check_gaps
+    from .late_releases import set_aside_late_releases
     from .preview_idle import CommentReceipts, refresh_idle_previews
     from .release_reviews import clear_recovered_rejections
     from .snapshot_retention import prune_snapshots
@@ -414,7 +486,10 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     started = datetime.now(UTC)
     while not stopped.is_set():
         try:
-            report_check_gaps(registry, stopped, started, datetime.now(UTC))
+            now = datetime.now(UTC)
+            report_check_gaps(registry, stopped, started, now)
+            set_aside_late_releases(registry, now)
+            report_failed_releases(registry, stopped, now)
             send_waiting_emails(registry, stopped)
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)

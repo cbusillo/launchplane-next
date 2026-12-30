@@ -3,37 +3,13 @@ from unittest import TestCase
 
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
-from odoo.tests import Form, TransactionCase
-from odoo.tools import mute_logger
-from psycopg2.errors import CheckViolation
+from odoo.tests import TransactionCase
 
 NOTES = "launchplane_private_notes"
 PROFILE = "launchplane_profile_url"
 
 
 class TestContacts(TransactionCase):
-    def test_contact_form_switches_release_hours_in_one_save_each_way(self) -> None:
-        calendar = self.env.company["resource_calendar_id"]
-        contact = self.env["res.partner"].create({"name": "Client", "launchplane_release_calendar_id": calendar.id})
-        with Form(contact, view="base.view_partner_form") as form:
-            form.launchplane_release_calendar_id = self.env["resource.calendar"]
-            form.launchplane_release_any_time = True
-        self.assertTrue(contact["launchplane_release_any_time"])
-        self.assertFalse(contact["launchplane_release_calendar_id"])
-        with Form(contact, view="base.view_partner_form") as form:
-            form.launchplane_release_any_time = False
-            form.launchplane_release_calendar_id = calendar
-        self.assertEqual(contact["launchplane_release_calendar_id"], calendar)
-        self.assertFalse(contact["launchplane_release_any_time"])
-
-    def test_release_any_time_cannot_override_a_business_calendar(self) -> None:
-        contact = self.env["res.partner"].create(
-            {"name": "Scheduled Client", "launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id}
-        )
-        with cast(TestCase, self).assertRaises(CheckViolation), mute_logger("odoo.sql_db"):
-            contact.write({"launchplane_release_any_time": True})
-            contact.flush_recordset()
-
     def _user(self, login: str, *groups: str) -> models.BaseModel:
         return self.env["res.users"].create(
             {
@@ -56,10 +32,12 @@ class TestContacts(TransactionCase):
             self.env["base.partner.merge.automatic.wizard"]
             .with_user(operator)
             .create(
-                {
-                    "partner_ids": [fields.Command.set((destination | sources).ids)],
-                    "dst_partner_id": destination.id,
-                }
+                [
+                    {
+                        "partner_ids": [fields.Command.set((destination | sources).ids)],
+                        "dst_partner_id": destination.id,
+                    }
+                ]
             )
         )
         # noinspection PyUnresolvedReferences
@@ -68,12 +46,14 @@ class TestContacts(TransactionCase):
     @staticmethod
     def _add_id(contact: models.BaseModel, system: str, identifier: str) -> models.BaseModel:
         return contact.env["external.id"].create(
-            {
-                "res_model": "res.partner",
-                "res_id": contact.id,
-                "system_id": contact.env.ref(f"launchplane.external_system_{system}").id,
-                "external_id": identifier,
-            }
+            [
+                {
+                    "res_model": "res.partner",
+                    "res_id": contact.id,
+                    "system_id": contact.env.ref(f"launchplane.external_system_{system}").id,
+                    "external_id": identifier,
+                }
+            ]
         )
 
     def test_native_contact_merge_keeps_all_private_notes_and_external_ids_on_the_survivor(self) -> None:
@@ -139,7 +119,7 @@ class TestContacts(TransactionCase):
         agent = self._user("notes.agent", "launchplane.group_agent")
         admin = self._user("notes.admin", "base.group_system")
         contact = portal["partner_id"].with_user(director)
-        contact.write({NOTES: "Private fixture", "comment": "Shared fixture"})
+        contact.write({NOTES: "Private fixture", "function": "Shared fixture"})
         self.assertIn(f'name="{NOTES}"', self._form(director))
         self.assertEqual(contact.read([NOTES])[0][NOTES], "Private fixture")
         self.assertNotIn('name="external_ids"', self._form(portal))
@@ -148,7 +128,7 @@ class TestContacts(TransactionCase):
                 visible = contact.with_user(user)
                 self.assertNotIn(NOTES, self._form(user))
                 self.assertNotIn(NOTES, visible.fields_get([NOTES]))
-                self.assertIn("Shared fixture", visible.read(["comment"])[0]["comment"])
+                self.assertEqual("Shared fixture", visible.read(["function"])[0]["function"])
                 with cast(TestCase, self).assertRaises(AccessError):
                     visible.read([NOTES])
                 with cast(TestCase, self).assertRaises(AccessError):

@@ -7,9 +7,11 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
 from pydantic import TypeAdapter
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import (
     Change,
+    ChangedTarget,
     GitHostError,
     MergeHost,
     MergeReadiness,
@@ -22,35 +24,55 @@ from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.secret_boundary import JsonValue
 
-from .client_asks import ClientAsk, ended_start, find_ask, is_answered, keep_ask
+from .client_asks import NEW_CLIENT, ClientAsk, ended_start, find_ask, is_answered, keep_ask
 from .hosts import lane_host
 from .merges import (
+    ASK_REFUSED,
+    BEHIND,
+    BUILD_WAIT,
+    CHECKS_PENDING,
     CHECKS_WAIT,
+    CONFLICTS,
+    HOST_CHECKING,
     MERGEABILITY_RECHECK_DELAY,
+    NEEDS_SERVER,
+    NEWER_HEAD,
+    NEWER_VERSION,
+    NO_KEY,
     NO_SERVER,
+    NOT_OPEN,
+    NOTHING_TO_TEST,
+    PREVIEW_CANCELLED,
+    PRODUCT_CHANGED,
+    QUESTION_CHANGED,
     REASON_LIMIT,
+    REVIEW_WAIT,
     MergeReceipt,
     Result,
+    Said,
     admin_session,
     ask_worker,
     change_source,
     check_approval,
     check_readiness,
     client_note,
+    client_says,
     current_review,
     is_current_decline,
     manages_changes,
+    matches_review,
     merges_without_client,
     note_title,
     prepare_client_review,
+    says_nothing_to_test,
     unread_checks,
     waiting,
+    was_ever_asked,
 )
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import AUTOMATIC
 from .preview_idle import latest_preview_move, preview_link
 from .recovery import open_form
-from .release_start import NOTHING_TO_TEST
 from .reports import Product
 from .requests import records
 from .store import RequestStore
@@ -59,9 +81,50 @@ LANDED = ("merged", "already_merged")
 NEXT = {
     "Administrator": "You",
     "Change author": "An agent",
-    "CI or change author": "CI or an agent",
+    "CI or change author": "An agent",
+    "CI": "GitHub",
     "Git host": "GitHub",
+    "Preview worker": "Launchplane",
+    "Change author or administrator": "An agent",
 }
+STATES = [
+    ("in_progress", "In progress"),
+    ("stuck", "Stuck"),
+    ("ready_to_show", "Ready to show"),
+    ("preparing", "Preparing"),
+    ("with_client", "With Client"),
+    ("approved", "Approved"),
+    ("declined", "Declined"),
+    ("ready_to_merge", "Ready to merge"),
+]
+DRAFT = "Still a draft."
+REASONS = {
+    DRAFT: "It isn't finished.",
+    CHECKS_WAIT: "The checks haven't all passed.",
+    CHECKS_PENDING: "The checks haven't all passed.",
+    HOST_CHECKING: "GitHub is still checking it.",
+    REVIEW_WAIT: "It needs a review on GitHub.",
+    CONFLICTS: "It clashes with another change.",
+    BEHIND: "It has to be updated first.",
+    BUILD_WAIT: "It has no verified build yet.",
+    NEWER_HEAD: "It changed, so press Merge again.",
+    NEEDS_SERVER: "Choose a server for the preview.",
+}
+# An ask that stopped for one of these goes on with another press.
+ASK_AGAIN = (NEEDS_SERVER, PREVIEW_CANCELLED, NEWER_VERSION, NEW_CLIENT, PRODUCT_CHANGED, QUESTION_CHANGED, ASK_REFUSED.reason)
+# The list reads these afresh, so what the worker kept about one says nothing more.
+READ_AGAIN = (
+    CHECKS_WAIT,
+    CHECKS_PENDING,
+    CONFLICTS,
+    BEHIND,
+    REVIEW_WAIT,
+    HOST_CHECKING,
+    NOT_OPEN,
+    NO_KEY,
+    str(ChangedTarget()),
+)
+UNREAD = "Couldn't read the changes. Trying again."
 
 
 @dataclass(frozen=True)
@@ -71,6 +134,8 @@ class ListedChange:
     head: str
     wait: str = ""
     next_actor: str = ""
+    unasked: bool = False
+    same_content: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,7 +153,7 @@ def is_approved(product: Product, review: MergeReceipt) -> bool:
 
 def read_wait(host: MergeHost, change: Change, *, merging: bool, no_merge: MergeRefused | None) -> Result | None:
     if change.state == "draft":
-        return waiting("Still a draft.", "Change author")
+        return waiting(DRAFT, "Change author")
     if merging and no_merge:
         return waiting(str(no_merge))
     wait = check_readiness(host, change, preview=not merging)
@@ -115,18 +180,34 @@ def list_change(opened: OpenChange, wait: Result | None) -> ListedChange:
     return replace(listed, wait=wait.reason, next_actor=wait.next_actor) if wait else listed
 
 
+# An answer covers every version with the same content, such as one that only took in the default branch.
+def is_covered(host: MergeHost, review: MergeReceipt, change: Change) -> bool:
+    if change.state != "open" or client_says(review) not in (Said.APPROVED, Said.DECLINED):
+        return False
+    return review.head == change.head or matches_review(host, review, change, host.merge_base(change))
+
+
 def list_changes(product: Product, host: MergeHost, no_merge: MergeRefused | None = None) -> Listing:
     opened = host.open_changes()
+    internal = merges_without_client(product)
     try:
-        change_source(product.env, str(product.name), internal=merges_without_client(product))
+        change_source(product.env, str(product.name), internal=internal)
     except MergeRefused as error:
-        refusal = waiting(str(error))
+        # Agents land Launchplane's own changes on GitHub, so nothing there waits for a person here.
+        refusal = waiting(str(error), "Change author" if product.name == CONTROL_PRODUCT else "Administrator")
         return Listing(tuple(list_change(each, refusal) for each in opened))
     listed: list[ListedChange] = []
     for each, change in zip(opened, read_changes(host, [each.number for each in opened]), strict=True):
         review = current_review(product.env, product, each.number)
-        merging = merges_without_client(product) or (review.head == each.head and is_approved(product, review))
-        listed.append(list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge)))
+        unasked = (
+            not internal
+            and says_nothing_to_test(change)
+            and not was_ever_asked(product.env, host.identity.repository_id, each.number)
+        )
+        covered = is_covered(host, review, change)
+        merging = internal or unasked or (covered and is_approved(product, review))
+        shown = list_change(each, read_wait(host, change, merging=merging, no_merge=no_merge))
+        listed.append(replace(shown, unasked=unasked, same_content=covered))
     return Listing(tuple(listed))
 
 
@@ -155,6 +236,23 @@ def read_open_changes(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     return Reply(status=HTTPStatus.OK, body=LISTING.dump_python(listing, mode="json"))
 
 
+# Only what waits for the person reading is Stuck, whatever the reason.
+def waiting_state(who: str) -> str:
+    return {"You": "stuck", "Launchplane": "preparing"}.get(who, "in_progress")
+
+
+def explain(result: Result) -> str:
+    words = REASONS.get(result.reason, result.reason)
+    who = NEXT.get(result.next_actor, result.next_actor)
+    return words if who in ("", "You") or result.reason == NEWER_HEAD else f"{words} Next: {who}."
+
+
+# Whether an ask that stopped tells less than what the Client was asked or said.
+def is_over(ask: ClientAsk, review: MergeReceipt) -> bool:
+    asked = review.head == ask.head and not review.finished
+    return bool(ask.stopped) and (ask.reason in READ_AGAIN or (asked and ask.reason in ASK_AGAIN))
+
+
 def notify(message: str) -> dict[str, Any]:
     done = {"type": "success", "message": message, "next": {"type": "ir.actions.act_window_close"}}
     return {"type": "ir.actions.client", "tag": "display_notification", "params": done}
@@ -172,8 +270,11 @@ class SiteChange(models.TransientModel):
     head = fields.Char(readonly=True)
     wait = fields.Char(readonly=True)
     next_actor = fields.Char(readonly=True)
+    unasked = fields.Boolean(readonly=True)
+    same_content = fields.Boolean(readonly=True)
     merged = fields.Boolean(readonly=True)
-    status = fields.Text(compute="_compute_status")
+    status = fields.Selection(STATES, compute="_compute_status")  # pyright: ignore[reportArgumentType]
+    detail = fields.Text(compute="_compute_status")
     who = fields.Char(compute="_compute_status")
     can_ask = fields.Boolean(compute="_compute_status")
     can_ask_again = fields.Boolean(compute="_compute_status")
@@ -192,43 +293,74 @@ class SiteChange(models.TransientModel):
             product, number = cast(Product, row["product_id"]), int(row.number)
             internal = merges_without_client(product)
             review = current_review(self.env, product, number)
-            answered = is_answered(product, review, str(row.head))
+            answered = is_answered(product, review, str(row.head), same_content=bool(row.same_content))
             review = review.filtered(lambda each, client=product["client_id"]: each["client_id"] == client)
             approved = not internal and is_approved(product, review)
             ask = find_ask(self.env, product, number)
-            row.status, row.who = row._describe(review, ask, internal=internal, approved=approved)
-            row.can_merge = not row.wait and (internal or approved)
+            ask = ask.browse() if is_over(ask, review) else ask
             asking = ask.head == row.head and not ask.stopped
+            unasked = bool(row.unasked) and not review and not asking
+            row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
+            row.can_merge = not row.wait and (internal or approved or unasked)
             can_ask = not (row.wait or internal or asking or answered)
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
-    def _describe(self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool) -> tuple[str, str]:
+    def _describe(
+        self, review: MergeReceipt, ask: ClientAsk, *, internal: bool, approved: bool, unasked: bool
+    ) -> tuple[str, str, str]:
         client = str(self["product_id"]["client_id"].display_name)
-        same = review.head == self.head
+        same = review.head == self.head or bool(review and self.same_content)
         if same and is_current_decline(review):
-            return f"{client} said it isn't right.", "An agent"
+            return "declined", "An agent", f"{client} said it isn't right."
         if internal:
-            answer, who = "Ready to merge.", "You"
-        elif approved and (same or not ask):
-            answer, who = f"{client} said {'it' if same else 'an earlier version'} looks right.", "You"
+            state, who, answer = "ready_to_merge", "You", ""
+        elif unasked:
+            state, who, answer = "ready_to_merge", "You", f"{client} isn't asked. The notes say there's nothing to test."
+        elif approved and same:
+            return self._describe_approval(review, client)
+        elif approved and not ask:
+            state, who, answer = "ready_to_show", "You", f"{client} said an earlier version looks right."
         elif ask:
-            answer, who = self._describe_ask(ask, client)
-        elif not review or (review.finished and not review["declined_by_id"]):
-            answer, who = "Not asked yet." if self._has_server() else "Not asked yet. The preview has no server.", "You"
+            state, who, answer = self._describe_ask(ask, client)
+        elif not review or (review.finished and client_says(review) != Said.DECLINED):
+            state, who = "ready_to_show", "You"
+            answer = "Not asked yet." if self.wait or self._has_server() else f"Not asked yet. {REASONS[NEEDS_SERVER]}"
+        elif same:
+            state, who, answer = "with_client", client, ""
         else:
-            answer, who = (f"Waiting for {client}.", client) if same else ("Changed since you asked.", "You")
+            state, who = "ready_to_show", "You"
+            answer = f"{client} {'declined' if client_says(review) == Said.DECLINED else 'was asked about'} an earlier version."
         if not self.wait:
-            return answer, who
+            return state, who, answer
         # What stands in the way never hides what the Client was asked or said.
-        waits = f"{answer} {self.wait}" if (review or ask) and not internal else str(self.wait)
-        return waits, NEXT.get(str(self.next_actor), str(self.next_actor))
+        said = f"{client} was asked." if state == "with_client" else answer
+        words, who = REASONS.get(str(self.wait), str(self.wait)), NEXT.get(str(self.next_actor), str(self.next_actor))
+        return waiting_state(who), who, words if internal else f"{said} {words}".strip()
 
-    def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str]:
-        if ask.head != self.head:
-            return "Not asked. The change got a newer version.", "You"
-        if ask.stopped:
-            return f"Not asked. {ask.reason}", "You"
-        return f"{ask.reason} {client} is asked when it's ready.", NEXT.get(str(ask.next_actor), "Launchplane")
+    # Launchplane merges it and brings it up to date by itself, so only what stops Launchplane waits for someone else.
+    def _describe_approval(self, review: MergeReceipt, client: str) -> tuple[str, str, str]:
+        reason, actor = str(self.wait or ""), str(self.next_actor or "")
+        if reason in ("", BEHIND):
+            kept, keeper = str(review.merge_wait or ""), str(review.merge_next_actor or "Launchplane")
+            actor = "Launchplane"
+            # Updating a change that is behind comes before anything an administrator was needed for.
+            if kept and kept not in READ_AGAIN and not (reason == BEHIND and keeper == "Administrator"):
+                reason, actor = kept, keeper
+        who = NEXT.get(actor, actor)
+        detail = f"{client} said it looks right. {REASONS.get(reason, reason)}".strip()
+        return "approved" if who == "Launchplane" else waiting_state(who), who, detail
+
+    def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str, str]:
+        reason = str(ask.reason) if ask.head == self.head else NEWER_VERSION
+        actor = str(ask.next_actor or "Administrator")
+        words, who = REASONS.get(reason, reason), NEXT.get(actor, actor)
+        if reason in ASK_AGAIN:
+            return "ready_to_show", "You", words
+        if not ask.stopped:
+            # The worker tries again by itself, whoever the reason names.
+            who = "GitHub" if who == "GitHub" else "Launchplane"
+            return waiting_state(who), who, f"{words} {client} is asked when it's ready."
+        return waiting_state(who), who, words
 
     def _has_server(self) -> bool:
         try:
@@ -244,24 +376,24 @@ class SiteChange(models.TransientModel):
 
     def _open_window(self, title: str, result: Result) -> dict[str, Any]:
         ready = result.outcome == "ready"
-        who = NEXT.get(result.next_actor, result.next_actor)
         self.write(
             {
-                "blocked": False if ready else f"{result.reason} Next: {who}." if who not in ("", "You") else result.reason,
+                "blocked": False if ready else explain(result),
                 "ready_head": result.head if ready else False,
-                "asks_reason": ready and not result.review,
+                "asks_reason": ready and merges_without_client(cast(Product, self["product_id"])),
                 "reason": False,
                 "needs_server": result.outcome == NO_SERVER,
             }
         )
-        return open_form("launchplane.change", self.ids[0], title) | {"target": "new"}
+        window = self.env.ref("launchplane.change_form").ids[0]
+        return open_form("launchplane.change", self.ids[0], title) | {"views": [(window, "form")], "target": "new"}
 
     def action_ask(self) -> dict[str, Any] | None:
         self.ensure_one()
         product, number = cast(Product, self["product_id"]), int(self.number)
         client, asked = product["client_id"], current_review(self.env, product, number)
-        if is_answered(product, asked, str(self.head)):
-            return notify(str(self.status))
+        if is_answered(product, asked, str(self.head), same_content=bool(self.same_content)):
+            return notify(str(self.detail))
         ended = ended_start(self.env, product, number)
         result = prepare_client_review(self.env, str(product.name), number)
         self.head = result.head or self.head
@@ -326,9 +458,9 @@ class ChangedSite(models.Model):
         try:
             reply = call_operation(self.env, "open_changes", {"product": str(self["name"])}, seconds=60)
         except OperationsUnavailable:
-            return "Launchplane's worker did not answer. Trying again."
+            return UNREAD
         if reply.status != HTTPStatus.OK:
-            return "Launchplane's worker could not read the changes. Trying again."
+            return UNREAD
         listing = LISTING.validate_python(reply.body)
         if listing.problem:
             return listing.problem
@@ -344,6 +476,8 @@ class ChangedSite(models.Model):
                 "head": change.head,
                 "wait": change.wait,
                 "next_actor": change.next_actor,
+                "unasked": change.unasked,
+                "same_content": change.same_content,
             }
             if row := kept.pop(change.number, None):
                 row.write(values)

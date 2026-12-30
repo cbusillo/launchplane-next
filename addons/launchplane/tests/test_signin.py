@@ -13,7 +13,9 @@ from odoo.exceptions import AccessDenied, AccessError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Session
 
-from .. import controllers
+from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
+
+from .. import controllers, home
 from ..client import is_client
 
 
@@ -35,6 +37,18 @@ class TestProductionRoot(HttpCase):
         self.assertEqual(answer.status_code, HTTPStatus.OK)
         self.assertEqual(answer.text, expected)
 
+    def test_the_sign_in_redirect_says_when_checks_have_stopped(self) -> None:
+        answers: list[str | None] = []
+        for stopped in (False, True):
+            with (
+                patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}),
+                patch.object(home, "checks_have_stopped", return_value=stopped),
+            ):
+                answer = self.url_open("/authentik/login", headers={"X-Launchplane-Return-Path": "/"}, allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(answer.status_code, HTTPStatus.SEE_OTHER)
+            answers.append(answer.headers.get(CHECKS_HEADER))
+        self.assertEqual(answers, [None, CHECKS_STOPPED])
+
     def test_the_door_opens_for_a_client_and_not_for_other_accounts(self) -> None:
         welcome = {
             "door-client": "launchplane.group_client",
@@ -53,7 +67,7 @@ class TestProductionRoot(HttpCase):
         self.assertEqual(opened, ["door-client"])
         self.authenticate("door-client", "door-client-password")  # pyright: ignore[reportUnknownMemberType]
         home = self.url_open("/odoo/launchplane-home", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual((home.status_code, home.headers.get("Location")), (HTTPStatus.SEE_OTHER, "/release-reviews"))
+        self.assertEqual((home.status_code, home.headers.get("Location")), (HTTPStatus.SEE_OTHER, "/odoo/launchplane-products"))
         signed_in = self.env["res.users"].search([("login", "=", "door-client")])["log_ids"]
         signed_in.flush_recordset()
         self.env.cr.execute("UPDATE res_users_log SET create_date = create_date - interval '25 hours'")  # pyright: ignore[reportUnknownMemberType]

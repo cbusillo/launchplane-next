@@ -2,18 +2,21 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 from typing import Any
-from unittest.mock import patch
-from urllib.parse import urlsplit
+from unittest.mock import Mock, patch
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import docker
@@ -25,29 +28,46 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 from docker.models.containers import Container
-from docker.types import EndpointSpec
+from docker.types import EndpointSpec, Mount
 
 from launchplane import steps
-from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope
-from launchplane.adoption import read_old_site
+from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope, Stopped
+from launchplane.adoption import (
+    SWARM_SERVICE_LABEL,
+    Adoption,
+    prepare_rehearsal,
+    read_adoption,
+    read_old_site,
+    source_parts,
+)
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
 from launchplane.prepare_serving_route import Site, prepare
-from launchplane.product import Product
+from launchplane.product import Database, Product
 from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
+from launchplane.storage import DATA, OVERLAY_IMAGE
 from launchplane.telling import Witness
 
 RELAY_PORT = 8025
-KEYS = {"operator": "fixture-operator-key", "saved": "fixture-saved-key"}
+KEYS = {"operator": "fixture-operator-key", "saved": "fixture-saved-key", "stranger": "fixture-stranger-key"}
+ADDONS = "/odoo/addons,/opt/project/addons,/opt/launchplane/addons,/opt/extra_addons"
 
 RELAY = """
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Relay(BaseHTTPRequestHandler):
+    def do_GET(self):
+        account = KEYS.get(self.headers["X-Key"], "").encode()
+        print("asked for", account.decode(), file=sys.stderr, flush=True)
+        self.send_response(200 if account else 401)
+        self.send_header("Content-Length", str(len(account)))
+        self.end_headers()
+        self.wfile.write(account)
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         key = KEYS.get(self.headers["X-Key"])
@@ -61,7 +81,20 @@ class Relay(BaseHTTPRequestHandler):
 
 ThreadingHTTPServer(("", PORT), Relay).serve_forever()
 """
+# Each invented website's own check. The key works for any account the relay knows, and the site means only some of them.
+CHECK = """
+import os, sys, urllib.request
+
+def end_as_check(key, *meant):
+    if sys.argv[1:] == ["check"]:
+        asked = urllib.request.Request("http://accounts.fixture:8025", headers={"X-Key": os.environ[key]})
+        account = urllib.request.urlopen(asked, timeout=5).read().decode()
+        print("checked with", os.environ[key], flush=True)
+        sys.exit(0 if account in meant else 1)
+
+"""
 SITE = """
+end_as_check("MAIL_KEY", "operator", "saved")
 import os, signal, sys, threading, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -99,6 +132,24 @@ server.server_close()
 """
 
 
+def accounts_check(address: str) -> dict[str, Any]:
+    endpoint = {"hostname": "accounts.fixture", "address": address, "port": RELAY_PORT, "private": True}
+    return {"command": ["check"], "endpoint": endpoint}
+
+
+def release_worker() -> Any:  # noqa: ANN401
+    if "/odoo" not in sys.path:
+        sys.path.insert(0, "/odoo")
+    import_module("odoo.tools").config.parse_config([f"--addons-path={ADDONS}"])
+    import_module("odoo.modules.module").initialize_sys_path()
+    return import_module("odoo.addons.launchplane.self_move").BedLanes
+
+
+# What the release worker itself decides must be checked, from the files and the two descriptions.
+def destinations_to_check(host: ContainerHost, target: LaneBuild, selected: Product, serving: Product | None) -> Any:  # noqa: ANN401
+    return release_worker().changed_destinations(host, target, selected, serving)
+
+
 @dataclass
 class Forms:
     origin: str
@@ -107,6 +158,7 @@ class Forms:
     told_failed: list[str] = field(default_factory=list[str])
     unanswered: list[str] = field(default_factory=list[str])
     served_by: list[str] = field(default_factory=list[str])
+    sent_at: list[float] = field(default_factory=list[float])
 
     def send(self) -> str:
         message = uuid4().hex
@@ -120,7 +172,26 @@ class Forms:
         except requests.RequestException:
             told = self.unanswered
         told.append(message)
+        if told is self.told_sent:
+            self.sent_at.append(monotonic())
         return message
+
+    # How long no visitor could send a form while `action` ran.
+    def pause_during(self, action: Callable[[], object]) -> float:
+        self.wait_for_answer()
+        first = len(self.sent_at) - 1
+        action()
+        self.wait_for_answer()
+        sent = self.sent_at[first:]
+        return round(max(after - before for before, after in pairwise(sent)), 1)
+
+    def wait_for_answer(self) -> None:
+        seen = len(self.sent_at)
+        for _ in range(600):
+            if len(self.sent_at) > seen + 1:
+                return
+            sleep(0.1)
+        raise AssertionError("No visitor could send a form for a minute.")
 
     @contextmanager
     def throughout(self) -> Generator[None]:
@@ -164,17 +235,19 @@ class Website:
         witness: Witness | None = None,
     ) -> MoveResult:
         lane = self.lanes.read(Scope(lane=(self.product, "production"))).lane(self.product, "production")
+        public_host = lane.route.public_host
+        target = LaneBuild(
+            product=self.product,
+            lane="production",
+            build=self.images[build],
+            settings_revision=selected.settings_revision,
+            public_host=public_host,
+        )
+        checks = destinations_to_check(self.host, target, selected, None if first else self.description)
         original, self.description = self.description, selected
         by = witness or Witness(generation=new_generation(), attempt=1)
-        public_host = lane.route.public_host
         result = self.lanes.move_with_backup(
-            LaneBuild(
-                product=self.product,
-                lane="production",
-                build=self.images[build],
-                settings_revision=selected.settings_revision,
-                public_host=public_host,
-            ),
+            target,
             by.generation,
             by.attempt,
             by,
@@ -186,6 +259,7 @@ class Website:
             original=None if first else original,
             original_instance=lane.active,
             requested_rollback=rollback,
+            destination_checks=checks,
             writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
         )
         if result.outcome is not Outcome.SWITCHED:
@@ -231,7 +305,15 @@ class Website:
 
 @contextmanager
 def website(
-    host: ContainerHost, proxy: TraefikProxy, base: str, relay_host: str, origin: str, address: str = ""
+    host: ContainerHost,
+    proxy: TraefikProxy,
+    base: str,
+    relay_host: str,
+    origin: str,
+    address: str = "",
+    *,
+    page: str = CHECK + SITE,
+    python: str = "python3",
 ) -> Generator[Website]:
     urllib3.disable_warnings()
     product = f"form-proof-{uuid4().hex[:10]}"
@@ -241,15 +323,15 @@ def website(
         relay = host.client.containers.run(
             base,
             ["-u", "-c", f"KEYS, PORT = { ({value: name for name, value in KEYS.items()})!r}, {RELAY_PORT}\n{RELAY}"],
-            entrypoint=["python3"],
+            entrypoint=[python],
             name=f"{product}-relay",
             ports={f"{RELAY_PORT}/tcp": RELAY_PORT},
             detach=True,
         )
         try:
             for build in ("one", "two", "leaky"):
-                code = f"BUILD, RELAY = {build!r}, 'http://{relay_host}:{RELAY_PORT}'\n{SITE}"
-                recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps(['python3', '-u', '-c', code])}\nCMD []\n"
+                code = f"BUILD, RELAY = {build!r}, 'http://{relay_host}:{RELAY_PORT}'\n{page}"
+                recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps([python, '-u', '-c', code])}\nCMD []\n"
                 images[build] = f"launchplane-test-{product}:{build}"
                 host.client.images.build(fileobj=io.BytesIO(recipe.encode()), tag=images[build], network_mode="none", rm=True)
             site = Website(host, proxy, product, relay, Forms(origin, address or web_address_of(product, "production")), images)
@@ -270,6 +352,22 @@ def keep_out_of_sight(site: Website, *shown: str) -> None:
     assert not [key for key in KEYS.values() if any(key in text for text in shown)]
 
 
+def check_wrong_key(refused: MoveResult, name: str, relay: Container, account: str) -> None:
+    assert refused.outcome is Outcome.NOT_UPDATED, refused
+    assert relay.logs(stdout=False).decode().splitlines()[-1:] == [f"asked for {account}"]
+    assert f"The private check for {name} did not confirm the production destination." in str(refused.error), refused
+    assert not [value for value in (*KEYS.values(), *keys_saying("wrong").values()) if value in str(refused)]
+
+
+def check_missing_check(move: Callable[[], object]) -> None:
+    refusal = ""
+    try:
+        move()
+    except Stopped as error:
+        refusal = str(error)
+    assert "read-only check for the production destination" in refusal, refusal or "It was released without a check."
+
+
 def exercise_settings(base: str) -> None:
     host = ContainerHost.from_environment()
     origin = public_ingress(host.address, None)
@@ -284,10 +382,15 @@ def exercise_settings(base: str) -> None:
                 "LAUNCHPLANE_ODOO_SETTINGS_DIR": f"{root}/versions",
             }
         )
-        for path, key in ((f"operator/{site.product}/production", "operator"), (f"versions/{site.product}/next", "saved")):
+        for path, key in (
+            (f"operator/{site.product}/production", "operator"),
+            (f"versions/{site.product}/next", "saved"),
+            (f"versions/{site.product}/wrong", "stranger"),
+        ):
             (root / path).mkdir(parents=True)
             (root / path / "mail-key").write_text(KEYS[key])
-        declared = Product(production_settings={"MAIL_KEY": "mail-key"})
+        facts = {"production_settings": {"MAIL_KEY": "mail-key"}}
+        declared = Product.model_validate(facts | {"production_destinations": {"mail-key": accounts_check(relay_host)}})
         assert site.move("one", declared, first=True).outcome is Outcome.SWITCHED
         site.check_forms("one", "operator")
 
@@ -295,6 +398,12 @@ def exercise_settings(base: str) -> None:
         with site.forms.throughout():
             changed = site.move("one", saved)
             assert changed.outcome is Outcome.SWITCHED, changed
+        site.check_forms("one", "saved")
+
+        with site.forms.throughout():
+            wrong = saved.model_copy(update={"odoo_bundle": "wrong"})
+            check_wrong_key(site.move("one", wrong), "mail-key", site.relay, "stranger")
+            check_missing_check(lambda: site.move("one", wrong.model_copy(update={"production_destinations": {"mail-key": None}})))
         site.check_forms("one", "saved")
 
         with site.forms.throughout():
@@ -312,11 +421,223 @@ def exercise_settings(base: str) -> None:
             site.check_forms(build, "saved")
 
 
+# A website that keeps notes and a job that signs one note a second, each saying which private values its process has.
+NOTES = """
+end_as_check("JOB_KEY", "shop")
+import json, os, signal, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import psycopg2
+
+def run(statement, *values):
+    with psycopg2.connect(connect_timeout=3) as connection, connection.cursor() as cursor:
+        cursor.execute(statement, values)
+        return cursor.fetchall() if cursor.description else []
+
+has = json.dumps({name: os.environ[name] for name in ("SITE_KEY", "JOB_KEY", "ADDRESS") if name in os.environ})
+
+class Notes(BaseHTTPRequestHandler):
+    def answer(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        notes = [body for [body] in run("SELECT body FROM notes ORDER BY id")]
+        [[jobs]] = run("SELECT coalesce((SELECT has FROM jobs ORDER BY id DESC LIMIT 1), 'null')")
+        self.answer({"site": json.loads(has), "job": json.loads(jobs), "notes": notes})
+
+    def do_POST(self):
+        run("INSERT INTO notes (body) VALUES (%s)", self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.answer("kept")
+
+    def log_message(self, *args):
+        pass
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if sys.argv[1:] == ["job"]:
+    while True:
+        run("INSERT INTO jobs (has) VALUES (%s)", has)
+        time.sleep(1)
+if "SITE_KEY" not in os.environ:
+    sys.exit("This site needs its key.")
+run("CREATE TABLE IF NOT EXISTS notes (id serial PRIMARY KEY, body text NOT NULL)")
+run("CREATE TABLE IF NOT EXISTS jobs (id serial PRIMARY KEY, has text NOT NULL)")
+ThreadingHTTPServer(("", 80), Notes).serve_forever()
+"""
+KEY_FILES = {"SITE_KEY": "site-key", "ADDRESS": "address", "JOB_KEY": "job-key"}
+
+
+def keys_saying(word: str) -> dict[str, str]:
+    return {name: f"fixture-{word}-{file}" for name, file in KEY_FILES.items()}
+
+
+@dataclass
+class NotesSite:
+    host: ContainerHost
+    proxy: TraefikProxy
+    product: str
+    image: str
+    origin: str
+    description: Product
+    data_sets: set[str | None] = field(default_factory=set[str | None])
+
+    def lanes(self, description: Product) -> Lanes:
+        return Lanes(self.host, self.proxy, lambda _name: description)
+
+    def move(self, lane: str, description: Product, *, first: bool = False) -> MoveResult:
+        by = Witness(generation=new_generation(), attempt=1)
+        lanes = self.lanes(description)
+        active = lanes.read(Scope(lane=(self.product, lane))).lane(self.product, lane).active
+        target = LaneBuild(
+            product=self.product, lane=lane, build=self.image, settings_revision=description.settings_revision_for(lane)
+        )
+        if lane != "production":
+            result = lanes.move(target, by.generation, by.attempt, by)
+        else:
+            checks = destinations_to_check(self.host, target, description, None if first else self.description)
+            with patch.object(self.host, "require_merge_snapshot"):
+                result = lanes.move_with_backup(
+                    target,
+                    by.generation,
+                    by.attempt,
+                    by,
+                    first_production=first,
+                    backup=(1, lambda _step: None),
+                    check_host_backup=lambda: None,
+                    original=None if first else self.description,
+                    original_instance=active,
+                    settings_only=not first,
+                    destination_checks=checks,
+                    writes=ReleaseWriteCheck(lambda _position: None, lambda _position: None),
+                )
+            if result.outcome is Outcome.SWITCHED:
+                self.description = description
+                self.data_sets.add(result.data_set)
+        return result
+
+    def ask(self, lane: str, note: str = "") -> dict[str, Any]:
+        headers = {"Host": web_address_of(self.product, lane)}
+        method = "POST" if note else "GET"
+        answer = requests.request(method, self.origin, data=note, headers=headers, timeout=10, verify=False)  # noqa: S501
+        answer.raise_for_status()
+        return {} if note else answer.json()
+
+    def check(self, lane: str, site: dict[str, str], job: dict[str, str], notes: list[str]) -> None:
+        said: dict[str, Any] = {}
+        for _ in range(40):
+            said = self.ask(lane)
+            if said["job"] == job:
+                break
+            sleep(0.5)
+        assert said == {"site": site, "job": job, "notes": notes}
+        print(json.dumps({"lane": lane} | said), flush=True)  # noqa: T201
+
+    def environments(self, lane: str) -> str:
+        filters: dict[str, str | list[str] | bool] = {"label": f"launchplane.product={self.product}"}
+        found = self.host.client.containers.list(all=True, filters=filters)
+        return json.dumps([part.attrs["Config"] for part in found if part.labels["launchplane.lane"] == lane])
+
+    def remove(self) -> None:
+        for lane in ("testing", "production"):
+            lanes, scope = self.lanes(self.description), Scope(lane=(self.product, lane))
+            lanes.retire(self.product, lane, witness=Witness(generation=new_generation(), attempt=1))
+            data = lanes.read(scope).lane(self.product, lane).data_sets
+            for pair in sorted(data, key=lambda item: item.copy_of is None):
+                by = Witness(generation=new_generation(), attempt=1)
+                lanes.retire(self.product, lane, delete_data_set=pair.data_set, witness=by)
+            left = lanes.read(scope).lane(self.product, lane)
+            assert not [*left.instances, *left.background_services, *left.data_sets, *left.route.names]
+
+
+def exercise_database_keys(base: str) -> None:
+    urllib3.disable_warnings()
+    host = ContainerHost.from_environment()
+    origin = public_ingress(host.address, None)
+    assert origin
+    product = f"notes-proof-{uuid4().hex[:10]}"
+    image = f"launchplane-test-{product}:one"
+    command = ["python3", "-u", "-c", CHECK + NOTES]
+    declared = Product.model_validate(
+        {
+            "database": {"image": "postgres:18-alpine"},
+            "production_settings": {name: KEY_FILES[name] for name in ("SITE_KEY", "ADDRESS")},
+            "background_service": {"command": ["job"], "production_settings": {"JOB_KEY": "job-key"}},
+            "production_destinations": {"job-key": accounts_check(socket.gethostbyname(str(urlsplit(host.address).hostname)))},
+        }
+    )
+    accounts = {keys_saying(word)["JOB_KEY"]: account for word, account in (("first", "shop"), ("next", "shop"), ("wrong", "other"))}
+    with TemporaryDirectory() as folder, closing(host.client):
+        root = Path(folder).resolve()
+        for setting, path, word in (
+            ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", f"operator/{product}/production", "first"),
+            ("LAUNCHPLANE_ODOO_SETTINGS_DIR", f"versions/{product}/original", "first"),
+            ("LAUNCHPLANE_ODOO_SETTINGS_DIR", f"versions/{product}/next", "next"),
+            ("LAUNCHPLANE_ODOO_SETTINGS_DIR", f"versions/{product}/wrong", "wrong"),
+            ("LAUNCHPLANE_TEST_SETTINGS_DIR", f"test/{product}/testing", "test"),
+        ):
+            os.environ[setting] = str(root / path.partition("/")[0])
+            (root / path).mkdir(parents=True)
+            for name, value in keys_saying(word).items():
+                (root / path / KEY_FILES[name]).write_text(value)
+        (root / "test" / product / "testing" / "address").unlink()
+        host.images.ensure(base, published=True)
+        recipe = f"FROM {base}\nUSER 0\nENTRYPOINT {json.dumps(command)}\nCMD []\n"
+        host.client.images.build(fileobj=io.BytesIO(recipe.encode()), tag=image, network_mode="none", rm=True)
+        site = NotesSite(host, TraefikProxy(host, attached_address=host.address), product, image, origin, declared)
+        relay = host.client.containers.run(
+            base,
+            ["-u", "-c", f"KEYS, PORT = {accounts!r}, {RELAY_PORT}\n{RELAY}"],
+            entrypoint=["python3"],
+            name=f"{product}-relay",
+            ports={f"{RELAY_PORT}/tcp": RELAY_PORT},
+            detach=True,
+        )
+        try:
+            exercise_notes(site, declared, relay)
+        finally:
+            relay.remove(force=True)
+            site.remove()
+            host.client.images.remove(image, force=True)
+
+
+def exercise_notes(site: NotesSite, declared: Product, relay: Container) -> None:
+    def parts(saying: str, *site_keys: str) -> tuple[dict[str, str], dict[str, str]]:
+        keys = keys_saying(saying)
+        return {name: keys[name] for name in site_keys}, {"JOB_KEY": keys["JOB_KEY"]}
+
+    notes: list[str] = []
+
+    def put(lane: str, description: Product, *, first: bool = False) -> None:
+        moved = site.move(lane, description, first=first)
+        assert moved.outcome is Outcome.SWITCHED, moved
+
+    put("production", declared, first=True)
+    for version, word in (("", "first"), ("next", "next"), ("original", "first")):
+        if version:
+            put("production", declared.model_copy(update={"odoo_bundle": version}))
+        site.check("production", *parts(word, "SITE_KEY", "ADDRESS"), notes)
+        notes.append(f"written while the keys were {version or 'the first ones'}")
+        site.ask("production", notes[-1])
+    wrong = declared.model_copy(update={"odoo_bundle": "wrong"})
+    check_wrong_key(site.move("production", wrong), "job-key", relay, "other")
+    check_missing_check(lambda: site.move("production", wrong.model_copy(update={"production_destinations": {"job-key": None}})))
+    site.check("production", *parts("first", "SITE_KEY", "ADDRESS"), notes)
+    assert len(site.data_sets) == 1, site.data_sets
+
+    put("testing", declared)
+    site.check("testing", *parts("test", "SITE_KEY"), [])
+    environments = site.environments("testing")
+    assert not [value for word in ("first", "next", "wrong") for value in keys_saying(word).values() if value in environments]
+
+
 ADDRESS = "form.example.invalid"
 OLD, FRONT, INGRESS = "old-web", "old-front", "old-ingress"
 REGISTRY_IMAGE = "registry:2"
 TAKEOVER_BASE = "python:3.14-alpine"
-TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image)
+TAKEOVER_DATABASE = "postgres:18-alpine"
+TAKEOVER_IMAGES = (TAKEOVER_BASE, REGISTRY_IMAGE, TRAEFIK_IMAGE, BACK_SOON_PAGE.image, OVERLAY_IMAGE, TAKEOVER_DATABASE)
 OLD_ROUTES = f"""
 tls: {{stores: {{default: {{defaultCertificate: {{certFile: /old/cert.pem, keyFile: /old/key.pem}}}}}}}}
 http:
@@ -383,6 +704,13 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
     finally:
         front.remove(force=True)
         client.swarm.leave(force=True)
+
+
+def staged_site(site: Website) -> tuple[str, Site]:
+    facts = {"docker_id": site.host.client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80}
+    behind = {"ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/", "events": False}
+    old = Site.model_validate(facts | behind | {"product": site.product})
+    return f"{old.rule_name}.yml", old
 
 
 def publish(site: Website) -> None:
@@ -495,11 +823,7 @@ def exercise_takeover(base: str) -> None:
             sleep(1)
         site.check_forms("one", "operator")
 
-        facts = {"docker_id": client.info()["ID"], "address": f"https://{ADDRESS}", "web": OLD, "web_port": 80, "events": False}
-        old = Site.model_validate(
-            facts | {"product": site.product, "ingress": FRONT, "routers": ("site@file",), "overlay": INGRESS, "health": "/"}
-        )
-        override = f"{old.rule_name}.yml"
+        override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
             staged = io.StringIO()
@@ -541,5 +865,301 @@ def exercise_takeover(base: str) -> None:
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 
+DB, PROJECT, VOLUME, LOGIN, PASSWORD = "old-db", "old-site", "old-db-data", "shop_owner", "in$vented/1"
+CLUSTER = "/var/lib/postgresql/18/docker"
+SHOP = """
+import os, signal, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import psycopg2
+
+def run(statement, *values):
+    with psycopg2.connect(os.environ.get("DATABASE_URL", ""), connect_timeout=3) as connection, connection.cursor() as cursor:
+        cursor.execute(statement, values)
+
+class Shop(BaseHTTPRequestHandler):
+    def answer(self, statement, values, text):
+        try:
+            run(statement, *values)
+            status, body = 200, text.encode()
+        except psycopg2.Error:
+            status, body = 502, b"not sent"
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.answer("SELECT 1", (), BUILD)
+
+    def do_POST(self):
+        message = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        self.answer("INSERT INTO entries (body) VALUES (%s)", (message,), "sent")
+
+    def log_message(self, *args):
+        pass
+
+while True:
+    try:
+        run("CREATE TABLE IF NOT EXISTS entries (id bigserial PRIMARY KEY, body text NOT NULL)")
+        break
+    except psycopg2.OperationalError:
+        time.sleep(0.2)
+server = ThreadingHTTPServer(("", 80), Shop)
+server.daemon_threads = False
+signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+server.serve_forever()
+server.server_close()
+"""
+SEED = """
+CREATE TABLE orders (id bigserial PRIMARY KEY, total numeric(9, 2), details jsonb, placed timestamptz);
+INSERT INTO orders (total, details, placed)
+SELECT n / 7.0, jsonb_build_object('note', 'order ' || n), timestamptz '2026-01-01' + n * interval '1 minute'
+FROM generate_series(1, 5000) n;
+CREATE SCHEMA billing;
+CREATE TABLE billing.charges (id serial PRIMARY KEY, order_id bigint REFERENCES orders (id), paid boolean);
+INSERT INTO billing.charges (order_id, paid) SELECT n, n % 2 = 0 FROM generate_series(1, 1200) n;
+SELECT setval('billing.charges_id_seq', 9000);
+CREATE TABLE never_used (id int);
+"""
+FINGERPRINTS = r"""
+SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), %L)) FROM %I.%I t',
+              schemaname || '.' || tablename, '', schemaname, tablename)
+FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename <> 'entries' ORDER BY 1 \gexec
+SELECT sequencename, last_value FROM pg_sequences WHERE sequencename <> 'entries_id_seq' ORDER BY 1;
+"""
+
+
+def docker_command(*arguments: str, given: str = "") -> str:
+    result = subprocess.run(["docker", *arguments], input=given, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert result.returncode == 0, f"docker {arguments[0]} {arguments[1]}: {result.stderr}"
+    return result.stdout
+
+
+def ask_database(container: str, login: str, database: str, statements: str) -> list[str]:
+    psql = ("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", login, "-d", database)
+    return docker_command("exec", "-i", container, *psql, given=statements).splitlines()
+
+
+# The host operator's script, run as they run it.
+@dataclass
+class Pair:
+    client: docker.DockerClient
+    script: str
+
+    def tasks(self, service: str) -> list[Container]:
+        return self.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
+
+    def run(self, action: str) -> None:
+        subprocess.run([sys.executable, "-", action, OLD, DB], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
+
+
+def start_swarm_pair(site: Website, postgres: str, script: str) -> Pair:
+    client = site.host.client
+    dnsrr = EndpointSpec(mode="dnsrr")
+    address = f"DATABASE_URL=postgresql://{LOGIN}:{quote(PASSWORD, safe='')}@{DB}:5432/shop"
+    settings = [f"POSTGRES_USER={LOGIN}", f"POSTGRES_PASSWORD={PASSWORD}", "POSTGRES_DB=unused"]
+    mounts = [Mount(CLUSTER, VOLUME)]
+    client.services.create(postgres, name=DB, networks=[INGRESS], env=settings, mounts=mounts, endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
+    pair = Pair(client, script)
+    # While the image sets a new cluster up, its server answers on the socket only and then restarts.
+    for _ in range(180):
+        if (tasks := pair.tasks(DB)) and not tasks[0].exec_run(["pg_isready", "-h", "127.0.0.1", "-U", LOGIN]).exit_code:
+            break
+        sleep(0.5)
+    task = str(pair.tasks(DB)[0].id)
+    ask_database(task, LOGIN, "unused", "CREATE DATABASE shop;")
+    ask_database(task, LOGIN, "shop", SEED)
+    client.services.create(site.images["one"], name=OLD, networks=[INGRESS], env=[address], endpoint_spec=dnsrr)  # pyright: ignore[reportUnknownMemberType]
+    return pair
+
+
+def entries_in(site: Website, container: str, login: str, database: str) -> list[str]:
+    for _ in range(60):
+        if site.forms.send() in site.forms.told_sent:
+            break
+        sleep(1)
+    else:
+        raise AssertionError("The site saved no form for a minute.")
+    told = set(site.forms.told_sent)
+    entries = ask_database(container, login, database, "SELECT body FROM entries ORDER BY id;")
+    assert len(entries) == len(set(entries))
+    lost = told.difference(entries)
+    assert not lost, f"{len(lost)} visitors were told their form was sent, and it is not in the database."
+    return entries
+
+
+WRITE_PROFILE = """
+import pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+folder.mkdir(mode=0o700, exist_ok=True)
+(folder / "source.json").write_text(sys.argv[2])
+"""
+
+
+def rehearse(site: Website, postgres: str) -> Adoption:
+    client, host = site.host.client, site.host
+    serving = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
+    arguments = ["python3", "-c", WRITE_PROFILE, f"/data/adopt-{site.product}", json.dumps({"serving": serving})]
+    client.containers.run(OVERLAY_IMAGE, arguments, volumes={str(DATA): {"bind": "/data", "mode": "rw"}}, remove=True)
+    lane = site.lanes.read(Scope(lane=(site.product, "production"), storage=False)).lane(site.product, "production")
+    address, settings, build = f"https://{ADDRESS}", site.description.settings_revision, site.images["one"]
+    prepare_rehearsal(
+        host,
+        lane,
+        registration=1,
+        build=build,
+        address=address,
+        settings=settings,
+        image=postgres,
+        keeps_files=False,
+        hold=lambda: None,
+    )
+    proof = read_adoption(host, lane, registration=1, build=build, address=address, settings=settings)
+    assert proof is not None
+    return proof
+
+
+# The worker's own takeover. The bed has no backup server and no request record, so those two stand in.
+def adopt(site: Website, proof: Adoption, killed: KilledAfter, *, cancel: bool = False) -> MoveResult | None:
+    bed_lanes = release_worker()
+    store = Mock()
+    store.release_recovery.return_value = (None, ReleaseWriteCheck(lambda _position: None, lambda _position: None))
+    store.release_permission.return_value = None
+    accepted = Mock(switch_recorded=False, description=site.description)
+    accepted.invitation.registration = 1
+    target = LaneBuild(product=site.product, lane="production", build=proof.build)
+    generation, lanes = new_generation(), bed_lanes(site.host, site.proxy, store)
+
+    def attempt(number: int) -> MoveResult:
+        by = Witness(generation=generation, attempt=number, cancel_asked=lambda: cancel and number > 1)
+        return lanes.adopt_on_host(site.lanes, site.host, target, accepted, proof, by)
+
+    def check_backup(source: ContainerHost, *_facts: object, paused: bool) -> None:
+        source_parts(source, proof, paused=paused)
+
+    with (
+        patch.object(lanes, "check_legacy_backup", check_backup),
+        patch.object(bed_lanes, "bind_legacy_storage"),
+        patch.object(lanes, "require_release_start"),
+    ):
+        try:
+            with killed.happens():
+                attempt(1)
+        except Killed:
+            pass
+        else:
+            raise AssertionError(f"The takeover never reached {killed.step.__name__}.")
+        try:
+            return attempt(2)
+        except Cancelled:
+            return None
+
+
+# What the stopped old database holds, read from a copy so that the original stays as the takeover left it.
+def read_old_database(client: docker.DockerClient, postgres: str) -> tuple[list[str], list[str]]:
+    name = f"{VOLUME}-read"
+    command = f"cp -a /old/. {CLUSTER}/ && exec docker-entrypoint.sh postgres"
+    volumes = {VOLUME: {"bind": "/old", "mode": "ro"}, name: {"bind": CLUSTER, "mode": "rw"}}
+    reader = client.containers.run(
+        postgres, ["-c", command], entrypoint=["sh"], name=name, network_mode="none", volumes=volumes, detach=True
+    )
+    try:
+        for _ in range(60):
+            if reader.exec_run(["pg_isready", "-U", LOGIN, "-d", "shop"]).exit_code == 0:
+                break
+            sleep(0.5)
+        bodies = ask_database(name, LOGIN, "shop", "SELECT body FROM entries ORDER BY id;")
+        return ask_database(name, LOGIN, "shop", FINGERPRINTS), bodies
+    finally:
+        reader.remove(force=True, v=True)
+        client.volumes.get(name).remove()
+
+
+def exercise_database(base: str, postgres: str, script: str) -> None:
+    client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
+    host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))
+    for image in TAKEOVER_IMAGES:
+        if not host.images.has_image(image):
+            client.images.pull(image)
+    proxy = TraefikProxy(host, direct_origin="https://127.0.0.1")
+    gateway = str(client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"])
+    python = "/venv/bin/python"
+    with (
+        TemporaryDirectory() as folder,
+        website(host, proxy, base, gateway, "https://127.0.0.1", ADDRESS, page=SHOP, python=python) as site,
+        old_tool(host, Path(folder)) as tool,
+    ):
+        site.description = Product(database=Database(image=postgres))
+        publish(site)
+        pair = start_swarm_pair(site, postgres, script)
+        forms, pauses = site.forms, dict[str, float]()
+        with forms.throughout():
+            forms.wait_for_answer()
+            [task] = pair.tasks(DB)
+            before = ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS)
+
+            pauses["swap to plain containers"] = forms.pause_during(lambda: pair.run("swap"))
+            docker_command("service", "scale", "--detach", f"{DB}=1", f"{OLD}=1")
+            sleep(5)
+            assert not pair.tasks(DB) + pair.tasks(OLD), "Swarm started a second copy beside the plain pair."
+            entries_in(site, DB, LOGIN, "shop")
+            pauses["undo the swap"] = forms.pause_during(lambda: pair.run("undo"))
+            [task] = pair.tasks(DB)
+            entries_in(site, str(task.id), LOGIN, "shop")
+            assert ask_database(str(task.id), LOGIN, "shop", FINGERPRINTS) == before
+            pair.run("swap")
+
+            override, old = staged_site(site)
+            staged = io.StringIO()
+            with redirect_stdout(staged):
+                prepare(host, old, None)
+            tool.write(override, staged.getvalue())
+            prepare(host, old, "https://127.0.0.1")
+
+            proofs: list[Adoption] = []
+            unsent = len(forms.told_failed) + len(forms.unanswered)
+            pauses["practice"] = forms.pause_during(lambda: proofs.append(rehearse(site, postgres)))
+            assert len(forms.told_failed) + len(forms.unanswered) == unsent, "The practice kept a visitor from sending a form."
+            [proof] = proofs
+            assert proof.keeps_files is False
+            pauses["takeover cancelled before the switch"] = forms.pause_during(
+                lambda: adopt(site, proof, KilledAfter(steps.StartInstance), cancel=True)
+            )
+            entries_in(site, DB, LOGIN, "shop")
+            assert forms.served_by[-1] == OLD
+            assert ask_database(DB, LOGIN, "shop", FINGERPRINTS) == before
+
+            proof = rehearse(site, postgres)
+            results: list[MoveResult | None] = []
+            pauses["takeover"] = forms.pause_during(lambda: results.append(adopt(site, proof, KilledAfter(steps.Switched))))
+            [taken] = results
+            assert taken is not None
+            assert taken.outcome is Outcome.SWITCHED, taken
+            assert forms.served_by[-1] == taken.container_receiving_visitors
+        lane = site.lanes.read(Scope(lane=(site.product, "production"))).lane(site.product, "production")
+        [database] = lane.databases
+        after = ask_database(database.container, "postgres", "app", FINGERPRINTS)
+        entries = entries_in(site, database.container, "postgres", "app")
+        old_tables, old_entries = read_old_database(client, postgres)
+        assert after == old_tables == before
+        assert entries[: len(old_entries)] == old_entries
+        assert {client.containers.get(name).status for name in (DB, OLD)} == {"exited"}
+        report = {
+            "tables and sequences, the same before and after": after,
+            "entries at the pause": len(old_entries),
+            "entries now": len(entries),
+            "last entry before the pause is in the new database": old_entries[-1] in entries,
+            "seconds no form could be sent": pauses,
+            "seconds the practice load took": round(proof.pause_seconds, 1),
+        }
+        print(json.dumps(report, indent=1), flush=True)  # noqa: T201
+
+
 if __name__ == "__main__":
-    {"settings": exercise_settings, "takeover": exercise_takeover}[sys.argv[1]](sys.argv[2])
+    cases = {
+        "settings": exercise_settings,
+        "keys": exercise_database_keys,
+        "takeover": exercise_takeover,
+        "database": exercise_database,
+    }
+    cases[sys.argv[1]](*sys.argv[2:])

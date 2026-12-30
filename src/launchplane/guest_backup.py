@@ -35,6 +35,7 @@ HEAVY_TASKS: Final = frozenset(
 )
 RELEASE_NOTES: Final = "Launchplane release "
 REQUEST_TIMEOUT: Final = 15
+OTHER_BACKUP: Final = "Waiting for other backup work on this server to finish."
 
 
 class GuestBackupError(RuntimeError):
@@ -66,6 +67,12 @@ def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
         yield chunk
     if size % 512 or end != bytes(1024):
         raise GuestArchiveDamaged("PBS ended the data-set tar before its closing blocks.")
+
+
+# https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/tasks
+def task_began(upid: str) -> datetime | None:
+    task = re.fullmatch(r"UPID:[^:]+:[0-9A-F]+:[0-9A-F]+:([0-9A-F]{8}):vzdump:[^:]*:[^:]+:", upid)
+    return datetime.fromtimestamp(int(task[1], 16), UTC) if task else None
 
 
 class GuestTask(BaseModel):
@@ -356,7 +363,7 @@ class GuestBackup:
             self.check_snapshot(name, facts)
             return None
         if wait_for_storage and self.storage_busy():
-            raise GuestSnapshotPending("Launchplane is waiting for storage jobs before taking the release snapshot.")
+            raise GuestSnapshotPending(OTHER_BACKUP)
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
 

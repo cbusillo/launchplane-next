@@ -1,25 +1,32 @@
 import io
-import json
 import re
 import subprocess
 import sys
+import time
 import zipfile
 import zlib
 from collections.abc import Callable
-from pathlib import Path
-from typing import Any
+from contextlib import suppress
 
-from githubkit import GitHub
+# noinspection PyProtectedMember
+from http.client import parse_headers
+from pathlib import Path
+from threading import Event
+from typing import Any, Literal
+
+import httpx2
+from githubkit import GitHub, Response
 from githubkit.exception import GitHubException
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import Artifact, ArtifactPropWorkflowRun, Job, WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
-from deploy.odoo.production.bed_pass import git_read, unique_fields
-from launchplane.git_host import is_main_push, public_reader
+from deploy.odoo.production.bed_pass import git_read
+from launchplane.git_host import ProductionBuild, is_main_push, main_build
+from launchplane.workflow import Publisher
 from tests.hosted_bed_plan import hosted_groups
-from tests.nightly_results import check_named_skips, read_group_plan, report_results
+from tests.nightly_results import check_named_skips, report_results
 
 OWNER, REPO = "cbusillo", "launchplane-next"
 REPOSITORY = f"{OWNER}/{REPO}"
@@ -28,11 +35,12 @@ CI_WORKFLOW = ".github/workflows/ci.yml"
 DNS_MODULE = "tests/test_bed_dns.py"
 HOSTED_JOB = "hosted-bed-trial ("
 MAX_REPORT_BYTES = 4 * 1024 * 1024
+POLL_SECONDS = 60
+GITHUB_SECONDS = 90 * 60
 
 
-class GitHubPass(BaseModel):
-    revision: str
-    results: dict[str, str | None]
+class Unfinished(ValueError):
+    pass
 
 
 def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]) -> dict[str, dict[str, list[str]]]:
@@ -51,8 +59,10 @@ def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]
 def completed_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
     if not is_main_push(run, REPOSITORY, workflow, revision):
         raise ValueError(f"Run {run.id} is not a push to main in {REPOSITORY} for {revision} from {workflow}.")
-    if run.status != "completed" or run.conclusion not in {"success", "failure"}:
-        raise ValueError(f"Run {run.id} has not finished with a pass or failure for {revision}.")
+    if run.status != "completed":
+        raise Unfinished(f"Run {run.id} from {workflow} is still going for {revision}.")
+    if run.conclusion != "success":
+        raise ValueError(f"Run {run.id} from {workflow} ended with {run.conclusion} for {revision}.")
     if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
         raise ValueError(f"Run {run.id} has no completed attempt for {revision}.")
     return run.run_attempt
@@ -113,8 +123,8 @@ def read_report(data: bytes, cases: list[str], source: str) -> dict[str, str | N
 
 
 def check_job(
+    client: GitHub[Any],
     artifacts: dict[int, Artifact],
-    download: Callable[[int], bytes],
     run: WorkflowRun,
     job: Job,
     cases: list[str],
@@ -137,7 +147,8 @@ def check_job(
             != (run.id, run.head_sha, "main", run.repository.id, run.repository.id)
         ):
             raise ValueError("The artifact is expired, oversized, or from a different run or commit.")
-        results = read_report(download(artifact_id), cases, source)
+        report = client.rest.actions.download_artifact(OWNER, REPO, artifact_id, "zip").content
+        results = read_report(report, cases, source)
         check_named_skips(results, collection, source)
         if job.conclusion != "success":
             raise ValueError(f"The job ended with {job.conclusion}.")
@@ -146,30 +157,66 @@ def check_job(
         raise ValueError(f"{source}: {error} Assigned cases: {cases}") from None
 
 
+def push_run(client: GitHub[Any], revision: str, workflow: str) -> WorkflowRun:
+    response = client.rest.actions.list_workflow_runs(
+        OWNER, REPO, Path(workflow).name, branch="main", event="push", head_sha=revision, per_page=2
+    ).parsed_data
+    if not response.total_count:
+        raise Unfinished(f"{workflow} has no push run for {revision} on main yet.")
+    if response.total_count != 1 or len(response.workflow_runs) != 1:
+        raise ValueError(f"{workflow} needs exactly one push run for {revision} on main.")
+    return response.workflow_runs[0]
+
+
+def run_jobs[Row](
+    client: GitHub[Any], run: WorkflowRun, attempts: Literal["latest", "all"], rows: Callable[[Response[Any]], list[Row]]
+) -> list[Row]:
+    # noinspection PyTypeChecker
+    return list(
+        client.rest.paginate(
+            client.rest.actions.list_jobs_for_workflow_run, rows, OWNER, REPO, run.id, filter_=attempts, per_page=100
+        )
+    )
+
+
+def run_artifacts(client: GitHub[Any], run: WorkflowRun) -> dict[int, Artifact]:
+    listed = client.rest.actions.list_workflow_run_artifacts
+    # noinspection PyTypeChecker
+    pages = client.rest.paginate(listed, lambda page: page.parsed_data.artifacts, OWNER, REPO, run.id, per_page=100)
+    return {artifact.id: artifact for artifact in pages}
+
+
+def check_progress(
+    client: GitHub[Any],
+    revision: str,
+    workflow: str,
+    expected: dict[str, list[str]],
+    collection: dict[str, list[str]],
+) -> None:
+    run = push_run(client, revision, workflow)
+    # GitHub's published schema rejects the "pending" steps it sends for a running job.
+    for job in run_jobs(client, run, "latest", lambda page: page.json()["jobs"]):
+        name, conclusion = job["name"], job["conclusion"]
+        if conclusion in {None, "success", "skipped"}:
+            continue
+        if name in expected:
+            with suppress(ValidationError, GitHubException):
+                check_job(client, run_artifacts(client, run), run, Job.model_validate(job), expected[name], collection)
+        raise ValueError(f"{name}, run {run.id}, attempt {job['run_attempt']}: The job ended with {conclusion}.")
+    completed_attempt(run, workflow, revision)
+
+
 def workflow_results(
     client: GitHub[Any],
-    download: Callable[[int], bytes],
     revision: str,
     workflow: str,
     expected: dict[str, list[str]],
     collection: dict[str, list[str]],
 ) -> dict[str, str | None]:
-    actions = client.rest.actions
-    response = actions.list_workflow_runs(
-        OWNER, REPO, Path(workflow).name, branch="main", event="push", head_sha=revision, per_page=2
-    ).parsed_data
-    if response.total_count != 1 or len(response.workflow_runs) != 1:
-        raise ValueError(f"{workflow} needs exactly one push run for {revision} on main. Assigned cases: {expected}.")
-    run = response.workflow_runs[0]
+    run = push_run(client, revision, workflow)
     attempt = completed_attempt(run, workflow, revision)
-    # noinspection PyTypeChecker
-    jobs = list(
-        client.rest.paginate(
-            actions.list_jobs_for_workflow_run, lambda page: page.parsed_data.jobs, OWNER, REPO, run.id, filter_="all"
-        )
-    )
     planner: dict[str, list[str]] = {"hosted-bed-plan": []} if workflow == HOSTED_WORKFLOW else {}
-    selected = latest_jobs(jobs, run, attempt, expected | planner)
+    selected = latest_jobs(run_jobs(client, run, "all", lambda page: page.parsed_data.jobs), run, attempt, expected | planner)
     if plan := selected.pop("hosted-bed-plan", None):
         first_attempt = plan.run_attempt
         if not isinstance(first_attempt, int):
@@ -178,17 +225,11 @@ def workflow_results(
             number = job.run_attempt
             if not isinstance(number, int) or number < first_attempt:
                 raise ValueError(f"{name} did not report cases after attempt {first_attempt} planned the run: {expected[name]}.")
-    # noinspection PyTypeChecker
-    artifacts = {
-        artifact.id: artifact
-        for artifact in client.rest.paginate(
-            actions.list_workflow_run_artifacts, lambda page: page.parsed_data.artifacts, OWNER, REPO, run.id
-        )
-    }
+    artifacts = run_artifacts(client, run)
     results: dict[str, str | None] = {}
     for name, cases in expected.items():
-        results.update(check_job(artifacts, download, run, selected[name], cases, collection))
-    current = actions.get_workflow_run(OWNER, REPO, run.id).parsed_data
+        results.update(check_job(client, artifacts, run, selected[name], cases, collection))
+    current = client.rest.actions.get_workflow_run(OWNER, REPO, run.id).parsed_data
     if current.id != run.id or completed_attempt(current, workflow, revision) != attempt:
         raise ValueError(f"Run {run.id} changed while checking its reports. Check the completed attempt again.")
     attempts = ", ".join(f"{job.name} attempt {job.run_attempt}" for job in selected.values())
@@ -196,60 +237,66 @@ def workflow_results(
     return results
 
 
-def verified_results(
-    client: GitHub[Any], download: Callable[[int], bytes], revision: str, collection_path: Path
-) -> dict[str, str | None]:
-    collection: dict[str, list[str]] = json.loads(collection_path.read_text(), object_pairs_hook=unique_fields)
-    groups = read_group_plan(collection, collection_path)
-    evidence: dict[str, str | None] = {}
-    for workflow, expected in expected_jobs(collection, groups).items():
-        evidence.update(workflow_results(client, download, revision, workflow, expected, collection))
-    return evidence
+# GitHub allows too few anonymous reads in an hour to watch a run.
+class SignedInReads(httpx2.BaseTransport):
+    def __init__(self, reader: Path) -> None:
+        self.command = [str(reader), "--reader", "api", "--include", "--hostname", "github.com"]
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        path = request.url.raw_path.decode().removeprefix("/")
+        try:
+            answer = subprocess.run([*self.command, path], capture_output=True, check=True, timeout=60).stdout  # noqa: S603
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            reason = (error.stderr or b"").decode().strip() or type(error).__name__
+            raise httpx2.ConnectError(f"The read-only GitHub client could not read {path}: {reason}") from None
+        reply = io.BytesIO(answer)
+        reply.readline()
+        headers = parse_headers(reply).items()
+        return httpx2.Response(200, headers=headers, content=reply.read())
 
 
-def recorded_results(
-    path: Path, revision: str, collection: dict[str, list[str]], groups: dict[str, list[str]]
-) -> dict[str, str | None]:
-    receipt = GitHubPass.model_validate(json.loads(path.read_text(), object_pairs_hook=unique_fields), strict=True)
-    if receipt.revision != revision:
-        raise ValueError(f"The verified GitHub report does not identify the case results for {revision}.")
-    results = receipt.results
-    expected = {node for jobs in expected_jobs(collection, groups).values() for cases in jobs.values() for node in cases}
-    if results.keys() != expected:
-        raise ValueError(
-            f"Verified GitHub cases differ from their assignment. Missing: {sorted(expected - results.keys())}. "
-            f"Unexpected: {sorted(results.keys() - expected)}."
-        )
-    check_named_skips(results, collection, "Verified GitHub")
-    return results
-
-
-def download_report(reader: Path, artifact: int) -> bytes:
-    command = [str(reader), "--reader", "api", "--hostname", "github.com", f"repos/{REPOSITORY}/actions/artifacts/{artifact}/zip"]
-    try:
-        return subprocess.run(command, capture_output=True, check=True, timeout=60).stdout  # noqa: S603
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"The read-only GitHub client could not download artifact {artifact} ({type(error).__name__}).") from None
-
-
-def github_results(revision: str, collection: Path, reader: Path) -> dict[str, str | None]:
-    try:
+class GitHubHalf:
+    def __init__(self, revision: str, collection: dict[str, list[str]], groups: dict[str, list[str]], reader: Path) -> None:
         if git_read(Path.cwd(), "rev-parse", "HEAD").strip() != revision or git_read(Path.cwd(), "status", "--porcelain"):
             raise ValueError("Use the clean checkout of the commit under test and collect its cases afresh.")
-        with public_reader(base_url="https://api.github.com") as client:
-            return verified_results(client, lambda artifact: download_report(reader, artifact), revision, collection)
-    except (GitHubException, ValidationError, ValueError, OSError, subprocess.CalledProcessError) as error:
-        raise ValueError(f"GitHub bed qualification refused for {revision}. {error}") from None
+        self.revision, self.collection, self.reader = revision, collection, reader
+        self.jobs = expected_jobs(collection, groups)
+        self.cases = {node for jobs in self.jobs.values() for cases in jobs.values() for node in cases}
+        self.deadline = time.monotonic() + GITHUB_SECONDS
 
+    def keep_asking[Answer](self, ask: Callable[[GitHub[Any]], Answer], stopped: Event) -> Answer:
+        said = ""
+        while True:
+            try:
+                with GitHub(transport=SignedInReads(self.reader), http_cache=False, auto_retry=False) as client:
+                    return ask(client)
+            except (Unfinished, GitHubException) as error:
+                reason = str(error)
+                if time.monotonic() >= self.deadline:
+                    raise ValueError(
+                        f"GitHub did not finish {self.revision} within {GITHUB_SECONDS // 60} minutes. {reason}"
+                    ) from None
+                if reason != said:
+                    sys.stderr.write(f"Waiting for GitHub. {reason}\n")
+                    said = reason
+            if stopped.wait(POLL_SECONDS):
+                raise ValueError("The run stopped before GitHub finished.")
 
-def main() -> None:
-    collection, revision, reader = sys.argv[1:]
-    try:
-        results = github_results(revision, Path(collection), Path(reader))
-    except ValueError as error:
-        sys.exit(str(error))
-    sys.stdout.write(GitHubPass(revision=revision, results=results).model_dump_json() + "\n")
+    def watch(self, stopped: Event) -> None:
+        def look(client: GitHub[Any]) -> None:
+            waiting: list[str] = []
+            for workflow, expected in self.jobs.items():
+                try:
+                    check_progress(client, self.revision, workflow, expected, self.collection)
+                except Unfinished as unfinished:
+                    waiting.append(str(unfinished))
+            if waiting:
+                raise Unfinished(" ".join(waiting))
 
+        self.keep_asking(look, stopped)
 
-if __name__ == "__main__":
-    main()
+    def verify(self, client: GitHub[Any]) -> tuple[dict[str, str | None], ProductionBuild]:
+        results: dict[str, str | None] = {}
+        for workflow, expected in self.jobs.items():
+            results |= workflow_results(client, self.revision, workflow, expected, self.collection)
+        return results, main_build(client, Publisher(REPOSITORY, CI_WORKFLOW, f"ghcr.io/{REPOSITORY}"), self.revision)

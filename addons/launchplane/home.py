@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import re
-from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
@@ -55,7 +54,17 @@ from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
-from .requests import PREVIEW, LaneRegistration, MoveRequest, client_time, is_unopened_release, records
+from .requests import (
+    PREVIEW,
+    LaneRegistration,
+    MoveRequest,
+    client_time,
+    is_unopened_release,
+    records,
+    waits_for_other_backup,
+    was_set_aside,
+    why_not_started,
+)
 from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
@@ -66,6 +75,9 @@ CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
 PAUSED_CHECK = "Production is intentionally paused."
+WORK_UNDER_WAY = "Update or maintenance."
+SHOWS_BACK_SOON = "Back soon page."
+QUIET_CHECKS = {PAUSED_CHECK, WORK_UNDER_WAY, SHOWS_BACK_SOON}
 HOST_UNREAD = "Server didn't answer."
 REASON_UNKNOWN = "Reason unknown."
 JOBS_OFF = "Up, but scheduled jobs are off."
@@ -88,7 +100,7 @@ class PublicCheck(models.Model):
     _name = "launchplane.public.check"
     _description = "Public production check"
 
-    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     address = fields.Char(required=True)
     health_path = fields.Char(required=True)
     outcome = fields.Selection([(value.value, value.value) for value in Outcome], required=True)  # pyright: ignore[reportArgumentType]
@@ -138,7 +150,12 @@ class ManagedCheck(Result):
 def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
     targets = public_targets(env) if public is None else public.copy()
     lanes = records(env, LaneRegistration).search(
-        [("name", "=", "production"), ("product_id.production_use", "=", LIVE), ("product_id.name", "!=", CONTROL_PRODUCT)]
+        [
+            ("name", "=", "production"),
+            ("product_id.active", "=", True),
+            ("product_id.production_use", "=", LIVE),
+            ("product_id.name", "!=", CONTROL_PRODUCT),
+        ]
     )
     default = default_host_record(env)
     for lane in lanes:
@@ -159,7 +176,38 @@ def fresh_observation(at: datetime, now: datetime) -> bool:
 
 
 def check_unread(reason: str | bool | None) -> bool:
-    return bool(reason and reason != PAUSED_CHECK)
+    return bool(reason and reason not in QUIET_CHECKS)
+
+
+def checked_live_sites(env: api.Environment) -> set[int]:
+    live = records(env, Product).sudo().search([("production_use", "=", LIVE), ("name", "!=", CONTROL_PRODUCT)])
+    lanes = records(env, LaneRegistration).sudo().search([("name", "=", "production"), ("product_id", "in", live.ids)])
+    return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
+
+
+# None for a planned pause or an update, which says nothing about the worker.
+def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
+    at = row.observed if row else None
+    if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
+        return False
+    if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
+        return True
+    return False if check_unread(row.reason) else None
+
+
+def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
+    sites = checked_live_sites(env)
+    latest = latest_public_checks(env, list(sites))
+    answers = {check_finished(latest.get(number), now) for number in sites}
+    return False in answers and True not in answers
+
+
+def is_change(row: PublicCheck, result: Result) -> bool:
+    return row.outcome != result.outcome or (result.outcome is Outcome.STUCK and (row.reason or "") != result.reason)
+
+
+def ends_quiet_time(row: PublicCheck, result: Result) -> bool:
+    return row.outcome == Outcome.STUCK and not check_unread(row.reason) and check_unread(result.reason)
 
 
 def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetime) -> dict[str, Any]:
@@ -201,6 +249,8 @@ def save_public_checks(
             continue
         same = same_target(row, target)
         previous_check = row.checked if row and same else False
+        if row and same and ends_quiet_time(row, result):
+            previous_check = row.observed
         values = {
             "product_id": number,
             "address": target.address,
@@ -210,15 +260,14 @@ def save_public_checks(
             "observed": at,
             "checked": previous_check if result.outcome is Outcome.STUCK else at,
         }
-        gap = isinstance(previous, datetime) and (
-            previous.replace(tzinfo=UTC) < previous_sweep
+        late = isinstance(previous, datetime) and at - previous > CHECK_FRESHNESS
+        gap = (
+            isinstance(previous, datetime) and previous.replace(tzinfo=UTC) < previous_sweep
             if isinstance(target, ManagedTarget) and previous_sweep is not None
-            else at - previous > CHECK_FRESHNESS
+            else late
         )
-        if not isinstance(target, ManagedTarget) and (
-            not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK)
-        ):
-            new.append(values | {"previous_observed": previous if same else False})
+        if not row or not same or is_change(row, result) or late:
+            new.append(values | {"previous_observed": previous})
         if (
             row
             and same
@@ -575,14 +624,16 @@ def managed_check(
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
     if waiting and not address_down(check):
         return ManagedCheck(Outcome.STUCK, waiting, check.at)
-    if not waiting and (lane.a_move_is_at_work or (address and address.shows_back_soon_page)):
-        return ManagedCheck(Outcome.STUCK, at=check.at)
+    if not waiting and lane.a_move_is_at_work:
+        return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
+    if not waiting and address and address.shows_back_soon_page:
+        return ManagedCheck(Outcome.STUCK, SHOWS_BACK_SOON, check.at)
     owner = snapshot.owners.get((lane.product, lane.lane, str(active.generation))) if active else None
     generation = active.generation if active and owner == number and isinstance(active.generation, str) else None
     if active and active.state is InstanceState.PAUSED:
         return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
     if address_down(check):
-        return ManagedCheck(Outcome.DOWN, at=check.at, generation=generation)
+        return ManagedCheck(Outcome.DOWN, SITE_UNREACHABLE, check.at, generation)
     if check.serving:
         if jobs_off(check):
             return ManagedCheck(Outcome.STUCK, JOBS_OFF, check.at, generation)
@@ -718,16 +769,24 @@ def request_problem(
     )
 
 
+def waits_on_a_person(move: MoveRequest) -> Surface | None:
+    if was_set_aside(move):
+        return Surface("Waiting", why_not_started(move), move.ids[0], str(move.next_actor))
+    if move.waiting_for == HOST_OPERATOR and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    return Surface("Waiting", "Updates are paused.", move.ids[0], "Director") if move.error == RELEASE_HELD else None
+
+
 def move_surface(move: MoveRequest) -> Surface | None:
-    from .release_start import waits_until
-    from .store import waits_for_release_window
+    from .release_schedule import waits_until
+    from .store import waits_for_release_window, waits_for_room
 
     if not move:
         return None
-    if move.waiting_for == HOST_OPERATOR and executor_running():
-        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
-    if move.error == RELEASE_HELD:
-        return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
+    if waits := waits_on_a_person(move):
+        return waits
+    if (waits_for_room(move) and executor_running()) or (waits_for_other_backup(move) and not move.overdue):
+        return Surface("Waiting", move.error or "", move.ids[0])
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
@@ -735,7 +794,7 @@ def move_surface(move: MoveRequest) -> Surface | None:
             return request_problem("Stuck", move)
         return Surface("Scheduled", move.client_progress or "", move.ids[0])
     starting = is_unopened_release(move)
-    if starting and (at := waits_until(move["product_id"], move)):
+    if starting and (at := waits_until(move)):
         return Surface("Scheduled", f"Goes live {client_time(move['release_client_id'], at)}.", move.ids[0])
     if starting or (move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH)):
         return Surface("Deploying")
@@ -1048,9 +1107,9 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
             action_model = env.ref("launchplane.action_needs_you")
             if viewer:
                 action_model = action_model.sudo()
-            action = action_model.read(["context", "domain", "name", "path", "res_model", "target", "type", "views"])[0]
+            action = action_model.read(["context", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
-            domain = fields.Domain(literal_eval(action["domain"])) & scope
+            domain = fields.Domain("waiting_on", "=", "you") & scope
             # noinspection PyProtectedMember
             groups = cast(
                 list[tuple[Product, int, int]],
@@ -1062,7 +1121,7 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
     return {
         "total": sum(count for _, count, _ in groups),
         "by_product": {product.id: {"count": count, "first": first} for product, count, first in groups if product},
-        "action": {**action, "domain": list(domain)},
+        "action": {**action, "domain": list(scope)},
     }
 
 

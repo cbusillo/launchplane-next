@@ -1,15 +1,17 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
 from unittest.mock import create_autospec, patch
 
+from odoo import fields
 from odoo.exceptions import ValidationError
 from odoo.tests import TransactionCase
 
 import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
+from launchplane.instance import DataSet, InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Refused, Stands
@@ -19,7 +21,7 @@ from launchplane.workflow import Publisher
 from .. import requests as request_model
 from .. import store
 from ..reports import Product as ProductRecord
-from ..requests import applied_to_lane, records
+from ..requests import LaneRegistration, applied_to_lane, records
 from .test_release_reviews import ODOO_DESCRIPTION
 
 
@@ -445,15 +447,6 @@ class TestPublishing(TransactionCase):
         with self.raises(Refused):
             self.event_move(asked.lane)
 
-    def test_cancelled_first_starts_release_preview_slots_without_bypassing_the_limit_on_retry(self) -> None:
-        for number in range(1, store.PREVIEW_LIMIT + 1):
-            request = self.event_move(f"preview-{number}")
-            self.store.cancel(request.id, self.env.uid)
-        for number in range(1, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{100 + number}")
-        with self.raises(Refused):
-            self.event_move("preview-1", run=8)
-
     def test_an_open_cancelled_preview_is_still_checked_for_closure_without_restarting_the_same_publication(self) -> None:
         first = self.event_move("preview-1")
         self.store.cancel(first.id, self.env.uid)
@@ -462,13 +455,13 @@ class TestPublishing(TransactionCase):
             self.event_move(first.lane)
         self.assertEqual(self.event_move(first.lane, run=8).run, 8)
 
-    def test_a_source_wake_admits_a_new_preview_before_retrying_unswitched_first_starts(self) -> None:
+    def test_every_open_change_gets_a_preview_and_a_failed_start_is_tried_again(self) -> None:
         from threading import Event
         from unittest.mock import MagicMock
 
         from .. import event_intake
 
-        numbers = range(1, store.PREVIEW_LIMIT + 1)
+        numbers = range(1, 8)
         for number in numbers:
             move = self.event_move(f"preview-{number}")
             records(self.env, store.MoveRequest).browse(move.id).record_end(Stands.FAILED, {"release_verdict": "none"})
@@ -489,38 +482,59 @@ class TestPublishing(TransactionCase):
             patch.object(event_intake, "admit_event", side_effect=deliver),
         ):
             reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
-        self.assertTrue(reason)
-        self.assertIn("preview-100", admitted)
-        self.assertEqual(len(admitted), store.PREVIEW_LIMIT)
+        self.assertFalse(reason)
+        self.assertCountEqual(admitted, [f"preview-{number}" for number in (*numbers, 100)])
 
-    def test_a_failed_switch_that_committed_still_occupies_its_preview_slot(self) -> None:
-        first = self.event_move("preview-1")
-        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "failed", "release_verdict": "committed"})
-        for number in range(2, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{number}")
-        with self.raises(Refused):
-            self.event_move("preview-100")
+    def test_a_preview_nobody_remembers_is_found_on_its_server_and_removed_once_its_change_closed(self) -> None:
+        from threading import Event
+        from unittest.mock import MagicMock
 
-    def test_cancelling_an_update_keeps_the_serving_previews_slot(self) -> None:
-        first = self.event_move("preview-1")
-        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "done"})
-        update = self.event_move(first.lane, run=8)
-        self.store.cancel(update.id, self.env.uid)
-        for number in range(2, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{number}")
-        with self.raises(Refused):
-            self.event_move("preview-100")
+        from launchplane.docker_answers import ContainerHostError
 
-    def test_source_preview_limit_counts_waiting_previews_and_releases_retired_slots(self) -> None:
-        from ..requests import MoveRequest
+        from .. import event_intake
+        from ..hosts import default_host_record
 
-        for number in range(1, store.PREVIEW_LIMIT + 1):
-            self.event_move(f"preview-{number}")
-        with self.raises(Refused):
-            self.event_move("preview-100")
-        retired = self.event_move("preview-1", work=Work.RETIRE)
-        records(self.env, MoveRequest).browse(retired.id).write({"stands": "done"})
-        self.assertEqual(self.event_move("preview-100").lane, "preview-100")
+        self.event_move("preview-5")
+        server = default_host_record(self.env).id
+        holds, silent = MagicMock(id=server), MagicMock(id=0)
+        holds.connect.return_value.previews_of.return_value = {5, 41, 42}
+        silent.connect.side_effect = ContainerHostError("Fixture")
+        git = MagicMock()
+        git.source = Publisher(**self.source)
+        wake = event_intake.Wake(self.source["repository"], 1, "wake")
+        lanes = fields.Domain([("product_id", "=", self.site.id), ("name", "=like", "preview-4_")])
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "reader", return_value=nullcontext(MagicMock())),
+            patch.object(event_intake, "EventSource", return_value=git),
+            patch.object(event_intake, "waiting_hosts", return_value=[silent, holds]),
+            patch.object(event_intake, "admit_event") as admit,
+        ):
+            git.previews.side_effect = GitHostError("GitHub does not answer.")
+            self.assertTrue(event_intake.reconcile(self.env.registry, wake, Event()))
+            self.assertFalse(records(self.env, LaneRegistration).search(lanes))
+            admit.assert_not_called()
+            git.previews.side_effect = None
+            git.previews.return_value = git_host.PreviewChanges([], {41}, {42})
+            event_intake.reconcile(self.env.registry, wake, Event())
+        git.previews.assert_called_with({5, 41, 42})
+        self.assertEqual([call.args[-2:] for call in admit.call_args_list], [("preview-41", None)])
+        found = records(self.env, LaneRegistration).search(lanes)
+        self.assertEqual((found.name, found["host_id"].id), ("preview-41", server))
+
+    def test_data_left_without_its_preview_is_asked_to_go_once(self) -> None:
+        asked = Asked(product="site", lane="preview-41", work=Work.RETIRE)
+        nothing = LaneReading("site", asked.lane, LaneRoute(None, None))
+        requests = records(self.env, store.MoveRequest)
+        with self.raises(store.EventUnchanged):
+            store.check_event(self.env, self.site, asked, None, nothing, requests.browse())
+        left = DataSet(product="site", lane=asked.lane, data_set="d1", networks=(), volumes=("d1",), databases=())
+        holding = replace(nothing, data_sets=(left,))
+        store.check_event(self.env, self.site, asked, None, holding, requests.browse())
+        place = {"product_id": self.site.id, "product": "site", "lane": asked.lane, "work": Work.RETIRE, "stands": Stands.DONE}
+        requests.create(place | {"host_id": self.site["host_id"].id, "asked_by": store.EVENT_ACTOR})
+        with self.raises(store.EventUnchanged):
+            store.check_event(self.env, self.site, asked, None, holding, requests.browse())
 
     def test_repository_wake_reconciles_all_open_or_registered_previews(self) -> None:
         from threading import Event
@@ -885,6 +899,31 @@ class TestPublishing(TransactionCase):
             event_intake.keep_testing_newest(self.env.registry, Event())
         self.assertFalse(refused.testing_refused)
 
+    def _edited_long_ago(self) -> None:
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE launchplane_product SET write_date = write_date - interval '1 hour'")  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+
+    def test_a_site_that_comes_back_from_the_archive_is_looked_at_without_waiting_for_an_event(self) -> None:
+        from threading import Event
+
+        from .. import event_intake
+
+        wakes = records(self.env, event_intake.SourceWake)
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "has_reader", return_value=True),
+            patch.object(git_host, "newest_update", return_value=None),
+            patch.object(git_host, "reader"),
+            patch.object(git_host, "repository_id", return_value=12),
+        ):
+            for active, woken in ((True, False), (False, False), (True, True)):
+                self.site["active"] = active
+                if not woken:
+                    self._edited_long_ago()
+                event_intake.keep_testing_newest(self.env.registry, Event())
+                self.assertEqual(bool(wakes.search_count([("repository", "=", self.source["repository"])])), woken)
+
     def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
         from threading import Event
 
@@ -892,6 +931,7 @@ class TestPublishing(TransactionCase):
 
         wakes = records(self.env, event_intake.SourceWake)
         stopped, woken = Event(), list[bool]()
+        self._edited_long_ago()
 
         def next_look(_seconds: float) -> None:
             woken.append(bool(wakes.search([("repository", "=", self.source["repository"])])))
@@ -919,3 +959,4 @@ class TestPublishing(TransactionCase):
             gone.unlink()
             event_intake.follow_main(self.env.registry, number)
             event_intake.keep_refusal(self.env.registry, number, "GitHub did not answer.")
+            self.assertFalse(event_intake.was_just_edited(self.products.browse(number)))

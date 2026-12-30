@@ -1,18 +1,22 @@
 import io
 import json
+import shlex
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from threading import Event
+from typing import Any
+from unittest.mock import Mock
 
 import httpx2
 import pytest
 from githubkit import GitHub
 
+from launchplane.git_host import GitHostError
 from tests import hosted_bed_plan, release_evidence
-from tests.nightly_results import group_plan_file
 from tests.recorded_git_host import RUN, answers, publishing_job
-from tests.release_evidence import CI_WORKFLOW, DNS_MODULE, HOSTED_WORKFLOW, REPOSITORY, verified_results
+from tests.release_evidence import CI_WORKFLOW, DNS_MODULE, HOSTED_WORKFLOW, REPOSITORY, GitHubHalf, SignedInReads
 
 HOSTED = "tests/test_bed_example.py::test_hosted"
 DNS = f"{DNS_MODULE}::test_dns"
@@ -34,9 +38,11 @@ def archive(events: list[dict[str, Any]]) -> bytes:
     return data.getvalue()
 
 
-class Actions(NamedTuple):
-    client: GitHub[Any]
-    collection: Path
+@dataclass
+class Actions:
+    half: GitHubHalf
+    answer: Callable[[httpx2.Request], httpx2.Response]
+    download: Callable[[int], bytes]
     runs: dict[str, dict[str, Any]]
     jobs: dict[int, list[dict[str, Any]]]
     artifacts: dict[int, dict[str, Any]]
@@ -44,14 +50,17 @@ class Actions(NamedTuple):
 
 
 @pytest.fixture
-def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions]:
+def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Actions:
     assignment = tmp_path / "hosted.json"
     assignment.write_text(json.dumps({"ordinary": [HOSTED]}))
     monkeypatch.setattr(hosted_bed_plan, "GROUPS", assignment)
-    collection = tmp_path / "collected.json"
+
+    def clean_checkout(_root: Path, command: str, *_: str) -> str:
+        return SHA if command == "rev-parse" else ""
+
+    monkeypatch.setattr(release_evidence, "git_read", clean_checkout)
     cases: dict[str, list[str]] = {HOSTED: [], DNS: [], SERVER: []}
-    collection.write_text(json.dumps(cases))
-    group_plan_file(collection).write_text(json.dumps({node.partition("::")[0]: [node] for node in cases}))
+    half = GitHubHalf(SHA, cases, {node.partition("::")[0]: [node] for node in cases}, tmp_path / "reader")
 
     runs: dict[str, dict[str, Any]] = {}
     jobs: dict[int, list[dict[str, Any]]] = {}
@@ -79,6 +88,8 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
         jobs[number] = [job]
         if workflow == HOSTED_WORKFLOW:
             jobs[number].append(job | {"id": number + 100, "name": "hosted-bed-plan", "steps": []})
+        else:
+            jobs[number].append(publishing_job(run, f"sha256:{'5' * 64}") | {"id": number + 100})
         reports[number] = archive(passed(node))
         artifacts[number] = {
             "id": number,
@@ -110,22 +121,42 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Actions
             assert request.url.params["head_sha"] == SHA
             assert request.url.params["branch"] == "main"
             assert request.url.params["event"] == "push"
-            return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [selected]})
+            found = [selected] if selected["head_sha"] else []
+            return httpx2.Response(200, json={"total_count": len(found), "workflow_runs": found})
         requested_id = int(route[1])
+        if route[0] == "artifacts":
+            return httpx2.Response(200, content=actions.download(requested_id))
         if route[2:] == ["artifacts"]:
             listed = [artifact for artifact in artifacts.values() if artifact["workflow_run"]["id"] == requested_id]
             return httpx2.Response(200, json={"total_count": len(listed), "artifacts": listed})
-        if route[2:] == ["jobs"]:
-            assert request.url.params["filter"] == "all"
-            return httpx2.Response(200, json={"total_count": len(jobs[requested_id]), "jobs": jobs[requested_id]})
-        return httpx2.Response(200, json=next(entry for entry in runs.values() if entry["id"] == requested_id))
+        found_run = next(entry for entry in runs.values() if entry["id"] == requested_id)
+        if route[-1] == "jobs":
+            every = request.url.params.get("filter") == "all"
+            listed = [each for each in jobs[requested_id] if every or each["run_attempt"] == found_run["run_attempt"]]
+            return httpx2.Response(200, json={"total_count": len(listed), "jobs": listed})
+        return httpx2.Response(200, json=found_run)
 
-    with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
-        yield Actions(client, collection, runs, jobs, artifacts, reports)
+    actions = Actions(half, respond, reports.__getitem__, runs, jobs, artifacts, reports)
+
+    def transport(_reader: Path) -> httpx2.MockTransport:
+        return httpx2.MockTransport(lambda request: actions.answer(request))
+
+    monkeypatch.setattr(release_evidence, "SignedInReads", transport)
+    return actions
 
 
 def qualifying(actions: Actions, downloaded: Callable[[int], bytes] | None = None) -> dict[str, str | None]:
-    return verified_results(actions.client, downloaded or actions.reports.__getitem__, SHA, actions.collection)
+    actions.download = downloaded or actions.download
+    with GitHub(transport=httpx2.MockTransport(actions.answer), http_cache=False, auto_retry=False) as client:
+        return actions.half.verify(client)[0]
+
+
+def later(change: Callable[[], object]) -> Mock:
+    def wait(_seconds: float) -> bool:
+        change()
+        return False
+
+    return Mock(spec=Event, wait=Mock(side_effect=wait))
 
 
 def test_only_assigned_cases_count_and_the_same_good_run_can_be_read_twice(actions: Actions) -> None:
@@ -220,10 +251,8 @@ def test_ordinary_ci_cannot_replace_a_dns_case_with_a_different_pass(actions: Ac
 
 
 def test_an_independently_collected_optional_skip_keeps_its_named_reason(actions: Actions) -> None:
-    cases = json.loads(actions.collection.read_text())
     reason = "example optional fixture"
-    cases[HOSTED] = [reason]
-    actions.collection.write_text(json.dumps(cases))
+    actions.half.collection[HOSTED] = [reason]
     setup, _, teardown = passed(HOSTED)
     setup.update(outcome="skipped", longrepr=["file", 1, f"Skipped: {reason}"])
     actions.reports[1] = archive([setup, teardown])
@@ -266,3 +295,170 @@ def test_a_failed_planner_is_reported_before_missing_matrix_results(actions: Act
         qualifying(actions, lambda _: pytest.fail("A failed plan must not read artifacts."))
     assert HOSTED not in str(refused.value)
     assert str(actions.runs[HOSTED_WORKFLOW]["id"]) in str(refused.value)
+
+
+def fail_case(actions: Actions, workflow: str) -> str:
+    run = actions.runs[workflow]
+    number, node = run["id"], HOSTED if workflow == HOSTED_WORKFLOW else DNS
+    run["conclusion"] = actions.jobs[number][0]["conclusion"] = "failure"
+    events = passed(node)
+    events[1]["outcome"] = "failed"
+    actions.reports[number] = archive(events)
+    return node
+
+
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize(("failing", "other"), [(HOSTED_WORKFLOW, CI_WORKFLOW), (CI_WORKFLOW, HOSTED_WORKFLOW)])
+def test_a_failed_case_ends_the_watch_while_other_github_work_is_unfinished(
+    actions: Actions, failing: str, other: str, finished: bool
+) -> None:
+    node = fail_case(actions, failing)
+    actions.runs[other].update(status="in_progress", conclusion=None)
+    if not finished:
+        actions.runs[failing].update(status="in_progress", conclusion=None)
+    with pytest.raises(ValueError) as refused:
+        actions.half.watch(later(lambda: pytest.fail("The failure was already there on the first look.")))
+    assert repr(node) in str(refused.value) and "('call', 'failed')" in str(refused.value)
+
+
+def test_a_failed_run_never_counts_when_only_its_earlier_passing_jobs_are_listed(actions: Actions) -> None:
+    actions.runs[HOSTED_WORKFLOW].update(run_attempt=2, conclusion="failure")
+    with pytest.raises(ValueError, match=HOSTED_WORKFLOW):
+        actions.half.watch(later(lambda: pytest.fail("The run had already ended.")))
+    with pytest.raises(ValueError, match=HOSTED_WORKFLOW):
+        qualifying(actions)
+
+
+def test_a_failed_image_job_ends_the_watch(actions: Actions) -> None:
+    actions.jobs[2][1]["conclusion"] = "failure"
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    with pytest.raises(ValueError, match="publish-production"):
+        actions.half.watch(later(lambda: pytest.fail("The failure was already there on the first look.")))
+
+
+@pytest.mark.parametrize("problem", ["not started", "running", "rerunning", "unreachable"])
+def test_the_watch_waits_out_work_that_can_still_pass(actions: Actions, problem: str) -> None:
+    run, answer = actions.runs[HOSTED_WORKFLOW], actions.answer
+    before = dict(run)
+    if problem == "not started":
+        run["head_sha"] = ""
+    elif problem == "unreachable":
+        actions.answer = Mock(side_effect=httpx2.ConnectError("no route"))
+    else:
+        run.update(status="in_progress", conclusion=None)
+    if problem == "rerunning":
+        actions.jobs[1][0]["conclusion"] = "failure"
+        run["run_attempt"] = 2
+
+    def finish() -> None:
+        run.update(before)
+        actions.answer = answer
+        actions.jobs[1][0]["conclusion"] = "success"
+
+    stopped = later(finish)
+    actions.half.watch(stopped)
+    stopped.wait.assert_called_once()
+
+
+def test_the_watch_reads_past_a_job_that_is_still_running_to_one_that_failed(actions: Actions) -> None:
+    recorded = json.loads((Path(__file__).parent / "answers/git_host/running-job.json").read_text())
+    assigned = actions.jobs[1][0]
+    actions.jobs[1][0] = recorded | {field: assigned[field] for field in ("name", "run_id", "head_sha", "head_branch")}
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    with pytest.raises(InterruptedError):
+        actions.half.watch(Mock(spec=Event, wait=Mock(side_effect=InterruptedError)))
+    node = fail_case(actions, CI_WORKFLOW)
+    with pytest.raises(ValueError, match="'failed'") as refused:
+        actions.half.watch(later(lambda: pytest.fail("The failure was already there.")))
+    assert repr(node) in str(refused.value)
+
+
+@pytest.mark.parametrize("problem", ["steps left pending", "report unreachable"])
+def test_a_failed_job_ends_the_watch_when_its_report_cannot_be_read(actions: Actions, problem: str) -> None:
+    job = actions.jobs[1][0]
+    job["conclusion"] = "failure"
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    if problem == "steps left pending":
+        job["steps"] = [job["steps"][0] | {"status": "pending", "conclusion": None}]
+    else:
+        actions.download = Mock(side_effect=httpx2.ConnectError("no route"))
+    with pytest.raises(ValueError) as refused:
+        actions.half.watch(later(lambda: pytest.fail("The failure was already there.")))
+    assert job["name"] in str(refused.value)
+
+
+def test_the_watch_gives_up_at_its_deadline_and_says_what_was_unfinished(actions: Actions) -> None:
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    actions.half.deadline = 0.0
+    with pytest.raises(ValueError, match=HOSTED_WORKFLOW):
+        actions.half.watch(later(lambda: pytest.fail("The deadline had passed.")))
+
+
+def test_the_final_check_outlasts_a_lost_connection_during_a_report(actions: Actions) -> None:
+    def lose_connection(_artifact: int) -> bytes:
+        raise httpx2.ConnectError("no route")
+
+    def reconnect() -> None:
+        actions.download = actions.reports.__getitem__
+
+    actions.download = lose_connection
+    results, build = actions.half.keep_asking(actions.half.verify, later(reconnect))
+    assert results == {HOSTED: None, DNS: None}
+    assert (build.run, build.attempt) == (actions.runs[CI_WORKFLOW]["id"], 1)
+
+
+def test_passed_cases_without_a_published_image_cannot_qualify(actions: Actions) -> None:
+    actions.jobs[2].pop()
+    with pytest.raises(GitHostError):
+        qualifying(actions)
+
+
+def test_a_failed_rerun_on_a_later_page_is_not_hidden_by_an_earlier_pass(actions: Actions, tmp_path: Path) -> None:
+    old = actions.jobs[1][0]
+    failed = old | {"id": 3, "run_attempt": 2, "conclusion": "failure"}
+    run = actions.runs[HOSTED_WORKFLOW] | {"run_attempt": 2}
+    replies = {
+        "2": {"total_count": 3, "jobs": [failed]},
+        "jobs": {"total_count": 3, "jobs": actions.jobs[1]},
+        "runs": {"total_count": 1, "workflow_runs": [run]},
+        "artifacts": {"total_count": 1, "artifacts": [actions.artifacts[1]]},
+        "report": None,
+        "run": run,
+    }
+    for name, answer in replies.items():
+        head = "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n"
+        if name == "jobs":
+            head += 'Link: <https://api.github.com/jobs?page=2>; rel="next"\r\n'
+        body = json.dumps(answer).encode() if answer else actions.reports[1]
+        (tmp_path / name).write_bytes(f"{head}\r\n".encode() + body)
+    reader = tmp_path / "reader"
+    folder = shlex.quote(str(tmp_path))
+    reader.write_text(
+        f"""#!/bin/sh
+case " $* " in *" --include "*) ;; *) exit 1 ;; esac
+for path; do :; done
+case "$path" in
+*jobs?page=2) cat {folder}/2 ;;
+*/jobs*) cat {folder}/jobs ;;
+*/workflows/*) cat {folder}/runs ;;
+*/zip) cat {folder}/report ;;
+*/artifacts*) cat {folder}/artifacts ;;
+*) cat {folder}/run ;;
+esac
+"""
+    )
+    reader.chmod(0o755)
+    expected = actions.half.jobs[HOSTED_WORKFLOW]
+    with (
+        GitHub(transport=SignedInReads(reader), http_cache=False, auto_retry=False) as client,
+        pytest.raises(ValueError, match="attempt 2"),
+    ):
+        release_evidence.workflow_results(client, SHA, HOSTED_WORKFLOW, expected, actions.half.collection)
+
+
+def test_a_failed_read_says_what_the_reader_said(tmp_path: Path) -> None:
+    reader = tmp_path / "reader"
+    reader.write_text("#!/bin/sh\necho 'no access for this app' >&2\nexit 1\n")
+    reader.chmod(0o755)
+    with pytest.raises(httpx2.ConnectError, match="no access for this app"):
+        SignedInReads(reader).handle_request(httpx2.Request("GET", "https://api.github.com/user"))

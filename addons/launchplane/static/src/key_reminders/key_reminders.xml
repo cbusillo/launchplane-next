@@ -21,12 +21,18 @@
 
     <t t-name="launchplane.QuestionList" t-inherit="web.ListView" t-inherit-mode="primary">
         <xpath expr="//t[@t-component='this.props.Renderer']" position="before">
-            <KeyReminders t-if="this.props.context.launchplane_key_reminders"/>
+            <KeyReminders t-if="this.props.context.launchplane_needs_you"/>
+        </xpath>
+        <xpath expr="//t[@t-component='this.props.Renderer']" position="attributes">
+            <attribute name="noContentHelp">this.props.context.launchplane_needs_you ? this.props.info.noContentHelp : undefined</attribute>
         </xpath>
     </t>
     <t t-name="launchplane.QuestionKanban" t-inherit="web.KanbanView" t-inherit-mode="primary">
         <xpath expr="//t[@t-component='this.props.Renderer']" position="before">
-            <KeyReminders t-if="this.props.context.launchplane_key_reminders"/>
+            <KeyReminders t-if="this.props.context.launchplane_needs_you"/>
+        </xpath>
+        <xpath expr="//t[@t-component='this.props.Renderer']" position="attributes">
+            <attribute name="noContentHelp">this.props.context.launchplane_needs_you ? this.props.info.noContentHelp : undefined</attribute>
         </xpath>
     </t>
 </templates>

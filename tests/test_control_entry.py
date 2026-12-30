@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from io import StringIO
 from os import EX_TEMPFAIL
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -116,6 +117,8 @@ def test_control_unit_retries_without_logging_host_error_details(
     with (
         patch.object(control_entry, "STATE", state),
         patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
+        patch.object(control_entry.sys, "stdin", StringIO("{}\n{}\n")),
+        patch.object(control_entry, "ControlRoles"),
         patch.object(control_entry.docker, "DockerClient"),
         patch.object(control_entry, "ContainerHost"),
         patch.object(control_entry, "installed_control"),
@@ -274,6 +277,26 @@ def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> No
         "wait",
         {"generation": "fixture-request", "reason": str(error), "actor": "Control administrator"},
     )
+
+
+def test_a_control_failure_can_be_recorded_while_the_earlier_worker_is_down() -> None:
+    control = Mock()
+    control.host.prove_control_roles.side_effect = ContainerHostRefused("The earlier worker is stopped.")
+    control.request.return_value = {"request": 42}
+    result = ControlResult(
+        MoveResult(
+            product="launchplane",
+            lane="production",
+            build="control:qualified",
+            web_address=control_entry.ADDRESS,
+            outcome=Outcome.NOT_UPDATED,
+            container_receiving_visitors="earlier",
+        ),
+        None,
+    )
+
+    assert control_entry.record_result(control, "fixture-request", result, Verdict.NONE) == control.request.return_value
+    assert control.request.call_args.args[1] == "finish"
 
 
 def test_control_stop_behind_the_closed_door_keeps_the_failure_for_the_administrator() -> None:

@@ -28,7 +28,10 @@ access_admin_attach_host,Administrator attaches prepared hosts,launchplane.host,
 access_admin_changes,Administrator reads and merges a site's open changes,launchplane.change,base.group_system,crud,"[('create_uid', '=', user.id)]"
 access_admin_site_power,Administrator gives a site more power,launchplane.site.power,base.group_system,cr,
 access_admin_site_slow,Administrator reads why a site is slow,launchplane.site.slow,base.group_system,cr,
+access_admin_uptime,Administrator reads when a site went down and came back,launchplane.public.check,base.group_system,r,
 access_admin_release_start,Administrator releases an update,launchplane.release.start,base.group_system,cru,
+access_admin_release_schedule,Administrator changes when a release goes live,launchplane.release.schedule,base.group_system,cru,"[('create_uid', '=', user.id)]"
+access_client_release_schedule,Client changes when their release goes live,launchplane.release.schedule,launchplane.group_client,cru,"[('create_uid', '=', user.id)]"
 access_staff_hosts,Staff reads hosts,launchplane.host,launchplane.group_staff,r,
 access_agent_hosts,Seat reads hosts,launchplane.host,launchplane.group_agent,r,
 access_client_hosts,Client reads hosts with visible products,launchplane.host,launchplane.group_client,r,
@@ -42,3 +45,7 @@ access_watch_requests,Watch reads requests,launchplane.request,launchplane.group
 access_watch_backups,Watch reads backup evidence,launchplane.backup,launchplane.group_watch_viewer,r,
 access_watch_hosts,Watch reads hosts,launchplane.host,launchplane.group_watch_viewer,r,
 access_agent_assistant_waits,Seat reads who is waiting,launchplane.assistant.wait,launchplane.group_agent,r,"[('product_id', 'access', 'read')]"
+access_client_questions,Client reads what they are asked,launchplane.client.question,launchplane.group_client,r,"[('client_id', '=', user.partner_id.id), ('product_id', 'access', 'read')]"
+access_admin_urgent_questions,Administrator reads an urgent fix they are asked about,launchplane.client.question,base.group_system,r,"[('client_id', '=', user.partner_id.id), ('kind', '=', 'urgent')]"
+access_client_answers,Client answers a question,launchplane.client.answer,launchplane.group_client,cru,"[('create_uid', '=', user.id)]"
+access_admin_answers,Administrator answers an urgent fix,launchplane.client.answer,base.group_system,cru,"[('create_uid', '=', user.id)]"

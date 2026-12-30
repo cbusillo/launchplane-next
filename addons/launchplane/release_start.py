@@ -2,7 +2,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
-from typing import Any
+from typing import Any, cast
 
 from odoo import fields, models
 from odoo.exceptions import UserError
@@ -20,28 +20,31 @@ from launchplane.running import InstanceAnswer
 from .home import LaneCheck, observe
 from .hosts import lane_host
 from .inventory import InventoryUnavailable, read_from_host
-from .merges import client_note, first_line
+from .merges import NOTHING_TO_TEST, client_note, first_line
 from .moves import admit_request
 from .people import visible_products
 from .provenance import testing_description
 from .recovery import (
     ACTIVE,
-    eastern,
     next_release_request,
     observed_move,
     offline_line,
     open_form,
     opened_release,
+    rejection_line,
 )
 from .release_reviews import can_retry_before_switch, decision_request, last_switch, review_expired
-from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import MoveRequest, is_unopened_release, records
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, has_standing_acceptance
+from .release_time import ReleaseTime, planned_release, replacing_line, time_ahead, time_choice
+from .reports import FIRST_LIVE_RELEASE, LIVE, Product
+from .requests import MoveRequest, client_time, records
+from .reviews import ReleaseReview, current_review, has_standing_acceptance, was_told
+from .rollback import signed_in_director
 from .store import (
     RequestStore,
     automatic_request,
     build_due_for_check,
     checks_of,
+    is_planned,
     is_testing_held,
     last_testing_move,
     passed_check,
@@ -49,10 +52,10 @@ from .store import (
 )
 
 RELEASE_LANES = ("testing", "production")
-NOTHING_TO_TEST = "nothing for the client to test"
 FIRST_LIVE = "The version running now."
 UNSURE = "Can't check for a new version."
 BEING_TESTED = "The new version is being tested."
+CANNOT_TEST = "Can't test the new version."
 
 
 @dataclass(frozen=True)
@@ -131,69 +134,32 @@ def asks_client(product: Product, build: str) -> bool:
     return not has_standing_acceptance(product) and not standing_answer(product, build)
 
 
-def planned_release(product: Product, build: str) -> datetime | None:
-    planned = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
-    now = datetime.now(UTC)
-    review = standing_answer(product, build) or records(product.env(su=True), ReleaseReview).new(planned)
-    at = review._release_at(now)  # pyright: ignore[reportPrivateUsage]
-    return at if at > now else None
-
-
-# The worker sets the time when it picks the release up. Until then this tells it by the same rule.
-def waits_until(product: Product, row: MoveRequest) -> datetime | None:
-    if row.stands != Stands.WAITING or row.lane != "production" or row["attempt_ids"]:
-        return None
-    now = datetime.now(UTC)
-    try:
-        at = planned_release(product, str(row.build)) if is_unopened_release(row) else RequestStore.next_release_at(row.sudo(), now)
-    except Refused:
-        return None
-    return at.replace(tzinfo=None) if at and at > now else None
+def client_time_ahead(product: Product, build: str) -> datetime | None:
+    answered = standing_answer(product, build)
+    return time_ahead(decision_request(answered)) if answered else None
 
 
 def describe_press(product: Product, build: str, *, running: bool) -> str:
+    client = product["client_id"]
     if asks_client(product, build):
-        return f"Asks {product['client_id'].name} to accept it."
-    offline = offline_line(product) if running else ""
-    try:
-        at = planned_release(product, build)
-    except Refused as refusal:
-        return str(refusal)
-    if at is None:
-        return offline
-    later = f"Waits for after hours and goes live {eastern(at, show_date=True)}."
-    return f"{later} {offline.removesuffix('.')} then." if offline else later
-
-
-# What the window tells about pressing. If it no longer holds, the press starts nothing.
-def press_terms(product: Product, build: str) -> dict[str, object]:
-    asks = asks_client(product, build)
-    try:
-        at = None if asks else planned_release(product, build)
-    except Refused:
-        at = None
-    planned = at.replace(tzinfo=None, microsecond=0) if at else False
-    return {"asks_client": asks, "lacks_hours": lacks_release_hours(product), "planned_for": planned}
-
-
-def lacks_release_hours(product: Product) -> bool:
-    client = product["client_id"].sudo()
-    chosen = client["launchplane_release_calendar_id"] or client["launchplane_release_any_time"]
-    return has_standing_acceptance(product) and product.production_use != PRELAUNCH and not chosen
+        return f"Asks {client.name} to accept it."
+    at = client_time_ahead(product, build)
+    kept = f"Goes live {client_time(client, at)}, as {client.name} chose." if at else ""
+    return " ".join(filter(None, (kept, offline_line(product) if running else "", replacing_line(product))))
 
 
 def is_unchanged(review: ReleaseReview) -> bool:
     changed = was_review_testing_replaced(review) or last_switch(review["product_id"]) > (review["baseline_id"].id or 0)
-    return not review.decision and not review_expired(review) and not changed
+    return bool(review["product_id"].active) and not review.decision and not review_expired(review) and not changed
 
 
 def can_still_answer(review: ReleaseReview) -> bool:
-    return bool(review["notice_id"]) and is_unchanged(review)
+    return was_told(review) and is_unchanged(review)
 
 
-def was_rejected(product: Product, build: str) -> bool:
+def rejection(product: Product, build: str) -> ReleaseReview:
     asked = {"product_id": product.id, "client_id": product["client_id"].id, "production_use": product.production_use}
-    return records(product.env(su=True), ReleaseReview).new(asked | {"build": build})._was_rejected()  # pyright: ignore[reportPrivateUsage]
+    return records(product.env(su=True), ReleaseReview).new(asked | {"build": build})._rejection()  # pyright: ignore[reportPrivateUsage]
 
 
 def client_answer(product: Product, build: str) -> dict[str, object]:
@@ -249,8 +215,10 @@ def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck 
     description = RequestStore.description(product)
     requests = records(env, MoveRequest)
     nothing_live = live.known and not live.build
-    if description.odoo is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
+    if description.database is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
         return {}
+    if not description.cleans_copies:
+        return {"blocked": CANNOT_TEST}
     serving = observed_move(requests, product, "testing", check)
     testing = testing_description(description, serving)
     if live.instance is None or not isinstance(testing, Description):
@@ -300,7 +268,8 @@ def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, obje
 
 def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
-    if pending := records(product.env, MoveRequest).search(unfinished, order="lane, id desc", limit=1):
+    busy = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
+    if pending := busy.filtered(lambda row: not is_planned(row.sudo()))[:1]:
         return {"blocked": moving_line(pending), "request_id": pending.id}
     return {}
 
@@ -317,8 +286,10 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if not (first_live or (update.newer and update.build != live.build)):
         return {"blocked": "Up to date"}
-    if was_rejected(product, update.build):
-        return {"blocked": RELEASE_REJECTED}
+    if planned_release(product).build == update.build:
+        return {"blocked": "Already planned."}
+    if rejected := rejection(product, update.build):
+        return {"blocked": rejection_line(rejected)}
     if answered := client_answer(product, update.build):
         return answered
     check = read_lane(product, "testing")
@@ -352,36 +323,40 @@ class ReleaseProduct(models.Model):
         if release.get("run") and release["seen"] != self.env.context.get("seen"):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             release["blocked"] = "This changed. Reload the page."
         shown = {name: release.get(name) for name in ("run", "build", "changes", "next_step", "blocked", "key")}
-        dialog = dialogs.create([{"product_id": self.id, **shown, **press_terms(product, str(release.get("build") or ""))}])
+        asks = asks_client(product, str(release.get("build") or ""))
+        picked = client_time_ahead(product, str(release.get("build") or ""))
+        dialog = dialogs.create([{**time_choice(product), **shown, "asks_client": asks, "client_picked": picked}])
         return open_form("launchplane.release.start", dialog.ids[0], "Release this version?") | {"target": "new"}
 
 
 class ReleaseStart(models.TransientModel):
     _name = "launchplane.release.start"
+    _inherit = "launchplane.release.time"
     _description = "Release this version"
 
-    product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade")
+    product_id = fields.Many2one(required=True)
     run = fields.Char(readonly=True)
     build = fields.Char(readonly=True)
     changes = fields.Text(readonly=True)
     next_step = fields.Text(readonly=True)
     blocked = fields.Text(readonly=True)
     asks_client = fields.Boolean(readonly=True)
-    lacks_hours = fields.Boolean(readonly=True)
-    planned_for = fields.Datetime(readonly=True)
+    client_picked = fields.Datetime(readonly=True)
     key = fields.Char(readonly=True)
-
-    def action_hours(self) -> dict[str, Any]:
-        self.ensure_one()
-        view = self.env.ref("launchplane.contact_release_hours").id
-        return open_form("res.partner", self["product_id"]["client_id"].id, "Release hours") | {"views": [(view, "form")]}
 
     def action_start(self) -> dict[str, Any]:
         self.ensure_one()
         if self.blocked or not self.run or not self.key:
             raise UserError(self.blocked or self.env._("Reload the page and press Release."))  # pyright: ignore[reportUnknownMemberType]
         product = records(self.env, Product).browse(self["product_id"].id)
-        if any(self[name] != value for name, value in press_terms(product, str(self.build)).items()):
+        at = self.client_picked or (None if self.asks_client else cast(ReleaseTime, self)._release_at())  # pyright: ignore[reportPrivateUsage]
+        replaces = None if self.asks_client else cast(ReleaseTime, self)._replaces()  # pyright: ignore[reportPrivateUsage]
+        if replaces and not signed_in_director():
+            raise UserError(self.env._("Only the Director can replace a waiting release."))  # pyright: ignore[reportUnknownMemberType]
+        if product.releases_held:
+            raise UserError(self.env._("Updates are paused."))  # pyright: ignore[reportUnknownMemberType]
+        seen = (self.asks_client, self.client_picked or None)
+        if seen != (asks_client(product, str(self.build)), client_time_ahead(product, str(self.build))):
             raise UserError(self.env._("This changed while the window was open. Press Release again."))  # pyright: ignore[reportUnknownMemberType]
         try:
             check, live = read_lane(product, "testing"), read_live(product)
@@ -391,11 +366,20 @@ class ReleaseStart(models.TransientModel):
         if not ready:
             raise UserError(self.env._("Testing changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked = Asked(
-            product=self["product_id"].name, lane="testing", work=Work.MOVE, run=int(self.run), release_changes=self.changes or ""
+            product=self["product_id"].name,
+            lane="testing",
+            work=Work.MOVE,
+            run=int(self.run),
+            release_changes=self.changes or "",
+            release_at=at.replace(tzinfo=UTC) if at else None,
+            release_replaces=replaces,
         )
         reply = admit_request(self.env, asked, self.key, shown_build=str(self.build))
         if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
             raise UserError(json.loads(reply.get_data())["error"])  # pyright: ignore[reportUnknownMemberType]
+        # Another window on the same offer got there first, with its own time.
+        if json.loads(reply.get_data()).get("release_at") != asked.model_dump(mode="json").get("release_at"):  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("Already released from another window. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         return {"type": "ir.actions.act_window_close"}
 
 

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,8 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
                 "base": {"ref": target, "sha": base, "repo": {"id": FIXTURE.repository_id, "default_branch": default}},
                 "head": {"sha": change.head, "repo": {"id": FIXTURE.repository_id}},
                 "title": change.title,
+                "body": None,
+                "user": {"login": "someone"},
                 "state": "open",
                 "draft": False,
                 "merged": False,
@@ -378,6 +381,54 @@ def test_a_check_counts_by_its_newest_run(reported: list[dict[str, object]], pas
         assert MergeHost(client, FIXTURE).checks_passed(BLOCKED) is passed
 
 
+@pytest.mark.parametrize(
+    ("reported", "running"),
+    (
+        (None, False),
+        ([check("build", "FAILURE")], False),
+        ([check("build", "FAILURE"), check("optional", None, workflow=2)], True),
+        ([check("build", None), check("build", run=2)], False),
+        ([check("build"), {"name": "security", "state": "PENDING"}], False),
+    ),
+)
+def test_a_finished_failure_is_told_from_a_check_still_running(reported: list[dict[str, object]] | None, running: bool) -> None:
+    with GitHub(transport=httpx2.MockTransport(partial(answer_checks, reported))) as client:
+        assert MergeHost(client, FIXTURE).checks_running(BLOCKED) is running
+
+
+@pytest.mark.parametrize("status", [202, 403, 422])
+def test_a_branch_update_names_the_exact_head_and_a_refusal_is_told(status: int) -> None:
+    sent: list[tuple[str, str, object]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx2.Response(status, json={"message": "fixture"})
+
+    refusal = nullcontext() if status == 202 else pytest.raises(MergeRefused, match="up to date")
+    with GitHub(transport=httpx2.MockTransport(respond), auto_retry=False) as client, refusal:
+        MergeHost(client, FIXTURE).update_branch(BLOCKED)
+    assert sent == [("PUT", f"{REPOSITORY}/pulls/42/update-branch", {"expected_head_sha": BLOCKED.head})]
+
+
+def test_only_commits_that_merged_the_default_branch_in_count_as_an_update() -> None:
+    reviewed, updated, twice, pushed, other = (letter * 40 for letter in "12345")
+    parents = {updated: [reviewed, BASE], twice: [updated, BASE], pushed: [updated], reviewed: [BASE], other: [reviewed, pushed]}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if "/compare/" in request.url.path:
+            on_main = f"{BASE}..." in request.url.path
+            return httpx2.Response(200, json={"status": "ahead" if on_main else "diverged"})
+        revision = request.url.path.rsplit("/", 1)[-1]
+        commit = {"sha": revision, "tree": {"sha": BASE}, "parents": [{"sha": parent} for parent in parents[revision]]}
+        return httpx2.Response(200, json=commit)
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        answers = [host.was_only_updated(reviewed, head, "main") for head in (updated, twice, pushed, other)]
+        assert answers == [True, True, False, False]
+        assert not host.was_only_updated(pushed, twice, "main")
+
+
 @pytest.mark.parametrize("last", ["SUCCESS", "SKIPPED"])
 def test_a_required_check_on_a_later_page_is_read(last: str) -> None:
     respond = partial(answer_checks, [check("build")], later=[check("security", last)])
@@ -495,6 +546,8 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
     pull = {
         "number": 1,
         "title": "Change",
+        "body": "Notes",
+        "user": {"login": "renovate[bot]"},
         "merged": True,
         "state": "closed",
         "draft": False,
@@ -527,7 +580,9 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
-        host.delete_branch(host.change(1), head)
+        change = host.change(1)
+        assert (change.body, change.author) == ("Notes", "renovate[bot]")
+        host.delete_branch(change, head)
     assert tip == ("0" * 40 if deleted else "c" * 40 if moved else head)
 
 
@@ -580,6 +635,8 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
         assert host.same_change(BASE, head, newer, rebased)
         truncated = True
         assert not host.same_change(BASE, head, newer, rebased)
+        with pytest.raises(GitHostError):
+            host.same_change(BASE, head, newer, rebased, strict=True)
         truncated = False
         files[BASE] = [blob("file", b"A\nB\nA\n")]
         files[head] = [blob("file", b"C\nB\nA\n")]

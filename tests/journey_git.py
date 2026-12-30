@@ -152,7 +152,39 @@ class FixtureGit:
         self.revisions.add(tip)
         self.receipt.record("verified fixture landing", {"change": change, "head": commit, "default": tip})
 
+    # Puts every open change behind, as someone else's merge would.
+    def move_main(self) -> None:
+        number, commit = self.change("main-moves", {"journey-main-moved.txt": f"{self.prefix}\n"})
+        self.publication(commit, "pull_request")
+        self.api(f"pulls/{number}/merge", method="PUT", body={"sha": commit, "merge_method": "merge"})
+        self.confirmed_merge(number, commit)
+
+    # Launchplane adds a commit of its own when it brings a change up to date.
+    def recognize_updates(self) -> None:
+        for number in self.changes:
+            head = str(self.read(f"pulls/{number}")["head"]["sha"])
+            parents = {str(parent["sha"]) for parent in self.read(f"git/commits/{head}")["parents"]}
+            if len(parents) == 2 and parents <= self.revisions:
+                self.revisions.add(head)
+
+    # It updates the approved change and merges it by itself, so nothing before this asks it to.
+    def await_merge(self, change: int, commit: str) -> str:
+        started = monotonic()
+
+        def merged() -> str | None:
+            self.recognize_updates()
+            pull = self.read(f"pulls/{change}")
+            return str(pull["head"]["sha"]) if pull["merged"] else None
+
+        head = wait_for("Launchplane's own update and merge", merged, seconds=1500)
+        if head == commit or head not in self.revisions:
+            raise RuntimeError("The merged head is not the approved change with only the default branch brought in.")
+        self.confirmed_merge(change, head)
+        self.receipt.record("updated and merged by Launchplane", {"approved": commit, "landed": head}, started=started)
+        return head
+
     def restore_starting_files(self) -> None:
+        self.recognize_updates()
         tip = self.tip()
         if self.tree_of(tip) == self.tree:
             return
@@ -176,6 +208,7 @@ class FixtureGit:
         return False
 
     def close_traces(self) -> None:
+        self.recognize_updates()
         refs = self.send(f"git/matching-refs/heads/{self.prefix}")
         if not isinstance(refs, list):
             raise RuntimeError("GitHub did not list this run's refs.")

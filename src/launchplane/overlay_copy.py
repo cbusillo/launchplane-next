@@ -598,16 +598,16 @@ def start_adoption(folder: Path, owner: str, generation: str, receipt: str) -> s
     return "pending"
 
 
-def finish_adoption(folder: Path, owner: str, receipt: str) -> None:
+def finish_adoption(folder: Path, owner: str, receipt: str, parts: set[str]) -> None:
     require_owner(folder, owner)
     plain = folder / "incoming" / "plain"
     if (
         (folder / "plain").exists()
         or plain.is_symlink()
-        or {entry.name for entry in plain.iterdir()} != {"database", "files"}
+        or {entry.name for entry in plain.iterdir()} != parts
         or any(part.is_symlink() or not part.is_dir() for part in plain.iterdir())
     ):
-        raise CopyError("The isolated loader did not leave one database and filestore pair.")
+        raise CopyError("The isolated loader did not leave the expected database and file directories.")
     (folder / "adoption-origin").write_text(receipt)
     run("sync", "-f", str(folder))
     plain.rename(folder / "plain")
@@ -683,8 +683,8 @@ def operate_adoption(command: str, folder: Path, details: list[str]) -> None:
         case "adoption-reset", [owner, generation]:
             prepare_restore(folder, owner, generation)
             (folder / "incoming" / "plain" / "database").mkdir(parents=True)
-        case "adoption-finish", [owner, receipt]:
-            finish_adoption(folder, owner, receipt)
+        case "adoption-finish", [owner, receipt, parts] if parts in ("database", "files"):
+            finish_adoption(folder, owner, receipt, {"database", parts})
         case "adoption-stage", [receipt]:
             overlay_path(folder)
             marker = folder / "checked.tmp"
@@ -745,6 +745,10 @@ def main(arguments: list[str]) -> None:
     if command == "inventory" and len(details) == 1:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
         print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        return
+    if command == "room" and not details:
+        disk = shutil.disk_usage(directory)
+        print(disk.free, disk.total)  # noqa: T201
         return
     if command in ADOPTION_COMMANDS:
         operate_adoption(command, directory / source, details)
