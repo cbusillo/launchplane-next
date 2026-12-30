@@ -1,4 +1,3 @@
-import json
 import os
 import secrets
 from collections.abc import Generator
@@ -17,6 +16,7 @@ from tests.bed import (
     move_lane,
     needs_test_bed,
     odoo_directory,
+    odoo_shell,
     on_control,
     on_scratch,
     request_ended,
@@ -56,7 +56,8 @@ for lane in ("testing", "production"):
         "findings": [each.sentence for each in check.lane.findings], "move": observed_move(model, product, lane, check).id}
 told["target"] = str(hotfix_target(model, product, checks.get((product.id, "testing"))))
 try:
-    told["accepted"] = RequestStore.checked_acceptance(observed_move(model, product, "production", checks.get((product.id, "production")))).id
+    live = observed_move(model, product, "production", checks.get((product.id, "production")))
+    told["accepted"] = RequestStore.checked_acceptance(live).id
 except Exception as error:
     told["accepted"] = repr(error)
 print(json.dumps(told))
@@ -116,7 +117,8 @@ class SitePage:
                 (Path(PICTURES) / "unexpected.txt").write_text(page.locator("body").inner_text())
                 log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
                 (Path(PICTURES) / "odoo.log").write_text(log)
-                (Path(PICTURES) / "why.json").write_text(json.dumps(in_worker(WHY, self.site), indent=1))
+                # Only the web reaches the reader of the servers.
+                (Path(PICTURES) / "why.json").write_text(odoo_shell(f"import json\npayload = [{self.site!r}]\n{WHY}"))
             raise
         return page
 
