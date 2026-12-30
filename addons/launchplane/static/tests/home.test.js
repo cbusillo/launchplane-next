@@ -436,7 +436,7 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     const wait = async (ms) => {
         clock += ms;
         await advanceTime(1000);
-        await advanceFrame();
+        await advanceFrame(3);
     };
     const expectLastAnswers = () => {
         expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
