@@ -1,4 +1,5 @@
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -286,6 +287,32 @@ def test_testing_restore_checks_file_bytes_before_finishing(
             executor.restore(snapshot, "testing", "target", stream)
         assert not (root / "target" / "plain").exists()
         assert not (root / "target" / "restore.json").exists()
+
+
+@pytest.fixture
+def unreadable_copy(tmp_path: Path) -> Generator[Path]:
+    if os.geteuid() == 0:
+        pytest.skip("Root can read every folder.")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "parts").write_text("database")
+    (copy / "keep").touch()
+    copy.chmod(0)
+    yield tmp_path
+    copy.chmod(0o700)
+
+
+def test_a_copy_that_cannot_be_read_is_never_reported_as_absent(unreadable_copy: Path) -> None:
+    assert "Permission denied" in str(overlay_copy.read_inventory_folder(unreadable_copy, "data", "copy").error)
+    assert "Permission denied" in str(overlay_copy.read_inventory_folder(unreadable_copy, "copy", None).error)
+
+
+def test_a_keep_marker_that_cannot_be_read_is_never_reported_as_missing(
+    unreadable_copy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(PermissionError):
+        overlay_copy.main(["kept", str(unreadable_copy), "copy", "copy"])
+    assert not capsys.readouterr().out
 
 
 def test_a_malformed_preview_source_receipt_is_a_refusal_not_a_host_outage() -> None:

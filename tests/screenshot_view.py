@@ -146,6 +146,18 @@ env["launchplane.decision"].with_user(seat).create({
 director_says(questions[2], "How long would the move take?")
 env["launchplane.decision"].with_user(viewer)._decide(questions[3].with_user(viewer), "Rename it")
 questions[4].withdraw("Settled in chat: the old page stays until spring.")
+asks.create([{
+    "step": "41", "subject": "Give each tester a bucket of their own?",
+    "why": "Two testers overwrote each other's files last week.",
+    "replaces_id": questions[3].current_id.id,
+    "replaces_why": "There was one tester when you chose one shared name. Now there are three. It costs an hour to set up.",
+    "choices": [
+        {"label": "One each", "outcome": "Nobody can overwrite another tester's files.", "recommended": True,
+         "reason": "It ends the mix-ups."},
+        {"label": "Stay with one", "outcome": "The testers agree on folder names.", "keeps": True},
+    ],
+    "senior": "Give each their own, and delete a bucket when its tester leaves.",
+}])
 env.cr.commit()
 """
 

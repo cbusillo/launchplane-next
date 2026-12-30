@@ -144,6 +144,8 @@ def last_release() -> str:
 @pytest.mark.isolated_bed(shared_as="emergency")
 def test_a_build_that_cannot_release_is_replaced_on_todays_data() -> None:
     release("steady")
+    on_control(f"curl -s -o /dev/null --cacert {FIXTURE}/ca.pem '{SITE}/auth_oauth/signin?access_token=drill-token'")
+    assert "drill-token" not in on_control("for part in $(docker ps -aq); do docker logs $part 2>&1; done")
     release("mute")
     write_today("written on the build that cannot release")
     publish("repaired")

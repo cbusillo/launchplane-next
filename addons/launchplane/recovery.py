@@ -41,7 +41,7 @@ from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import BACKING_UP, MoveRequest, records, waits_for_other_backup
-from .reviews import ReleaseReview
+from .reviews import ReleaseReview, standing_yes
 from .rollback import signed_in_director
 from .store import RequestStore, set_testing_hold
 
@@ -359,6 +359,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
+CLOSED_UPDATE = "The update that closed the site."
 REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
 
 
@@ -406,6 +407,10 @@ class Recovery:
     maintenance_next_step: str
     open_testing: bool
     retry_label: str
+    # What changed in the update that closed the site without switching, when Testing still has that build.
+    again: str
+    # The Client already accepted that very build.
+    approved: bool
 
     @property
     def can_stop(self) -> bool:
@@ -466,7 +471,6 @@ class LaneRecovery(models.Model):
         handover = (
             product.production_use == LIVE
             and fresh is not None
-            and (fresh.lane.in_maintenance or holds_current_data(closed))
             and not any(finding.kind == Kind.NOT_QUIET for finding in fresh.lane.findings)
             and can_hand_over_closed_release(closed)
             and (not pending or pending.ids == closed.ids)
@@ -499,6 +503,10 @@ class LaneRecovery(models.Model):
             guidance,
             open_testing,
             retry_label,
+            str(closed["release_review_id"].changes or CLOSED_UPDATE)
+            if handover and hotfix and hotfix.build == closed.build
+            else "",
+            bool(standing_yes(closed)),
         )
 
 
@@ -580,6 +588,8 @@ class SiteActions(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
+                again=reading.again,
+                approved=reading.approved,
                 hold_revision=release_hold_revision(cast(Product, self)),
                 offline="" if reading.maintenance else offline_line(self),
             )

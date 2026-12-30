@@ -645,6 +645,19 @@ def test_a_background_service_that_does_not_stay_up_coming_out_leaves_everything
     assert state_of(proxy) == stopped
 
 
+def test_a_lane_whose_background_service_is_gone_comes_out_of_maintenance_with_a_new_one() -> None:
+    proxy = lane_in_maintenance()
+    [web] = proxy.host.instances
+    proxy.host.instances[web] = proxy.host.instances[web].model_copy(
+        update={"settings_revision": WITH_DATA.settings_revision_for("testing")}
+    )
+    proxy.host.background_services.clear()
+    assert lanes_on(proxy).end_maintenance("site", "testing").outcome is MaintenanceOutcome.ENDED
+    [made] = proxy.host.background_services.values()
+    assert (made.instance, made.build, made.state) == (web, BUILD_A.build, InstanceState.RUNNING)
+    assert proxy.written[WEB_ADDRESS] == web
+
+
 def test_a_web_part_that_will_not_start_coming_out_leaves_everything_stopped_and_says_why() -> None:
     proxy = lane_in_maintenance()
     stopped = state_of(proxy)

@@ -303,7 +303,7 @@ class Storage:
         self.overlay("keep", found.data_set, "record", f"{found.product}/{found.lane}")
 
     def is_kept(self, found: DataSet) -> bool:
-        return self.overlay("kept", found.data_set, "record").strip() == "yes"
+        return self.overlay("kept", found.data_set, "record").strip() != "no"
 
     def require_not_kept(self, found: DataSet) -> None:
         if self.is_kept(found):

@@ -19,6 +19,7 @@ SUPPORTED_METADATA: Final = frozenset({"opaque", "origin", "whiteout", "impure",
 DATA_SET_NAME: Final = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 MOUNT_OPTIONS: Final = ("userxattr", "index=off", "redirect_dir=nofollow", "metacopy=off")
 type Operation = Literal["delete", "file", "directory", "opaque"]
+type Kind = Literal["file", "folder", "link", "other"]
 
 
 class MergeReceipt(TypedDict):
@@ -29,6 +30,19 @@ class MergeReceipt(TypedDict):
 
 class CopyError(RuntimeError):
     pass
+
+
+# A path's own questions, such as exists(), also answer no when the disk could not answer.
+def kind_of(path: Path) -> Kind | None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError, NotADirectoryError:
+        return None
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISDIR(mode):
+        return "folder"
+    return "link" if stat.S_ISLNK(mode) else "other"
 
 
 def run(*arguments: str) -> None:
@@ -98,11 +112,11 @@ class Overlay:
     def prepare_layers(self) -> None:
         for path in (self.upper, self.work, self.view):
             overlay_path(path)
-        if not self.base.is_dir() or self.receipt.exists() or self.abandoned.exists():
+        if kind_of(self.base) != "folder" or kind_of(self.receipt) is not None or kind_of(self.abandoned) is not None:
             raise CopyError("The base is missing or this copy has already been taken out of use.")
         if self.base.stat().st_dev != self.attempt.stat().st_dev:
             raise CopyError("The copy and base must share the filesystem used to merge them.")
-        is_new = not self.upper.exists()
+        is_new = kind_of(self.upper) is None
         for path in (self.upper, self.work):
             path.mkdir(exist_ok=True)
         if is_new:
@@ -122,7 +136,7 @@ class Overlay:
 
     def discard(self) -> None:
         with self.locked():
-            if self.receipt.exists():
+            if kind_of(self.receipt) is not None:
                 raise CopyError("The merge already started. Finish recovering it before using the base.")
             self.abandoned.touch()
             run("sync", "-f", str(self.attempt))
@@ -131,7 +145,7 @@ class Overlay:
 
     def materialize(self, *, check_files: bool = False) -> None:
         with self.locked():
-            if (self.attempt / "plain").exists():
+            if kind_of(self.attempt / "plain") is not None:
                 return
             stage = self.attempt / "materializing"
             remove(stage)
@@ -172,7 +186,7 @@ class Overlay:
     def merge_receipt(self, snapshot: str, view: Path | None = None) -> MergeReceipt:
         if not snapshot:
             raise CopyError("A checked LXC snapshot is required before merging the copy.")
-        if self.receipt.exists():
+        if kind_of(self.receipt) is not None:
             saved: MergeReceipt = json.loads(self.receipt.read_text())
             if saved["snapshot"] != snapshot:
                 raise CopyError("The merge belongs to another snapshot.")
@@ -239,7 +253,7 @@ def changes(upper: Path, relative: Path = Path()) -> list[tuple[Path, Operation]
 
 
 def remove(path: Path) -> None:
-    if not path.is_symlink() and path.is_dir():
+    if kind_of(path) == "folder":
         shutil.rmtree(path)
     else:
         path.unlink(missing_ok=True)
@@ -270,7 +284,7 @@ def apply(
         remove(destination)
         return
     if operation in ("directory", "opaque"):
-        if operation == "opaque" or destination.is_symlink() or not destination.is_dir():
+        if operation == "opaque" or kind_of(destination) != "folder":
             remove(destination)
             destination.mkdir()
         return
@@ -286,7 +300,7 @@ def apply(
         if info.st_nlink > 1:
             links[link] = destination
     metadata(source, staged)
-    if not destination.is_symlink() and destination.is_dir():
+    if kind_of(destination) == "folder":
         remove(destination)
     staged.replace(destination)
     staged.unlink(missing_ok=True)
@@ -294,7 +308,7 @@ def apply(
 
 def describe(path: Path, operation: Operation, links: dict[tuple[int, int], str]) -> list[object]:
     if operation == "delete":
-        if path.exists() or path.is_symlink():
+        if kind_of(path) is not None:
             raise CopyError(f"The deleted path {path} is still present.")
         return []
     info = path.lstat()
@@ -330,14 +344,14 @@ def mark_owner(folder: Path, owner: str) -> None:
 
 def remove_data_set(folder: Path, owner: str) -> None:
     overlay_path(folder)
-    if not folder.exists():
+    if kind_of(folder) is None:
         return
     require_owner(folder, owner)
     for path in (folder, folder / "view", folder / "plain"):
         if mount_info(path):
             raise CopyError("The data set still has a mounted filesystem.")
     receipt = folder / "merge.json"
-    if receipt.is_file() and not json.loads(receipt.read_text())["finished"]:
+    if kind_of(receipt) is not None and not json.loads(receipt.read_text())["finished"]:
         raise CopyError("The data set still has a merge to finish.")
     remove(folder)
 
@@ -345,13 +359,13 @@ def remove_data_set(folder: Path, owner: str) -> None:
 def require_owner(folder: Path, owner: str) -> None:
     overlay_path(folder)
     marker = folder / "owner"
-    if not marker.is_file() or marker.read_text() != owner:
+    if kind_of(marker) != "file" or marker.read_text() != owner:
         raise CopyError("The data set belongs to a different lane.")
 
 
 def parts_of(overlay: Overlay) -> tuple[Overlay, ...]:
     path = overlay.attempt / "parts"
-    if not path.exists():
+    if kind_of(path) is None:
         return ()
     return tuple(Overlay(overlay.base / part, overlay.attempt / part) for part in checked_parts(path.read_text().split()))
 
@@ -377,26 +391,26 @@ def prepare_native(overlay: Overlay, owner: str, parts: list[str]) -> None:
 
 
 def copy_state(overlay: Overlay) -> str:
-    if (overlay.attempt / "sealed").exists():
+    if kind_of(overlay.attempt / "sealed") is not None:
         parts = parts_of(overlay)
         try:
-            receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
+            receipts = [json.loads(part.receipt.read_text()) for part in parts if kind_of(part.receipt) == "file"]
             if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
                 return "merged"
         except (ValueError, KeyError, TypeError) as error:
             raise CopyError("The data set's merge receipt could not be read.") from error
         return "sealed"
-    if (overlay.attempt / "plain").is_file():
+    if kind_of(overlay.attempt / "plain") == "file":
         return "plain"
     return "mounted" if parts_of(overlay) else "absent"
 
 
 def discard_native(overlay: Overlay) -> None:
     with overlay.locked():
-        if (overlay.attempt / "sealed").is_file():
+        if kind_of(overlay.attempt / "sealed") is not None:
             raise CopyError("The merge has started and must finish before using the base.")
         for part in parts_of(overlay):
-            if part.receipt.exists() and json.loads(part.receipt.read_text())["finished"]:
+            if kind_of(part.receipt) is not None and json.loads(part.receipt.read_text())["finished"]:
                 raise CopyError("The merge has started and must finish before using the base.")
             part.receipt.unlink(missing_ok=True)
             part.discard()
@@ -407,7 +421,7 @@ def seal_all(overlay: Overlay, snapshot: str) -> None:
     with overlay.locked():
         parts = parts_of(overlay)
         if not parts or any(
-            not part.receipt.is_file() or json.loads(part.receipt.read_text())["snapshot"] != snapshot for part in parts
+            kind_of(part.receipt) != "file" or json.loads(part.receipt.read_text())["snapshot"] != snapshot for part in parts
         ):
             raise CopyError("The checked overlay volumes do not belong to the same snapshot.")
         pending = overlay.attempt / "seal-pending"
@@ -429,7 +443,7 @@ def merge_native(overlay: Overlay) -> None:
     with overlay.locked():
         parts = parts_of(overlay)
         seal = overlay.attempt / "sealed"
-        if not parts or not seal.is_file() or not all(part.receipt.is_file() for part in parts):
+        if not parts or kind_of(seal) != "file" or not all(kind_of(part.receipt) == "file" for part in parts):
             raise CopyError("The overlay has no complete record of the checked data to merge.")
         snapshot = seal.read_text()
         for part in parts:
@@ -460,24 +474,19 @@ def operate_copy(command: str, overlay: Overlay, details: list[str]) -> None:
 
 def restore_attempts(directory: Path, owner: str, generation: str) -> None:
     for entry in sorted(directory.iterdir()):
-        if entry.is_symlink() or not entry.is_dir() or not DATA_SET_NAME.fullmatch(entry.name):
+        if kind_of(entry) != "folder" or not DATA_SET_NAME.fullmatch(entry.name):
             continue
         marker = entry / "restore-generation"
-        if (
-            marker.is_file()
-            and not marker.is_symlink()
-            and marker.read_text() == generation
-            and (entry / "owner").read_text() == owner
-        ):
+        if kind_of(marker) == "file" and marker.read_text() == generation and (entry / "owner").read_text() == owner:
             print(entry.name)  # noqa: T201 restore attempts are the guest command's result
 
 
 def prepare_restore(folder: Path, owner: str, generation: str) -> None:
     overlay_path(folder)
-    if folder.exists():
+    if kind_of(folder) is not None:
         require_owner(folder, owner)
         marker = folder / "restore-generation"
-        if marker.is_symlink() or not marker.is_file() or marker.read_text() != generation or (folder / "plain").exists():
+        if kind_of(marker) != "file" or marker.read_text() != generation or kind_of(folder / "plain") is not None:
             raise CopyError("The restore destination already contains data from another operation.")
     else:
         with TemporaryDirectory(prefix=".restore-", dir=folder.parent) as temporary:
@@ -496,11 +505,10 @@ def finish_restore(folder: Path, owner: str, receipt: str, parts: tuple[str, ...
     incoming = folder / "incoming"
     plain = incoming / "plain"
     if (
-        plain.is_symlink()
-        or not plain.is_dir()
+        kind_of(plain) != "folder"
         or {path.name for path in plain.iterdir()} != set(parts)
-        or any((plain / part).is_symlink() or not (plain / part).is_dir() for part in parts)
-        or (folder / "plain").exists()
+        or any(kind_of(plain / part) != "folder" for part in parts)
+        or kind_of(folder / "plain") is not None
     ):
         raise CopyError("The checked archive did not restore the expected database and file directories.")
     plain.rename(folder / "plain")
@@ -519,7 +527,7 @@ def file_entries(root: Path) -> Iterator[Path]:
 
 
 def file_content(path: Path) -> tuple[str, str]:
-    if path.is_symlink():
+    if kind_of(path) == "link":
         return "link", os.readlink(path)  # noqa: PTH115
     with path.open("rb") as stream:
         return "file", hashlib.file_digest(stream, "sha256").hexdigest()
@@ -555,7 +563,7 @@ def check_restored_files(folder: Path) -> None:
 def save_preview(folder: Path, owner: str, receipt: str) -> None:
     require_owner(folder, owner)
     target = folder / "preview"
-    if target.exists():
+    if kind_of(target) is not None:
         previous = json.loads((target / "receipt.json").read_text())
         if previous["facts"] != json.loads(receipt)["facts"]:
             raise CopyError("The checked preview source already belongs to another build.")
@@ -586,12 +594,12 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
 
 def start_adoption(folder: Path, owner: str, generation: str, receipt: str) -> str:
     overlay_path(folder)
-    if (folder / "plain").exists():
+    if kind_of(folder / "plain") is not None:
         require_owner(folder, owner)
         if restore_marker(folder / "adoption-origin") != receipt:
             raise CopyError("The loaded pair belongs to another adoption.")
         return "ready"
-    if folder.exists():
+    if kind_of(folder) is not None:
         require_owner(folder, owner)
         if restore_marker(folder / "restore-generation") != generation:
             raise CopyError("The load folder belongs to another adoption.")
@@ -602,10 +610,10 @@ def finish_adoption(folder: Path, owner: str, receipt: str, parts: set[str]) -> 
     require_owner(folder, owner)
     plain = folder / "incoming" / "plain"
     if (
-        (folder / "plain").exists()
-        or plain.is_symlink()
+        kind_of(folder / "plain") is not None
+        or kind_of(plain) != "folder"
         or {entry.name for entry in plain.iterdir()} != parts
-        or any(part.is_symlink() or not part.is_dir() for part in plain.iterdir())
+        or any(kind_of(part) != "folder" for part in plain.iterdir())
     ):
         raise CopyError("The isolated loader did not leave the expected database and file directories.")
     (folder / "adoption-origin").write_text(receipt)
@@ -642,11 +650,11 @@ class FolderRead:
 
 def folder_owner(folder: Path) -> str:
     mark = folder / "owner"
-    return mark.read_text() if mark.is_file() and (folder / "plain").is_dir() else ""
+    return mark.read_text() if kind_of(mark) == "file" and kind_of(folder / "plain") == "folder" else ""
 
 
 def restore_marker(marker: Path) -> str:
-    return marker.read_text() if marker.is_file() and not marker.is_symlink() else ""
+    return marker.read_text() if kind_of(marker) == "file" else ""
 
 
 def uses_restore_receipt(source: str) -> bool:
@@ -710,7 +718,7 @@ def operate_folder(command: str, directory: Path, source: str, destination: str,
             require_owner(folder, owner)
             (folder / "keep").touch()
         case "kept", []:
-            print("yes" if (directory / source / "keep").is_file() else "no")  # noqa: T201 guest state
+            print("no" if kind_of(directory / source / "keep") is None else "yes")  # noqa: T201 guest state
         case _:
             raise CopyError("The data set command or its arguments are invalid.")
 
