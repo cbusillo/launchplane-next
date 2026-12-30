@@ -33,6 +33,10 @@ user = env["res.users"].with_context(no_reset_password=True).create({
     "login": login, "name": "Director", "password": password, "tz": "America/New_York",
     "group_ids": [(6, 0, [env.ref("base.group_system").id, env.ref("launchplane.group_director").id])],
 })
+# Launchplane takes exactly one person for its Director. This pair is thrown away.
+params = env["ir.config_parameter"]
+params.search([("key", "=", "launchplane.production_admin")]).unlink()
+params.create({"key": "launchplane.production_admin", "value": str(user.id)})
 # Odoo's welcome tour opens a window, and the site page holds still while one is open.
 user.tour_enabled = False
 env.cr.commit()
