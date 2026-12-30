@@ -297,8 +297,9 @@ class MoveRequest(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        releasing = self.env.context.get("self_release") is SELF_RELEASE  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         own = any((vals.get("product"), vals.get("lane")) == (CONTROL_PRODUCT, "production") for vals in vals_list)
-        if own and self.env.context.get("self_release") is not SELF_RELEASE:  # pyright: ignore[reportUnknownMemberType]
+        if own and not releasing:
             raise Refused(RELEASES_ITSELF)
         # A retry or a rollback finishes work the site already has.
         new = [vals for vals in vals_list if not (vals.get("release_retry") or vals.get("rollback_of_id"))]

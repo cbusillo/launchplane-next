@@ -82,7 +82,7 @@ def begin_control_request(
     Lanes.require_release_close(store.control_standing_refusal(product) or store.hold_refusal(product))
     description = store.with_production_release_settings(env, registration, store.description(product))
     asked = Asked(product=PRODUCT, lane=lane, work=Work.MOVE, build=build, run=run)
-    releasing = env(context={**env.context, "self_release": SELF_RELEASE})
+    releasing = env(context={"self_release": SELF_RELEASE})
     row = store.new_request(releasing, asked, product, description, SUPERUSER_ID, build, event=False, agent_move=False)
     row.write(
         {
