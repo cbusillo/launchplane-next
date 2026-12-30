@@ -13,9 +13,11 @@ import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import DataSet, InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
 from launchplane.judge import Work
+from launchplane.product import Product as Description
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Refused, Stands
 from launchplane.secret_boundary import Secrets
+from launchplane.test_settings import TestingPolicy
 from launchplane.workflow import Publisher
 
 from .. import requests as request_model
@@ -67,6 +69,84 @@ class TestPublishing(TransactionCase):
             at=now + timedelta(seconds=1),
         )
         self.assertEqual(applied_to_lane(new), {"choice": "last"})
+
+    def test_a_preview_takes_the_sign_in_testing_runs_and_keeps_it_when_it_wakes(self) -> None:
+        provider = {
+            "client_id": "testing-app",
+            "preview_client_id": "preview-app",
+            "auth_endpoint": "https://id.example.test/authorize/",
+            "validation_endpoint": "https://id.example.test/userinfo/",
+        }
+        testing = {
+            "parameters": {"feed.mode": ["sandbox"]},
+            "endpoints": [{"hostname": "id.example.test", "address": "192.0.2.40"}],
+            "sign_in_providers": {"fixture.staff": provider},
+        }
+        odoo = ODOO_DESCRIPTION["odoo"] | {"testing": testing}
+        self.site["description"] = ODOO_DESCRIPTION | {"odoo": odoo}
+        sign_in = {"sign_in_provider": "fixture.staff"}
+        self.assertEqual(self._preview_settings(self._preview_request("preview-6")), {})
+
+        refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
+        records(self.env, store.MoveRequest).browse(refresh.id).record_end(
+            Stands.DONE,
+            {"release_verdict": Verdict.COMMITTED, "applied_settings": sign_in | {"feed.mode": "sandbox"}},
+        )
+        opened = self._preview_request("preview-7")
+        self.assertEqual(self._preview_settings(opened), sign_in)
+        opened.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
+        opened.flush_recordset(["stands"])
+        waking = self._preview_request("preview-7", Work.END_MAINTENANCE)
+        self.assertEqual(self._preview_settings(waking), sign_in)
+        self.site["description"] = ODOO_DESCRIPTION
+        self.assertEqual(self._preview_settings(waking), {}, "A changed description left the preview stuck.")
+
+    def test_a_preview_opens_with_its_own_sign_in_application(self) -> None:
+        provider = self.env["auth.oauth.provider"].create(
+            {
+                "name": "Fixture staff",
+                "body": "Sign in",
+                "auth_endpoint": "https://disabled.invalid/",
+                "validation_endpoint": "https://disabled.invalid/",
+            }
+        )
+        self.env["ir.model.data"].create(
+            {"module": "launchplane", "name": "fixture_staff", "model": "auth.oauth.provider", "res_id": provider.id}
+        )
+        declared = {
+            "client_id": "testing-app",
+            "preview_client_id": "preview-app",
+            "auth_endpoint": "https://id.example.test/authorize/",
+            "validation_endpoint": "https://id.example.test/userinfo/",
+        }
+        policy = TestingPolicy.model_validate(
+            {
+                "endpoints": [{"hostname": "id.example.test", "address": "192.0.2.40"}],
+                "sign_in_providers": {"launchplane.fixture_staff": declared},
+            }
+        )
+        odoo = Description.model_validate(ODOO_DESCRIPTION).odoo
+        if odoo is None:
+            self.fail("The preview needs an Odoo product.")
+        odoo = odoo.model_copy(update={"testing": policy})
+        chosen: dict[str, object] = {"sign_in_provider": "launchplane.fixture_staff"}
+        for lane, client in (("testing", "client_id"), ("preview-7", "preview_client_id")):
+            script = odoo.apply_testing(chosen, lane)[-1].split("<<'ODOO'\n", 1)[1].rsplit("\nODOO", 1)[0]
+            with self.env.cr.savepoint() as copy, patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
+                exec(script, {"env": self.env})  # noqa: S102 the worker runs this script on the private copy
+                self.assertTrue(provider["enabled"])
+                self.assertEqual(provider["client_id"], declared[client])
+                copy.rollback()
+
+    def _preview_request(self, lane: str, work: Work = Work.MOVE) -> request_model.MoveRequest:
+        asked = Asked(product="site", lane=lane, work=work, run=17 if work == Work.MOVE else None)
+        description = self.store.description(self.site)
+        return self.store.new_request(
+            self.env, asked, self.site, description, self.env.uid, self.image, event=True, agent_move=False
+        )
+
+    def _preview_settings(self, request: request_model.MoveRequest) -> dict[str, object]:
+        return self.store.product_for_move(str(request.generation)).testing_settings
 
     def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
         with patch.object(git_host, "published_build", return_value=self.image):

@@ -106,7 +106,7 @@ def testing_description(description: Product | ProductError | None, row: MoveReq
     if not row or not isinstance(description, Product):
         return description
     try:
-        return description.with_testing_settings(applied_to_lane(row))
+        return description.with_lane_settings(str(row.lane), applied_to_lane(row))
     except ValueError as error:
         return ProductError(str(error))
 
@@ -141,7 +141,7 @@ def resolve(env: api.Environment, reading: Reading, products: set[int] | None) -
         elif isinstance(route := lane.route.file, WrittenRoute) and route.by and route.container == target:
             row = rows.get((*key, route.by.partition(" ")[0]))
         description = descriptions.get(product_id) if product_id else None
-        if key[1] == "testing":
+        if key[1] != "production":
             description = testing_description(description, row)
         if active and isinstance(description, Product):
             path = description.health_path

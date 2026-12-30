@@ -16,6 +16,7 @@ class Site extends models.Model {
     site_running = fields.Integer();
     site_now = fields.Char();
     site_work = fields.Char();
+    site_testing_hold = fields.Char();
     site_update_request = fields.Integer();
     site_update_check = fields.Boolean();
     site_progress = fields.Char();
@@ -46,7 +47,7 @@ defineMailModels();
 defineModels([Site]);
 
 const arch = /* language=XML */ `<form js_class="launchplane_work" edit="0">
-    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_update_request"/>
+    <field name="site_check"/><field name="site_unread"/><field name="site_running"/><field name="site_now"/><field name="site_work"/><field name="site_testing_hold"/><field name="site_update_request"/>
     <field name="site_update_check" invisible="1"/><button name="again" type="object" string="Check again" invisible="not site_update_check"/>
     <field name="site_update"/><button name="start" type="object" string="Start" invisible="not site_update_seen"/>
     <field name="site_update_seen" invisible="1"/><field name="site_update_again" invisible="1"/><field name="site_update_left" invisible="1"/>
@@ -117,6 +118,25 @@ test("the update answer arrives after the page and is not asked for on every ref
     await advanceTime(31_000);
     await animationFrame();
     expect(asked).toBe(2);
+});
+
+test("ending a Testing hold asks about the new version again, even right after the page opened", async () => {
+    let asked = 0;
+    answerReads({
+        check: () => "Up · Checked 3:00 PM ET",
+        update: () => {
+            asked++;
+            return { site_update: `Answer ${asked}`, site_update_seen: false, site_update_request: 0 };
+        },
+    });
+    Site._records = [{ ...Site._records[0], site_testing_hold: "On hold" }];
+    await mountView({ type: "form", resModel: "launchplane.product", resId: 1, arch });
+    for (const [hold, answer] of [[false, "Answer 2"], ["On hold", "Answer 3"]]) {
+        MockServer.env["launchplane.product"].write([1], { site_testing_hold: hold });
+        await advanceTime(31_000);
+        await animationFrame();
+        expect(".o_field_widget[name=site_update]").toHaveText(answer);
+    }
 });
 
 test("a version that needs another check offers one", async () => {
