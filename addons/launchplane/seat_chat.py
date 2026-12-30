@@ -277,18 +277,20 @@ class SeatChat(models.Model):
         if choice not in labels:
             # noinspection PyProtectedMember
             raise UserError(self.env._("Name one of its choices: %s.", ", ".join(labels)))  # pyright: ignore[reportUnknownMemberType]
-        said: list[Any] = [("chat_id", "=", self.id), ("chat_message_id", "=", message), ("harness", "=", "launchplane")]
-        turn = records(self.env, Turn).sudo().search(said)
+        # He posts only what he sends himself; copied lines and pressed buttons are posted for him.
+        sent: list[Any] = [("chat_message_id", "=", message), ("chat_message_id.create_uid", "=", self._director().id)]
+        turn = records(self.env, Turn).sudo().search([("chat_id", "=", self.id), *sent])
         if not turn:
             # noinspection PyProtectedMember
             raise UserError(self.env._("That is not a message the Director wrote in this chat."))  # pyright: ignore[reportUnknownMemberType]
-        taken = question["decision_ids"].filtered(lambda row: row["turn_id"] == turn)
-        if taken and (taken != question["reading_id"] or taken["reading"] != choice):
+        shown = question["reading_id"].sudo()
+        if (shown["turn_id"], shown["reading"]) == (turn, choice):
+            return
+        if message < max(question["message_ids"].ids, default=0):
             # noinspection PyProtectedMember
-            raise UserError(self.env._("You already took that message for this question. Ask what was meant."))  # pyright: ignore[reportUnknownMemberType]
-        if not taken:
-            reading = {"question_id": number, "reading": choice, "turn_id": turn.id}
-            records(self.env(su=False), Decision).create([reading])
+            raise UserError(self.env._("That question changed after this message. Ask what was meant."))  # pyright: ignore[reportUnknownMemberType]
+        reading = {"question_id": number, "reading": choice, "turn_id": turn.id}
+        records(self.env(su=False), Decision).create([reading])
 
     def _waiting(self) -> Turn:
         written: list[Any] = [("harness", "=", "launchplane"), ("chat_id", "=", self.id)]
