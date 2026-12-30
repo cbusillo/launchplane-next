@@ -15,7 +15,7 @@ patch(Thread.prototype, {
 
     noteReached() {
         const { thread } = this.props;
-        if (thread.channel?.is_seat_chat && this.scrollableRef() && this.isAtBottom) {
+        if (thread.channel?.is_seat_chat && this.scrollableRef() && (this.isAtBottom || !this.state.lastReached)) {
             this.state.lastReached = thread.newestPersistentMessage?.id;
         }
     },
