@@ -1,19 +1,22 @@
 import json
 import os
+import re
 import secrets
 import subprocess
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from playwright.sync_api import BrowserContext, Page, expect, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, ConsoleMessage, Page, ViewportSize, expect, sync_playwright
 
 from tests.screenshot_view import HOME, ODOO, compose, context_for, wait_for_odoo
 
 LOGIN = "home-release-fixture"
 PRODUCT = "Example Parts"
 REASON = "The new catalog could not load its pricing table."
+ODOO_TEST_SIZES: dict[str, ViewportSize] = {"desktop": {"width": 1366, "height": 768}, "mobile": {"width": 375, "height": 667}}
 FIXTURE = """\
 import json
 from datetime import UTC, datetime
@@ -175,6 +178,40 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         browser.close()
 
 
+def start_screen_tests(browser: Browser, origin: str, password: str, preset: str) -> tuple[Page, list[ConsoleMessage]]:
+    # Odoo's test clock stands still in time zones west of UTC.
+    context = browser.new_context(viewport=ODOO_TEST_SIZES[preset], has_touch=preset == "mobile", timezone_id="UTC")
+    page = sign_in(context, origin, password)
+    said: list[ConsoleMessage] = []
+    page.on("console", lambda message: said.append(message))
+    page.goto(f'{origin}/web/tests?headless&loglevel=2&preset={preset}&timeout=15000&filter="@launchplane/"')
+    return page, said
+
+
+def ends_the_run(message: ConsoleMessage) -> bool:
+    # A test file that can't load never reaches a result. Odoo's own runner also stops at an error without [HOOT].
+    return bool(re.match(r"\[HOOT\] (Passed|Failed) \d", message.text)) or (message.type == "error" and "[HOOT]" not in message.text)
+
+
+def check_screen_tests(origin: str, password: str) -> None:
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        runs = {preset: start_screen_tests(browser, origin, password, preset) for preset in ODOO_TEST_SIZES}
+        deadline = time.monotonic() + 180
+        problems: list[str] = []
+        for preset, (page, said) in runs.items():
+            while not (ended := next(filter(ends_the_run, said), None)):
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"The {preset} browser tests did not finish:\n" + "\n".join(line.text for line in said[-20:]))
+                page.wait_for_timeout(250)
+            print(f"{preset}: {ended.text}")  # noqa: T201
+            if not re.match(r"\[HOOT\] Passed [1-9]", ended.text):
+                problems += [f"{preset}: {ended.text}", *(line.text for line in said if '" failed:' in line.text)]
+        browser.close()
+    if problems:
+        raise RuntimeError("The screens' browser tests need a look:\n" + "\n".join(problems))
+
+
 def main() -> None:
     if os.environ.get("GITHUB_ACTIONS") != "true" or not os.environ.get("COMPOSE_PROJECT_NAME"):
         raise RuntimeError("Run the failed-release browser check on the disposable CI Odoo.")
@@ -183,7 +220,9 @@ def main() -> None:
     password = secrets.token_hex()
     with serve_fixture(command, ODOO / "tls", password) as fixture:
         # noinspection HttpUrlsUsage
-        check_release_home(f"http://{address}", password, fixture)
+        origin = f"http://{address}"
+        check_release_home(origin, password, fixture)
+        check_screen_tests(origin, password)
 
 
 if __name__ == "__main__":
