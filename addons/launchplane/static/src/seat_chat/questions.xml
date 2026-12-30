@@ -26,6 +26,14 @@
             <span t-out="this.label"/><i class="oi" data-icon="chevron_right" aria-hidden="true"/>
         </button>
     </t>
+    <t t-inherit="mail.Thread.jumpPresent" t-inherit-mode="extension">
+        <xpath expr="//button" position="attributes">
+            <attribute name="t-if">this.props.showJumpPresent and (this.state.showJumpPresent or this.arrivedBelow)</attribute>
+        </xpath>
+        <xpath expr="//button/i" position="after">
+            <span t-if="this.arrivedBelow" class="position-absolute top-0 start-0 translate-middle badge rounded-pill text-bg-primary" t-out="this.arrivedBelow"/>
+        </xpath>
+    </t>
     <t t-inherit="mail.Discuss" t-inherit-mode="extension">
         <xpath expr="//ResizablePanel" position="attributes">
             <attribute name="t-if" add="!(this.store.discuss.hides_chat_list and this.store.discuss.thread?.channel?.is_seat_chat)" separator=" and "/>
