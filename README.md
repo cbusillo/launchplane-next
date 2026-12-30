@@ -518,14 +518,18 @@ Everything else is closed there, whatever the key may do at the control API addr
 | Answer | Meaning |
 | --- | --- |
 | 401 | No key, a wrong or expired key, or a person's session. |
-| 403 | Not allowed here: a person's key, or a caller outside the private network. |
+| 403 | Not allowed here: a person's key, a caller outside the private network, or a record this seat can't use. |
 | 404 | The address doesn't open that call. |
+| 422 | Something in the call is wrong. The answer says what. |
 | 429 | More than about five calls a second from one caller. Wait a few seconds. |
+| 500 | Launchplane didn't answer. |
 | 503 | Back soon. Launchplane is being updated. |
+
+A closed call and Back soon are answered before the key is checked.
 
 Every Seat reads every product's decisions, because the Seat role is only for the Director's own agents. Nobody reads another seat's open questions or a conversation this way. A Client's agents must get a role of their own. `/decisions` refuses every other role until that role is given its own products' decisions. **Known limit:** Launchplane links an answer only to the earlier answer to the same question. When a new question changes an older decision, both still show as in force.
 
-To put the address on the network, a front proxy ends HTTPS for the private name and forwards to port 8781 on the control guest. It must be the proxy in the installed sign-in settings, and it must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The guest believes only that last address. It refuses any other sender, and any caller whose address is not a private one. Let only the private network use the name, and turn off request logging on the route.
+To put the address on the network, a front proxy ends HTTPS for the private name and forwards to port 8781 on the control guest. It must be the proxy in the installed sign-in settings, and it must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The guest believes only that last address. It refuses any other sender, and any caller without a private IPv4 address. Let only the private network use the name, and turn off request logging on the route.
 
 ### Look a person up
 
