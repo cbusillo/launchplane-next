@@ -1172,7 +1172,7 @@ def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins()
     docker = RecordingDocker()
     database_made(docker)
     server = database_read(docker, ExecResult(2))
-    assert (server.accepts_connections, server.unheld_logins, len(docker.containers.by_name[DATABASE].calls)) == (False, None, 3)
+    assert (server.accepts_connections, server.unheld_logins, len(docker.containers.by_name[DATABASE].calls)) == (False, None, 4)
 
 
 def test_a_database_that_never_accepts_connections_is_an_error_after_its_deadline() -> None:

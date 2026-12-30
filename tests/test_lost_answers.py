@@ -7,10 +7,10 @@ from unittest.mock import DEFAULT, Mock
 
 import pytest
 
-from launchplane import updating
+from launchplane import act
 from launchplane.act import MOST_STORAGE_READS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import BACK_SOON, DataSet, InstanceState, OnHost, web_address_of
+from launchplane.instance import BACK_SOON, DataSet, InstanceState, LaneBuild, OnHost, web_address_of
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import Witness
@@ -224,28 +224,52 @@ def test_a_storage_that_stays_unread_ends_the_attempt_with_its_reason_and_the_ne
     assert go(2).outcome is Outcome.SWITCHED
 
 
+def first_release(_monkeypatch: pytest.MonkeyPatch, *, worker: bool) -> Release:
+    assert not worker
+    proxy = PretendProxy(PretendHost())
+    proxy.host.unopened_generations.add(GENERATION)
+    product = Product(database=Database(image="postgres:18"))
+    lanes, target = lanes_on(proxy, product), first_database_release_target(product)
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+
+    def go(number: int) -> MoveResult:
+        return lanes.move_with_backup(
+            target, GENERATION, number, by(number), backup=(11, Mock()), first_production=True, writes=writes
+        )
+
+    return proxy, web_address_of(target.product, target.lane), "", go
+
+
+@pytest.mark.parametrize("times", [1, 100])
 @pytest.mark.parametrize("only", ["earlier", "offline"])
-def test_a_failed_read_never_lets_a_release_delete_data_that_is_kept(only: str) -> None:
+@pytest.mark.parametrize("start", [first_release, product_release])
+def test_an_unread_leftover_is_never_deleted_and_never_keeps_a_site_closed(start: Start, only: str, times: int) -> None:
     number, total = 0, 1
     while number <= total:
         with pytest.MonkeyPatch.context() as patch:
-            proxy = PretendProxy(PretendHost())
-            proxy.host.unopened_generations.add(GENERATION)
-            product = Product(database=Database(image="postgres:18"))
-            lanes, target = lanes_on(proxy, product), first_database_release_target(product)
-            kept = rehearsal_data(target, "with copy")
+            proxy, address, _old, go = start(patch, worker=False)
+            product, lane = address.split(".")[1::-1]
+            kept = rehearsal_data(LaneBuild(product=product, lane=lane, build=""), "with copy")
             proxy.host.data_sets.update(kept)
-            calls = fail_storage_read(patch, proxy, number, only=only)
-            writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
-            result = lanes.move_with_backup(target, GENERATION, 1, by(1), backup=(11, Mock()), first_production=True, writes=writes)
+            calls = fail_storage_read(patch, proxy, number, only=only, times=times if number else 0)
+            where = f"call {number} of {total}"
+            try:
+                outcome = ends(go)
+            except Stopped as error:
+                # A first release takes an unread leftover for data of a site, before it has changed anything.
+                assert start is first_release and times > 1 and "outside this first release" in str(error), where
+                outcome = None
         total = total if number else len(calls)
-        assert result.outcome is Outcome.SWITCHED, f"call {number} of {total}"
-        assert kept.keys() <= proxy.host.data_sets.keys(), f"call {number} of {total} deleted kept data"
+        assert kept.keys() <= proxy.host.data_sets.keys(), f"{where} deleted kept data"
+        assert outcome in (Outcome.SWITCHED, None), where
         number += 1
 
 
 def test_a_release_never_says_done_while_the_live_site_runs_on_an_unmerged_copy(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(updating, "unread_storage", Mock(return_value=None))
+    def without_the_gate[Decide](decide: Decide, _generation: str) -> Decide:
+        return decide
+
+    monkeypatch.setattr(act, "once_storage_is_read", without_the_gate)
     said: list[str] = []
     for number in range(1, 45):
         with pytest.MonkeyPatch.context() as patch:

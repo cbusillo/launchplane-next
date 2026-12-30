@@ -113,6 +113,7 @@ DATA_UPDATE_EXIT: Final = "The update of the data, run in "
 INVENTORY_SECONDS: Final = 15
 # About a minute. After that the attempt ends with the reason, and the next one goes on or brings the site back.
 MOST_STORAGE_READS: Final = 12
+MOST_READS_OF_LEFTOVERS: Final = 3
 INVENTORY_RESULT_SECONDS: Final = 1
 type Lane = tuple[str, str]
 
@@ -537,11 +538,19 @@ def stopped_at(step: Stop, unread: list[str]) -> Stopped:
     return (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
 
 
-# No step of a release is decided from a storage that did not answer.
-def once_storage_is_read(decide: Decide[MoveResult]) -> Decide[MoveResult]:
+# No step of a release is decided from a storage of its own that did not answer. What an earlier release left is asked a few
+# times, and never keeps a site closed.
+def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[MoveResult]:
+    asked_of_others = 0
+
     def decided(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
-        unread = updating.unread_storage(judged.lane)
-        return steps.Reread(unread) if unread else decide(judged, done, cancel)
+        nonlocal asked_of_others
+        unread = [found for found in judged.lane.data_sets if found.storage_error]
+        own = next((found for found in unread if updating.is_rested_on(judged.lane, found, generation)), None)
+        if own is None and asked_of_others < MOST_READS_OF_LEFTOVERS:
+            own = next(iter(unread), None)
+            asked_of_others += own is not None
+        return steps.Reread(updating.storage_problem(own)) if own else decide(judged, done, cancel)
 
     return decided
 
@@ -1035,7 +1044,8 @@ class Lanes:
             nonlocal reserved
             move = self.release(judged, (*recovery, *done), *of, fresh=reserved)
             self.check_public_host(move, cancel)
-            open_database, rollback_verified = self.control_release_state(write_barrier, move, writes, original_instance)
+            receipt = write_barrier.receipt() if write_barrier is not None else None
+            open_database, rollback_verified = self.control_release_state(write_barrier, receipt, move, writes, original_instance)
             if open_database is not None:
                 return open_database
             protected = replace(
@@ -1052,7 +1062,7 @@ class Lanes:
                 testing_settings_change=testing_settings_change,
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
-                open_to_new_writes=is_open_to_new_writes(write_barrier),
+                open_to_new_writes=receipt is not None and receipt.phase == "checked",
                 public_address=public_address,
                 previous_public_host=previous_public_host,
                 check_website=check_website,
@@ -1121,7 +1131,7 @@ class Lanes:
             result = self.settle_move(
                 target,
                 product,
-                once_storage_is_read(next_step),
+                once_storage_is_read(next_step, generation),
                 take_step,
                 witness,
                 ran=(generation, attempt),
@@ -1181,11 +1191,15 @@ class Lanes:
 
     @classmethod
     def control_release_state(
-        cls, barrier: ControlWriteBarrier | None, move: plan.Move, writes: ReleaseWriteCheck | None, earlier: RunningInstance | None
+        cls,
+        barrier: ControlWriteBarrier | None,
+        receipt: BarrierReceipt | None,
+        move: plan.Move,
+        writes: ReleaseWriteCheck | None,
+        earlier: RunningInstance | None,
     ) -> tuple[steps.OpenControlDatabase | steps.DisarmControlBarrier | steps.Check | None, bool]:
         if barrier is None:
             return None, bool(writes and writes.verified)
-        receipt = barrier.receipt()
         if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
             return cls.interrupted_control_switch(move, receipt, earlier), False
         if receipt is not None and receipt.phase == "arming" and move.gate.verdict is not Verdict.COMMITTED:

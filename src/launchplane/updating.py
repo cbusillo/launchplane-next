@@ -397,15 +397,19 @@ def why_kept(lane: LaneReading, found: DataSet) -> str | None:
 
 def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
     lane = move.lane
+    # What did not answer may be marked to keep, or be what a copy is kept for.
+    if any(found.storage_error for found in lane.data_sets):
+        return None
     refused = Counter(each.container for each in move.done if isinstance(each, steps.DeletionRefused))
     old = next((each for each in lane.data_sets if why_kept(lane, each) is None and refused[each.data_set] < MOST_DELETIONS), None)
     return steps.DeleteDataSet(old, automatic=True) if old is not None else None
 
 
-# A storage that did not answer looks like a copy with nothing to merge, or one that nobody asked to keep.
-def unread_storage(lane: LaneReading) -> str | None:
-    unread = next((found for found in lane.data_sets if found.storage_error), None)
-    return storage_problem(unread) if unread else None
+# The data the site serves from, and what this release made of it. A storage that did not answer looks like a copy with
+# nothing to merge.
+def is_rested_on(lane: LaneReading, found: DataSet, generation: str) -> bool:
+    used = {part.data_set for part in lane.instances} | {each.copy_of for each in lane.data_sets if each.generation == generation}
+    return found.generation == generation or found.data_set in used
 
 
 def storage_problem(found: DataSet) -> str:
