@@ -95,6 +95,7 @@ def copy(site: Site, steps: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> 
     steps |= {"/flow": FIRST.format(done=go(f"{server}/password")), "/password": SECOND.format(done=go(f"{origin}/callback"))}
     monkeypatch.setattr(screenshot_copy, "SIGN_IN", f"{server}/")
     monkeypatch.setattr(screenshot_copy, "agent_password", lambda: "fixture-only")
+    monkeypatch.setattr(screenshot_copy, "OFFER_WAIT", 1_000)
     pages["origin"] = origin
     return pages
 
@@ -108,6 +109,7 @@ def test_the_agent_signs_in_and_the_pictures_never_show_or_print_the_password(
     taken = screenshot_copy.take_pictures(copy["origin"], f"{HOME}?token=private", "button", tmp_path)
     assert [picture.name for picture in taken] == [f"127-odoo-launchplane-home-{variant}.png" for variant in VIEWPORTS]
     assert all(picture.stat().st_size for picture in taken)
+    assert "/pressed" not in visited, "The copy's own No was pressed."
     assert {DESTROY, SIGN_OUT} <= set(visited), "The agent stayed signed in."
     said = capfd.readouterr()
     assert "fixture-only" not in said.out + said.err

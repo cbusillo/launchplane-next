@@ -18,6 +18,7 @@ SIGN_IN = "https://auth.shinycomputers.com/"
 # Both the account and the name its password has in the Keychain.
 AGENT = "launchplane-watch-viewer"
 SIGNED_OUT = 100
+OFFER_WAIT = 5_000
 SUBMIT = re.compile(r"^(continue|log in|sign in|next|submit)$", re.IGNORECASE)
 
 
@@ -85,7 +86,7 @@ def sign_in(page: Page, origin: str, path: str) -> None:
     page.get_by_role("button", name=SUBMIT).click()
     # The server may offer to remember this browser. A copy's own pages can have a No as well.
     with suppress(TimeoutError):
-        page.locator("ak-flow-executor").get_by_role("button", name="No", exact=True).click(timeout=5_000)
+        page.locator("ak-flow-executor").get_by_role("button", name="No", exact=True).click(timeout=OFFER_WAIT)
     try:
         page.wait_for_url(f"{origin}/**")
     except TimeoutError:
