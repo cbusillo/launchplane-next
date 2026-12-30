@@ -43,6 +43,7 @@ from launchplane.record import (
 )
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome
+from launchplane.telling import PREVIOUS_KEEPS_FAILING
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import (
@@ -1780,7 +1781,7 @@ def finished_line(review: ReleaseReview, move: MoveRequest) -> str:
 
 
 def waits_for_us(move: MoveRequest) -> bool:
-    return bool(move.needs_operator or who_acts(move.next_actor))
+    return bool(move.needs_operator or move.error == PREVIOUS_KEEPS_FAILING or who_acts(move.next_actor))
 
 
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:

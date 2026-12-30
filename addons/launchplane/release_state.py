@@ -6,6 +6,7 @@ from typing import Any
 from launchplane.instance import Verdict
 from launchplane.record import Stands
 from launchplane.steps import Outcome
+from launchplane.telling import PREVIOUS_KEEPS_FAILING
 
 from .backup_work import failed_to_reopen, never_switched
 from .people import who_acts
@@ -86,7 +87,8 @@ def waits_for_resume(move: MoveRequest) -> bool:
 def is_held_up(move: MoveRequest) -> bool:
     held = waits_for_resume(move)
     stopping = move.cancel_asked_at and not move.cancel_refused
-    return bool(held or stopping or move.needs_operator or move.overdue or who_acts(move.next_actor))
+    off = move.error == PREVIOUS_KEEPS_FAILING
+    return bool(held or stopping or off or move.needs_operator or move.overdue or who_acts(move.next_actor))
 
 
 def under_way_stage(move: MoveRequest) -> Stage:

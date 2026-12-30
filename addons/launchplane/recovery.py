@@ -180,6 +180,7 @@ def planned(row: MoveRequest) -> bool:
         and row.work == Work.MOVE
         and row.lane == "production"
         and not row.needs_operator
+        and row.error != PREVIOUS_KEEPS_FAILING
         and (not row.cancel_asked_at or bool(row.cancel_refused))
         and row.next_actor in (False, "Launchplane")
     )

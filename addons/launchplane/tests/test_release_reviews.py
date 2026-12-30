@@ -147,6 +147,7 @@ from .. import (
     preview_idle,
     production_secrets,
     recovery,
+    release_box,
     release_reviews,
     release_schedule,
     release_start,
@@ -7410,7 +7411,9 @@ class TestReleaseReviews(HttpCase):
 
         with patch.object(requests, "executor_running", return_value=True):
             row.invalidate_recordset()
-            shown = recovery.waiting_line(row)
+            shown = release_box.what_waits(row, release_box.followed_state(review, row))
+            told = release_reviews.under_way_line(review, row)
+        self.assertEqual(told, "Waiting for us.")
         self.assertIn(PREVIOUS_KEEPS_FAILING, shown)
         self.assertIn(recovery.eastern(row["attempt_ids"][-1:].ended_at), shown)
         self.assertNotIn("Needs", shown)
