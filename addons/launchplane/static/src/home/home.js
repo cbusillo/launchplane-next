@@ -410,7 +410,7 @@ class HomeRows extends KanbanRenderer {
             off,
             what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || "—"),
             why: reason,
-            age: value.checked ? humanAge(this.age(value.checked)) : "",
+            age: value.checked && !stale ? humanAge(this.age(value.checked)) : "",
         };
     }
 
