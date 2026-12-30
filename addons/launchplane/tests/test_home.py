@@ -789,6 +789,10 @@ class TestHome(TransactionCase):
             self.assertEqual(waiting.reason, home.NEEDS_YOU)
             self.assertTrue(home.check_unread(waiting.reason))
             self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
+        # Closed with nobody to wait for is a pause on purpose, or a release under Testing's server. Both stay quiet.
+        paused = home.managed_check(MagicMock(), check, 1, now)
+        self.assertEqual(paused.reason, home.PAUSED_CHECK)
+        self.assertFalse(home.check_unread(paused.reason))
 
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")

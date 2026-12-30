@@ -1,6 +1,7 @@
 import json
 import os
 import secrets
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,9 +27,10 @@ from tests.bed import (
     request_ended,
     stopped_executor,
     wait_for,
+    wait_until_stopped_at,
 )
 from tests.bed_setup import prepare_paired_host
-from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, in_worker
+from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, bed_file, in_worker
 
 SECOND = os.getenv("LAUNCHPLANE_SECOND_SHELL", "")
 pytestmark = [
@@ -228,11 +230,43 @@ def press_again(page: Page) -> None:
 
 def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site: Site, browser: Browser) -> None:
     pages, database = SitePage(browser, site), database_of(site)
-    with pages.explained():
-        go_through(site, pages, database)
+    with pages.explained(), bed_file("discord-notices") as notices:
+        go_through(site, pages, database, notices)
 
 
-def go_through(site: Site, pages: SitePage, database: str) -> None:
+# Production's server is not Testing's here, so the check of production doesn't see the release.
+def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) -> None:
+    pages = SitePage(browser, site)
+    with pages.explained(), bed_file("discord-notices") as notices:
+        status, tested = move_lane(site.name, "testing", OLD)
+        assert status == 200, tested
+        held = f"before.proxy.check_instance?only={site.name}-production"
+        hold(held)
+        try:
+            number = start_hotfix(site, pages)
+            wait_until_stopped_at(held, 240)
+            time.sleep(200)
+            assert reads(number)["stands"] == "working"
+        finally:
+            let_go(held)
+        assert request_ended(number, seconds=300)["stands"] == "done"
+        assert not alerts(notices)
+
+
+def alerts(notices: str) -> list[str]:
+    return [line for line in on_control(f"cat {notices}").splitlines() if line.strip()]
+
+
+def start_hotfix(site: Site, pages: SitePage) -> int:
+    live = pages.open(shows="Start hotfix")
+    live.get_by_role("button", name="Start hotfix").click()
+    window = live.get_by_role("dialog")
+    window.get_by_role("textbox").fill("Fix the checkout.")
+    window.get_by_role("button", name="Start").click()
+    return begun(site, set())
+
+
+def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None:
     in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
     status, tested = move_lane(site.name, "testing", NEW)
     assert status == 200, tested
@@ -240,12 +274,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     old = web_of(site)
     hold(f"refuse.host.start_instance?only={site.name}-production")
     try:
-        live = pages.open(shows="Start hotfix")
-        live.get_by_role("button", name="Start hotfix").click()
-        window = live.get_by_role("dialog")
-        window.get_by_role("textbox").fill("Fix the checkout.")
-        window.get_by_role("button", name="Start").click()
-        number = begun(site, set())
+        number = start_hotfix(site, pages)
         wait_for(lambda: on_scratch(f"docker inspect --format '{{{{.State.Status}}}}' {old}").strip() == "exited", seconds=120)
         on_scratch(f"echo Broken > /tmp/broken.conf && docker cp /tmp/broken.conf {old}:/usr/local/apache2/conf/httpd.conf")
         wait_for(lambda: reads(number)["next_actor"] == "Director" or reads(number)["stands"] == "failed", seconds=400)
@@ -257,6 +286,9 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     expect(page.get_by_text("Needs you", exact=True)).to_be_visible()
     pages.picture("1-closed")
     wait_for(lambda: in_worker(LAST_CHECK, site.name).startswith("Needs you"), seconds=120)
+    wait_for(lambda: bool(alerts(notices)), seconds=240)
+    [alert] = alerts(notices)
+    assert "Example Shop" in alert and "Needs you" in alert, alert
     pages.window("1-window", "before the Client approves it")
     in_worker(APPROVE, number, True)
     pages.window("2-window-approved", "live. Today's data stays.")
@@ -281,5 +313,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     press_again(pages.open())
     ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
+    wait_for(lambda: len(alerts(notices)) > 1, seconds=180)
+    assert [each == alert for each in alerts(notices)] == [True, False], alerts(notices)
     assert site.answers == SAYS[NEW]
     assert in_database(database_of(site), "SELECT word FROM kept") == "today"

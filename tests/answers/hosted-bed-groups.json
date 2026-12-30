@@ -239,7 +239,8 @@
     "tests/test_bed_requests.py::test_a_request_that_keeps_crashing_the_worker_stops_no_other_lane_and_can_be_given_up"
   ],
   "isolated-6": [
-    "tests/test_bed_stuck_site.py::test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page"
+    "tests/test_bed_stuck_site.py::test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page",
+    "tests/test_bed_stuck_site.py::test_a_release_that_takes_long_sends_no_alert"
   ],
   "production-release-preflight": [
     "tests/test_bed_production_release.py::test_tip_release_keeps_data_and_recovers_before_activation"
