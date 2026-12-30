@@ -7965,6 +7965,35 @@ class TestReleaseReviews(HttpCase):
                                     self.assertEqual(bool(way_on["site_details"]), has_route)
                                     self.assertEqual(bool(way_on["site_requests"]), not has_route)
 
+    def test_a_closed_site_offers_its_own_update_again_and_says_only_what_was_just_read(self) -> None:
+        failed = self._rollback_fixture().original
+        self.product.production_use = LIVE
+        failed.write({"release_original": "source", "release_verdict": Verdict.NONE, "release_switch_sent": False})
+        failed.record_end(Stands.FAILED, {"error": "The storage could not be read."})
+        records(self.env, AttemptRecord).create({"request_id": failed.id, "ended": "failed", "ended_at": failed.ended_at})
+        values = {"product_id": self.product.id, "product": self.product.name, "lane": "production"}
+        lane = cast(LaneRecovery, self.env["launchplane.lane"].new(values))
+        key = str(self.product.name), "production"
+        address = WebAddressJudged(
+            web_address=instance.web_address_of(*key),
+            product=key[0],
+            lane=key[1],
+            sends_to_container=instance.BACK_SOON,
+            answers=False,
+            shows_back_soon_page=True,
+            maintenance_generation=str(failed.generation),
+            error=None,
+            says="",
+            standing=Standing.ON_PURPOSE,
+        )
+        same, other = HotfixTarget(str(failed.build), "update"), HotfixTarget(f"fixture@sha256:{'d' * 64}", "fix")
+        for tested, buttons in ((same, (False, True)), (other, (True, False)), (None, (False, False))):
+            for data_read in ((), ("source",)):
+                with self.subTest(tested=tested, data_read=data_read):
+                    shown = sites.recovery_values(self._production_recovery(lane, address, tested=tested, data_read=data_read))
+                    self.assertEqual((shown["site_hotfix"], shown["site_hotfix_again"]), buttons)
+                    self.assertEqual(recovery.DATA_THERE in shown["site_progress"], bool(data_read))
+
     def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
         fixture = self._rollback_fixture()
         failed, queued = fixture.target, fixture.original
@@ -8038,9 +8067,10 @@ class TestReleaseReviews(HttpCase):
         routed: InstanceAnswer | None = None,
         *,
         tested: HotfixTarget | None = None,
+        data_read: tuple[str, ...] = (),
     ) -> recovery.Recovery:
         check = LaneCheck(
-            Mock(in_maintenance=address.shows_back_soon_page, findings=[]),
+            Mock(in_maintenance=address.shows_back_soon_page, findings=[], data_read=data_read),
             address,
             routed,
             datetime.now(UTC),

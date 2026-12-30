@@ -358,7 +358,15 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
+DATA_THERE = "The data is still there."
 REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
+
+
+# Says the data is there only when this very reading found it whole.
+def closed_site_line(closed: MoveRequest, check: LaneCheck, *, needs_fix: bool, open_testing: bool) -> str:
+    there = DATA_THERE if closed.release_original in check.lane.data_read else ""
+    step = REPLACE_THIS_BUILD if needs_fix else "No tested fix yet." if open_testing else ""
+    return f"{there} {step}".strip()
 
 
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:  # noqa: FBT001, RUF100
@@ -405,6 +413,8 @@ class Recovery:
     maintenance_next_step: str
     open_testing: bool
     retry_label: str
+    # The tested build is the one whose release closed the site without switching.
+    same_build: bool
 
     @property
     def can_stop(self) -> bool:
@@ -479,9 +489,9 @@ class LaneRecovery(models.Model):
         elif not pending and live and fresh and fresh.serving and jobs_off(fresh) and release_can_retry(live):
             retry_label = "scheduled jobs"
         open_testing = maintenance and handover and not (hotfix or retry_label or retry_pending(latest))
-        guidance = "No tested fix yet." if open_testing else ""
-        if handover and holds_current_data(closed) and not hotfix:
-            guidance, open_testing = REPLACE_THIS_BUILD, True
+        needs_fix = handover and holds_current_data(closed) and not hotfix
+        guidance = closed_site_line(closed, fresh, needs_fix=needs_fix, open_testing=open_testing) if handover and fresh else ""
+        open_testing = open_testing or needs_fix
         if not pending and not maintenance:
             working = fields.Domain([*production_scope, ("work", "=", Work.MOVE), ("stands", "=", Stands.WORKING)])
             latest = model.search(working, limit=1) or latest
@@ -497,6 +507,7 @@ class LaneRecovery(models.Model):
             guidance,
             open_testing,
             retry_label,
+            bool(handover and hotfix and hotfix.build == closed.build),
         )
 
 
@@ -572,6 +583,7 @@ class SiteActions(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
+                again=reading.same_build,
                 hold_revision=release_hold_revision(cast(Product, self)),
                 offline="" if reading.maintenance else offline_line(self),
             )

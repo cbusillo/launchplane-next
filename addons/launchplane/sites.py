@@ -122,7 +122,8 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
         "site_running": live.id if confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
-        "site_hotfix": bool(reading.hotfix),
+        "site_hotfix": bool(reading.hotfix) and not reading.same_build,
+        "site_hotfix_again": reading.same_build,
         "site_testing": reading.open_testing
         or (recovery.check_failed(job) and not job["rollback_to_id"] and not reading.maintenance),
         "site_stop": reading.can_stop,
@@ -165,6 +166,7 @@ class Site(models.Model):
     site_requests = fields.Boolean(compute="_compute_site")
     site_testing = fields.Boolean(compute="_compute_site")
     site_hotfix = fields.Boolean(compute="_compute_site")
+    site_hotfix_again = fields.Boolean(compute="_compute_site")
     site_stop = fields.Boolean(compute="_compute_site")
     site_retry = fields.Boolean(compute="_compute_site")
     site_backup = fields.Char(compute="_compute_site")

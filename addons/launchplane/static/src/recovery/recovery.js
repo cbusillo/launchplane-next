@@ -84,7 +84,16 @@ function recoveryAction(env, { params }) {
         return true;
     }
 
-    if (params.decision === "hotfix") {
+    if (params.decision === "hotfix" && params.again) {
+        dialogs.add(ConfirmationDialog, {
+            title: _t("Try this update again?"),
+            body: _t("Backs up the site and tries the %s again. Today's data stays.", params.target),
+            confirm: () => submit(_t("Trying this update again.")),
+            confirmLabel: _t("Try again"),
+            cancel: () => {},
+            cancelLabel: cancel,
+        });
+    } else if (params.decision === "hotfix") {
         const live = params.live ? _t("Replaces the %s.", params.live) : params.maintenance ? "" : _t("Live version unknown.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
