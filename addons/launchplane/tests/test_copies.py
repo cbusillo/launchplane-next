@@ -90,6 +90,9 @@ class TestCopies(HttpCase):
             self.assertTrue(said.startswith(word), said)
             self.assertFalse(answer["hosts"])
             self.assertTrue(answer["copied"])
+        row.write({"outcome": Outcome.DOWN, "previous_observed": copied - timedelta(minutes=12)})
+        site = next(each for each in shown()[0]["rows"] if each["id"] == self.product.id)
+        self.assertEqual(site["production"]["checked"], (copied - timedelta(minutes=12)).replace(tzinfo=UTC).isoformat())
         other = self.env["launchplane.product"].create([self.product.copy_data()[0] | {"name": "seen-later"}])
         self.env["launchplane.public.check"].create(
             [check | {"product_id": other.id, "outcome": Outcome.HEALTHY, "observed": copied + timedelta(hours=1)}]
