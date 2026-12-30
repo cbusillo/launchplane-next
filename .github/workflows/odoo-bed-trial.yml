@@ -3,6 +3,12 @@ name: Hosted bed trial
 on:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      practices:
+        description: Run only the groups that hold these test files
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       suite:
@@ -33,6 +39,7 @@ jobs:
         env:
           BED_SUITE: ${{ inputs.suite || 'hosted' }}
           BED_GROUP: ${{ inputs.group }}
+          BED_PRACTICES: ${{ inputs.practices }}
         run: |
           case "$BED_SUITE" in
             hosted) groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json) ;;
@@ -44,6 +51,11 @@ jobs:
               printf 'Bed group %s is outside the %s suite.\n' "$BED_GROUP" "$BED_SUITE" >&2
               exit 2
             fi
+          fi
+          if [[ -n "$BED_PRACTICES" ]]; then
+            groups=$(jq -ce --arg files "$BED_PRACTICES" '. as $groups | $files / " " | map(. as $file
+              | first($groups | keys[] as $name | select(any($groups[$name][]; startswith($file + "::"))) | $name)
+                // error("No bed group holds " + $file)) | unique' tests/answers/hosted-bed-groups.json)
           fi
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 

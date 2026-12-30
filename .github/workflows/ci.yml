@@ -9,7 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  # A change must pass this one. On main the hosted bed trial runs every practice, these two included.
   checks:
+    needs: [tests, pages]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TESTS: ${{ needs.tests.result }}
+          PAGES: ${{ needs.pages.result }}
+          WANTED: ${{ github.event_name == 'pull_request' && 'success' || 'skipped' }}
+        run: echo "tests $TESTS, pages $PAGES" && [[ $TESTS == success && $PAGES == "$WANTED" ]]
+
+  pages:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/odoo-bed-trial.yml
+    with:
+      practices: tests/test_bed_home.py tests/test_bed_stuck_site.py
+
+  tests:
     runs-on: ubuntu-latest
     env:
       COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -53,7 +71,7 @@ jobs:
     # Launchplane's own release finds the main build by this name.
     name: ${{ github.event_name == 'push' && 'publish-production' || 'publish-preview' }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: checks
+    needs: tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
