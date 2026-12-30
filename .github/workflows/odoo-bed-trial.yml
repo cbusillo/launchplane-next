@@ -54,8 +54,8 @@ jobs:
           fi
           if [[ -n "$BED_PRACTICES" ]]; then
             groups=$(jq -ce --arg files "$BED_PRACTICES" '. as $groups | $files / " " | map(. as $file
-              | first($groups | keys[] as $name | select(any($groups[$name][]; startswith($file + "::"))) | $name)
-                // error("No bed group holds " + $file)) | unique' tests/answers/hosted-bed-groups.json)
+              | [$groups | keys[] as $name | select(any($groups[$name][]; startswith($file + "::"))) | $name]
+              | if . == [] then error("No bed group holds " + $file) else .[] end) | unique' tests/answers/hosted-bed-groups.json)
           fi
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
@@ -78,6 +78,7 @@ jobs:
         id: trial
         env:
           BED_GROUP: ${{ matrix.group }}
+          NOTHING_SKIPS: ${{ inputs.practices }}
         run: bash scripts/ci-odoo-bed "$RUNNER_TEMP/bed-report" "$BED_GROUP"
       - name: Summarize the bed result
         if: always()

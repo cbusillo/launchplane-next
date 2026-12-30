@@ -9,17 +9,16 @@ permissions:
   contents: read
 
 jobs:
-  # A change must pass this one. On main the hosted bed trial runs every practice, these two included.
+  # A pull request must pass this one. On main the hosted bed trial runs every practice, these two included.
   checks:
     needs: [tests, pages]
-    if: always()
+    if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - env:
           TESTS: ${{ needs.tests.result }}
           PAGES: ${{ needs.pages.result }}
-          WANTED: ${{ github.event_name == 'pull_request' && 'success' || 'skipped' }}
-        run: echo "tests $TESTS, pages $PAGES" && [[ $TESTS == success && $PAGES == "$WANTED" ]]
+        run: echo "tests $TESTS, pages $PAGES" && [[ $TESTS == success && $PAGES == success ]]
 
   pages:
     if: github.event_name == 'pull_request'
