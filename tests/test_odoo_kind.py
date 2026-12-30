@@ -503,7 +503,7 @@ def test_production_jobs_are_separate_from_testing_approvals_and_generic_service
 
 @pytest.mark.parametrize("folder", ["/tmp", "/missing"])  # noqa: S108 the start command's own folder
 def test_a_site_starts_with_its_log_layout_and_without_it_when_that_cannot_be_written(folder: str) -> None:
-    [shell, flag, script, _server] = TK.run.command
+    shell, flag, script, *_server = TK.run.command
     says = 'import json, os, sys; print(json.dumps([sys.argv[1:], os.getenv("ODOO_LOG_CONFIG")]))'
     started = subprocess.run(  # noqa: S603
         [shell, flag, script.replace("/tmp", folder), sys.executable, "-c", says, "--workers=3", "a b"],  # noqa: S108
