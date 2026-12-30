@@ -123,6 +123,7 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
 - Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deployment running, at the same time.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
+- CI runs every test in `addons/launchplane/static/tests` in a browser, at desktop and phone size.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
 

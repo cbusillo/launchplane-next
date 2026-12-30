@@ -46,7 +46,7 @@ jobs:
         run: ':'
       - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
       - run: uv run playwright install chromium --only-shell
-      - name: Open a failed release on the installed Odoo
+      - name: Open a failed release and run the screens' browser tests
         run: uv run python -m tests.home_release_browser
 
   publish-production:
