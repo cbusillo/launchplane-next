@@ -150,7 +150,7 @@ env.cr.commit()
 """
 
 
-def compose_files(directory: Path) -> Path:
+def compose_files(directory: Path, lane: str) -> Path:
     (directory / "tls").mkdir()
     for name in ("reader", "events", "merge-fixture", "host-backups"):
         (directory / "private" / name).mkdir(parents=True)
@@ -164,7 +164,7 @@ def compose_files(directory: Path) -> Path:
                     "odoo": {
                         "build": {"context": str(ROOT)},
                         "command": ["odoo", "-c", "/etc/odoo.conf", "--workers=0", "--max-cron-threads=0"],
-                        "environment": {"LAUNCHPLANE_DEFAULT_HOST": ""},
+                        "environment": {"LAUNCHPLANE_DEFAULT_HOST": "", "PLATFORM_INSTANCE": lane},
                     },
                 },
                 "secrets": {name + "_password": {"file": str(directory / f"{name}-password")} for name in ("odoo", "postgres")},
@@ -189,8 +189,8 @@ def compose(command: list[str], *args: str, input_text: str | None = None, captu
 
 
 @contextmanager
-def fixture(directory: Path, password: str) -> Generator[str]:
-    config = compose_files(directory)
+def fixture(directory: Path, password: str, lane: str) -> Generator[str]:
+    config = compose_files(directory, lane)
     command = [
         "docker",
         "compose",
@@ -336,6 +336,7 @@ def main() -> None:
     parser.add_argument("view", help="Home, Seat, or the Launchplane view name from its /odoo/ URL")
     parser.add_argument("--output", required=True, type=Path, help="Directory for the screenshots")
     parser.add_argument("--ready", help="CSS selector that signals a view has rendered")
+    parser.add_argument("--lane", choices=("", "testing", "preview"), default="", help="Show the view as this copy of Launchplane")
     args = parser.parse_args()
     requested: str = args.view
     view = {"home": HOME, "seat": "seat"}.get(requested.casefold(), requested)
@@ -345,7 +346,10 @@ def main() -> None:
     ready = args.ready or defaults.get(view, ".o_action")
     args.output.mkdir(parents=True, exist_ok=True)
     password = secrets.token_hex()
-    with tempfile.TemporaryDirectory(prefix="fixture-", dir=args.output) as scratch, fixture(Path(scratch), password) as origin:
+    with (
+        tempfile.TemporaryDirectory(prefix="fixture-", dir=args.output) as scratch,
+        fixture(Path(scratch), password, args.lane) as origin,
+    ):
         capture_fixture(origin, view, ready, args.output, password)
 
 

@@ -115,7 +115,7 @@ class HomeRows extends KanbanRenderer {
         this.orm = useService("orm");
         this.home = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
-            questions: null, oldestWake: "", look: null, hosts: {}, backups: {}, canEndHolds: false,
+            questions: null, oldestWake: "", copied: "", look: null, hosts: {}, backups: {}, canEndHolds: false,
         });
         this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
         this.sites = computed(() => this.shownSites());
@@ -130,8 +130,9 @@ class HomeRows extends KanbanRenderer {
         });
         this.linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
         onPatched(() => {
-            if (this.linkedProduct && this.home.rows.length) {
-                document.getElementById(`lp_home_product_${this.linkedProduct}`)?.scrollIntoView({ block: "nearest" });
+            const linked = this.linkedProduct && this.home.at && document.getElementById(`lp_home_product_${this.linkedProduct}`);
+            if (linked) {
+                linked.scrollIntoView({ block: "nearest" });
                 this.linkedProduct = 0;
             }
         });
@@ -140,6 +141,7 @@ class HomeRows extends KanbanRenderer {
         const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; });
         onWillDestroy(() => {
             window.clearInterval(timer);
+            this.attached = [];
             unsubscribe();
         });
         onMounted(() => this.refresh());
@@ -233,6 +235,7 @@ class HomeRows extends KanbanRenderer {
             this.home.questions = data.questions;
             this.home.canEndHolds = data.canEndHolds;
             this.home.oldestWake = data.oldestWake || "";
+            this.home.copied = data.copied;
             this.home.at = Date.parse(data.at);
             // Counted from the question, so a slow answer never makes a check look newer.
             this.home.received = attempt.at;
@@ -426,12 +429,14 @@ class HomeRows extends KanbanRenderer {
         const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
         const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(this.ownBackup(row.id) || { ...row, ...row.production }) } : row.production;
         const production = this.cell(live, LIVE);
-        const lanes = [preview, this.cell(row.testing, "Testing"), production];
+        const testing = this.cell(row.testing, "Testing");
+        const lanes = [preview, testing, production];
+        const requests = [...previews, testing, production].filter(({ request }) => request);
         const state = worst(lanes);
         const questions = this.home.questions?.by_product[row.id];
         const people = waits.people || [];
         const down = production.label === "Down";
-        const asks = (questions?.count || 0) + incidents.length + people.length + lanes.filter(({ request }) => request?.needs === "Needs you").length;
+        const asks = (questions?.count || 0) + incidents.length + people.length + requests.filter(({ request }) => request.needs === "Needs you").length;
         return {
             id: row.id,
             name: row.name,
@@ -439,6 +444,7 @@ class HomeRows extends KanbanRenderer {
             about: [row.kind, row.client].filter(Boolean).join(" · "),
             changed: row.changed && this.sinceTitle.replace("Since ", "Changed since "),
             lanes,
+            requests,
             state,
             production,
             incidents,
@@ -475,7 +481,7 @@ class HomeRows extends KanbanRenderer {
     // Odoo gives each record a new key at every reload. The site's own number keeps an open row open.
     getGroupsOrRecords() {
         const records = new Map(this.props.list.records.map((record) => [record.resId, record]));
-        const order = this.home.rows.length ? [...this.sites().keys()].filter((id) => records.has(id)) : [...records.keys()];
+        const order = this.home.at ? [...this.sites().keys()].filter((id) => records.has(id)) : [...records.keys()];
         return order.map((key) => ({ key, record: records.get(key) }));
     }
 
@@ -492,7 +498,7 @@ class HomeRows extends KanbanRenderer {
         const value = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ") || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
         const { look } = this.home;
-        const tiles = [{ title: "Live sites", value, tone: state?.tone }];
+        const tiles = [this.home.copied ? { title: "Copied from the live site", value: this.home.copied } : { title: "Live sites", value, tone: state?.tone }];
         if (look) {
             const updates = `${look.releases} ${look.releases === 1 ? "update" : "updates"}`;
             tiles.push({ title: this.sinceTitle, value: look.failed ? `${updates} · ${look.failed} failed` : updates });

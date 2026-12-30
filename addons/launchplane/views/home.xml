@@ -5,16 +5,17 @@
         <field name="priority">90</field>
         <field name="arch" type="xml">
             <kanban js_class="launchplane_home" class="o_kanban_list lp_home" limit="1000" can_open="0" create="0" edit="0" delete="0" records_draggable="0" archivable="0">
+                <field name="display_name"/>
                 <templates>
                     <t t-name="card" class="p-0">
                         <h2 t-if="site and site.heading" class="lp_home_heading d-md-none small fw-bold text-muted" t-out="site.heading"/>
-                        <details class="lp_home_product" t-att-id="'lp_home_product_' + record.id.raw_value" t-att-data-product="record.display_name.raw_value" t-att-data-place="site and site.place" t-att-open="site and site.open">
+                        <details class="lp_home_product" t-att-id="'lp_home_product_' + record.id.raw_value" t-att-data-product="site ? site.name : record.display_name.value" t-att-data-place="site and site.place" t-att-open="site and site.open">
                             <summary>
                                 <div class="lp_home_grid row g-0 align-items-center p-2">
                                     <div class="lp_home_name col-md-3">
                                         <span t-if="site and site.changed" class="lp_home_dot lp_home_changed bg-primary" role="img" t-att-title="site.changed" t-att-aria-label="site.changed"/>
-                                        <a t-attf-href="/odoo/launchplane-home/launchplane-products/{{record.id.raw_value}}" class="h5 m-0 text-truncate"><field name="display_name"/></a>
-                                        <span t-if="site" class="small text-muted"><t t-if="site.stage"><t t-out="site.stage"/> · </t><t t-out="site.about"/></span>
+                                        <a t-attf-href="/odoo/launchplane-home/launchplane-products/{{record.id.raw_value}}" class="h5 m-0 text-truncate" t-out="site ? site.name : record.display_name.value"/>
+                                        <span t-if="site" class="small text-muted"><t t-out="site.stage"/><span class="lp_home_about"><t t-if="site.stage and site.about"> · </t><t t-out="site.about"/></span></span>
                                     </div>
                                     <t t-if="site">
                                         <div t-foreach="site.lanes" t-as="cell" t-key="cell.column" t-attf-class="lp_home_cell {{cell.column === 'Live site' ? 'col-md-4' : 'col-md-2'}}" t-att-data-column="cell.column" t-att-data-tone="cell.tone">
@@ -40,7 +41,7 @@
                                         <button t-elif="site.canEndHolds" name="action_resume" type="object" string="Resume" class="btn btn-sm btn-secondary"
                                                 confirm-title="Resume updates?" confirm="New versions, going back and key changes can go ahead again." confirm-label="Resume" cancel-label="Cancel"/>
                                     </p>
-                                    <p t-foreach="site.lanes.filter((cell) => cell.request)" t-as="cell" t-key="cell.column">
+                                    <p t-foreach="site.requests" t-as="cell" t-key="cell.lane">
                                         <span class="text-muted" t-out="cell.column"/> <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/> <span class="text-muted" t-out="cell.request.needs"/>
                                     </p>
                                     <p t-foreach="site.incidents" t-as="incident" t-key="incident">

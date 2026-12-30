@@ -168,6 +168,8 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         expect(row.get_by_text(str(fixture["serving"]))).to_be_visible()
         expect(row.get_by_text("Needs", exact=False).first).to_be_visible()
         expect(reason).to_have_attribute("href", f"/odoo/launchplane-requests/{fixture['failed']}")
+        row.locator("summary").click()
+        expect(row.locator(".o_form_view")).to_be_visible()
         reason.click()
         expect(page.locator(".o_form_view")).to_contain_text(REASON)
         browser.close()
