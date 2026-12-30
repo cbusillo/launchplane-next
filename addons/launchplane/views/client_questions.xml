@@ -7,7 +7,7 @@
                 <sheet>
                     <field name="can_agree" invisible="1"/>
                     <field name="can_refuse" invisible="1"/>
-                    <field name="can_release_now" invisible="1"/>
+                    <field name="can_change_time" invisible="1"/>
                     <field name="can_retry" invisible="1"/>
                     <field name="can_report" invisible="1"/>
                     <field name="can_undo" invisible="1"/>
@@ -22,12 +22,12 @@
                     </div>
                     <div class="lp_changes text-break my-2" invisible="not said"><field name="said"/></div>
                     <!-- Not in the header: a phone shows only the first header button. -->
-                    <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_release_now or can_retry or can_undo or can_report)">
+                    <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_change_time or can_retry or can_undo or can_report)">
                         <button name="action_agree" type="object" string="Looks right" class="btn-primary" invisible="not can_agree or kind != 'change'"/>
                         <button name="action_agree" type="object" string="Accept" class="btn-primary" invisible="not can_agree or kind != 'release'"/>
                         <button name="action_agree" type="object" string="Keep" class="btn-primary" invisible="not can_agree or kind != 'urgent'"/>
                         <button name="action_refuse" type="object" string="Not right" class="btn-secondary" invisible="not can_refuse or kind != 'change'"/>
-                        <button name="action_release_now" type="object" string="Release now" class="btn-secondary" invisible="not can_release_now"/>
+                        <button name="action_change_time" type="object" string="Change time" class="btn-secondary" invisible="not can_change_time"/>
                         <button name="action_refuse" type="object" string="Reject" class="btn-secondary" invisible="not can_refuse or kind == 'change'"/>
                         <button name="action_retry" type="object" string="Try again" class="btn-primary" invisible="not can_retry"/>
                         <button name="action_undo" type="object" string="Undo" class="btn-secondary" invisible="not can_undo"/>
@@ -53,21 +53,28 @@
             <form>
                 <field name="kind" invisible="1"/>
                 <field name="decision" invisible="1"/>
-                <field name="possible" invisible="1"/>
-                <field name="can_release_now" invisible="1"/>
                 <div class="lp_changes mb-3" invisible="not means"><field name="means"/></div>
+                <div invisible="decision != 'accept' or kind != 'release'">
+                    <field name="start" widget="radio" nolabel="1"/>
+                    <field name="night_at" invisible="1"/>
+                    <field name="replaces" invisible="1"/>
+                    <field name="product_id" invisible="1"/>
+                    <div class="mt-2" invisible="start != 'pick'"><field name="pick_at" required="decision == 'accept' and kind == 'release' and start == 'pick'"/></div>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mt-2" role="status">
+                        <field name="starts" class="w-auto"/>
+                        <field name="hours" widget="badge" decoration-danger="hours == 'during'" decoration-warning="hours == 'near'" decoration-success="hours == 'outside'" invisible="not hours"/>
+                    </div>
+                </div>
                 <div invisible="decision == 'accept'">
                     <field name="reason"/>
                 </div>
                 <footer>
                     <button name="action_send" type="object" context="{'reason': reason}" string="Looks right" class="btn-primary" invisible="decision != 'accept' or kind != 'change'"/>
-                    <button name="action_send" type="object" context="{'reason': reason}" string="Accept" class="btn-primary" invisible="decision != 'accept' or kind != 'release' or not possible"/>
+                    <button name="action_send" type="object" context="{'reason': reason}" string="Accept" class="btn-primary" invisible="decision != 'accept' or kind != 'release'"/>
                     <button name="action_send" type="object" context="{'reason': reason}" string="Keep" class="btn-primary" invisible="decision != 'accept' or kind != 'urgent'"/>
                     <button name="action_send" type="object" context="{'reason': reason}" string="Not right" class="btn-primary" invisible="decision != 'reject' or kind != 'change'"/>
                     <button name="action_send" type="object" context="{'reason': reason}" string="Reject" class="btn-primary" invisible="decision != 'reject' or kind == 'change'"/>
-                    <button name="action_send" type="object" context="{'reason': reason}" string="Release now" class="btn-primary" invisible="decision != 'release_now'"/>
                     <button special="cancel" string="Cancel" class="btn-secondary"/>
-                    <button name="action_release_now" type="object" string="Release now" class="btn-secondary" invisible="decision != 'accept' or not can_release_now"/>
                 </footer>
             </form>
         </field>

@@ -127,7 +127,7 @@ const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
 // Just under four refreshes, so the fourth one reads again.
 const READ_CHANGES_EVERY = 3.5 * REFRESH_EVERY;
-const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy"];
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_time", "site_release_state", "site_release_busy", "site_step", "site_step_times", "site_step_now", "site_step_request", "site_offline_since"];
 
 function siteState({ site_running, site_review, site_work, site_testing_hold }) {
     return [site_running, site_review, site_work, site_testing_hold].join();
@@ -230,10 +230,10 @@ class WorkForm extends FormController {
         };
         // The list keeps to the box's reading. After a new step only the servers can say which version is running.
         const showStep = (id, release) => {
-            const { site_now, site_release_line, site_release_request, site_running, site_updates } = this.model.root.data;
+            const { site_now, site_release_line, site_release_request, site_running, site_step, site_updates } = this.model.root.data;
             const rows = site_updates?.records || [];
             const showState = (number, site_state) => rows.find((row) => row.resId === number)?._applyValues({ site_state });
-            if (release.site_release_request === site_release_request && release.site_release_line !== site_release_line) {
+            if (release.site_release_request === site_release_request && (release.site_release_line !== site_release_line || release.site_step !== site_step)) {
                 showState(site_running, false);
                 show(id, { site_running: 0, site_live: "" });
             }
@@ -276,6 +276,12 @@ class WorkForm extends FormController {
                 show(resId, { site_changes_note: changes.note || none });
             }
         };
+        // A reload would send someone reading older rows back to the first page.
+        const keepUptimePage = async (shown) => {
+            if (shown?.offset || shown?.orderBy.length) {
+                await this.model.root.data["site_uptime"].load({ offset: shown.offset, orderBy: shown.orderBy });
+            }
+        };
         const refreshSite = async (id) => {
             const asked = this.model.root;
             void lookForChanges(id);
@@ -293,6 +299,7 @@ class WorkForm extends FormController {
                 }
                 const reading = ++releaseReads;
                 await this.model.load({ context: { ...asked.context, site_reading: id } });
+                await keepUptimePage(asked.data["site_uptime"]);
                 if (reading !== releaseReads) {
                     void showRelease(id).catch(() => {});
                 }
@@ -325,7 +332,15 @@ class WorkForm extends FormController {
         }, 150);
         this.reloadSite = refresh;
         useListener(document, "visibilitychange", refresh);
-        let timer, unsubscribe;
+        // An answer from a Client starts a request this page has not seen.
+        const followRelease = (ids, { orAnother = false } = {}) => {
+            const { data, resId, resModel } = this.model.root;
+            const shown = [data["site_release_request"], data["site_step_request"]].some((id) => ids.includes(id));
+            if (resModel === "launchplane.product" && !document.hidden && (shown || (orAnother && data["site_release_busy"]))) {
+                void showRelease(resId).catch(() => {});
+            }
+        };
+        let timer, unsubscribe, unsubscribeSteps;
         onMounted(() => {
             const { data, resId, resModel } = this.model.root;
             if (resModel === "launchplane.product") {
@@ -334,14 +349,12 @@ class WorkForm extends FormController {
                 }
                 refresh();
             }
+            unsubscribeSteps = bus.subscribe("launchplane.step", (ids) => followRelease(ids));
             unsubscribe = bus.subscribe("launchplane.progress", (ids) => {
                 const record = this.model.root;
                 const { data, resId } = record;
                 const site = record.resModel === "launchplane.product";
-                // An answer from a Client starts a request this page has not seen.
-                if (site && !document.hidden && (data["site_release_busy"] || ids.includes(data["site_release_request"]))) {
-                    void showRelease(resId).catch(() => {});
-                }
+                followRelease(ids, { orAnother: true });
                 const current = site ? [...(data["site_updates"]?.resIds || []), data["site_release_request"]] : [resId];
                 if (current.some((id) => ids.includes(id))) {
                     refresh();
@@ -352,6 +365,7 @@ class WorkForm extends FormController {
         });
         onWillDestroy(() => {
             unsubscribe?.();
+            unsubscribeSteps?.();
             clearTimeout(closing);
             clearInterval(timer);
         });

@@ -181,7 +181,8 @@ or path policies, the ingress operator must preserve those in the override.
 
 ### Take over a plain website
 
-A website with no database needs no copy and no pause. Its takeover is an ordinary first production
+A website with its own database [moves with its data](copying.md#take-over-a-website-with-its-own-database).
+One with no database needs no copy and no pause. Its takeover is an ordinary first production
 release, made while the old site's route already serves.
 
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.

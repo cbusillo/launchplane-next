@@ -116,28 +116,22 @@ def complete_storage_command(helper: Container, action: str) -> str:
     return output
 
 
-def receive_on(
-    client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes], facts: BackupFacts
-) -> None:
-    archive = ArchiveFiles(stream) if facts.files else None
-    command = ["true"]
-    if archive is not None:
-        script = files("launchplane").joinpath("overlay_copy.py").read_text()
-        command = ["python3", "-c", script, "check-restored-files", str(folder.parent.parent), folder.parent.name, "record"]
+def receive_on(client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes]) -> None:
+    archive = ArchiveFiles(stream)
+    script = files("launchplane").joinpath("overlay_copy.py").read_text()
+    command = ["python3", "-c", script, "check-restored-files", str(folder.parent.parent), folder.parent.name, "record"]
     with (
         attempting("Restoring the checked PBS data set", address),
         storage_helper(client, command, folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
     ):
-        written = helper.put_archive(str(folder), stream if archive is None else archive.stream())  # pyright: ignore[reportUnknownMemberType]
-        if not written:
+        if not helper.put_archive(str(folder), archive.stream()):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not confirm extraction of the checked data set."
             raise ContainerHostRefused(reason)
-        if archive is not None:
-            manifest = tar_of("restore-files.json", json.dumps(archive.contents).encode(), mode=0o600)
-            if not helper.put_archive(str(folder), manifest):  # pyright: ignore[reportUnknownMemberType]
-                reason = "Docker did not receive the file list for the restored data set."
-                raise ContainerHostRefused(reason)
-            complete_storage_command(helper, "checking the restored files")
+        manifest = tar_of("restore-files.json", json.dumps(archive.contents).encode(), mode=0o600)
+        if not helper.put_archive(str(folder), manifest):  # pyright: ignore[reportUnknownMemberType]
+            reason = "Docker did not receive the file list for the restored data set."
+            raise ContainerHostRefused(reason)
+        complete_storage_command(helper, "checking the restored files")
 
 
 def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> str:
@@ -184,7 +178,7 @@ def read_snapshot(raw: str) -> Snapshot | None:
 class Storage:
     root: str
     run: Callable[..., str]
-    receive: Callable[[PurePosixPath, Iterable[bytes], BackupFacts], None] | None = None
+    receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
@@ -192,7 +186,7 @@ class Storage:
 
     @classmethod
     def for_location(
-        cls, root: str, run: Callable[..., str], receive: Callable[[PurePosixPath, Iterable[bytes], BackupFacts], None] | None = None
+        cls, root: str, run: Callable[..., str], receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
     ) -> Storage:
         if root != str(DATA):
             raise ContainerHostRefused(f"The product's data must use the delegated folder {DATA}.")
@@ -282,7 +276,7 @@ class Storage:
         elif self.receive is None:
             raise ContainerHostRefused("The executor does not have a connection that can restore storage.")
         else:
-            self.receive(self.directory(name) / "incoming", stream, snapshot.facts)
+            self.receive(self.directory(name) / "incoming", stream)
         self.overlay("restore-finish", name, "record", owner, receipt, "files" if snapshot.facts.files else "database")
 
     def restored_snapshot(self, data_set: str) -> Snapshot | None:

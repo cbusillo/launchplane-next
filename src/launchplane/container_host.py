@@ -24,6 +24,7 @@ from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
+from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
@@ -42,6 +43,7 @@ from launchplane.data_set import (
     SET_UP_PATH,
     SET_UP_SCRIPT,
     THROWAWAY_PASSWORD_VARIABLE,
+    Ask,
     login_of,
     psql_command,
     server_environment,
@@ -144,10 +146,10 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.legacy_import import LEGACY_SOURCE
-from launchplane.odoo import FOUND_EMPTY, SERVER
+from launchplane.odoo import FOUND_EMPTY, JOBS_COMMAND, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
-from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
+from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
@@ -172,6 +174,11 @@ def state_binding(private: dict[str, str]) -> str:
     return hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256").hex()
 
 
+CONTROL_COMMANDS: Final[Mapping[ControlRoleName, tuple[str, ...]]] = {
+    "worker": (SERVER, "lane_worker"),
+    "reader": (SERVER, "lane_worker", "--host-operations"),
+    "jobs": JOBS_COMMAND,
+}
 BOT_SETTINGS_LABEL: Final = "launchplane.bot-settings"
 BOT_INPUTS: Final = (
     "DISCORD_BLUE_GUILD_ID",
@@ -367,6 +374,8 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
+# Docker's own name for being on no network at all.
+NO_NETWORK: Final = "none"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -435,6 +444,7 @@ class ContainerHost:
         self.clock = clock
         self.restricted = restricted
         self.control_roles: ControlRoles | None = None
+        self.earlier_control_roles: ControlRoles | None = None
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
@@ -477,6 +487,10 @@ class ContainerHost:
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
+        # A closed client leaves its connections to the garbage collector, and a streamed answer over TLS keeps them from it.
+        adapter = HTTPAdapter()
+        adapter.poolmanager.pools.dispose_func = lambda pool: pool.close()
+        client.api.mount("https://", adapter)
         return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
     def close(self) -> None:
@@ -1007,7 +1021,8 @@ class ContainerHost:
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
             self.bot_volume(target.product, private, production=target.lane == "production", create=True)
-        self.read_private_variables(target, target.run.private_variables)
+        for variables in (target.run.private_variables, target.run.background_variables):
+            self.read_private_variables(target, variables)
         if (jobs := target.run.jobs) is not None:
             self.read_private_variables(target, jobs.settings)
 
@@ -1254,7 +1269,13 @@ class ContainerHost:
         variable = "LAUNCHPLANE_REGISTRY_PASSWORD"
         private = {variable: environment[variable]} if environment.get(variable) else {}
         marked = with_private_variables(options, private)
-        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts)
+        command = self.control_web_command(marked) if name == "odoo" and marked.limit is None else marked.command
+        return replace(marked, environment=environment, restart=role.restart, scoped_mounts=role.mounts, command=command)
+
+    # As many processes as the installed web's own command starts.
+    def control_web_command(self, options: RunOptions) -> list[str]:
+        processors = HostCapacity.model_validate(self.system_information()).cpu_count
+        return [f"--workers={2 * processors + 1}" if word == "--workers=1" else word for word in options.command or []]
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
     # on the data set's network alone, where no visitor is sent. Once it has ended and answered, it is removed.
@@ -1264,19 +1285,29 @@ class ContainerHost:
             as_instance = self.instance_options(target, container, use, update.generation, "update")
             if update.setting_secrets:
                 as_instance = with_private_variables(as_instance, self.read_testing_secrets(target, update.setting_secrets))
-            once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
+            if update.private_destination:
+                private = self.read_private_variables(target, target.run.private_variables)
+                as_instance = with_private_variables(as_instance, private)
+            networks: dict[str, list[str]] = {} if use is None else {use.network: []}
+            once = replace(as_instance, networks=networks or {NO_NETWORK: []}, command=[*update.command], restart=RUNS_ONCE)
             if update.testing_endpoints and target.lane != "testing" and not update.private_destination:
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
             if update.secret_scan and update.testing_endpoints:
                 raise ContainerHostRefused("A stored secret scan needs an isolated network.")
             try:
                 if update.testing_endpoints:
-                    network = self.ensure_egress(container, update.testing_endpoints)
-                    once = replace(once, networks=once.networks | {network: []})
+                    outside = self.ensure_egress(container, update.testing_endpoints)
+                    once = replace(once, networks=networks | {outside: []})
                 prepare = self.install_secret_scanner if update.secret_scan else None
                 ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-                output = "" if update.private_destination else visible_log_tail(ran).strip()
+                if update.private_destination or update.website_copy == "clean":
+                    output = ""
+                elif update.website_copy == "check":
+                    # It names what is left on its standard output, and none of it may be cut off.
+                    output = ran.logs(stderr=False).decode(errors="replace").strip()
+                else:
+                    output = visible_log_tail(ran).strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
@@ -1449,6 +1480,7 @@ class ContainerHost:
         name = background_service_container_of(instance)
         options = part_options(target, name, "background-service", networks, command)
         with attempting(f"Starting the background service of the instance {instance}", self.address):
+            options = with_private_variables(options, self.read_private_variables(target, target.run.background_variables))
             if (jobs := target.run.jobs) is not None:
                 if target.lane != jobs.lane or use is None or use.files is None:
                     raise ContainerHostRefused(f"Odoo scheduled jobs need paired data in their {jobs.lane} lane.")
@@ -1474,16 +1506,13 @@ class ContainerHost:
                 name = control_background_name(instance, role)
                 if self.find_container(name) is not None:
                     continue
-                command = [SERVER, "lane_worker"]
-                if role == "reader":
-                    command.append("--host-operations")
                 shape = self.control_roles.role(role)
                 options = self.instance_options(target, name, use, generation, "background-service")
                 marked = replace(
                     options,
                     labels=options.labels | {INSTANCE_LABEL: instance},
                     networks={network: [] for network in (use.network, *shape.networks)},
-                    command=command,
+                    command=[*CONTROL_COMMANDS[role]],
                 )
                 self.run_part(self.with_control_role(marked, role), use, lambda _on: self.logins.given_to(instance), by)
 
@@ -1501,23 +1530,22 @@ class ContainerHost:
             return
         with attempting("Checking the installed control roles", self.address):
             web = self.client.containers.get(serving)
-            expected = (
-                earlier.networks
-                if earlier is not None and earlier.container == serving
-                else self.control_roles.role("odoo").networks
-            )
+            checks, expected = self.control_roles, self.control_roles.role("odoo").networks
+            if earlier is not None and earlier.container == serving:
+                checks, expected = self.earlier_control_roles or self.control_roles, earlier.networks
             if not set(expected) <= web.attrs["NetworkSettings"]["Networks"].keys():
                 reason = "The control web role has not joined its installed network."
                 raise ContainerHostRefused(reason)
             for role in BACKGROUND_ROLES:
                 name = control_background_name(serving, role)
                 part = self.find_container(name)
-                check = self.control_roles.role(role).healthcheck
+                check = checks.role(role).healthcheck
                 if part is None or part.status != "running" or part.attrs["Image"] != web.attrs["Image"]:
                     reason = f"The control {role} has not joined the serving build."
                     raise ContainerHostRefused(reason)
-                self.await_control_role(name, role, check)
-            self.await_control_role(serving, "reader", self.control_roles.role("reader").healthcheck)
+                if role != "jobs":
+                    self.await_control_role(name, role, check)
+            self.await_control_role(serving, "reader", checks.role("reader").healthcheck)
 
     def await_control_role(self, name: str, role: ControlRoleName, check: ComposeHealth | None) -> None:
         empty = f"The installed control {role} has no health check."
@@ -1551,7 +1579,9 @@ class ContainerHost:
         if target.lane == "production" and target.run.odoo_bundle is not None:
             values = self.odoo_private_values(target, names=settings.values())
             return {variable: values[name].decode() for variable, name in settings.items()}
-        return self.read_private_inputs(target.product, target.lane, dict(settings)) if settings else {}
+        # Testing may do without a value, such as a payment key. A live site may not.
+        optional = tuple(settings) if target.lane == "testing" else ()
+        return self.read_private_inputs(target.product, target.lane, dict(settings), optional=optional) if settings else {}
 
     def ensure_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
@@ -2150,6 +2180,24 @@ class ContainerHost:
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         with attempting(f"Running {command[0]} in {container}", self.address):
             return self.command_result_in(container, command)
+
+    # Each of the `columns` by name, with the query that reads it. The values pass through the scanner and are kept nowhere.
+    def columns_with_keys(self, database: str, columns: list[tuple[str, str]]) -> list[str]:
+        def read(query: str, scanner: LineCounter) -> None:
+            made = self.client.api.exec_create(database, psql_command(Ask(query)))  # pyright: ignore[reportUnknownMemberType]
+            asked = made["Id"]
+            for output, _ in self.client.api.exec_start(asked, stream=True, demux=True):
+                scanner.write(output or b"")
+            if self.client.api.exec_inspect(asked)["ExitCode"] != 0:
+                unread = "A column of the copy could not be read."
+                raise SecretScanUnavailable(unread)
+
+        with attempting(f"Scanning the copy in {database} for keys", self.address):
+            try:
+                found = scan_fields(columns, read, binary=GITLEAKS, config=SCANNER_CONFIG, timeout=RUN_ONCE_DEADLINE_SECONDS)
+            except SecretScanUnavailable as error:
+                raise ContainerHostRefused(str(error)) from None
+        return sorted({finding.field for finding in found})
 
     def command_result_in(self, container: str, command: list[str]) -> CommandResult:
         if self.restricted:

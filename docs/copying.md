@@ -56,7 +56,7 @@ Launchplane selects the newest PBS archive of the serving production build and d
 
 A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
 
-Before scrubbing, Launchplane compares the restored Odoo database and filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
+Before scrubbing, Launchplane compares the restored database and any filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
 
 ## Standalone copies
 
@@ -117,6 +117,8 @@ and listing `parent`. The parent supplies `_display_enabled` and `_visitor_domai
 For a website import, set `odoo.testing.image_detail` to a local detail path or a slash-terminated index path with detail links.
 
 ## Prepare a serving Odoo site for adoption
+
+A [website with its own database](#take-over-a-website-with-its-own-database) follows the same steps.
 
 Use invented data on the throwaway guest. The testing import command only
 packages a copy for Testing. For production, use the serving site directly.
@@ -200,3 +202,55 @@ the gate commits a switch, Launchplane preserves the new data if the public
 check fails. The old writer stays fenced. A successful public check establishes
 the first managed release. After the next accepted and verified release,
 ordinary rollback runs the adopted build on current data.
+
+### Take over a website with its own database
+
+A website that isn't Odoo moves by the adoption above, with these differences.
+
+- Only the database moves. A web or job container that keeps files in a writable mount is refused. Move what it needs out first.
+- The old web container's `DATABASE_URL` names the database to move. Launchplane never falls back to another one.
+- The new site finds its database through `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` and `PGPASSWORD`. Everything lands in the database `app`, in the schemas it had.
+- Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files first.
+- Its next release needs a Testing copy, so declare [how to clean one](data-sets.md#clean-a-copy-of-live-data) first.
+
+#### Swap Swarm services for plain containers first
+
+Swarm restarts a container that Launchplane stops, so the adoption refuses a Swarm service. In the Director's
+window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
+use the site while that runs.
+
+1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
+   server and check them. The old proxy must find the site by its service name, as a file route does.
+2. On that server, run the script with Python 3 and Docker's Compose plugin. It copies what runs now. It changes
+   nothing if data is outside a named volume, or if a plain container would lack a setting it knows about. If a later step fails,
+   it puts the services back. If it is cut off, run it with `undo`.
+
+   ```sh
+   python3 swap-swarm-pair.py swap WEB_SERVICE DATABASE_SERVICE
+   ```
+
+   If only this site uses one of its networks, the script asks for another container there. Docker can lose such a network for
+   a moment when the site stops, and then the old site might not start again. Keep one there until the move is finished:
+
+   ```sh
+   docker run --detach --restart always --name keep-NETWORK --network NETWORK DATABASE_IMAGE sleep infinity
+   ```
+
+3. Open the site and compare its data. If anything is wrong, undo the swap. Then put [the lane proxy in front](the-move.md#put-the-lane-proxy-in-front-of-a-serving-site),
+   with the site's own `web_port` and `health` and `"events": false`, and rehearse. The project is `old-site`, and each
+   container has its service's name.
+
+The script is [scripts/swap-swarm-pair.py](../scripts/swap-swarm-pair.py). It holds both services with a rule that no server
+meets, so setting one back to 1 copy starts nothing. A new deploy from the old tool can remove that rule. Two PostgreSQL servers
+on one volume damage it.
+
+To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
+`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then turn the old deploys and jobs back
+on. Never run it while a takeover is under way or after one has finished.
+
+#### When going back stops being free
+
+Until the switch, going back loses nothing. Launchplane does it when a check fails or the release is cancelled, and the
+old site still has every write visitors were told it saved. Count the switch as the first new write. From then on the old
+database lacks whatever visitors and the site itself wrote after it, so Launchplane keeps the new data and never starts the old
+site. Keep the old volume and the held services until the Director says otherwise.

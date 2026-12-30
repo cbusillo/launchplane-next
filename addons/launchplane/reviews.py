@@ -1,14 +1,12 @@
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
-
 from odoo import api, fields, models
 from odoo.exceptions import AccessError
 
 from launchplane.record import RELEASE_HELD, Refused, Stands, Verdict
+from launchplane.steps import Outcome
 
 from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
-from .requests import MoveRequest, client_zone, records
+from .requests import MoveRequest, records
 
 
 class ReleaseReview(models.Model):
@@ -37,7 +35,6 @@ class ReleaseReview(models.Model):
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]
     reason = fields.Text()
     temporary_hotfix = fields.Boolean(readonly=True, copy=False)
-    release_now = fields.Boolean(readonly=True, copy=False)
     decided_by_id = fields.Many2one("res.users", ondelete="restrict")
     decided_at = fields.Datetime()
     rejection_host_failed_at = fields.Datetime(readonly=True, copy=False)
@@ -67,12 +64,16 @@ class ReleaseReview(models.Model):
         )
 
     def _superseded(self) -> bool:
-        return bool(
-            records(self.env, MoveRequest).search_count(
-                [("rollback_of_id.release_review_id", "=", self.id), ("stands", "=", "done"), ("release_verdict", "=", "committed")],
-                limit=1,
-            )
+        switched = records(self.env, MoveRequest).search(
+            [("product_id", "=", self["product_id"].id), ("rollback_of_id", "!=", False), ("release_verdict", "=", "committed")]
         )
+        undone: MoveRequest = switched.filtered(serves_the_earlier_build)["rollback_of_id"]
+        while undone:
+            if self in undone["release_review_id"]:
+                return True
+            # A settings change keeps the build it started from, so undoing it undoes that build's acceptance.
+            undone = undone["settings_source_id"]
+        return False
 
     def _eligible(self) -> bool:
         if not self.temporary_hotfix:
@@ -130,35 +131,22 @@ class ReleaseReview(models.Model):
     def _last_release_pause(self) -> int:
         return self["baseline_id"].sudo().release_pause_seconds or 0
 
-    def _release_at(self, now: datetime) -> datetime:
-        client = self["client_id"].sudo()
-        calendar = client["launchplane_release_calendar_id"]
-        if self.production_use == PRELAUNCH or self.temporary_hotfix or self.release_now or not calendar:
-            return now
-        local = now.astimezone(ZoneInfo(client_zone(client)))
-        horizon = local + timedelta(days=15)
-        opening = now
-        # noinspection PyProtectedMember
-        intervals = calendar._work_intervals_batch(local, horizon)[False]  # pyright: ignore[reportPrivateUsage]
-        for start, end, _attendance in intervals:
-            if start.astimezone(UTC) > opening:
-                break
-            opening = max(opening, end.astimezone(UTC))
-        if opening >= horizon.astimezone(UTC):
-            raise Refused(NO_RELEASE_WINDOW)
-        return opening
-
-    def _save_decision(self, actor: int, decision: str, reason: str, *, release_now: bool = False) -> None:
+    def _save_decision(self, actor: int, decision: str, reason: str) -> None:
         self.write(
             {
                 "decision": decision,
                 "reason": reason,
-                "release_now": release_now,
                 "decided_by_id": actor,
                 "decided_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
                 "rejection_host_failed_at": False,
             }
         )
+
+
+# After a failed public check the undone build can be serving again. Failed jobs leave the earlier build serving.
+def serves_the_earlier_build(rollback: MoveRequest) -> bool:
+    answer: dict[str, object] = rollback["saved_answer"] or {}
+    return rollback.stands == Stands.DONE or answer.get("outcome") == Outcome.BACKGROUND_SERVICE_FAILED
 
 
 def has_standing_acceptance(row: models.BaseModel) -> bool:
@@ -227,17 +215,12 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
     return records(env, ReleaseReview).sudo().search(scope)
 
 
-def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: str, *, release_now: bool = False) -> bool:
+def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: str) -> bool:
     if review["reopened_review_id"]:
         raise Refused(REVIEW_REPLACED)
     if not review.decision:
         return False
-    if (
-        review["decided_by_id"].id != actor
-        or review.decision != decision
-        or (review.reason or "") != reason
-        or review.release_now != release_now
-    ):
+    if review["decided_by_id"].id != actor or review.decision != decision or (review.reason or "") != reason:
         raise Refused(RELEASE_ALREADY_DECIDED)
     return True
 
@@ -254,5 +237,4 @@ REVIEW_REPLACED = "A newer invitation replaced this release review."
 RELEASE_SWITCHING = "This release is already switching."
 RELEASE_STARTED = "This release has already started."
 RELEASE_ROLLED_BACK = "This acceptance was superseded by a rollback. Request a new release review."
-NO_RELEASE_WINDOW = "The Client calendar has no after-hours release window in the next 15 days."
 RELEASE_ALREADY_DECIDED = "This release review already has a decision."

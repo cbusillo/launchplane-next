@@ -30,6 +30,7 @@ from launchplane.act import (
     recover_deferred_backup,
     release_backup_check,
     release_can_start,
+    require_idle_storage,
     settle,
     taken_and_told,
 )
@@ -37,11 +38,11 @@ from launchplane.adoption import (
     OBJECT,
     Adoption,
     RestartPolicy,
+    accepted_layout,
     check_destination,
     check_serving_route,
     digest,
     read_old_site,
-    source_layout,
     source_parts,
     stopped_pair,
 )
@@ -58,6 +59,7 @@ from launchplane.docker_answers import (
 )
 from launchplane.gate import LOST, Answer
 from launchplane.guest_backup import (
+    OTHER_BACKUP,
     REQUEST_TIMEOUT,
     GuestArchiveDamaged,
     GuestBackup,
@@ -84,9 +86,8 @@ from launchplane.instance import (
 from launchplane.judge import Judgement, Work, is_loaded_as_written, judge, serving_data_set
 from launchplane.legacy_import import IMPORT_DIRECTORY, LEGACY_SOURCE, LegacyImportError, legacy_archive, legacy_snapshot
 from launchplane.legacy_load import StoppedPair, fence_loader, load_stopped_pair
-from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
-from launchplane.product import MissingProductRegistration, Product, ProductError
+from launchplane.product import DestinationChecks, MissingProductRegistration, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError, TraefikProxy
 from launchplane.public_check import lane_public_host
 from launchplane.record import Asked, Interrupted, Refused, Request, Stands
@@ -504,9 +505,8 @@ class BedLanes(Lanes):
                     "public_host": addresses.host if addresses else lane.route.public_host,
                 }
             )
-            odoo_settings = bool(accepted.settings_change and description.odoo)
             destination_checks, destination_refusal = self.private_destination_proof(
-                source, candidate, description, original, lane.route, verdict, witness, settings_only=odoo_settings
+                source, candidate, description, original, lane.route, verdict, witness, settings_only=accepted.settings_change
             )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
@@ -546,12 +546,14 @@ class BedLanes(Lanes):
                     or (description.single_instance and production.resuming_bot(serving, witness)),
                 )
 
+                self.store.end_other_backup(witness.attempt)
+
             def may_switch() -> str | None:
                 current = production.read(Scope(lane=(target.product, target.lane), storage=False))
                 return self.old_site_refusal(source, current.lane(target.product, target.lane), accepted) or forward()
 
             def verify(action: VerifyReleaseBackup) -> None:
-                self.verify_release_copy(action, proof, check_host_backup, settings_only=odoo_settings)
+                self.verify_release_copy(action, proof, check_host_backup, settings_only=accepted.settings_on_copy)
                 recovery.verified(switching=action.switching)
 
             with recover_deferred_backup(production, candidate, serving.container if serving else "", witness, recovery):
@@ -578,6 +580,7 @@ class BedLanes(Lanes):
                     save_deferral=save_wait,
                     release_reopening=recovery.reopening,
                     resume_backup=recovery.resume if reopened else None,
+                    check_idle=None if route.in_maintenance else partial(require_idle_storage, source),
                     original=original,
                     original_instance=(
                         serving
@@ -590,7 +593,7 @@ class BedLanes(Lanes):
                     forward=may_switch if accepted.old_site else forward,
                     destination_checks=destination_checks,
                     destination_refusal=destination_refusal,
-                    settings_only=odoo_settings,
+                    settings_only=accepted.settings_on_copy,
                 )
             old_site = accepted.old_site
             if old_site and (result.outcome, result.container_receiving_visitors) == (
@@ -756,10 +759,10 @@ class BedLanes(Lanes):
     ) -> None:
         parts = source_parts(source, proof, paused=paused)
         try:
-            guest = self.bind_legacy_storage(source, source_layout(parts[proof.database.container], parts[proof.web.container]))
+            guest = self.bind_legacy_storage(source, accepted_layout(parts, proof))
             guest.snapshot_volumes()
             if not paused and guest.storage_busy():
-                raise RefreshWaiting("The release is waiting for storage jobs. The legacy site still serves.", "Launchplane")
+                raise RefreshWaiting(OTHER_BACKUP, "Launchplane")
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         self.check_release_backup(
@@ -846,7 +849,7 @@ class BedLanes(Lanes):
         guest = source.open_guest_backup()
         if guest is None:
             raise Stopped("Production needs the existing checked backup binding.")
-        for folder in (legacy.database_path, legacy.filestore_path):
+        for folder in legacy.folders:
             guest.bind_folder(str(folder))
         return guest
 
@@ -854,7 +857,7 @@ class BedLanes(Lanes):
     def place_live_pair(source: ContainerHost, product: Product, proof: Adoption, data_set: str, witness: Witness) -> None:
         storage = source.lane_storage()
         if product.database is None:
-            raise Stopped("The accepted Odoo adoption has no database image.")
+            raise Stopped("The accepted adoption has no database image.")
         parts = source_parts(source, proof, paused=True)
         legacy = stopped_pair(parts, proof)
         BedLanes.bind_legacy_storage(source, legacy)
@@ -876,9 +879,10 @@ class BedLanes(Lanes):
             ):
                 raise Stopped("A legacy writer changed during the final load. Nothing was switched.")
             witness.hold()
-            storage.overlay("adoption-finish", data_set, "record", owner, receipt)
+            storage.overlay("adoption-finish", data_set, "record", owner, receipt, "files" if proof.keeps_files else "database")
         source.create_data_set_volume(proof.product, "production", data_set, generation=witness.generation)
-        source.create_data_set_volume(proof.product, "production", data_set, files=True, generation=witness.generation)
+        if proof.keeps_files:
+            source.create_data_set_volume(proof.product, "production", data_set, files=True, generation=witness.generation)
 
     def reopen_legacy(self, production: Lanes, proof: Adoption, witness: Witness) -> None:
         if not isinstance(production.host, ContainerHost) or not isinstance(production.proxy, TraefikProxy):
@@ -908,7 +912,7 @@ class BedLanes(Lanes):
             parts = source_parts(source, proof, paused=True, returning=witness.commanded("start"))
             self.stop_adoption_candidate(production, lane, witness)
             source.start_part(proof.database.container, witness)
-            legacy = source_layout(parts[proof.database.container], parts[proof.web.container])
+            legacy = accepted_layout(parts, proof)
             self.await_legacy_database(source, proof.database.container, legacy.login, legacy.database)
             witness.hold()
             source.start_part(proof.web.container, witness)
@@ -988,44 +992,54 @@ class BedLanes(Lanes):
         witness: Witness,
         *,
         settings_only: bool,
-    ) -> tuple[dict[str, DestinationCheck], str | None]:
-        if description.odoo is None or description.odoo_bundle is None or verdict is not Verdict.NONE or witness.cancel_asked():
+    ) -> tuple[DestinationChecks, str | None]:
+        unread = description.odoo_bundle is None if description.odoo else not description.private_names
+        if unread or verdict is not Verdict.NONE or witness.cancel_asked():
             return {}, None
         try:
-            declared = self.store.product(target.product).odoo if settings_only else None
-            return self.odoo_destination_checks(host, target, description, original, declared=declared), None
+            # An earlier build of a website may not name a destination that the site names today.
+            declared = self.store.product(target.product) if settings_only or description.odoo is None else None
+            checks = self.changed_destinations(host, target, description, original, declared=declared, settings_only=settings_only)
+            return checks, None
         except (Stopped, ContainerHostRefused, ProductError) as error:
             if not owns_maintenance(route, witness):
                 raise
             return {}, str(error)
 
     @staticmethod
-    def odoo_destination_checks(
+    def private_values(
+        host: ContainerHost, target: LaneBuild, product: Product, *, validate_empty: bool = False
+    ) -> dict[str, bytes]:
+        aimed = target.model_copy(update={"run": product.run_for(target.lane)})
+        if product.odoo_bundle is not None:
+            return host.odoo_private_values(aimed, validate_empty=validate_empty, names=product.private_names)
+        values = host.read_private_variables(aimed, {name: name for name in product.operator_names})
+        return {name: value.encode() for name, value in values.items()}
+
+    @staticmethod
+    def changed_destinations(
         host: ContainerHost,
         target: LaneBuild,
         description: Product,
         previous: Product | None,
         *,
-        declared: Odoo | None = None,
-    ) -> dict[str, DestinationCheck]:
-        if description.odoo is None:
-            raise Stopped("The private production bundle requires an Odoo description.")
-        old: dict[str, bytes] = {}
-        if previous is not None and previous.odoo is not None:
-            original = target.model_copy(update={"run": previous.run_for(target.lane)})
-            old = host.odoo_private_values(original, names=previous.odoo.production_key_names)
-            if previous.odoo_bundle is None:
-                variables = host.read_private_variables(original, previous.private_variables)
-                old.update({name: variables[variable].encode() for variable, name in previous.private_variables.items()})
-        new = host.odoo_private_values(
-            target.model_copy(update={"run": description.run}),
-            validate_empty=declared is not None,
-            names=description.odoo.production_key_names,
-        )
-        destinations = dict(description.odoo.production_destinations)
+        declared: Product | None = None,
+        settings_only: bool = False,
+    ) -> DestinationChecks:
+        # The host operator can edit a website's first files in place, so only a saved version shows what it served with.
+        known = previous is not None and (previous.odoo is not None or previous.odoo_bundle is not None)
+        old = BedLanes.private_values(host, target, previous) if previous and known else {}
+        if previous is not None:
+            old = {name: value for name, value in old.items() if previous.uses_of(name) == description.uses_of(name)}
+        new = BedLanes.private_values(host, target, description, validate_empty=settings_only)
+        destinations = dict(description.destinations)
         if declared is not None:
-            destinations.update(declared.production_destinations)
-        checks: dict[str, DestinationCheck] = {}
+            # A check reads the settings its own build uses. On Keys, today's decides wherever it reads the same ones.
+            for name, check in declared.destinations.items():
+                same_use = settings_only and declared.uses_of(name) == description.uses_of(name)
+                if same_use or destinations.get(name) is None:
+                    destinations[name] = check
+        checks: DestinationChecks = {}
         for name, check in destinations.items():
             if name not in new or compare_digest(old.get(name, b""), new[name]):
                 continue
@@ -1127,7 +1141,7 @@ class BedLanes(Lanes):
                 site_state,
             )
             if snapshot or facts.data_set:
-                check_release_storage(guest, facts, in_maintenance=in_maintenance, site_state=site_state)
+                check_release_storage(guest, facts, in_maintenance=in_maintenance)
         except GuestBackupTaskFailed:
             raise
         except (GuestBackupError, OSError) as error:
@@ -1244,7 +1258,7 @@ class BedLanes(Lanes):
         if untested and not accepted.retry:
             raise Stopped("This version has not passed on Testing with fresh production data. Request the release again.")
         stateless = isinstance(invitation, WebsiteInvitation) or (accepted.rollback and accepted.description.guest_backup_only)
-        if stateless and not accepted.first_production and not (accepted.settings_change and accepted.description.odoo):
+        if stateless and not accepted.first_production and not accepted.settings_on_copy:
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
         elif accepted.rollback and (serving is None or not serving.data_set or accepted.description.database is None):
@@ -1255,7 +1269,6 @@ class BedLanes(Lanes):
             and (serving is None or not invitation.snapshot.is_from_production(serving))
         ):
             raise Stopped("Production changed after this version was checked on its data. Request the release again.")
-        self.require_release_window(generation)
         check_host_backup()
         proof = invitation
         if isinstance(invitation, InvitationBackup) and (invitation.snapshot is not None or untested):
@@ -1265,17 +1278,7 @@ class BedLanes(Lanes):
             )
             if serving is None or proof.snapshot is None or not proof.snapshot.is_from_production(serving):
                 raise Stopped("Production changed after this version was checked on its data. Request the release again.")
-        self.require_release_window(generation)
         return proof
-
-    def require_release_window(self, generation: str) -> None:
-        now = datetime.now(UTC)
-        try:
-            opening = self.store.release_window(generation, now)
-        except Refused as error:
-            raise RefreshWaiting(str(error), "Control administrator") from error
-        if opening > now:
-            raise RefreshWaiting(f"After hours release waits until {opening.strftime('%Y-%m-%d %H:%M UTC')}.", "Release window")
 
     def require_tested_release(
         self,
@@ -1609,7 +1612,7 @@ class BedLanes(Lanes):
             self.check_hold(request, self.store.refresh_hold(request.generation))
         if description.database is None:
             raise Stopped("This product has no testing data to refresh.")
-        if description.odoo is None:
+        if not description.cleans_copies:
             raise Stopped("This product does not declare how to scrub a restored data set.")
         if request.legacy_import and (description.testing_settings or description.background_service):
             raise Stopped("Clear testing connections, settings and jobs before importing a legacy capture.")
@@ -1842,7 +1845,7 @@ class BedLanes(Lanes):
             self.store.checked_replica(
                 request.product_id, replica, "The restored database and files did not pass their check.", restore_failed=True
             )
-        self.scratch.discard_restores(request.product, request.lane, request.generation, only=action.use.data_set)
+        self.scratch.discard_restores(request.product, request.lane, request.generation, only=action.on_data.data_set)
         if failed and not request.build:
             raise RefreshWaiting("The restored copy failed its data check. Trying the next verified backup.", "Lane worker")
 

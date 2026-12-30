@@ -1,0 +1,11 @@
+#!/bin/bash
+# Stands in front of a command the emergency tool runs, and kills the tool just after the one the drill names.
+command=${0##*/}
+cut=$(cat /opt/step43/cut 2>/dev/null)
+"/usr/bin/$command" "$@"
+status=$?
+if [[ -n $cut && "$command $*" =~ $cut ]]; then
+    rm /opt/step43/cut
+    kill -KILL "$PPID"
+fi
+exit "$status"

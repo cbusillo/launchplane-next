@@ -174,18 +174,50 @@ For emergency recovery, stop `launchplane-production-release.timer` and let any 
 
 If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
 
-### Start a qualified release on the adopted control host
+### Move the control site to its own gated release
 
-The Launchplane seat owns production adoption. After [adopting and checking the control lane](docs/copying.md#copying-a-lanes-data), use an installed checkout and serving image that both carry `launchplane.control_entry`, the qualified release driver. From `/opt/launchplane-odoo/deploy/odoo`, finish any pending legacy recovery and disable its timer before enabling the boot service.
+The Launchplane seat runs this once on the control guest. The installed checkout and the serving image must both carry `launchplane.control_adopt`. The guest needs [its backup binding](#release-production-launchplane) first. Its data disk needs free space for two more copies of the database and one of the attachments.
+
+From `/opt/launchplane-odoo/deploy/odoo`, finish any recorded upgrade, then run:
 
 ```sh
 sudo systemctl disable --now launchplane-production-release.timer
-sudo install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now launchplane-control-move.service
+sudo ./production/adopt-control
 ```
 
-For the adoption rehearsal, run `sudo ./production/control-move MAIN_COMMIT` on the disposable guest. Use the full commit ID from its suite receipt. The command checks the publication, saves the Odoo request and starts the service. Boot resumes a saved request. Run the same command after an interruption to continue that request. Read the result with `journalctl -u launchplane-control-move.service`.
+People see Back soon while it runs. The command stops the installed site, copies its database and attachments, checks the copy, and starts the web part, the worker, the host reader and Odoo's scheduled jobs on it. Then it points the sign-in door at the private proxy, opens it and compares the answering revision. The old containers and their data stay stopped and unchanged, and Compose no longer starts them, also after a reboot.
+
+While it copies, `sudo ./production/adopt-control --undo` puts the installed site back on its own data. Once the copy is checked and the new parts start, they may write, so undo is refused. Run `adopt-control` again to finish.
+
+### Release the control site through its own gate
+
+Run this on the control guest, with the full commit ID from the suite receipt:
+
+```sh
+sudo ./production/control-move MAIN_COMMIT
+```
+
+The command checks the publication, sets that commit's own scripts and settings aside, saves the Odoo request and starts `launchplane-control-move.service`. The new containers are made from those settings. Once the new build serves, its scripts and settings replace the ones in `deploy/odoo`, and the sign-in door and boot services are refreshed. If the release goes back or stops, the server's files were never touched. `private`, `tls`, `executor-tls` and `offline-backups` are never replaced, and only the door's line in `.env` changes. A reboot resumes a saved request, and so does the same command. If the reboot comes while the copy is being updated or just after the switch, the release can end on the earlier build with today's data. Ask for the same commit again. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
+
+### Put a good build back by hand
+
+Use this once the control site has moved, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself. The recovery steps for the installed layout above no longer apply after the move.
+
+From `/opt/launchplane-odoo/deploy/odoo`, list the builds that passed the full suite, then name the full commit of a good one from after the move:
+
+```sh
+sudo git -C private/control-release-source.git log --format=%s --grep='^Bed suite passed' bed-suite-passed
+sudo python3 production/emergency.py GOOD_COMMIT
+```
+
+The list is there after the first `control-move`. Before it changes anything, the tool waits for a new checked PBS backup and snapshot, and refuses without them. Then people see Back soon while it stops the site, puts the build on today's data and checks it. It never puts old data back and runs no Odoo update. A stuck release ends as Failed in Launchplane, and the next release starts with `control-move` as usual. If the command is cut off, run it again. `control-move` waits while it works.
+
+If GitHub can't be reached, the tool uses the suite results and images already on the guest.
+
+- **The build can't run on today's data:** Back soon stays up. Another good build may still work. Otherwise Chris decides. Don't restore a backup.
+- **A release may have been cut off while its changes were going into the main data:** no build can mend this. The tool changes nothing and starts the release again so it can finish. Follow it with `journalctl -u launchplane-control-move.service`. If it can't finish, Chris decides.
+- **Someone who is not signed in could use the site:** the door is closed again. Find out why before you run the command again.
+- **Sign-in could not be checked:** the door is open. Check the site from outside right away.
 
 ### Send the release email
 
@@ -204,11 +236,11 @@ Add the key only when the Director has named every Client on that list and each 
 
 ### Send Down and recovery alerts
 
-Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run.
+Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run. A release that fails sends one message to the same channel. It names the site, links to it and says which version is running, or that Launchplane can't tell. That covers going back, hotfixes and Prelaunch sites too. A release someone cancelled sends none, and a site that went down after the failure sends only its Down message.
 
 The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`.
 
-The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
+The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. When the address answers but Launchplane has stopped checking Live sites for about five minutes, the same Down notice says so, and the usual one follows when checks return. The sign-in redirect carries this in its `X-Launchplane-Checks` header, so it doesn't need the worker. A pause, an update or a site whose jobs are off doesn't count as stopped. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
 
 ## Odoo on bed 1
 
@@ -226,7 +258,7 @@ Launchplane requires a signed-in, authorized caller to read its data. When contr
 
 An administrator or a Seat holding the product posts an empty object to `/lanes/<product>/testing/refresh`. Launchplane restores the newest eligible PBS archive of the running production LXC into private testing storage and uses the build currently serving testing. The archive must match the serving production build, settings and data set. If there is no eligible archive at most 24 hours old, Launchplane takes a new backup first. [Restoring a backup is its check](https://github.com/cbusillo/launchplane-next/issues/728#issuecomment-8124265967), so a new one does not wait for the backup server's own verification. One the server found damaged is never used. Age starts at capture. Production stays open throughout the refresh. Testing refreshes only when a person or an agent asks. A new version, a release request or the age of the data never does it. A testing copy is only for testing and new previews. It cannot prove a release backup or serve as a production rollback point.
 
-The worker scrubs the copy, applies the lane's settings and checks it before switching. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
+The worker scrubs the copy, applies the lane's settings and checks it before switching. A website that isn't Odoo brings [its own cleaning step and check](docs/data-sets.md#clean-a-copy-of-live-data). The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
 
 Staff can set a testing hold. A caller who can access that product's testing lane can clear it. Home and the site page show it, and the Director ends it there with **End hold**. Use `POST /lanes/<product>/testing/hold` and `{"keep":true}` or `{"keep":false}`. A hold waits for the tester and lets maintenance proceed. An administrator can refresh over a hold by passing `{"override_reason":"The tester finished checking the data."}`. The request records the actor and reason.
 
@@ -281,7 +313,19 @@ A replacement can have an optional end date. The page shows it beside the saved 
 Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **End date** updates the date without changing the key.
 Clear the date to remove the reminder. The reminder follows the saved key, so saving a replacement can clear it while the site still uses the old key.
 
-A website with no database names its environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane starts a second copy of the serving build with the new values, and visitors move to it once it answers `health_path`. It does not check where the values lead, so send one form after a change. Testing and previews never get these values, so a form there should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+
+A key that leads somewhere, such as a mail service, a payment account or another database, is a destination. List its file under `production_destinations` with a check:
+
+```json
+{"mail-key": {"command": ["node", "check-mail.js"], "endpoint": {"hostname": "api.mail.example"}}}
+```
+
+The check is a command in the website's own build, started through the image's entrypoint. It must only read, and it ends with 0 only when it has confirmed that the key leads where the site means it to. It gets the private values of the part that names the file, or the web part's when both do. It reaches only the database copy and its `endpoint`. Launchplane runs it before visitors reach the site when the key is new, has changed, or fills a different setting. Until the first change saved on **Keys**, it runs at every release, because the host operator can still edit those files. If it fails, the earlier keys keep serving. Launchplane never shows what the check prints.
+
+Whoever writes the product description decides which keys are destinations. A key that leads nowhere, such as a signing key, needs no check. When unsure, list it. A listed key with `null` instead of a check is refused.
+
+Testing for a website with a database gets its own values for the same names. The host operator puts those files in `tls/testing-settings/<product>/testing` in the control deployment. A name with no file there is not set on Testing. A changed file or a removed name reaches Testing with its next version. Never put a live key there.
 
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
@@ -297,13 +341,11 @@ To ask to release a product, include `"release_changes":"What changed since prod
 
 Under the Director's standing acceptance the answer is the release itself: one request on production, from the ask until the build is live. It waits there until Launchplane has read both servers and recorded the acceptance, and nothing on production changes before that. Until then it holds up no other work. It is refused while other work waits or runs on production. If anything else changes production while it waits, it ends and says so. When the Client must decide, the answer is a request on testing that holds the question, because a Client has up to 24 hours and production must stay free for other work. The release starts with its own request when they accept.
 
-Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Any time**. Clear one choice to select the other. Without a time zone, Eastern applies. The setting applies to all of the Client’s products.
+Whoever accepts a release chooses when it goes live: **Now**, **2:00 AM** (the next one, in the Client's time zone) or **Pick a time**. This is the same for websites and Odoo products, for a Client who accepts and for the Director who presses **Release**. The release waits until that time, then makes every release check again and starts. If something else is in the way then, such as other work on the site or a pause, it starts when that ends, for up to an hour. A release more than an hour late doesn't start by itself. Discord gets one message, and the page says why if Launchplane knows, and offers **Change time**. Nothing on the site has changed, and the earlier version keeps running. **Now** has no such limit, and a release that has begun its own work finishes. If the server is running another backup, the release waits, says so and goes on by itself when that ends. The site stays up while it waits. With a picked time, that hour counts here too. With **Now**, it reads as stuck after two hours. Until it starts, whoever accepted it can use **Change time** to move it or start it now. A Client stops it with **Reject**, and the Director with **Cancel**. A newer version can take a waiting release's place. The window then says so and starts from its time. Saying yes ends the waiting one in the same step, so the two can never both go live. Nothing is replaced without that yes, so a release asked for through the API is still refused while one waits.
 
-The review reads the contact card when it opens. The same rules apply to websites and Odoo products.
+Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone. Without a time zone, Eastern applies. The hours cover all of the Client’s products and never block or move a release. With hours set, the window says whether the chosen time is during business hours, within an hour of them, or outside them. During business hours and the hour on each side, **2:00 AM** is already chosen. Without hours, **Now** is chosen and nothing is said about the time. A Prelaunch site always starts with **Now**. If a Client's release stopped before it changed anything and is asked for again, it keeps the time the Client picked while that is still ahead.
 
-- With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. Choose **Release now** and give a reason to start sooner. The Client who accepted the release can also do this while it waits for its scheduled time, including an unstarted replacement after a safe interruption. Reopen the page to act on the current request. The site goes offline briefly and Launchplane saves the reason.
-- With **Any time**, **Accept** starts the release immediately.
-- With neither choice set, the Accept window says the release goes live right away. This never blocks acceptance. To change it, set the calendar or choose **Any time** on the card.
+A release asked for through the API names no time. Under the Director's standing acceptance it waits for the next 2:00 AM if the site is in business hours or the hour on each side. Otherwise it starts right away.
 
 The Accept window shows how long the last successful release paused the site. It records who decided, their choice and any reason. The same release checks apply in every case.
 
@@ -323,7 +365,7 @@ For Odoo, the tested build must serve from a data set whose clean first start co
 
 ### Check a version on fresh data
 
-For an Odoo product already released through Launchplane, each version that reaches Testing is checked by itself within a few minutes. Launchplane restores a production backup at most 24 hours old beside Testing, removes private details, updates the copy to the version, starts it and checks it. Then it deletes the copy. [Testing keeps what people entered](https://github.com/cbusillo/launchplane-next/issues/728#issuecomment-8127450632), and a testing hold does not stop a check. If no backup is fresh enough, Launchplane takes one. Each check starts from live data as it is, never from a copy another version updated.
+For an Odoo product, or a website that [cleans its own copies](docs/data-sets.md#clean-a-copy-of-live-data), already released through Launchplane, each version that reaches Testing is checked by itself within a few minutes. Launchplane restores a production backup at most 24 hours old beside Testing, removes private details, updates the copy to the version, starts it and checks it. Then it deletes the copy. [Testing keeps what people entered](https://github.com/cbusillo/launchplane-next/issues/728#issuecomment-8127450632), and a testing hold does not stop a check. If no backup is fresh enough, Launchplane takes one. Each check starts from live data as it is, never from a copy another version updated.
 
 A pass counts for that exact version, that backup and the settings Testing has. It stops counting when production switches or Testing's settings change. If production switches first, the version is checked again. If several versions arrive close together, the newest is checked, and one that arrives during a check stops it. Launchplane never repeats a check because the data got older, since each one can take a production backup. **Check again** on the site's page or a new release request does it. A testing refresh is for the people trying the version and doesn't count as a pass.
 
@@ -371,7 +413,7 @@ PBS may prune the archive a check used after the version passes. The recorded re
 
 If the release backup becomes unreadable before the merge, Launchplane reopens the original and records the wait. The request can continue after it verifies its PBS backup. A newer accepted review for another build can replace the waiting request once the original is serving.
 
-To ship a temporary hotfix, the signed-in Director posts the exact tested image as `build` and the outage reason as `reason` to `/lanes/<product>/production/hotfix`, with a CSRF token and an `Idempotency-Key` header. The hotfix skips the Client calendar and uses the same backup and production checks. It needs the build to pass on Testing, but no pass on fresh data. It needs an earlier Client-accepted build to return to unless it replaces a Client-accepted release that switched and became stuck behind Back soon. A hotfix can replace an after-hours release that is still waiting to start. While releases are held, the Director can confirm the current hold for one hotfix. Admission and the worker check that hold. Every other release stays on hold and a waiting release keeps its place. If the Client keeps the hotfix, the waiting release needs a new review against the new production build. After the hotfix ships, Launchplane sends the Client an Odoo inbox notice and shows the Director's reason on the review. **Keep** keeps the hotfix. Reject records the Client's reason and queues the same gated rollback described below if an earlier accepted build is available. Otherwise the fix stays live and Launchplane sends the Director the rejection in Odoo. The rollback checks the earlier accepted build on current production data before opening. It requires the production snapshot and PBS backup.
+To ship a temporary hotfix, the signed-in Director posts the exact tested image as `build` and the outage reason as `reason` to `/lanes/<product>/production/hotfix`, with a CSRF token and an `Idempotency-Key` header. The hotfix starts right away and uses the same backup and production checks. It needs the build to pass on Testing, but no pass on fresh data. It needs an earlier Client-accepted build to return to unless it replaces a Client-accepted release that switched and became stuck behind Back soon. A hotfix can replace a release that is still waiting for its time. While releases are held, the Director can confirm the current hold for one hotfix. Admission and the worker check that hold. Every other release stays on hold and a waiting release keeps its place. If the Client keeps the hotfix, the waiting release needs a new review against the new production build. After the hotfix ships, Launchplane sends the Client an Odoo inbox notice and shows the Director's reason on the review. **Keep** keeps the hotfix. Reject records the Client's reason and queues the same gated rollback described below if an earlier accepted build is available. Otherwise the fix stays live and Launchplane sends the Director the rejection in Odoo. The rollback checks the earlier accepted build on current production data before opening. It requires the production snapshot and PBS backup.
 
 If a release, hotfix or rollback leaves a database site on Back soon, the Director can start a hotfix from its production lane once the failed attempt has stopped. The same tested build can be tried again if it never switched. A build that failed in public needs a different fix. Launchplane verifies the closed route and current data, backs up the site and checks a fresh copy before switching. The control site uses its own recovery path.
 
@@ -435,11 +477,11 @@ Supply one `--product` per initial assignment. New keys expire after 90 days and
 
 A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
-The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. Answered and withdrawn questions are in **Settled**, each marked with which it is. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Settled**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
+The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
 If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat.
 
-A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable in **Settled** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Settled**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
+A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable under **Withdrawn** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Withdrawn**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
 
 A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
 
@@ -621,7 +663,7 @@ The host operator supplies the approved testing files. A configured binding in a
 **The builder proposes in the step that needs it**
 
 - **Product description.** Beyond the product's integrations and any declared publisher, what belongs in its description and where does it live?
-- **Updates and checks.** Where does a non-Odoo kind provide its update and checks, and how does Launchplane call them?
+- **Updates and checks.** Where does a non-Odoo kind provide its update, and how does Launchplane call it? Its [cleaning step and check](docs/data-sets.md#clean-a-copy-of-live-data) are commands in its build.
 - **Build provenance.** How would another publisher prove the source repository and commit? The [current publisher](docs/odoo.md#a-build-is-a-publishing-run) ties the publishing run and commit to the [verified image digest](https://github.com/cbusillo/direction/issues/194#issuecomment-7249237848).
 - **Failed moves.** How the status page shows a failed move separately from a lane's health, and what clears it.
 

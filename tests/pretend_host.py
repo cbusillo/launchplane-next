@@ -461,10 +461,11 @@ class PretendHost:
     # What runs once is on the host as an instance of its build for as long as it runs, and is removed once it answered.
     def run_once(self, update: Update, by: Witness = NOBODY) -> CommandResult:
         target, container, use, command = update.target, update.container, update.use, update.command
-        self.change_login(by, "make", use.database_container, login_of(container))
+        if use is not None:
+            self.change_login(by, "make", use.database_container, login_of(container))
         with self.command(by, "make", container), self.command(by, "start", container):
             self.place(target, container, use=use, generation=update.generation)
-            alone = {"is_update": True, "networks": (use.network,)}
+            alone = {"is_update": True, "networks": (use.network,) if use else ()}
             self.instances[container] = self.instances[container].model_copy(update=alone)
         self.record(f"update {container} with {' '.join(command)}")
         if target.build in self.updates_unanswered:
@@ -474,6 +475,10 @@ class PretendHost:
             del self.instances[container]
         failed = target.build in self.updates_that_fail
         return CommandResult(exit_code=1, output="module not found") if failed else CommandResult(0, "")
+
+    def columns_with_keys(self, database: str, columns: list[tuple[str, str]]) -> list[str]:
+        self.record(f"scan {len(columns)} columns in {database}")
+        return []
 
     def site_lane_said_by(self, container: str) -> str | None:
         self.lane_reads.append(container)

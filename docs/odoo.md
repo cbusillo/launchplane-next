@@ -35,7 +35,7 @@ Visitors see Back soon while the web is replaced and checked. The database and s
 
 A description may still name `attachment`, `sha256` and `first_start.attachment`. Launchplane ignores them, and a description that keeps them keeps its settings revision.
 
-On a build change, Launchplane reads installed addon names from the database and resolves their manifests in the candidate image with Odoo's own resolver. It updates every installed addon from the build's configured addon folders outside Odoo's core folders. The recorded build and addon version strings do not exclude an addon, so a later build catches up an installed shared addon that an earlier move skipped. A normal move refuses a missing installed addon. Restore its code, or uninstall it in a release that still contains the code.
+On a build change, Launchplane reads installed addon names from the database and resolves their manifests in the candidate image with Odoo's own resolver. It updates every installed addon from the build's configured addon folders outside Odoo's core folders. On Launchplane's own site it skips `document_knowledge`, which Odoo can't update there because Launchplane's saved access rules name fields that load later. The recorded build and addon version strings do not exclude an addon, so a later build catches up an installed shared addon that an earlier move skipped. A normal move refuses a missing installed addon. Restore its code, or uninstall it in a release that still contains the code.
 
 Before pausing for a production rollback, Launchplane compares the installed addons in the serving database with the earlier image. If an addon is missing, the current build keeps serving. The failed request names the addons and points the Director to a hotfix that keeps their code. This also applies when a Client rejects a temporary hotfix. Launchplane records the rejection before the worker checks the rollback. If the serving addon list is unreadable, the usual backup and candidate checks still apply. The candidate must load the installed addons on its copy before it can switch.
 
@@ -249,8 +249,6 @@ A clone with its network and no database server can still be prepared. The worke
 
 **While the original cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, and it is taken up again every 5 s. Docker's refusal of any step behind the back soon page does the same.
 
-**On the page,** a move that put its lane behind the back soon page shows one short paragraph in place of its lines. It says what is so, never what comes next. Before the switch it is told from what the release has on the host and from what its lines say has ended: a copy is being made; the data is copied and not updated; the update's container runs; that container is there and does not run, with how it ended not yet recorded; the update ended well and no web part is started; the new build runs and has not passed its check; it has passed. From the switch on: the route is written and the proxy is not yet seen to send visitors there; then, once the request has the line of the proxy loading that route, that the proxy sends visitors to the new build. Or what failed and that the original is coming back, or how it ended. Every line is in `GET /requests/<id>`.
-
 ## The data set
 
 The data set of an Odoo lane has a files volume beside the database's: `launchplane-data-<data set>-files`, labelled like the database volume and with `launchplane.part=files`. It is made after the database volume and before the server, shows in `GET /running` as the data set's `files`, and is deleted with the data set. An instance that does not have it mounted shows as wrong.
@@ -420,7 +418,9 @@ The browser asks `GET /client-bar` with `Authorization: Bearer <pass>` and no co
 | --- | --- | --- |
 | `ready` | New version ready | |
 | `scheduled` | Goes live | when it starts |
+| `late` | It didn't start. The old version is still running. | |
 | `waiting` | Waiting for our team | |
+| `backup` | Waiting for another backup to finish | |
 | `going` | Going live now | |
 | `live` | Live since | when the release finished |
 | `failed` | Failed. The old version is still running. | |

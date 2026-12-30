@@ -8,6 +8,7 @@ from odoo.exceptions import AccessError, UserError
 from odoo.http import request
 
 from launchplane.down_alert import eastern_time
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import Verdict
 from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
@@ -38,7 +39,7 @@ from .home import (
 from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
-from .requests import BACKING_UP, MoveRequest, records
+from .requests import BACKING_UP, MoveRequest, records, waits_for_other_backup
 from .reviews import ReleaseReview
 from .rollback import signed_in_director
 from .store import RequestStore, set_testing_hold
@@ -58,8 +59,9 @@ def offline_line(product: models.BaseModel) -> str:
     return f"{product.display_name} will be offline for a moment." if goes_offline(product) else ""
 
 
-def eastern(value: datetime, *, show_date: bool = False) -> str:
-    return eastern_time(value.replace(tzinfo=value.tzinfo or UTC), datetime.now(UTC), show_date=show_date)
+def eastern(value: datetime, *, show_date: bool = False, show_seconds: bool = False) -> str:
+    at = value.replace(tzinfo=value.tzinfo or UTC)
+    return eastern_time(at, datetime.now(UTC), show_date=show_date, show_seconds=show_seconds)
 
 
 def first_release(row: MoveRequest) -> MoveRequest:
@@ -264,6 +266,8 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
         if isinstance(row.cancel_asked_at, datetime) and not row.cancel_refused and row.stands in ACTIVE:
             return f"Stopping since {eastern(row.cancel_asked_at)}."
         return waiting_line(row.sudo(flag=False))
+    if waits_for_other_backup(row):
+        return OTHER_BACKUP
     bot = is_bot(row["product_id"])
     if not serving and isinstance(row.release_pause_observed_at, datetime):
         if bot:
@@ -275,7 +279,7 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
 
 
 RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")
-WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "error", "ended_at")
+WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "release_at", "error", "ended_at")
 PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "answer", "cancel_asked_at", "cancel_refused")
 
 

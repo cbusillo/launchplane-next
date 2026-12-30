@@ -10,7 +10,7 @@ from launchplane.steps import Outcome
 from .backup_work import failed_to_reopen, never_switched
 from .people import who_acts
 from .recovery import eastern
-from .requests import MoveRequest, is_unopened_release
+from .requests import MoveRequest, is_unopened_release, waits_for_other_backup, was_set_aside
 from .reviews import ReleaseReview
 from .store import waits_for_release_window
 
@@ -19,6 +19,7 @@ class Stage(StrEnum):
     ASKING = "asking"
     SCHEDULED = "scheduled"
     QUEUED = "queued"
+    LATE = "late"
     WAITING = "waiting"
     GOING = "going"
     LIVE = "live"
@@ -33,7 +34,7 @@ class Stage(StrEnum):
     ENDED = "ended"
 
 
-UNDER_WAY = frozenset({Stage.ASKING, Stage.SCHEDULED, Stage.QUEUED, Stage.WAITING, Stage.GOING})
+UNDER_WAY = frozenset({Stage.ASKING, Stage.SCHEDULED, Stage.QUEUED, Stage.LATE, Stage.WAITING, Stage.GOING})
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class ReleaseState:
     offline_since: datetime | None = None
     kept_old: bool = False
     going_back: bool = False
+    offline_seconds: int = 0
 
 
 def recorded_time(value: object) -> datetime | None:
@@ -88,7 +90,9 @@ def is_held_up(move: MoveRequest) -> bool:
 
 
 def under_way_stage(move: MoveRequest) -> Stage:
-    if is_held_up(move):
+    if was_set_aside(move):
+        return Stage.LATE
+    if is_held_up(move) or waits_for_other_backup(move):
         return Stage.WAITING
     if is_scheduled(move):
         return Stage.SCHEDULED
@@ -122,23 +126,35 @@ def release_state(review: ReleaseReview, move: MoveRequest) -> ReleaseState:
         closed_since(review, move),
         kept_the_old_version(review, move),
         bool(move["rollback_to_id"]),
+        move.release_pause_seconds,
     )
+
+
+def minutes_and_seconds(seconds: int) -> str:
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+
+
+def tell_offline(state: ReleaseState, thing: str) -> str:
+    reopened = state.offline_seconds and not state.offline_since
+    return f"The {thing} was offline for {minutes_and_seconds(state.offline_seconds)}." if reopened else ""
 
 
 def tell_release(state: ReleaseState, thing: str, waiting: str) -> str:
     since = eastern(state.at) if state.at else ""
-    offline = f"The {thing} has been offline since {eastern(state.offline_since)}." if state.offline_since else ""
+    offline = tell_offline(state, thing)
     line = {
         Stage.ASKING: waiting,
         Stage.REJECTED: waiting,
         Stage.UNANSWERED: waiting,
-        Stage.SCHEDULED: f"Waiting for after hours. Goes live {eastern(state.at, show_date=True)}." if state.at else "",
+        Stage.SCHEDULED: f"Goes live {eastern(state.at, show_date=True)}." if state.at else "",
         Stage.QUEUED: "Waiting its turn.",
-        Stage.WAITING: f"{waiting} {offline}",
-        Stage.GOING: f"{'Going back now' if state.going_back else 'Going live now'}. {offline}",
-        Stage.LIVE: f"Live since {since}.",
-        Stage.WENT_BACK: f"Went back {since}.",
-        Stage.JOBS_OFF: f"{'Went back' if state.going_back else 'Live'}, but scheduled jobs are off.",
+        Stage.LATE: waiting,
+        Stage.WAITING: waiting,
+        Stage.GOING: "Going back now." if state.going_back else "Going live now.",
+        Stage.LIVE: f"Live since {since}. {offline}",
+        Stage.WENT_BACK: f"Went back {since}. {offline}",
+        Stage.JOBS_OFF: f"{'Went back' if state.going_back else 'Live'}, but scheduled jobs are off. {offline}",
         Stage.FAILED: f"{waiting or 'It failed.'} {offline}",
         Stage.CANCELLED: f"Cancelled. {offline}",
         Stage.UNDONE: "We went back to an earlier version.",

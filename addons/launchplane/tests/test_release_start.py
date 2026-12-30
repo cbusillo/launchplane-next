@@ -7,7 +7,6 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-from lxml.etree import fromstring
 from odoo import api, fields, http, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
@@ -15,6 +14,7 @@ import launchplane.git_host as git_host
 from launchplane.act import Status
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import (
     InstanceState,
     LoadedRoute,
@@ -31,17 +31,17 @@ from launchplane.record import Gate, Stands
 from launchplane.running import LaneAnswer, running_answer
 from launchplane.steps import Outcome
 
-from .. import boundary, home, inventory, moves, release_start, requests, sites, store
+from .. import boundary, home, inventory, moves, release_reviews, release_start, requests, sites, store
 from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
 from ..recovery import eastern, version
 from ..release_reviews import CHECKING_REVIEW
+from ..release_state import minutes_and_seconds
 from ..reports import Product
 from ..requests import MoveRequest, records
-from ..reviews import ReleaseReview
-from ..store import EVENT_ACTOR, RequestStore
+from ..store import EVENT_ACTOR, RequestStore, build_due_for_check
 from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
 
 BOT_DESCRIPTION = {
@@ -418,34 +418,14 @@ class TestReleaseStart(HttpCase):
             self.assertFalse(pressing["asks_client"])
 
     def test_a_press_starts_nothing_once_the_window_is_no_longer_true(self) -> None:
-        contact = self.people["admin"]["partner_id"]
-        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
         with self._live(self.bot):
             dialog = self._open(self.bot)
-            with patch.object(ReleaseReview, "_release_at", return_value=opens):
-                self.assertIn("error", self._press(dialog))
-            contact.launchplane_release_any_time = True
+            dialog.write({"start": "pick", "pick_at": datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)})
             self.assertIn("error", self._press(dialog))
+            dialog["start"] = "now"
             self.bot["client_id"] = self.people["client"]["partner_id"]
             self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
-
-    def test_the_window_says_when_no_release_hours_are_set_and_never_blocks(self) -> None:
-        contact = self.people["admin"]["partner_id"]
-        calendar = self.env["resource.calendar"].create([{"name": "Fixture hours"}])
-        with self._live(self.bot):
-            missing = self._open(self.bot)
-            self.assertTrue(missing["lacks_hours"])
-            self.assertFalse(missing["blocked"])
-            opened = self._call("launchplane.release.start", "action_hours", missing.ids[0])["result"]
-            self.assertEqual((opened["res_model"], opened["res_id"]), ("res.partner", contact.id))
-            contact.launchplane_release_any_time = True
-            self.assertFalse(self._open(self.bot)["lacks_hours"])
-            contact.write({"launchplane_release_any_time": False, "launchplane_release_calendar_id": calendar.id})
-            self.assertFalse(self._open(self.bot)["lacks_hours"])
-            contact.launchplane_release_calendar_id = False
-            self.bot.sudo().production_use = "prelaunch"
-            self.assertFalse(self._open(self.bot)["lacks_hours"])
 
     def test_two_versions_of_one_day_are_told_apart_even_when_one_failed_or_waits(self) -> None:
         noon = (
@@ -624,6 +604,44 @@ class TestReleaseStart(HttpCase):
             self.env.flush_all()
             self.assertIn("error", self._call("launchplane.product", "action_check_again", self.site.ids[0]))
 
+    def test_a_website_that_cleans_its_copies_is_offered_a_version_only_once_it_passed_on_fresh_live_data(self) -> None:
+        cleaned = {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}
+        self.site.sudo().description = {"database": cleaned, "publisher": BOT_DESCRIPTION["publisher"]}
+        with self._live(self.site, checked=False):
+            self._not_ready(self.site)
+            self._passed(self.site)
+            self.env.flush_all()
+            self.assertFalse(self._open(self.site)["blocked"])
+
+    def test_a_website_that_cannot_clean_its_copies_says_so_instead_of_offering_a_release_or_a_check(self) -> None:
+        self.site.sudo().description = {"database": {"image": "postgres:18"}, "publisher": BOT_DESCRIPTION["publisher"]}
+        with self._live(self.site):
+            line = self._not_ready(self.site)
+            self.assertEqual((line["site_update"], line["site_update_check"]), (release_start.CANNOT_TEST, False))
+
+    def test_each_new_version_of_a_website_that_cleans_its_copies_is_due_a_check_and_no_other_website_is(self) -> None:
+        cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
+        for description, due in (({}, False), ({"database": {"image": "postgres:18"}}, False), (cleaned, True)):
+            self.site.sudo().description = description
+            with cast(TestCase, self).subTest(description=description):
+                for released, tested in ((BASELINE, BUILD), (BUILD, f"fixture@sha256:{'c' * 64}")):
+                    ended = datetime.now(UTC).replace(tzinfo=None)
+                    self._request(self.site, "production", build=released, release_verdict="committed", ended_at=ended)
+                    self._request(self.site, "testing", build=tested, release_verdict="committed", ended_at=ended)
+                    asked = build_due_for_check(self.site, RequestStore.description(self.site))
+                    self.assertEqual(asked, tested if due else None)
+
+    def test_a_live_website_is_taken_over_first_and_its_versions_are_checked_on_fresh_data_only_after_that(self) -> None:
+        cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}
+        self.site.sudo().write({"description": cleaned, "production_use": "live"})
+        description, ended = RequestStore.description(self.site), datetime.now(UTC).replace(tzinfo=None)
+        self._request(self.site, "testing", build=BUILD, release_verdict="committed", ended_at=ended)
+        rules = [release_reviews.awaits_adoption(self.site, description), build_due_for_check(self.site, description)]
+        self.assertEqual(rules, [True, None])
+        self._request(self.site, "production", build=BASELINE, release_verdict="committed", ended_at=ended)
+        rules = [release_reviews.awaits_adoption(self.site, description), build_due_for_check(self.site, description)]
+        self.assertEqual(rules, [False, BUILD])
+
     def _not_ready(self, product: Product) -> dict[str, Any]:
         self.env.invalidate_all()
         line = self._top_line(product)
@@ -705,8 +723,13 @@ class TestReleaseStart(HttpCase):
             "site_release_changes",
             "site_release_request",
             "site_release_cancel",
+            "site_release_time",
             "site_release_state",
             "site_release_busy",
+            "site_step",
+            "site_step_times",
+            "site_step_request",
+            "site_offline_since",
         ]
         params: dict[str, Any] = {"model": "launchplane.product", "method": "read", "args": [product.ids, names], "kwargs": {}}
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
@@ -725,13 +748,35 @@ class TestReleaseStart(HttpCase):
         self.assertFalse(going["site_release_kept"])
         release.stands = Stands.WORKING
         self.assertEqual(self._box(self.bot), going)
+        release.release_pause_seconds = 72
         ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=5)
         release.record_end(Stands.DONE, {"release_verdict": "committed"}, at=ended)
         live = self._box(self.bot)
         self.assertIn(eastern(ended), live["site_release_line"])
+        self.assertIn(minutes_and_seconds(72), live["site_release_line"])
         self.assertFalse(live["site_release_busy"])
         release.ended_at = ended - timedelta(days=2)
         self.assertFalse(self._box(self.bot)["site_release"])
+
+    def test_the_steps_and_the_time_offline_belong_to_the_update_that_is_running(self) -> None:
+        closed = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(minutes=6)
+        started = {"attempt_ids": [fields.Command.create({})], "release_original": "old"}
+        update = self._request(self.site, "production", stands="working", **started)
+        self._request(self.site, "production", stands="failed", release_pause_observed_at=closed, **started)
+        self._request(self.site, "production", stands="waiting")
+        shown = self._box(self.site)
+        self.assertEqual((shown["site_step_request"], shown["site_offline_since"]), (update.id, False))
+        self.assertTrue(shown["site_step"])
+        update.release_original = False
+        self.assertFalse(self._box(self.site)["site_step"], "A first release closes nothing.")
+        update.write({"release_original": "old", "release_pause_observed_at": closed})
+        offline = self._box(self.site)
+        self.assertNotEqual(offline["site_step"], shown["site_step"])
+        self.assertEqual(offline["site_offline_since"], str(closed))
+        self.assertRegex(offline["site_step_times"], rf"\d:\d\d:{closed.second:02d} ")
+        update.write({"needs_operator": True, "waiting_for": "Storage operator", "error": "No answer."})
+        stuck = self._box(self.site)
+        self.assertEqual((stuck["site_step"], stuck["site_offline_since"]), (False, str(closed)))
 
     def test_a_release_that_ends_early_leaves_naming_the_version_to_the_servers(self) -> None:
         with self._live(self.bot):
@@ -782,14 +827,16 @@ class TestReleaseStart(HttpCase):
         self.assertEqual(going["site_release_request"], accepted.id)
         self.assertNotIn(client.display_name, going["site_release_line"])
 
-    def test_a_release_planned_for_after_hours_says_when_before_and_after_the_press(self) -> None:
+    def test_a_planned_release_says_when_from_the_press_on(self) -> None:
         opens = datetime.now(UTC).replace(tzinfo=None, second=0, microsecond=0) + timedelta(hours=3)
-        with self._live(self.bot), patch.object(ReleaseReview, "_release_at", return_value=opens.replace(tzinfo=UTC)):
+        with self._live(self.bot):
             dialog = self._open(self.bot)
-            self._press(dialog)
+            dialog.write({"start": "pick", "pick_at": opens})
+            self.assertNotIn("error", self._press(dialog))
         planned = eastern(opens, show_date=True)
-        self.assertIn(planned, dialog["next_step"])
         release = self._releases(self.bot)
+        self.assertEqual(release.release_at, opens)
+        self.assertIn(planned, self._box(self.bot)["site_release_line"])
         release.write({"release_review_id": self._review(product_id=self.bot.id, decision="accept").id})
         release.write({"waiting_for": "Release window", "retry_at": opens, "error": "After hours."})
         self.assertIn(planned, self._box(self.bot)["site_release_line"])
@@ -895,8 +942,75 @@ class TestReleaseStart(HttpCase):
         release = self._releases(self.bot)
         release["release_review_id"] = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
         later = (at or datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)).replace(tzinfo=None)
-        release.write({"waiting_for": "Release window", "retry_at": later, "error": "After hours."})
+        release.release_at = later
+        RequestStore.wait_for_release_time(release, datetime.now(UTC).replace(tzinfo=None))
         return release
+
+    def test_the_director_moves_a_waiting_release_from_the_site_page(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+            self.assertFalse(self._box(self.bot)["site_release_time"])
+            release = self._scheduled()
+            shown = self._box(self.bot)
+            self.assertTrue(shown["site_release_time"])
+            context = {"release": release.id}
+            opened = self._call("launchplane.product", "action_change_time", self.bot.ids[0], context=context)["result"]
+            window = self.env[opened["res_model"]].browse(opened["res_id"])
+            self.assertEqual(window["pick_at"], release.release_at)
+            later = cast(datetime, release.release_at) + timedelta(hours=1)
+            window["pick_at"] = later
+            self.assertNotIn("error", self._call(opened["res_model"], "action_save", opened["res_id"]))
+            self.env.invalidate_all()
+            self.assertEqual((release.release_at, release.retry_at), (later, later))
+            self.assertNotEqual(self._box(self.bot)["site_release_line"], shown["site_release_line"])
+
+    def test_a_newer_version_is_offered_the_time_of_a_planned_one(self) -> None:
+        with self._live(self.bot) as newest:
+            self._press(self._open(self.bot))
+            planned = self._scheduled()
+            self.assertFalse(self._top_line(self.bot)["site_update_seen"], "The planned version itself is offered again.")
+            build = "fixture@sha256:" + "d" * 64
+            newest.return_value = replace(UPDATE, run=RUN + 1, build=build)
+            with (
+                patch.object(release_start, "passed_on_testing", return_value=True),
+                patch.object(git_host, "published_build", return_value=build),
+            ):
+                dialog = self._open(self.bot)
+                self.assertFalse(dialog["blocked"])
+                self.assertEqual((dialog["start"], dialog["pick_at"]), ("pick", planned.release_at))
+                self.assertIn("replaces", dialog["next_step"])
+                self.assertNotIn("error", self._press(dialog))
+        newer = records(self.env, MoveRequest).search([("run", "=", str(RUN + 1))]).ensure_one()
+        self.assertEqual(newer.release_at, planned.release_at)
+        self.assertEqual((planned.stands, planned["replaced_by_id"]), (Stands.REPLACED, newer))
+        self.assertEqual(self._box(self.bot)["site_release_request"], newer.id)
+
+    def test_the_page_and_home_say_when_another_backup_is_in_the_way(self) -> None:
+        with self._live(self.bot):
+            self._press(self._open(self.bot))
+            release = self._scheduled()
+        now = datetime.now(UTC).replace(tzinfo=None)
+        release.write(
+            {"stands": "working", "error": OTHER_BACKUP, "waiting_for": "Launchplane", "waiting_since": now - timedelta(hours=1)}
+        )
+        release.retry_at = now + timedelta(seconds=30)
+        with patch.object(requests, "executor_running", return_value=True):
+            self.assertEqual(self._box(self.bot)["site_release_line"], OTHER_BACKUP)
+            surface = home.move_surface(release)
+            self.assertEqual(surface and (surface.label, surface.reason), ("Waiting", OTHER_BACKUP))
+            release.write({"release_pause_observed_at": now, "retry_at": False})
+            self.assertNotIn(OTHER_BACKUP, self._box(self.bot)["site_release_line"])
+
+    def test_the_director_cancels_but_never_moves_a_release_the_client_accepted(self) -> None:
+        with self._live(self.site):
+            review = self._review(decision="accept", decided_by_id=self.people["client"].id)
+            release = self._request(self.site, "production", build=BUILD, stands="waiting", release_review_id=review.id)
+            release.release_at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+            RequestStore.wait_for_release_time(release, datetime.now(UTC).replace(tzinfo=None))
+            box = self._box(self.site)
+            self.assertEqual((box["site_release_cancel"], box["site_release_time"]), (True, False))
+            moved = self._call("launchplane.product", "action_change_time", self.site.ids[0], context={"release": release.id})
+            self.assertIn("error", moved)
 
     def test_a_waiting_release_is_cancelled_through_the_existing_cancel_and_offered_again(self) -> None:
         with self._live(self.bot):
@@ -926,7 +1040,7 @@ class TestReleaseStart(HttpCase):
     def test_a_release_that_started_is_never_cancelled_or_reported_so(self) -> None:
         with self._live(self.bot):
             self._press(self._open(self.bot))
-        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"waiting_for": False, "retry_at": False})
+        changes: tuple[dict[str, Any], ...] = ({"stands": Stands.WORKING}, {"attempt_ids": [fields.Command.create({})]})
         for started in changes:
             with self.subTest(started=started):
                 self._check_it_goes_on(started)
@@ -1001,10 +1115,10 @@ class TestReleaseStart(HttpCase):
             self._review(build=BASELINE)
             self.assertIn("The prices are wrong.", self._refuses_to_start(self.site)["blocked"])
 
-    def test_trying_an_accepted_release_again_asks_nobody_and_keeps_its_time(self) -> None:
+    def test_trying_an_accepted_release_again_asks_nobody(self) -> None:
         with self._live(self.site):
             decided = {"decided_by_id": self.people["client"].id, "decided_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
-            review = self._review(decision="accept", release_now=True, **decided)
+            review = self._review(decision="accept", **decided)
             accepted = self._request(self.site, "production", build=BUILD, stands="failed", release_verdict="none")
             accepted.write(
                 {
@@ -1016,32 +1130,19 @@ class TestReleaseStart(HttpCase):
                     "accepted_testing_settings": "testing",
                 }
             )
-            opens = datetime.now(UTC) + timedelta(hours=3)
-
-            def closes(row: ReleaseReview, now: datetime) -> datetime:
-                return now if row.release_now else opens
-
-            with patch.object(ReleaseReview, "_release_at", autospec=True, side_effect=closes):
-                again = self._open(self.site)
-            self.assertEqual((again["asks_client"], again["planned_for"]), (False, False))
+            self.assertFalse(self._open(self.site)["asks_client"])
             review["production_use"] = "first_live_release"
             self.assertTrue(self._open(self.site)["asks_client"])
             review["production_use"] = "live"
             accepted["release_switch_sent"] = True
             self.assertTrue(self._open(self.site)["asks_client"])
 
-    def test_set_hours_opens_the_contact_on_its_release_hours(self) -> None:
-        with self._live(self.bot):
-            opened = self._call("launchplane.release.start", "action_hours", self._open(self.bot).ids[0])["result"]
-        [(view, _)] = opened["views"]
-        contacts = cast(Any, self.env["res.partner"].with_user(self.people["admin"]))
-        [page] = fromstring(contacts.get_view(view, "form")["arch"]).findall(".//page[@autofocus='autofocus']")
-        self.assertIsNotNone(page.find(".//field[@name='launchplane_release_calendar_id']"))
-
     def test_a_release_that_has_to_wait_says_so_from_the_press_and_can_be_cancelled(self) -> None:
-        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
-        with self._live(self.bot), patch.object(ReleaseReview, "_release_at", return_value=opens):
-            self._press(self._open(self.bot))
+        opens = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=3)
+        with self._live(self.bot):
+            dialog = self._open(self.bot)
+            dialog.write({"start": "pick", "pick_at": opens})
+            self._press(dialog)
             release = self._releases(self.bot)
             self.assertTrue(requests.is_unopened_release(release))
             pressed = self._box(self.bot)
@@ -1110,16 +1211,3 @@ class TestReleaseStart(HttpCase):
             with self.subTest(stands=stands, verdict=verdict):
                 returned = self._went_back(self.bot, stands=stands, release_verdict=verdict)
                 self.assertFalse(release_start.build_left(returned))
-
-    def test_an_interrupted_release_queued_again_never_claims_to_go_live_during_business_hours(self) -> None:
-        opens = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=3)
-        with self._live(self.bot):
-            self._press(self._open(self.bot))
-        release = self._releases(self.bot)
-        release.release_review_id = self._review(product_id=self.bot.id, client_id=self.bot["client_id"].id, decision="accept")
-        with patch.object(ReleaseReview, "_release_at", return_value=opens):
-            queued = RequestStore.replace_release(release)
-            release.record_end(Stands.REPLACED)
-            box = self._box(self.bot)
-        self.assertEqual(box["site_release_request"], queued.id)
-        self.assertIn(eastern(opens, show_date=True), box["site_release_line"])

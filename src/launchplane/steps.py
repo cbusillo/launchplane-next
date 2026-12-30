@@ -304,7 +304,8 @@ class Check:
 class Update:
     target: LaneBuild
     container: str
-    use: DataSetUse
+    # A website with no database has none, and runs only the check of a private destination.
+    use: DataSetUse | None
     command: tuple[str, ...]
     generation: str | None = None
     setting_secrets: dict[str, str] = field(default_factory=dict[str, str])
@@ -312,6 +313,19 @@ class Update:
     secret_scan: bool = False
     private_destination: str | None = None
     keep_fields: bool = False
+    # A website's own command on a copy of live data. Nothing it prints is shown but the names of columns.
+    website_copy: Literal["clean", "check"] | None = None
+
+    @property
+    def data_set(self) -> str | None:
+        return self.use.data_set if self.use else None
+
+    @property
+    def on_data(self) -> DataSetUse:
+        if self.use is None:
+            reason = f"{self.container} needs a data set to run on."
+            raise ValueError(reason)
+        return self.use
 
 
 @dataclass(frozen=True)

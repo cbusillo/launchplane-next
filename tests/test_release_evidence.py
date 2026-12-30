@@ -360,6 +360,33 @@ def test_the_watch_waits_out_work_that_can_still_pass(actions: Actions, problem:
     stopped.wait.assert_called_once()
 
 
+def test_the_watch_reads_past_a_job_that_is_still_running_to_one_that_failed(actions: Actions) -> None:
+    recorded = json.loads((Path(__file__).parent / "answers/git_host/running-job.json").read_text())
+    assigned = actions.jobs[1][0]
+    actions.jobs[1][0] = recorded | {field: assigned[field] for field in ("name", "run_id", "head_sha", "head_branch")}
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    with pytest.raises(InterruptedError):
+        actions.half.watch(Mock(spec=Event, wait=Mock(side_effect=InterruptedError)))
+    node = fail_case(actions, CI_WORKFLOW)
+    with pytest.raises(ValueError, match="'failed'") as refused:
+        actions.half.watch(later(lambda: pytest.fail("The failure was already there.")))
+    assert repr(node) in str(refused.value)
+
+
+@pytest.mark.parametrize("problem", ["steps left pending", "report unreachable"])
+def test_a_failed_job_ends_the_watch_when_its_report_cannot_be_read(actions: Actions, problem: str) -> None:
+    job = actions.jobs[1][0]
+    job["conclusion"] = "failure"
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    if problem == "steps left pending":
+        job["steps"] = [job["steps"][0] | {"status": "pending", "conclusion": None}]
+    else:
+        actions.download = Mock(side_effect=httpx2.ConnectError("no route"))
+    with pytest.raises(ValueError) as refused:
+        actions.half.watch(later(lambda: pytest.fail("The failure was already there.")))
+    assert job["name"] in str(refused.value)
+
+
 def test_the_watch_gives_up_at_its_deadline_and_says_what_was_unfinished(actions: Actions) -> None:
     actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
     actions.half.deadline = 0.0
