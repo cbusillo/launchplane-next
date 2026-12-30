@@ -1,7 +1,39 @@
 <odoo>
-    <record id="action_home" model="ir.actions.client">
+    <record id="view_home" model="ir.ui.view">
+        <field name="name">launchplane.home</field>
+        <field name="model">launchplane.product</field>
+        <field name="priority">90</field>
+        <field name="arch" type="xml">
+            <kanban js_class="launchplane_home" class="o_kanban_list" limit="1000" can_open="0" create="0" edit="0" delete="0" records_draggable="0" archivable="0">
+                <templates>
+                    <t t-name="card" class="p-0">
+                        <details t-att-data-product="record.display_name.raw_value" t-att-class="site and site.production.tone === 'danger' ? 'bg-danger-subtle' : ''">
+                            <summary class="row g-0 align-items-center p-2">
+                                <div class="col-md-3"><field name="display_name" class="fw-bold"/> <span t-if="site" class="small text-muted" t-out="site.about"/></div>
+                                <t t-if="site">
+                                    <div t-foreach="site.lanes" t-as="cell" t-key="cell.column" t-att-data-column="cell.column" t-att-data-tone="cell.tone" t-attf-class="lp_lane {{cell.column === 'Live site' ? 'col-md-4' : 'col-md-2'}} d-flex flex-wrap align-items-center column-gap-2">
+                                        <span t-if="cell.tone === 'healthy'" class="lp_green bg-success rounded-circle p-1" role="img" title="Up" aria-label="Up"/>
+                                        <span t-elif="cell.chip" t-attf-class="lp_state badge text-bg-{{cell.tone === 'waiting' ? 'secondary' : cell.tone}}" t-out="cell.text"/>
+                                        <span t-else="" class="lp_state text-muted" t-out="cell.text or '—'"/>
+                                        <span class="text-truncate" t-out="cell.what"/>
+                                        <span class="lp_age small text-muted" t-out="cell.age"/>
+                                        <span class="small text-muted" t-out="cell.reason"/>
+                                    </div>
+                                    <div class="col-md-1 text-end"><span t-if="site.questionCount" class="badge rounded-pill text-bg-secondary" t-out="site.questionCount"/></div>
+                                </t>
+                            </summary>
+                            <widget name="launchplane_home_site"/>
+                        </details>
+                    </t>
+                </templates>
+            </kanban>
+        </field>
+    </record>
+    <record id="action_home" model="ir.actions.act_window">
         <field name="name">Home</field>
-        <field name="tag">launchplane.home</field>
+        <field name="res_model">launchplane.product</field>
+        <field name="view_mode">kanban</field>
+        <field name="view_id" ref="view_home"/>
         <field name="path">launchplane-home</field>
     </record>
     <menuitem id="menu_home" parent="menu_launchplane" action="action_home" groups="base.group_system,launchplane.group_watch_viewer" sequence="1"/>

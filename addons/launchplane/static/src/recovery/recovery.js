@@ -129,8 +129,8 @@ const LOOK_AGAIN_AFTER = 30 * 60_000;
 const READ_CHANGES_EVERY = 3.5 * REFRESH_EVERY;
 const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_time", "site_release_state", "site_release_busy", "site_step", "site_step_times", "site_step_now", "site_step_request", "site_offline_since"];
 
-function siteState({ site_running, site_review, site_work }) {
-    return [site_running, site_review, site_work].join();
+function siteState({ site_running, site_review, site_work, site_testing_hold }) {
+    return [site_running, site_review, site_work, site_testing_hold].join();
 }
 
 class WorkForm extends FormController {
@@ -156,6 +156,7 @@ class WorkForm extends FormController {
         this.buttonWorking = false;
         await super.afterExecuteActionButton(clickParams);
         this.reloadSite();
+        this.env.siteChanged?.();
     }
 
     setup() {
@@ -219,7 +220,12 @@ class WorkForm extends FormController {
                 return false;
             }
             clearTimeout(closing);
-            closing = setTimeout(() => waitForWindow() || refresh(), 250);
+            closing = setTimeout(() => {
+                if (!waitForWindow()) {
+                    refresh();
+                    this.env.siteChanged?.();
+                }
+            }, 250);
             return true;
         };
         // The list keeps to the box's reading. After a new step only the servers can say which version is running.
