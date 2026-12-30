@@ -647,7 +647,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     ):
         return Stop("Testing still serves its previous settings. Refresh testing to check and apply the declared services.")
     if (
-        move.target.lane == "testing"
+        move.target.lane != "production"
         and (endpoints := move.product.run.testing_web_endpoints)
         and egress_name(serving.container) not in serving.networks
     ):
