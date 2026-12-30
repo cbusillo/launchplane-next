@@ -8,8 +8,19 @@ from uuid import uuid4
 import pytest
 from playwright.sync_api import Browser, Page, expect, sync_playwright
 
-from tests.bed import LAUNCHPLANE_URL, ask, hold, let_go, needs_test_bed, on_scratch, request_ended, stopped_executor, wait_for
-from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, in_a_moment, in_worker
+from tests.bed import (
+    LAUNCHPLANE_URL,
+    ask,
+    hold,
+    let_go,
+    move_lane,
+    needs_test_bed,
+    on_scratch,
+    request_ended,
+    stopped_executor,
+    wait_for,
+)
+from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, in_worker
 
 pytestmark = [needs_test_bed, pytest.mark.isolated_bed(shared_as="stuck_site")]
 PICTURES = os.getenv("LAUNCHPLANE_PICTURES", "")
@@ -55,7 +66,7 @@ class SitePage:
         self.account = {"login": f"director-{uuid4().hex[:6]}", "password": secrets.token_urlsafe()}
         self.url = f"{LAUNCHPLANE_URL}/odoo/launchplane-products/{in_worker(DIRECTOR, *self.account.values(), site.name)}"
 
-    def open(self, size: str = "computer") -> Page:
+    def open(self, size: str = "computer", *, shows: str = "Offline.") -> Page:
         width, height, scheme = VIEWPORTS[size]
         context = self.browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme)
         context.add_cookies([{"name": "color_scheme", "value": scheme, "url": LAUNCHPLANE_URL}])
@@ -66,7 +77,12 @@ class SitePage:
         assert signed_in.json().get("result", {}).get("uid"), "The Director could not sign in."
         page = context.new_page()
         page.goto(self.url, wait_until="domcontentloaded")
-        expect(page.get_by_text("Offline.").first).to_be_visible(timeout=60_000)
+        try:
+            expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
+        except AssertionError:
+            if PICTURES:
+                page.screenshot(path=Path(PICTURES) / "unexpected.png")
+            raise
         return page
 
     def picture(self, name: str) -> None:
@@ -89,6 +105,18 @@ def reads(number: int) -> dict[str, Any]:
     return ask(f"/requests/{number}")[1]
 
 
+def begun(site: Site, known: set[int]) -> int:
+    found: list[int] = []
+
+    def is_there() -> bool:
+        waiting = [row for row in ask("/requests")[1]["unfinished"] if (row["product"], row["lane"]) == (site.name, "production")]
+        found[:] = [int(row["id"]) for row in waiting if row["id"] not in known]
+        return bool(found)
+
+    wait_for(is_there, seconds=60)
+    return found[0]
+
+
 def press_again(page: Page) -> None:
     page.get_by_role("button", name=AGAIN).click()
     page.get_by_role("button", name="Try again", exact=True).click()
@@ -97,12 +125,18 @@ def press_again(page: Page) -> None:
 def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site: Site, browser: Browser) -> None:
     pages, database = SitePage(browser, site), database_of(site)
     in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
-    question = site.offer(NEW)
+    status, tested = move_lane(site.name, "testing", NEW)
+    assert status == 200, tested
     # Neither the new version nor the old one can start, so the site stays closed.
     hold(f"refuse.host.start_instance?only={site.name}-production")
     hold(f"refuse.host.start_part?only={site.name}-production")
     try:
-        number = site.accept(question, in_a_moment(20))
+        live = pages.open(shows="Start hotfix")
+        live.get_by_role("button", name="Start hotfix").click()
+        window = live.get_by_role("dialog")
+        window.get_by_role("textbox").fill("Fix the checkout.")
+        window.get_by_role("button", name="Start").click()
+        number = begun(site, set())
         wait_for(lambda: reads(number)["needs_operator"] or reads(number)["stands"] == "failed", seconds=300)
     finally:
         let_go("refuse.host.start_instance")
@@ -135,18 +169,8 @@ def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site
     finally:
         on_scratch("docker unpause launchplane-folder-reader")
 
-    before = {row["id"] for row in ask("/requests")[1]["unfinished"]}
     press_again(pages.open())
-    started: list[int] = []
-
-    def begun() -> bool:
-        started[:] = [
-            row["id"] for row in ask("/requests")[1]["unfinished"] if row["product"] == site.name and row["id"] not in before
-        ]
-        return bool(started)
-
-    wait_for(begun, seconds=60)
-    ended = request_ended(started[0], seconds=300)
+    ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
     assert site.answers == SAYS[NEW]
     assert in_database(database_of(site), "SELECT word FROM kept") == "today"
