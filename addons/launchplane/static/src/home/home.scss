@@ -80,6 +80,7 @@
     .lp_home_dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; }
     .bg-success { background: var(--lp-green) !important; }
     .bg-secondary { background: var(--lp-idle) !important; }
+    .bg-primary { background: var(--lp-link) !important; }
     .lp_home_changed { position: absolute; inset: calc(50% - 3px) auto auto -23px; width: 6px; height: 6px; }
 
     .lp_home_cell { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 3px; font-size: 13px; line-height: 18px; }
