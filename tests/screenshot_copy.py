@@ -19,6 +19,22 @@ AGENT = "launchplane-watch-viewer"
 SUBMIT = re.compile(r"^(continue|log in|sign in|next|submit)$", re.IGNORECASE)
 
 
+HOW_TO_USE = """\
+Look at a page yourself before you send the Director its link:
+
+1. Work on the Mac whose login Keychain holds the agent's password, in any checkout of this repository.
+   The first time there, run: uv run playwright install chromium
+2. uv run python -m tests.screenshot_copy ADDRESS --output FOLDER
+   ADDRESS is a page on Launchplane's Testing, or on a preview: https://pr-NUMBER.launchplane-preview.shinycomputers.com/odoo/...
+   FOLDER is your task's private evidence folder.
+3. Open the three pictures it names: a computer, a phone and dark mode. Look for what a person would trip over.
+4. The pictures show real names and tickets. Never post them, and delete them when you're done.
+
+If the Keychain asks for permission, stop. Only the Director answers that.
+If a page still shows that it is loading, name something it shows when ready: --ready "CSS SELECTOR"
+"""
+
+
 def copy_address(address: str) -> tuple[str, str]:
     url = urlsplit(address)
     origin = f"{url.scheme}://{url.netloc}"
@@ -128,7 +144,11 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Save pictures of a page on a copy of Launchplane, as the agent.")
+    parser = argparse.ArgumentParser(
+        description="Save pictures of a page on a copy of Launchplane, as the agent.",
+        epilog=HOW_TO_USE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "address", help="The full address, such as https://launchplane-testing.shinycomputers.com/odoo/launchplane-home"
     )
