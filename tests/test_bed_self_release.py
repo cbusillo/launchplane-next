@@ -1,3 +1,6 @@
+import json
+from typing import Any
+
 import pytest
 
 from launchplane.steps import Outcome
@@ -8,12 +11,12 @@ from tests.test_bed_emergency import (
     SERVICE,
     control_move,
     in_site,
-    last_release,
     pytestmark,
     read_today,
     release,
     revision_of,
     serving,
+    shows_back_soon,
     write_today,
 )
 
@@ -21,52 +24,66 @@ __all__ = ["pytestmark"]
 WORDS = "written just before the update"
 
 
-def has_ended() -> bool:
-    return on_control(f"test -e {DEPLOY}/private/control-release.json || echo ended").strip() == "ended"
+def last_request() -> dict[str, Any]:
+    said = in_site(
+        """
+import json
+row = env["launchplane.request"].search([("product", "=", "launchplane")], order="id desc", limit=1)
+print("LAST", json.dumps([row.id, row.stands, (row.saved_answer or {}).get("outcome")]), sep="|")
+"""
+    )
+    return dict(zip(("id", "stands", "outcome"), json.loads(said.rpartition("LAST|")[2]), strict=True))
 
 
-def how_it_ended() -> str:
-    last = 'env["launchplane.request"].search([("product", "=", "launchplane")], order="id desc", limit=1)'
-    return in_site(f'print("ENDED", ({last}.saved_answer or {{}}).get("outcome"), sep="|")').rpartition("ENDED|")[2].strip()
-
-
+# The service stays "activating" while it works and while it waits to start again. Stopping for a person fails at once.
 def ends_by_itself() -> None:
-    wait_for(has_ended, 900)
-    wait_for(lambda: bool(serving()), 60)
+    wait_for(lambda: on_control(f"systemctl show -P ActiveState {SERVICE}").strip() in ("inactive", "failed"), 900)
+    left = on_control(f"ls {DEPLOY}/private | grep ^control-release || true")
+    assert not left, f"{left}{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
 
 
 @pytest.mark.isolated_bed(shared_as="self_release")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
     release("steady")
     write_today(WORDS)
+    before = last_request()["id"]
 
     control_move("down-in-public")
     ends_by_itself()
 
-    assert serving() == revision_of("steady"), on_control(f"journalctl -u {SERVICE} -n 60 -o cat")
-    assert read_today() == [WORDS] * 2
+    last = last_request()
+    assert last["id"] > before
     # It had really switched. A build that fails behind Back soon ends another way.
-    assert (last_release(), how_it_ended()) == ("failed", Outcome.PUBLIC_CHECK_FAILED)
+    assert (last["stands"], last["outcome"]) == ("failed", Outcome.PUBLIC_CHECK_FAILED)
+    assert serving() == revision_of("steady")
+    # The earlier version goes on with the data as the update left it. Older data never comes back.
+    assert read_today() == [f"{WORDS}, changed by the update"] * 2
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
 @pytest.mark.isolated_bed(shared_as="self_release")
 @pytest.mark.parametrize(("name", "point"), [("cut-before", "before-switch"), ("cut-after", "later")])
 def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None:
-    before = serving()
+    earlier, before = serving(), last_request()["id"]
     write_today(f"{WORDS} {name}")
     unit = f"drill-{name}"
     on_control(
         f"systemd-run --unit={unit} --property=RemainAfterExit=yes --working-directory={FIXTURE}/source.git "
         f"python3 -m tests.emergency_watch {point} goes-on"
     )
+    try:
+        control_move(name)
+        wait_for(lambda: on_control(f"systemctl show -P SubState {unit}").strip() in ("exited", "failed"), 600)
+        killed = on_control(f"systemctl show -P Result {unit}").strip()
+    finally:
+        on_control(f"systemctl stop {unit} 2>/dev/null || true")
+    assert killed == "success", on_control(f"journalctl -u {unit} -o cat")
+    assert shows_back_soon() == (point == "before-switch")
+    assert on_control(f"systemctl show -P ActiveState {SERVICE}").strip() == "activating", "The update had ended already."
 
-    control_move(name)
-    wait_for(lambda: on_control(f"systemctl show -P SubState {unit}").strip() in ("exited", "failed"), 600)
-    assert on_control(f"systemctl show -P Result {unit}").strip() == "success", on_control(f"journalctl -u {unit} -o cat")
-    assert not has_ended(), "The update had ended before it was cut off."
     ends_by_itself()
 
-    now, state = serving(), last_release()
-    assert (now, state) in ((revision_of(name), "done"), (before, "failed")), on_control(f"journalctl -u {SERVICE} -n 60 -o cat")
+    last = last_request()
+    assert last["id"] > before
+    assert (serving(), last["stands"]) in ((revision_of(name), "done"), (earlier, "failed")), last
     assert read_today() == [f"{WORDS} {name}"] * 2
