@@ -148,7 +148,7 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
 The watch instance uses the beds Authentik application. Set `watch_viewer_login` in the trusted guest's `/etc/launchplane-watch/settings.json` to the existing viewer's verified Authentik address. On an already installed slot, run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` once from the trusted driver. Subsequent fresh slots prepare the same viewer before taking traffic. A setup refusal keeps the old slot serving. Correct the address in the guest settings and retry the installation. Omitting the field leaves viewer setup manual.
 

@@ -117,10 +117,11 @@ def place_pair(host: ContainerHost, pair: StoppedPair, generation: str) -> None:
 def register(host: ContainerHost, build: str, generation: str) -> None:
     description = CONTROL.model_dump(mode="json")
     script = f"""
+from odoo.addons.launchplane.requests import SELF_RELEASE
 product = env["launchplane.product"].search([("name", "=", {PRODUCT!r})])
 product.ensure_one()
 product.description = {description!r}
-env["launchplane.request"].create({{
+env["launchplane.request"].with_context(self_release=SELF_RELEASE).create({{
     "product": {PRODUCT!r}, "product_id": product.id, "generation": {generation!r}, "lane": {LANE!r}, "work": "moving",
     "stands": "done", "build": {build!r}, "accepted_description": {description!r}, "asked_by": {CONTROL_ACTOR!r},
 }})
