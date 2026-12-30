@@ -371,15 +371,19 @@ backup_data() {
 }
 
 upgrade_data() {
-    local result=0 wrapper=()
+    local result=0 installed scope wrapper=()
     if "$production_release"; then
         wrapper=(-e LAUNCHPLANE_MIGRATION=1 -e ODOO_WRAPPER_PYTHON=/run/launchplane-sign-in-python
             -v "$PWD/production/sign-in-python:/run/launchplane-sign-in-python:ro")
     fi
-    touch "$work/migration-started"
-    sync -f "$work"
-    run_image "$candidate" "${wrapper[@]}" odoo odoo -c /etc/odoo.conf -d launchplane_odoo \
-        -u authentik_sso,launchplane,helpdesk_mgmt_team_portal_scope --no-http --max-cron-threads=0 --stop-after-init || result=$?
+    installed=$(db_admin -d launchplane_odoo -c "SELECT json_agg(name ORDER BY name) FROM ir_module_module WHERE state IN ('installed', 'to upgrade', 'to remove')" </dev/null)
+    scope=$(run_image "$candidate" --entrypoint /venv/bin/python odoo -m launchplane.control_adopt addons "$installed") || result=$?
+    if (( ! result )); then
+        touch "$work/migration-started"
+        sync -f "$work"
+        run_image "$candidate" "${wrapper[@]}" odoo odoo -c /etc/odoo.conf -d launchplane_odoo \
+            -u "$scope" --no-http --max-cron-threads=0 --stop-after-init || result=$?
+    fi
     if "$production_release" && (( result == 65 )); then
         echo 'The Odoo data update failed. Recovery will reject this build after restoring the earlier release.' >&2
         touch "$work/check-failed"
