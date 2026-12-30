@@ -704,7 +704,7 @@ def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
 
 
 def applying_testing_settings(move: Move) -> bool:
-    return move.target.lane == "testing" and move.testing_settings_change
+    return move.target.lane != "production" and move.testing_settings_change
 
 
 def tests_services_on_copy(product: Product, lane: str) -> bool:
@@ -877,7 +877,10 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
     if settings_move:
         source = move.lane.data_set(receiving.data_set) if receiving else None
         if source is None or not of.inspect(source).testing_copy:
-            return Stop("Import or refresh testing from a checked copy before applying its settings.")
+            if move.target.lane == "testing":
+                return Stop("Import or refresh testing from a checked copy before applying its settings.")
+            # A preview that began as a new site has no sign-in to set.
+            settings_move = False
     if receiving is None or (
         receiving.build == move.target.build
         and not settings_move

@@ -5628,7 +5628,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
-            patch.object(Lanes, "move", side_effect=cancelled),
+            patch.object(Lanes, "move_with_backup", side_effect=cancelled),
             cast(TestCase, self).assertRaises(Cancelled) as answer,
         ):
             lanes.move(target, "generation", 1, witness)
@@ -5667,7 +5667,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host") as check,
-            patch.object(Lanes, "move", side_effect=act.Waiting("Route reload pending")),
+            patch.object(Lanes, "move_with_backup", side_effect=act.Waiting("Route reload pending")),
             cast(TestCase, self).assertRaises(act.Waiting),
         ):
             lanes.move(target, "generation", 1, witness)
@@ -5687,7 +5687,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
-            patch.object(Lanes, "move", side_effect=CouldNotPutBack("Another part is still present.")),
+            patch.object(Lanes, "move_with_backup", side_effect=CouldNotPutBack("Another part is still present.")),
             cast(TestCase, self).assertRaises(CouldNotPutBack),
         ):
             lanes.move(target, "generation", 1, witness)

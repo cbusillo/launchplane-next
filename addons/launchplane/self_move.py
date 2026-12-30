@@ -1423,7 +1423,16 @@ class BedLanes(Lanes):
                 lane = self.preview_lane(target, generation, witness)
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
                     return result
-            return super().move(target, generation, attempt, witness, recover_first=target.published)
+            before = self.store.product_before_new_sign_in(generation)
+            return self.move_with_backup(
+                target,
+                generation,
+                attempt,
+                witness,
+                recover_first=target.published,
+                original=before,
+                testing_settings_change=before is not None,
+            )
         except LoginRemovalRefused as error:
             problems = self.start_old_copy(target.product, target.lane, witness)
             raise LoginRemovalRefused(" ".join((str(error), *problems))) from error
@@ -1505,6 +1514,8 @@ class BedLanes(Lanes):
         product = self.operation_product(target.product, generation)
         if product.odoo is None or (source := self.preview_source(target.product, witness)) is None:
             return None
+        self.store.take_testing_sign_in(generation)
+        product = self.operation_product(target.product, generation)
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
         prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision_for(target.lane)})
