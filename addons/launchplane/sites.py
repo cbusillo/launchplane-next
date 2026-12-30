@@ -76,10 +76,10 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
 
 
 # The site's page and Home both say this. None means the site has no server of its own to ask.
-def read_guest_backup(site: Product, *, seconds: float = 15) -> dict[str, str] | None:
+def read_guest_backup(site: Product) -> dict[str, str] | None:
     unknown = {"backup_status": "Backup unread", "backup_reason": "Backup unknown"}
     try:
-        answer = call_operation(site.env, "site_backups", {"product": site.ids[0]}, seconds=seconds)
+        answer = call_operation(site.env, "site_backups", {"product": site.ids[0]}, seconds=15)
     except OperationsUnavailable:
         return unknown
     if answer.status != HTTPStatus.OK:
@@ -226,6 +226,14 @@ class Site(models.Model):
             return "Checking…"
         state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome), "Can't tell")
         return f"{state} · Checked {at}"
+
+    @api.model
+    @api.readonly
+    def home_backup(self, number: int) -> dict[str, str]:
+        # noinspection PyProtectedMember
+        records(self.env, HomeProduct)._check_home_access()  # pyright: ignore[reportPrivateUsage]
+        backup = read_guest_backup(records(self.env, Product).browse(number))
+        return backup | {"backup_reason": f"{backup['backup_reason']}."} if backup else {}
 
     def _last_restart(self) -> MoveRequest:
         return records(self.env, MoveRequest).search(

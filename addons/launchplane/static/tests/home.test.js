@@ -202,6 +202,37 @@ test("Home draws saved checks at once and one slow server holds up nobody else",
     expect(cell("Slow", "Testing")).toHaveText("Down");
 });
 
+test("a silent backup server leaves its sites' checks and every other backup alone", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    const waiting = {};
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => twoServers(at));
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => ({
+        ...reading(id / 10, at, { label: "Healthy" }), backups: [id / 10],
+    }));
+    onRpc("launchplane.product", "home_backup", ({ args: [id] }) =>
+        new Promise((resolve, reject) => { waiting[id] = { resolve, reject }; })
+    );
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const cell = (name, column) => `.lp_home_product[data-product="${name}"] [data-column="${column}"]`;
+    for (const name of ["Quick", "Slow"]) {
+        expect(`${cell(name, "Testing")} .lp_home_status`).toHaveText("Up");
+        expect(`${cell(name, "Live site")} .lp_home_status`).toHaveText("Up");
+    }
+
+    waiting[1].resolve({ "backup_status": "Backup overdue", "backup_reason": "Last backup Dec 1 at 3:00 PM." });
+    await advanceFrame(3);
+    expect(`${cell("Quick", "Live site")} .lp_home_status`).toHaveText("Backup problem");
+    expect(cell("Quick", "Live site")).toHaveText(/Last backup Dec 1 at 3:00 PM/);
+    expect(`${cell("Slow", "Live site")} .lp_home_status`).toHaveText("Up");
+
+    waiting[2].reject(new Error("lost"));
+    await advanceFrame(3);
+    expect(`${cell("Slow", "Live site")} .lp_home_status`).toHaveText("Backup unknown");
+});
+
 test("a server that stops answering leaves its last answer on screen until it is too old to trust", async () => {
     const start = Date.parse("2026-12-04T18:00:00Z");
     let clock = 0;

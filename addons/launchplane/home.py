@@ -91,8 +91,6 @@ RELEASE_IDENTIFIER = re.compile(
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
-# Home waits for this before it shows anything else about the server.
-HOME_BACKUP_SECONDS = 5
 _logger = logging.getLogger(__name__)
 
 
@@ -1086,16 +1084,12 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
     return rows
 
 
-def add_guest_backups(rows: list[dict[str, Any]], products: Product, host: HostRecord) -> None:
+def sites_backed_up_from(host: HostRecord, products: Product) -> list[int]:
     from .backup_work import production_backup_host  # noqa: PLC0415, RUF100 - it reaches Home through the request store
-    from .sites import read_guest_backup  # noqa: PLC0415, RUF100 - the site page builds on Home
 
     if host == default_host_record(products.env):
-        return
-    live = {row.ids[0]: row for row in products if row.production_use == LIVE and production_backup_host(row) == host}
-    for row in rows:
-        if "production" in row and row["id"] in live and (backup := read_guest_backup(live[row["id"]], seconds=HOME_BACKUP_SECONDS)):
-            row["production"] |= backup | {"backup_reason": f"{backup['backup_reason']}."}
+        return []
+    return [row.ids[0] for row in products if row.production_use == LIVE and production_backup_host(row) == host]
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
@@ -1293,14 +1287,12 @@ class HomeProduct(models.Model):
         except Exception:
             _logger.exception("Could not read host %s for Home.", number)
         products = records(self.env, Product).search([])
-        rows = host_rows(products, host, snapshot)
-        if is_director_session(self.env):
-            add_guest_backups(rows, products, host)
         return {
             "read": snapshot is not None,
             "name": host.name,
             "warning": inventory.certificate_warning(self.env, host),
-            "rows": rows,
+            "rows": host_rows(products, host, snapshot),
+            "backups": sites_backed_up_from(host, products) if is_director_session(self.env) else [],
         }
 
     @api.model

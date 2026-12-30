@@ -57,9 +57,10 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
+            questions: null, oldestWake: "", watch: null, look: null, hosts: {}, backups: {}, canEndHolds: false,
         });
         this.reading = new Map();
+        this.readingBackups = new Set();
         this.changes = new Map();
         this.refreshes = 0;
         useListener(document, "visibilitychange", () => {
@@ -234,10 +235,11 @@ class Home extends Component {
         this.reading.set(id, false);
         const [asked, at] = [this.refreshes, performance.now()];
         try {
-            const { name, warning, read, rows } = await this.orm.silent.call("launchplane.product", "home_host", [id]);
+            const { name, warning, read, rows, backups = [] } = await this.orm.silent.call("launchplane.product", "home_host", [id]);
             if (this.attached.includes(id)) {
                 const good = read ? [] : (this.state.hosts[id]?.answers || []).filter((answer) => answer.read);
-                this.state.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }] };
+                this.state.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }], backups };
+                void this.readBackups(backups);
             }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
@@ -246,6 +248,20 @@ class Home extends Component {
             this.reading.delete(id);
             if (again && this.attached.includes(id)) {
                 void this.readHost(id);
+            }
+        }
+    }
+
+    // Asked after its server has answered, so a silent backup server holds up nothing else.
+    async readBackups(sites) {
+        for (const id of sites.filter((site) => !this.readingBackups.has(site))) {
+            this.readingBackups.add(id);
+            try {
+                this.state.backups[id] = await this.orm.silent.call("launchplane.product", "home_backup", [id]);
+            } catch {
+                this.state.backups[id] = { "backup_status": "Backup unread", "backup_reason": "Backup unknown." };
+            } finally {
+                this.readingBackups.delete(id);
             }
         }
     }
@@ -343,7 +359,8 @@ class Home extends Component {
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
-            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
+            const own = Object.values(this.state.hosts).some(({ backups }) => backups.includes(row.id)) ? this.state.backups[row.id] : {};
+            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production, ...own }) } : row.production;
             const production = this.cell(live, LIVE);
             const lanes = [preview, testing, production];
             const state = worst(lanes);
