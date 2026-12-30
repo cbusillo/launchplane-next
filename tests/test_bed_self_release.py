@@ -1,11 +1,13 @@
 import pytest
 
+from launchplane.steps import Outcome
 from tests.bed import on_control, wait_for
 from tests.test_bed_emergency import (
     DEPLOY,
     FIXTURE,
     SERVICE,
     control_move,
+    in_site,
     last_release,
     pytestmark,
     read_today,
@@ -23,6 +25,11 @@ def has_ended() -> bool:
     return on_control(f"test -e {DEPLOY}/private/control-release.json || echo ended").strip() == "ended"
 
 
+def how_it_ended() -> str:
+    last = 'env["launchplane.request"].search([("product", "=", "launchplane")], order="id desc", limit=1)'
+    return in_site(f'print("ENDED", ({last}.saved_answer or {{}}).get("outcome"), sep="|")').rpartition("ENDED|")[2].strip()
+
+
 def ends_by_itself() -> None:
     wait_for(has_ended, 900)
     wait_for(lambda: bool(serving()), 60)
@@ -38,7 +45,8 @@ def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -
 
     assert serving() == revision_of("steady"), on_control(f"journalctl -u {SERVICE} -n 60 -o cat")
     assert read_today() == [WORDS] * 2
-    assert last_release() == "failed"
+    # It had really switched. A build that fails behind Back soon ends another way.
+    assert (last_release(), how_it_ended()) == ("failed", Outcome.PUBLIC_CHECK_FAILED)
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
