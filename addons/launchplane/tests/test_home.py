@@ -580,17 +580,26 @@ class TestHome(TransactionCase):
         self.assertFalse(row["previews"])
         self.assertIsNone(row["production"]["request"])
 
-    def test_home_wake_reads_the_oldest_pending_timestamp_and_clears_when_processed(self) -> None:
+    def test_open_homes_are_told_how_long_the_oldest_change_has_waited(self) -> None:
         wakes = records(self.env, event_intake.SourceWake)
+        product = records(self.env, home.HomeProduct).with_user(self.env.ref("base.user_admin"))
+        bus = TestCase.enterContext(cast(TestCase, self), patch.object(type(self.env["bus.bus"]), "_sendone"))
+
+        def told() -> str:
+            [group, kind, since] = bus.call_args.args
+            self.assertEqual((group, kind), (self.env.ref("base.group_system"), "launchplane.wake"))
+            self.assertEqual(product.home_dashboard()["oldestWake"], since)
+            return since
+
         first = wakes.create({"repository": "fixture/one", "repository_number": "1", "version": "one"})
+        self.assertTrue(told(), "A new change is told at once.")
         second = wakes.create({"repository": "fixture/two", "repository_number": "2", "version": "two"})
         first.write({"create_date": second["create_date"] - timedelta(minutes=2)})
-        product = records(self.env, home.HomeProduct).with_user(self.env.ref("base.user_admin"))
-        self.assertEqual(product.home_wake(), first["create_date"].replace(tzinfo=UTC).isoformat())
-        first.unlink()
-        self.assertEqual(product.home_wake(), second["create_date"].replace(tzinfo=UTC).isoformat())
+        self.assertEqual(told(), first["create_date"].replace(tzinfo=UTC).isoformat())
+        first.write({"reason": event_intake.SLEEPING_PREVIEW})
+        self.assertEqual(told(), second["create_date"].replace(tzinfo=UTC).isoformat())
         second.unlink()
-        self.assertEqual(product.home_wake(), "")
+        self.assertEqual(told(), "")
 
     def test_client_cannot_read_the_dashboard_rpc(self) -> None:
         client = self.env["res.users"].create(
@@ -603,41 +612,7 @@ class TestHome(TransactionCase):
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
         with cast(TestCase, self).assertRaises(AccessError):
-            records(self.env, home.HomeProduct).with_user(client).home_wake()
-
-    def test_only_configured_watch_viewer_can_read_home_without_business_write_access(self) -> None:
-        product = self._product("watch-fixture")
-        self.env["launchplane.question"].create(QUESTION | {"product_id": product.id})
-        group = self.env.ref("launchplane.group_watch_viewer")
-        viewer = self.env["res.users"].create(
-            {"name": "Viewer", "login": "home-viewer", "group_ids": [fields.Command.set(group.ids)]}
-        )
-        dashboard = records(self.env, home.HomeProduct).with_user(viewer)
-        with cast(TestCase, self).assertRaises(AccessError):
-            dashboard.home_dashboard()
-
-        parameters = self.env["ir.config_parameter"]
-        parameters.create({"key": "launchplane.watch_viewer", "value": str(viewer.id)})
-        issuer = parameters.create(
-            {
-                "key": "launchplane.production_issuer",
-                "value": "https://auth.example.test/application/o/launchplane-production/",
-            }
-        )
-        with cast(TestCase, self).assertRaises(AccessError):
-            dashboard.home_dashboard()
-        issuer.write({"value": "https://auth.example.test/application/o/launchplane-beds/"})
-        with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
-            result = dashboard.home_dashboard()
-        self.assertIn(product.id, [row["id"] for row in result["rows"]])
-        self.assertEqual(result["questions"]["by_product"][product.id]["count"], 1)
-        with cast(TestCase, self).assertRaises(AccessError):
-            dashboard.home_seen(result["at"])
-        with cast(TestCase, self).assertRaises(AccessError):
-            product.with_user(viewer).write({"label": "Changed"})
-        viewer.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_staff").ids[0])]})
-        with cast(TestCase, self).assertRaises(AccessError):
-            dashboard.home_dashboard()
+            records(self.env, home.HomeProduct).with_user(client).home_seen(datetime.now(UTC).isoformat())
 
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")

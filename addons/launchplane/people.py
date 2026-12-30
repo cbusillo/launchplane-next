@@ -1,5 +1,4 @@
 from typing import Literal, Protocol, cast
-from urllib.parse import urlsplit
 
 from odoo import api, fields, models
 
@@ -47,25 +46,11 @@ def has_group(env: api.Environment, name: str) -> bool:
     return env.user.has_group(name)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
 
-def is_watch_viewer(env: api.Environment) -> bool:
-    if not has_group(env, "launchplane.group_watch_viewer"):
-        return False
-    parameters = cast(Configuration, cast(object, env["ir.config_parameter"].sudo()))
-    group = env.ref("launchplane.group_watch_viewer")
-    return (
-        env.uid == parameters.get_int("launchplane.watch_viewer")
-        and is_watch_issuer(parameters.get_str("launchplane.production_issuer"))
-        and env.user["all_group_ids"] == group["all_implied_ids"]
-    )
-
-
-def is_watch_issuer(issuer: str) -> bool:
-    address = urlsplit(issuer)
-    return address.scheme == "https" and address.path == "/application/o/launchplane-beds/"
-
-
+# On a copy, an agent signs in with the Director's roles and can do what the Director can there.
 def is_director(env: api.Environment) -> bool:
-    return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
+    if not has_group(env, "base.group_system") or not env.user["active"]:
+        return False
+    return env.uid == production_id(env, "admin") or (is_test_copy() and has_group(env, "launchplane.group_director"))
 
 
 def who_acts(actor: str | Literal[False] | None) -> str:
