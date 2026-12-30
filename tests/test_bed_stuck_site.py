@@ -313,7 +313,9 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     press_again(pages.open())
     ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
-    wait_for(lambda: len(alerts(notices)) > 1, seconds=180)
-    assert ["Needs you" in each for each in alerts(notices)] == [True, False], alerts(notices)
+    # The first try also reports that it failed. That message isn't about the site's state.
+    wait_for(lambda: any("is back" in each for each in alerts(notices)), seconds=180)
+    told = alerts(notices)
+    assert [sum(words in each for each in told) for words in ("Needs you", "is back")] == [1, 1], told
     assert site.answers == SAYS[NEW]
     assert in_database(database_of(site), "SELECT word FROM kept") == "today"
