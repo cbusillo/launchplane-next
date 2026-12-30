@@ -505,8 +505,13 @@ Seats have one address of their own on the private network. It takes a Seat key 
 ```sh
 LAUNCHPLANE_KEY_FILE=~/.config/launchplane/seat.key
 launchplane() {
-    local key=$LAUNCHPLANE_KEY_FILE.test
-    if [[ $1 == "$LAUNCHPLANE_SEAT_URL"/* ]]; then key=$LAUNCHPLANE_KEY_FILE; fi
+    local key arg copies='^https://(launchplane-testing|pr-[0-9]+\.launchplane-preview)\.shinycomputers\.com/'
+    if [[ $1 == "$LAUNCHPLANE_SEAT_URL"/* ]]; then key=$LAUNCHPLANE_KEY_FILE
+    elif [[ $1 =~ $copies ]]; then key=$LAUNCHPLANE_KEY_FILE.test
+    else echo "Start with a full address on Launchplane, its Testing or a preview." >&2; return 1; fi
+    for arg in "${@:2}"; do
+        if [[ $arg == http*://* ]]; then echo "One address at a time." >&2; return 1; fi
+    done
     if [[ ! -r $key ]]; then echo "This seat has no key in $key. The control operator makes it with launchplane_seat." >&2; return 1; fi
     curl -sS --fail-with-body "$@" -H @<(printf 'Authorization: Bearer %s\n' "$(<"$key")")
 }
@@ -515,7 +520,7 @@ launchplane "$LAUNCHPLANE_SEAT_URL/decisions"
 
 ### One key for Launchplane, one for its copies
 
-A seat can use Launchplane's own Testing and previews as it uses Launchplane, with its test key. The call above picks the key: the seat's own key goes only to `LAUNCHPLANE_SEAT_URL`, and every other address gets the test key.
+A seat can use Launchplane's own Testing and previews as it uses Launchplane, with its test key. The call above picks the key by the address: the seat's own key goes only to `LAUNCHPLANE_SEAT_URL`, and the test key only to Testing and previews.
 
 ```sh
 launchplane https://launchplane-testing.shinycomputers.com/decisions
@@ -523,7 +528,7 @@ launchplane https://launchplane-testing.shinycomputers.com/decisions
 
 - Launchplane refuses a test key, and a copy refuses a seat's own key. Each says which one to send.
 - The test key comes along with every refresh and every new preview, and a new build keeps it. Replacing the seat's own key doesn't touch it.
-- A copy made before the test key existed doesn't know it. Refresh Testing, or delete the preview so it opens again.
+- A copy made before the test key existed doesn't know it. Refresh Testing, or delete the preview with its data so it opens again. A refresh of Launchplane's own Testing always takes a new backup first, so it knows the key.
 - Disabling a seat ends both keys on Launchplane at once. A copy that already exists takes the test key until Testing's next refresh, and an open preview until it is deleted.
 - One test key opens every copy of Launchplane. Copies hold real names and tickets, so if a test key leaks, replace it, refresh Testing and delete the open previews with their data.
 

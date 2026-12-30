@@ -123,7 +123,8 @@ def manage_seat(env: api.Environment, options: argparse.Namespace) -> None:
     # noinspection PyProtectedMember
     new = [(path, issuer._generate(scope, name, None)) for scope, name, path in made]  # pyright: ignore[reportPrivateUsage]
     write_keys(new)
-    replaced = keys.filtered(lambda key: key["scope"] in {scope for scope, _, _ in made})
+    kinds = {scope == TEST_KEY for scope, _, _ in made}
+    replaced = keys.filtered(lambda key: (key["scope"] == TEST_KEY) in kinds)
     # noinspection PyProtectedMember
     cast(SeatKeys, cast(object, replaced))._remove()  # pyright: ignore[reportPrivateUsage]
 

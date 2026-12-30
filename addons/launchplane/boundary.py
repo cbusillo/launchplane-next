@@ -50,7 +50,9 @@ ADMISSION_READ_SECONDS = 15
 HISTORY_MODELS = {"launchplane.request", "launchplane.attempt", "launchplane.event"}
 ONLY_TEST_KEYS = (
     "This copy doesn't take this key. Testing and previews take only a seat's test key, from the file that ends in .test. "
-    "If you sent that one, this copy is older than the key: refresh Testing, or delete this preview so it opens again."
+    "If you sent that one, this copy was made before the key: refresh Testing, or delete this preview with its data so it "
+    "opens again. If it is still refused after that, the key was replaced or its seat was turned off. Ask the control "
+    "operator for a new test key."
 )
 A_TEST_KEY = "This is a seat's test key. It works only on Testing and previews. Send the seat's own key here."
 UNKNOWN_KEY = "Launchplane doesn't take this key. It was replaced, its seat was turned off, or it was never made here."
@@ -508,9 +510,11 @@ class IrHttp(models.AbstractModel):
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
         if incoming.path.startswith("/json/2/") and is_seat(request.env):
             return seat_rpc_error(exception, incoming.path)
-        if isinstance(exception, Unauthorized) and (key := bearer_key(incoming)):
+        ours = incoming.path.lstrip("/").partition("/")[0] in {"decisions", "lanes", "launchplane", "people", "requests", "running"}
+        key = bearer_key(incoming.headers.get("Authorization", "")) if ours or incoming.path.startswith("/json/2/") else ""
+        if key and isinstance(exception, Unauthorized):
             return refused_key(cast(api.Environment, request.env), key)
-        if incoming.path.lstrip("/").partition("/")[0] in {"decisions", "lanes", "launchplane", "people", "requests", "running"}:
+        if ours:
             status = getattr(exception, "code", None) or getattr(exception, "http_status", HTTPStatus.INTERNAL_SERVER_ERROR)
             return request.make_json_response(  # pyright: ignore[reportUnknownMemberType]
                 {"error": "Launchplane could not complete this request."}, status=status, headers=[("Cache-Control", "no-store")]
@@ -522,8 +526,8 @@ class IrHttp(models.AbstractModel):
         return response  # pyright: ignore[reportUnknownVariableType]
 
 
-def bearer_key(incoming: Request) -> str:
-    kind, _, key = incoming.headers.get("Authorization", "").partition(" ")
+def bearer_key(authorization: str) -> str:
+    kind, _, key = authorization.partition(" ")
     return key.strip() if kind.lower() == "bearer" else ""
 
 

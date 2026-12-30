@@ -135,6 +135,7 @@ class TestSeats(HttpCase):
                     for answer in (
                         self._rpc("launchplane.product", "search", headers=headers, domain=[]),
                         self.url_open("/decisions", headers=headers),  # pyright: ignore[reportUnknownMemberType]
+                        self.url_open("/requests", headers=headers),  # pyright: ignore[reportUnknownMemberType]
                     ):
                         self.assertEqual(answer.status_code, HTTPStatus.UNAUTHORIZED)
                         self.assertIn(said, answer.json()["error"])

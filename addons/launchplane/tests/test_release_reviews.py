@@ -4973,6 +4973,22 @@ class TestReleaseReviews(HttpCase):
             asked = Asked(product=CONTROL_PRODUCT, lane=lane, work=Work.RETIRE)
             self.assertEqual(self.store.admit(asked, self.env.uid, lane).lane, lane)
 
+    def test_only_launchplanes_own_testing_takes_a_new_backup_for_every_refresh(self) -> None:
+        request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-key")
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        guest = Mock(restorable_archives=Mock(return_value=[self.snapshot]))
+        with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
+            patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
+            patch.object(lanes, "request_refresh_archive") as capture,
+        ):
+            self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.snapshot)
+            capture.assert_not_called()
+            with patch.object(self_move, "CONTROL_PRODUCT", self.proof.product):
+                with cast(TestCase, self).assertRaises(RefreshWaiting):
+                    lanes.backup_for_refresh(request, NOBODY)
+                capture.assert_called_once()
+
     def test_refresh_ends_after_its_own_archive_fails_but_can_use_another_checked_copy(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "damaged")
         failed = replace(
