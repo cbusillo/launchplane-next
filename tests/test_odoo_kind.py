@@ -129,7 +129,7 @@ def test_a_preview_takes_testings_sign_in_and_none_of_its_keys_jobs_or_other_set
     assert not policy.preview_sign_in({})
 
 
-def test_a_preview_never_uses_testings_sign_in_application() -> None:
+def test_a_preview_has_no_sign_in_until_the_product_names_its_application() -> None:
     described = signed_in_testing()
     assert described.odoo is not None
     policy = described.odoo.testing
