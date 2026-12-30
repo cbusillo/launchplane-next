@@ -102,19 +102,23 @@
 
         .o_form_view, .o_content, .o_form_renderer, .o_kanban_renderer { height: auto; min-height: 0; padding: 0; overflow: visible; background: none; }
         .o_form_sheet_bg, .o_form_sheet { min-height: 0; max-width: none; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; font-size: 13px; }
-        .o_form_sheet { display: grid; gap: 12px; > * { margin: 0 !important; } > div:not(:has(*)) { display: none; } }
+        .o_form_sheet { display: grid; gap: 12px; > * { margin: 0 !important; } > div:not(:has(*)) { display: none; } > .d-flex { flex-wrap: wrap; strong { flex: none; } } }
         .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: $lp-control-radius; font-size: 13px; font-weight: 600; }
         .btn:not(.btn-primary, .btn-link) { border: 1px solid var(--lp-border); background: transparent; color: var(--lp-text); }
     }
 
-    .lp_home_open {
-        @each $tone in (danger, warning, secondary) {
-            &[data-tone="#{$tone}"] { --lp-box: var(--#{$prefix}#{$tone}-bg-subtle); --lp-said: var(--#{$prefix}#{$tone}-text-emphasis); }
+    @each $tone in (danger, warning, secondary) {
+        .lp_home_box:has([data-tone="#{$tone}"]), .lp_home_open[data-tone="#{$tone}"] {
+            --lp-box: var(--#{$prefix}#{$tone}-bg-subtle);
+            --lp-said: var(--#{$prefix}#{$tone}-text-emphasis);
         }
+    }
 
-        // The form's own release box tells about a release, when the person may see it. Then it leads.
-        .o_form_sheet:has([name="site_release_line"]) > .lp_home_box:has([data-release]) { display: none; }
-        &[data-tone="warning"]:has([data-release]) .o_form_sheet > .border:has([name="site_release_line"]) { border-color: var(--lp-said) !important; background: var(--lp-box); color: var(--lp-said); }
+    .lp_home_open {
+        // What Home knows already, until the form is there.
+        &:has(.o_form_view) > .lp_home_early { display: none; }
+        // Nothing else is wrong, so the form's own release box leads a failed update.
+        &[data-tone="warning"] .o_form_sheet:not(:has(.lp_home_box .lp_home_fact)) > .border:has([name="site_release_line"]) { border-color: var(--lp-said) !important; background: var(--lp-box); color: var(--lp-said); }
     }
 
     .lp_home_box {
@@ -130,7 +134,7 @@
         font-size: 14px;
 
         // Nothing to say, so no box.
-        &:not(:has(.lp_home_fact, [name="site_progress"])) { display: none; }
+        &:not(:has(.lp_home_fact, [name="site_progress"], .lp_home_keep)) { display: none; }
         // One Details is enough.
         &:has(.lp_home_fact .btn) > [name="action_details"] { display: none; }
     }
@@ -185,7 +189,7 @@
         .lp_home_heading { padding: 14px 0 8px; font-size: 12px; line-height: 16px; }
         .lp_home_name { grid-template-columns: 1fr auto; align-items: baseline; a { font: 600 15px $lp-body-font; } }
         .lp_home_columns { display: none !important; }
-        .lp_home_changed, .lp_home_about, .lp_home_grid:has(.lp_home_cell .badge) .lp_home_asks, .lp_home_cell:not(:has(.badge)) { display: none; }
+        .lp_home_changed, .lp_home_about, .lp_home_asks:not(.lp_home_waiting), .lp_home_cell:not(:has(.badge)) { display: none; }
         .lp_home_name .small > :last-child::before { content: none !important; }
         .lp_home_asks { order: 4; text-align: start !important; }
         .lp_home_grid { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px !important; }
@@ -224,7 +228,7 @@
 
             .lp_home_grid { display: flex !important; gap: 8px; padding-block: 0 !important; }
             .lp_home_name { flex: 1; }
-            .small, .lp_home_label, .lp_home_age, .lp_home_cell { display: none; }
+            summary .small, .lp_home_label, .lp_home_age, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }
         }

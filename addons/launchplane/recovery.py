@@ -539,7 +539,8 @@ class SiteActions(models.Model):
         return open_form("launchplane.lane", lane.ids[0], "Testing")
 
     def action_go_back(self) -> dict[str, Any]:
-        return self._recovery_dialog("rollback", self.env.context.get("back_to"))
+        target = cast(Any, self.env)["launchplane.request"].browse(cast(Any, self.env).context.get("back_to"))
+        return target.action_back()
 
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")

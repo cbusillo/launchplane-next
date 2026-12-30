@@ -91,7 +91,10 @@ class HomeFacts extends Component {
     props = useProps({ part: t.string().optional("lead"), record: t.any() });
 
     get facts() {
-        const facts = this.env.homeSite()?.facts || [];
+        // The form's own release box and hold lines already tell about these.
+        const { data } = this.props.record;
+        const told = (fact) => (data["site_release"] && fact.request === data["site_release_request"]) || (fact.hold && "site_hold" in data);
+        const facts = (this.env.homeSite()?.facts || []).filter((fact) => !told(fact));
         return this.props.part === "rest" ? facts.slice(1) : facts.slice(0, 1);
     }
 
@@ -435,10 +438,10 @@ class HomeRows extends KanbanRenderer {
 
     backup(row) {
         if (row["backup_valid_until"] && this.expired(row["backup_valid_until"], 0)) {
-            return { label: "Backup unread", reason: "Up. No backup report." };
+            return { label: "Backup unread", reason: "No backup report" };
         }
-        const reason = row["backup_reason"] || (row.backup ? `Last backup ${row.backup}.` : "No backup.");
-        return row["backup_status"] ? { label: row["backup_status"], reason: `Up. ${reason}` } : {};
+        const reason = row["backup_reason"]?.replace(/\.$/, "") || (row.backup ? `Last backup ${row.backup}` : "No backup");
+        return row["backup_status"] ? { label: row["backup_status"], reason } : {};
     }
 
     row(saved) {
@@ -450,7 +453,7 @@ class HomeRows extends KanbanRenderer {
         const testing = this.cell(row.testing, "Testing");
         const lanes = [preview, testing, production];
         for (const [cell, hold] of [[testing, holds.testing], [production, holds.production]]) {
-            cell.why ||= hold && "On hold";
+            cell.why = [cell.why, hold && "On hold"].filter(Boolean).join(" · ");
         }
         const all = [...previews, testing, production];
         const state = worst(lanes);
@@ -470,7 +473,8 @@ class HomeRows extends KanbanRenderer {
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
             production,
             held: Boolean(holds.testing || holds.production),
-            facts: this.facts(all, incidents, waits, questions),
+            facts: this.facts(all, holds, incidents, waits, questions),
+            waiting: asks > 0,
             asks: asks || (down ? 1 : 0),
             // Down first, then what waits for the person looking, then other trouble. Order, count and filter all use this.
             place: down ? 0 : asks ? 1 : lanes.some((cell) => cell.chip && rank(cell) !== 2) ? 2 : 3,
@@ -478,17 +482,17 @@ class HomeRows extends KanbanRenderer {
         };
     }
 
-    facts(cells, incidents, waits, questions) {
+    facts(cells, holds, incidents, waits, questions) {
         const say = (...parts) => parts.filter(Boolean).join(" · ");
-        const request = (id) => ({ href: `/odoo/launchplane-requests/${id}`, link: "Details" });
+        const request = (id) => ({ request: id, href: `/odoo/launchplane-requests/${id}`, link: "Details" });
         const trouble = cells.filter((cell) => cell.request || (cell.chip && rank(cell) !== 2)).sort((a, b) => rank(a) - rank(b));
         return [
             ...trouble.map((cell) => ({
                 tone: cell.tone,
-                release: ["Release failed", "Deploying", "Scheduled"].includes(cell.label),
                 text: say(cell.column, cell.text, cell.what, cell.why, cell.request?.reason !== "Details" && cell.request?.reason, cell.age, cell.request?.needs),
                 ...(cell.request ? request(cell.request.id) : {}),
             })),
+            ...Object.entries(holds).map(([lane, text]) => ({ hold: true, text: say(lane === "testing" ? "Testing" : LIVE, text) })),
             ...incidents.map((id) => ({ text: "Server didn't answer a rejection · Needs you", ...request(id) })),
             ...(waits.people || []).map((wait) => ({
                 text: say(`${wait.who} wrote to the House Assistant`, wait.place, humanAge(this.age(wait.since)), !waits.heard && "No seat is listening"),
