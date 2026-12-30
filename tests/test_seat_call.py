@@ -11,14 +11,14 @@ PREVIEW = "https://pr-7.launchplane-preview.shinycomputers.com"
 
 def call(tmp_path: Path, shell: str, *arguments: str, test_key: bool = True) -> subprocess.CompletedProcess[str]:
     lines = README.read_text().splitlines()
-    start = lines.index("launchplane() {")
+    start = lines.index("seat_call() {")
     function = "\n".join(lines[start : lines.index("}", start) + 1])
     key = tmp_path / "seat.key"
     key.write_text("own\n")
     if test_key:
         key.with_name("seat.key.test").write_text("test\n")
     curl = 'curl() { for each in "$@"; do case $each in @*) cat "${each#@}";; esac; done; }'
-    script = f'{curl}\n{function}\nLAUNCHPLANE_KEY_FILE=$1 LAUNCHPLANE_SEAT_URL=$2; shift 2; launchplane "$@"'
+    script = f'{curl}\n{function}\nLAUNCHPLANE_KEY_FILE=$1 LAUNCHPLANE_SEAT_URL=$2; shift 2; seat_call "$@"'
     return subprocess.run([shell, "-c", script, "call", str(key), SEAT, *arguments], capture_output=True, text=True, check=False)  # noqa: S603
 
 

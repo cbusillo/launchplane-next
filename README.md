@@ -292,7 +292,7 @@ Declare product-specific text anonymization under `odoo.testing.anonymize`. For 
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The check names models with populated credential fields or undeclared columns. Gitleaks scans stored values, including declared safe fields, and reports the matching rule and field names. The copy stays closed until both checks pass.
 
-People keep their passwords and two-factor setup on a copy, so they sign in to Testing and previews as they do on the live site (Chris, December 30, 2026). Scrub removes API keys except [seats' test keys](#one-key-for-launchplane-one-for-its-copies), OAuth tokens, passkeys, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
+People keep their passwords and two-factor setup on a copy, so they sign in to Testing and previews as they do on the live site (Chris, December 30, 2026). A changed password reaches Testing at its next refresh, and a preview when it is deleted and opens again. Copies send no email, so where a site asks for a sign-in code by email, a person without an authenticator app can't finish signing in there. Scrub removes API keys except [seats' test keys](#one-key-for-launchplane-one-for-its-copies), OAuth tokens, passkeys, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
 
 A plain update of a checked testing copy or preview also clears sign-in tokens, trusted devices, passkeys, API keys, sharing and invitation tokens, browser push subscriptions and queued bus and push notifications before checking the copy. Testers may need to sign in again and request new links. Leads, messages, inbox read state, files and visitor history stay on the copy. Anonymous visitor and chat guest identifiers change.
 
@@ -504,7 +504,7 @@ Seats have one address of their own on the private network. It takes a Seat key 
 
 ```sh
 LAUNCHPLANE_KEY_FILE=~/.config/launchplane/seat.key
-launchplane() {
+seat_call() {
     local key arg copies='^https://(launchplane-testing|pr-[0-9]+\.launchplane-preview)\.shinycomputers\.com/'
     if [[ $1 == "$LAUNCHPLANE_SEAT_URL"/* ]]; then key=$LAUNCHPLANE_KEY_FILE
     elif [[ $1 =~ $copies ]]; then key=$LAUNCHPLANE_KEY_FILE.test
@@ -515,7 +515,7 @@ launchplane() {
     if [[ ! -r $key ]]; then echo "This seat has no key in $key. The control operator makes it with launchplane_seat." >&2; return 1; fi
     curl -sS --fail-with-body "$@" -H @<(printf 'Authorization: Bearer %s\n' "$(<"$key")")
 }
-launchplane "$LAUNCHPLANE_SEAT_URL/decisions"
+seat_call "$LAUNCHPLANE_SEAT_URL/decisions"
 ```
 
 ### One key for Launchplane, one for its copies
@@ -523,7 +523,7 @@ launchplane "$LAUNCHPLANE_SEAT_URL/decisions"
 A seat can use Launchplane's own Testing and previews as it uses Launchplane, with its test key. The call above picks the key by the address: the seat's own key goes only to `LAUNCHPLANE_SEAT_URL`, and the test key only to Testing and previews.
 
 ```sh
-launchplane https://launchplane-testing.shinycomputers.com/decisions
+seat_call https://launchplane-testing.shinycomputers.com/decisions
 ```
 
 - Launchplane refuses a test key, and a copy refuses a seat's own key. Each says which one to send.
