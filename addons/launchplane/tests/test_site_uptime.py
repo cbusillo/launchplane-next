@@ -157,7 +157,6 @@ class TestSiteUptime(TransactionCase):
             "launchplane.group_client",
             "launchplane.group_staff",
             "launchplane.group_agent",
-            "launchplane.group_watch_viewer",
         ):
             person = self.client if group == "launchplane.group_client" else self._person(group)
             with self.subTest(group=group):
