@@ -458,11 +458,15 @@ class TestSites(TransactionCase):
         job: Any = self.env["launchplane.request"].create(
             {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": "working"}
         )
-        self.env["ir.config_parameter"].sudo().set_str("launchplane.production_admin", str(self.admin.id))
+        cast(Any, self.env["ir.config_parameter"].sudo()).set_str("launchplane.production_admin", str(self.admin.id))
+
+        def readable(_row: object, values: dict[str, object], _checks: object) -> dict[str, object]:
+            return values
+
         director, client = job.with_user(self.admin), job.with_user(self.client)
         with (
             patch("odoo.addons.launchplane.requests.executor_running", return_value=True),
-            patch("odoo.addons.launchplane.boundary.mask_history", side_effect=lambda _row, values, _checks: values),
+            patch("odoo.addons.launchplane.boundary.mask_history", side_effect=readable),
         ):
             running = director.site_state
             job.write({"needs_operator": True, "waiting_for": "Director", "error": "The previous version couldn't start."})
