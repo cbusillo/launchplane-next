@@ -56,6 +56,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import RELEASES_ITSELF
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
 from launchplane.guest_backup import (
     OTHER_BACKUP,
@@ -482,11 +483,31 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(finish(self.store, self.env, request.generation, result, Verdict.ABANDONED), request.number)
         self.assertEqual(row.stands, Stands.CANCELLED)
 
+    def _as_self_release(self) -> MoveRequest:
+        return records(self.env(context={"self_release": requests.SELF_RELEASE}), MoveRequest)
+
+    def test_nothing_but_its_own_release_can_ask_to_change_launchplanes_production(self) -> None:
+        self._serving_control()
+        self.product.write({"production_use": LIVE, "description": ODOO_DESCRIPTION})
+        ask = {"product": CONTROL_PRODUCT, "product_id": self.product.id, "lane": "production", "work": Work.MOVE}
+        for claimed in (None, True, "SELF_RELEASE", repr(requests.SELF_RELEASE)):
+            asking = records(self.env(context={"self_release": claimed}), MoveRequest)
+            with self.subTest(claimed=claimed), cast(TestCase, self).assertRaisesRegex(Refused, escape(RELEASES_ITSELF)):
+                asking.create(ask)
+
+        stuck = self._as_self_release().create(
+            ask | {"work": Work.RESTART, "stands": Stands.WORKING, "needs_operator": True, "waiting_for": "Director"}
+        )
+        site = records(self.env, HomeProduct).browse(self.product.ids).with_user(self._director())
+        with cast(TestCase, self).assertRaisesRegex(UserError, escape(RELEASES_ITSELF)):
+            site.restart_web()
+        self.assertTrue(stuck.needs_operator)
+
     def _serving_control(self) -> RunningInstance:
         product = self.product
         product.name = CONTROL_PRODUCT
         product.production_use = PRELAUNCH
-        previous = records(self.env, MoveRequest).create(
+        previous = self._as_self_release().create(
             {
                 "product": CONTROL_PRODUCT,
                 "product_id": product.id,

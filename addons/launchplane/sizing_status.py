@@ -8,6 +8,8 @@ from odoo.tools.translate import LazyTranslate
 
 from launchplane.act import Lanes, Scope
 from launchplane.container_host import ContainerHost
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import RELEASES_ITSELF
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState, LaneReading, Unread
 from launchplane.judge import Work
@@ -33,6 +35,8 @@ def request_restart(product: Product, workers: int | None, memory_mib: int | Non
     env, name = product.env, str(product.name)
     if not is_director(env):
         raise AccessError(_lt("Only the Director can do this."))
+    if name == CONTROL_PRODUCT:
+        raise UserError(_lt(RELEASES_ITSELF))
     if (workers is None) != (memory_mib is None):
         raise UserError(_lt("Choose both the HTTP worker count and web memory in MiB, or leave both unchanged."))
     try:

@@ -19,7 +19,7 @@ from launchplane.worker import NOT_A_SUCCESS
 from .boundary import process_secrets
 from .description import product_description
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, records
+from .requests import SELF_RELEASE, MoveRequest, records
 from .reviews import review_lock
 from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests
 
@@ -82,7 +82,8 @@ def begin_control_request(
     Lanes.require_release_close(store.control_standing_refusal(product) or store.hold_refusal(product))
     description = store.with_production_release_settings(env, registration, store.description(product))
     asked = Asked(product=PRODUCT, lane=lane, work=Work.MOVE, build=build, run=run)
-    row = store.new_request(env, asked, product, description, SUPERUSER_ID, build, event=False, agent_move=False)
+    releasing = env(context={**env.context, "self_release": SELF_RELEASE})
+    row = store.new_request(releasing, asked, product, description, SUPERUSER_ID, build, event=False, agent_move=False)
     row.write(
         {
             "asked_by": CONTROL_ACTOR,
