@@ -379,6 +379,14 @@ class HomeRows extends KanbanRenderer {
         return humanAge(this.home.now - this.home.received);
     }
 
+    get notes() {
+        const held = this.rows().filter((row) => row.held).length;
+        return [
+            held && `${held} ${held === 1 ? "site" : "sites"} on hold`,
+            this.home.copied && `Copied from the live site ${this.home.copied}`,
+        ].filter(Boolean).join(" · ");
+    }
+
     get sinceTitle() {
         const date = new Date(this.home.look.at);
         const today = date.toDateString() === new Date().toDateString();
@@ -410,7 +418,7 @@ class HomeRows extends KanbanRenderer {
             off,
             what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || "—"),
             why: reason,
-            age: value.checked && !stale ? humanAge(this.age(value.checked)) : "",
+            age: value.checked && !stale && !off ? humanAge(this.age(value.checked)) : "",
         };
     }
 
