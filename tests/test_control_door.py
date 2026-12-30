@@ -161,6 +161,7 @@ def test_the_seat_address_refuses_everyone_without_a_seat_key_on_the_private_net
         call_seats("/decisions", method="GET", key="person-key"),
         call_seats("/decisions", method="GET", caller="203.0.113.9"),
         call_seats("/decisions", method="GET", caller=f"{HOME}, 203.0.113.9"),
+        call_seats("/decisions", method="GET", caller=f"{HOME}' -H 'X-Forwarded-For: 203.0.113.9"),
         call_seats("/decisions", method="GET", caller=""),
         # Past the front proxy, straight to the server.
         call_seats("/decisions", method="GET").replace("//127.0.0.1", "//127.0.0.2").replace("curl", "curl --interface 127.0.0.2"),

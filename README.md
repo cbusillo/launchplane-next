@@ -525,7 +525,7 @@ Everything else is closed there, whatever the key may do at the control API addr
 
 Every Seat reads every product's decisions, because the Seat role is only for the Director's own agents. Nobody reads another seat's open questions or a conversation this way. A Client's agents must get a role of their own. `/decisions` refuses every other role until that role is given its own products' decisions. A decision only replaces an earlier answer to the same question.
 
-To put the address on the network, a front proxy ends HTTPS for the private name and forwards to port 8781 on the control guest. It must be the proxy in the installed sign-in settings, and it must send the caller's address in `X-Forwarded-For`. The guest refuses any other sender, and any caller whose address is not a private one. Let only the private network use the name, and turn off request logging on the route.
+To put the address on the network, a front proxy ends HTTPS for the private name and forwards to port 8781 on the control guest. It must be the proxy in the installed sign-in settings, and it must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The guest believes only that last address. It refuses any other sender, and any caller whose address is not a private one. Let only the private network use the name, and turn off request logging on the route.
 
 ### Look a person up
 
