@@ -417,8 +417,8 @@ class Question(models.Model):
             reading = readings.get(message.id)
             # A reading quotes the words it read, unless they are the message right above it.
             # A seat may name any chat turn, so it never gets back the words of one that no question holds.
-            told = reading and (reading["turn_id"]["question_id"] or not is_seat(self.env))
-            if told and reading["turn_id"]["entry"] != above:
+            told = not is_seat(self.env) or bool(reading and reading["turn_id"]["question_id"])
+            if told and reading and reading["turn_id"]["entry"] != above:
                 text = _quoted(self.env, str(reading["turn_id"]["text"])) + text
             above = str(message.id) if message["message_type"] == "comment" else ""
             mine = message["author_id"] != seat
