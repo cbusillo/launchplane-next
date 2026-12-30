@@ -229,10 +229,8 @@ class SeatChat(models.Model):
         return self._questions().filtered(lambda row: not row["current_id"] and not row["withdrawn"])
 
     def _settle(self, turn: Turn, replied_to: models.BaseModel) -> None:
-        # Replacing an older decision or passing over a seat's reading needs the buttons beside it, which say so.
-        asked = self._open_questions().filtered(
-            lambda row: bool(row["chat_message_id"]) and not row["older_id"] and not row["reading_id"]
-        )
+        # Replacing an older decision needs the buttons beside it, which say so.
+        asked = self._open_questions().filtered(lambda row: bool(row["chat_message_id"]) and not row["older_id"])
         only_one_there = False
         if replied_to:
             asked = asked.filtered(lambda row: row["chat_message_id"] == replied_to)
@@ -240,7 +238,8 @@ class SeatChat(models.Model):
         labels = {row.ids[0]: [choice.label for choice in choices_of(row["choices"])] for row in self._open_questions()}
         text = str(turn.text)
         answers = answers_if_nothing_else(text, labels, self._questions().ids)
-        if not answers and only_one_there and asked:
+        # Beside a seat's reading, a bare "yes" could mean the reading or the choice called Yes.
+        if not answers and only_one_there and asked and not asked["reading_id"]:
             answers = answers_if_nothing_else(f"{asked.ids[0]} {text}", labels)
         settled = asked.filtered(lambda row: row.ids[0] in answers)
         if len(settled) != len(answers) or len(settled["chat_message_id"]) != 1:
@@ -263,6 +262,30 @@ class SeatChat(models.Model):
             return already[0]
         question = records(self.env(su=False), Question).create([values]).sudo()
         question.write({"chat_id": self.id})
+        return question
+
+    def _take(self, number: int, choice: str, message: int) -> Question:
+        self._make_overlapping_calls_retry()
+        question = self._open_questions().filtered(lambda row: row.ids[0] == number)
+        if not question:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("That is not an open question of this session."))  # pyright: ignore[reportUnknownMemberType]
+        if question["older_id"]:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("That question is about an older decision. Ask the Director to answer it."))  # pyright: ignore[reportUnknownMemberType]
+        labels = [row.label for row in choices_of(question["choices"])]
+        if choice not in labels:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Name one of its choices: %s.", ", ".join(labels)))  # pyright: ignore[reportUnknownMemberType]
+        said = [("chat_id", "=", self.id), ("chat_message_id", "=", message), ("author_id", "=", self._director().id)]
+        turn = records(self.env, Turn).sudo().search(said)
+        if not turn:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("That is not a message the Director wrote in this chat."))  # pyright: ignore[reportUnknownMemberType]
+        shown = question["reading_id"].sudo()
+        if (shown["reading"], shown["turn_id"]) != (choice, turn):
+            taken = {"question_id": number, "reading": choice, "turn_id": turn.id}
+            records(self.env(su=False), Decision).create([taken])
         return question
 
     def _waiting(self) -> Turn:

@@ -72,6 +72,16 @@ class SeatChatController(http.Controller):
         labels = [choice.label for choice in choices_of(question["choices"])]
         return json_response({"number": f"Q{question.ids[0]}", "subject": question["subject"], "choices": labels})
 
+    @bearer_post("/launchplane/seat-chat/took")
+    def took(self, question: int, choice: str, message: int) -> http.Response:
+        if not (chat := chat_of_the_key()):
+            return refused(NOT_A_SEAT)
+        try:
+            taken = chat._take(question, choice, message)  # pyright: ignore[reportPrivateUsage]
+        except UserError as error:
+            return refused(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
+        return json_response({"number": f"Q{question}", "subject": taken["subject"], "reading": choice})
+
     @bearer_post("/launchplane/seat-chat/waiting")
     def waiting(self) -> http.Response:
         if not (chat := chat_of_the_key()):
