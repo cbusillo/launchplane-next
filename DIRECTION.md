@@ -43,8 +43,9 @@ of product (Odoo and plain websites), each through one code path:
    the same chat. Never on a live site. It starts no agent by itself.
 10. **Talk:** carry the Director's conversations with his seats and the
     sessions he starts himself, so he can read and answer them from anywhere.
-    Sessions that agents start never appear. A message is never a decision.
-    Only the Director, signed in, can send one.
+    Sessions that agents start never appear. A message decides something only
+    when it plainly answers a numbered question. Only the Director, signed
+    in, can send one.
 
 A product is live when its Client uses production for real business. The
 release review says plainly that accepting sends this exact build to
