@@ -52,6 +52,11 @@ review.write({"temporary_hotfix": not approved, "decision": "accept" if approved
 env.cr.commit()
 print(json.dumps(True))
 """
+# What the check that alerts the Director last found.
+LAST_CHECK = """
+[site] = payload
+print(json.dumps(env["launchplane.public.check"].search([("product_id.name", "=", site), ("latest", "=", True)]).reason or ""))
+"""
 DIRECTOR = """
 login, password, site = payload
 user = env["res.users"].with_context(no_reset_password=True).create({
@@ -165,6 +170,7 @@ class SitePage:
             page.get_by_role("button", name=AGAIN).click()
             window = page.get_by_role("dialog")
             expect(window.get_by_text(says)).to_be_visible()
+            expect(page.get_by_text("Needs you · Checked")).to_be_visible()
             if PICTURES:
                 page.wait_for_timeout(500)
                 page.screenshot(path=Path(PICTURES) / f"{name}-{size}.png", animations="disabled")
@@ -250,6 +256,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
     expect(page.get_by_text("Needs you", exact=True)).to_be_visible()
     pages.picture("1-closed")
+    wait_for(lambda: in_worker(LAST_CHECK, site.name).startswith("Needs you"), seconds=120)
     pages.window("1-window", "before the Client approves it")
     in_worker(APPROVE, number, True)
     pages.window("2-window-approved", "live. Today's data stays.")

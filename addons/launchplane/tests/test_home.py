@@ -780,11 +780,15 @@ class TestHome(TransactionCase):
 
     def test_a_waiting_release_behind_back_soon_keeps_the_directors_next_action(self) -> None:
         now = datetime.now(UTC)
-        lane = MagicMock(a_move_is_at_work=True, in_maintenance=True)
         page = MagicMock(answers=False, shows_back_soon_page=True)
-        check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
-        waiting = home.managed_check(MagicMock(), check, 1, now, waiting="Open production.")
-        self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
+        # Production's own server doesn't see a release that runs under Testing's.
+        for seen in (True, False):
+            lane = MagicMock(a_move_is_at_work=seen, in_maintenance=True)
+            check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
+            waiting = home.managed_check(MagicMock(), check, 1, now, waiting=home.NEEDS_YOU)
+            self.assertEqual(waiting.reason, home.NEEDS_YOU)
+            self.assertTrue(home.check_unread(waiting.reason))
+            self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
 
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")

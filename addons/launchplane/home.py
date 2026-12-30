@@ -625,10 +625,11 @@ def managed_check(
     if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
-    if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
-        return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
+    # A release runs under Testing's server, so production's own can look paused while a stuck release waits for a person.
     if waiting and not address_down(check):
         return ManagedCheck(Outcome.STUCK, waiting, check.at)
+    if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
+        return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:
