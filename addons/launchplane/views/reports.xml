@@ -102,8 +102,9 @@
                         </div>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
-                         invisible="not (site_hotfix or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
+                         invisible="not (site_hotfix or site_hotfix_again or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
+                        <button name="action_hotfix" type="object" string="Try this update again" class="btn-primary" invisible="not site_hotfix_again"/>
                         <button name="action_cancel_rollback" type="object" string="Stop update" invisible="not site_stop"/>
                         <button name="action_retry_rollback" type="object" class="btn-primary" string="Try again" invisible="not site_retry"/>
                         <button name="action_testing" type="object" string="Testing" invisible="not site_testing"/>
@@ -181,6 +182,74 @@
                     </notebook>
                 </sheet>
             </form>
+        </field>
+    </record>
+    <record id="product_quick_look" model="ir.ui.view">
+        <field name="name">launchplane.product.quick.look</field>
+        <field name="model">launchplane.product</field>
+        <field name="inherit_id" ref="product_form"/>
+        <field name="mode">primary</field>
+        <field name="priority">50</field>
+        <field name="arch" type="xml">
+            <xpath expr="//sheet/div[button[@name='action_hotfix']]" position="replace"/>
+            <xpath expr="//p[field[@name='site_progress']]" position="replace"/>
+            <xpath expr="//h1/.." position="replace">
+                <field name="site_unread" groups="base.group_system" invisible="not site_unread" class="text-muted" role="status"/>
+                <field name="site_details" invisible="1"/>
+                <div class="lp_home_box alert" role="status">
+                    <div class="lp_home_says">
+                        <widget name="launchplane_home_facts"/>
+                        <field name="site_progress" class="mb-0" invisible="not site_progress or 'test copy' in site_progress or (site_now and site_progress == 'Live version unknown.') or (not site_stop and (site_progress == site_release_line or (site_release_busy and site_details == site_release_request)))"/>
+                        <t groups="base.group_system">
+                            <field name="site_now" invisible="1"/>
+                            <span class="d-block" invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_return">An earlier version is ready.</span>
+                            <span class="d-block" invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or site_return or site_stop or site_retry or site_release == 'going' or not (site_now or site_live)">No earlier version to go back to.</span>
+                        </t>
+                    </div>
+                    <button name="action_retry_rollback" type="object" class="lp_home_keep btn-primary" string="Try again" invisible="not site_retry"/>
+                    <button name="action_cancel_rollback" type="object" string="Stop update" class="lp_home_keep btn-secondary" invisible="not site_stop or site_retry"/>
+                    <button name="action_go_back" type="object" class="btn-primary" string="Go back" context="{'back_to': site_return}" groups="base.group_system"
+                            invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_return or site_retry or site_stop"/>
+                    <button name="action_hotfix" type="object" class="lp_home_keep btn-primary" string="Start hotfix" groups="base.group_system"
+                            invisible="not site_hotfix or site_retry or site_stop or ((site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) and site_return)"/>
+                    <button name="action_testing" type="object" string="Testing" invisible="not site_testing"/>
+                    <button name="action_details" type="object" string="Details" class="btn-secondary" invisible="site_details == site_release_request if site_details else not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check))"/>
+                </div>
+                <widget name="launchplane_home_facts" part="rest"/>
+            </xpath>
+            <xpath expr="//div[field[@name='public_address']]" position="replace"/>
+            <xpath expr="//div[field[@name='site_alias']]" position="replace"/>
+            <xpath expr="//field[@name='site_backup']/.." position="replace"/>
+            <xpath expr="//field[@name='site_update_request']/.." position="attributes">
+                <attribute name="invisible" add="not site_update_check" separator=" or "/>
+            </xpath>
+            <notebook position="replace">
+                <group col="3" class="lp_home_facts">
+                    <group string="History">
+                        <span colspan="2" invisible="not site_read or site_updates">No versions yet</span>
+                        <field name="site_updates" nolabel="1" colspan="2" mode="kanban">
+                            <kanban limit="3" create="0" edit="0" delete="0" can_open="0">
+                                <templates><t t-name="card" class="flex-row gap-2">
+                                    <field name="site_note" class="text-truncate me-auto"/>
+                                    <field name="site_state" class="text-muted text-nowrap"/>
+                                    <field name="site_title" class="text-muted text-nowrap"/>
+                                </t></templates>
+                            </kanban>
+                        </field>
+                    </group>
+                    <group string="Health" groups="base.group_system">
+                        <widget name="launchplane_home_facts" part="week" colspan="2"/>
+                        <field name="site_backup" nolabel="1" colspan="2" invisible="not site_backup"/>
+                        <field name="site_check" nolabel="1" colspan="2" invisible="not site_check"/>
+                    </group>
+                    <group string="Open">
+                        <field name="public_address" nolabel="1" colspan="2" widget="url" text="Live site" invisible="not public_address"/>
+                        <field name="site_alias" nolabel="1" colspan="2" widget="url" text="Second address" groups="base.group_system" invisible="not site_alias"/>
+                        <field name="testing_address" nolabel="1" colspan="2" widget="url" text="Testing" invisible="not testing_address"/>
+                        <a colspan="2" href="/odoo/helpdesk-tickets">Helpdesk</a>
+                    </group>
+                </group>
+            </notebook>
         </field>
     </record>
     <record id="registration_form" model="ir.ui.view">

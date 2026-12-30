@@ -16,6 +16,7 @@ from launchplane.steps import Outcome
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
+from .assistant_waits import refresh_homes
 from .backup_work import (
     can_hand_over_closed_release,
     can_replace_with,
@@ -40,7 +41,7 @@ from .people import who_acts, who_is_needed
 from .release_reviews import CHECKING_REVIEW, completed, live_invitation
 from .reports import LIVE, Product, release_hold_revision
 from .requests import BACKING_UP, MoveRequest, records, waits_for_other_backup
-from .reviews import ReleaseReview
+from .reviews import ReleaseReview, standing_yes
 from .rollback import signed_in_director
 from .store import RequestStore, set_testing_hold
 
@@ -358,6 +359,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
+CLOSED_UPDATE = "The update that closed the site."
 REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
 
 
@@ -405,6 +407,10 @@ class Recovery:
     maintenance_next_step: str
     open_testing: bool
     retry_label: str
+    # What changed in the update that closed the site without switching, when Testing still has that build.
+    again: str
+    # The Client already accepted that very build.
+    approved: bool
 
     @property
     def can_stop(self) -> bool:
@@ -465,7 +471,6 @@ class LaneRecovery(models.Model):
         handover = (
             product.production_use == LIVE
             and fresh is not None
-            and (fresh.lane.in_maintenance or holds_current_data(closed))
             and not any(finding.kind == Kind.NOT_QUIET for finding in fresh.lane.findings)
             and can_hand_over_closed_release(closed)
             and (not pending or pending.ids == closed.ids)
@@ -498,6 +503,10 @@ class LaneRecovery(models.Model):
             guidance,
             open_testing,
             retry_label,
+            str(closed["release_review_id"].changes or CLOSED_UPDATE)
+            if handover and hotfix and hotfix.build == closed.build
+            else "",
+            bool(standing_yes(closed)),
         )
 
 
@@ -522,10 +531,12 @@ class SiteActions(models.Model):
     def action_resume(self) -> None:
         self._check_director()
         self["releases_held"] = False
+        refresh_homes(self.env)
 
     def action_end_testing_hold(self) -> None:
         self._check_director()
         set_testing_hold(self.env, cast(Product, self), keep=False)
+        refresh_homes(self.env)
 
     def action_testing(self) -> dict[str, Any]:
         self._check_director()
@@ -534,6 +545,10 @@ class SiteActions(models.Model):
             message = "No testing site found."
             raise UserError(message)
         return open_form("launchplane.lane", lane.ids[0], "Testing")
+
+    def action_go_back(self) -> dict[str, Any]:
+        target = cast(Any, self.env)["launchplane.request"].browse(cast(Any, self.env).context.get("back_to"))
+        return target.action_back()
 
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")
@@ -573,6 +588,8 @@ class SiteActions(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
+                again=reading.again,
+                approved=reading.approved,
                 hold_revision=release_hold_revision(cast(Product, self)),
                 offline="" if reading.maintenance else offline_line(self),
             )

@@ -129,6 +129,7 @@ from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
     client_bar,
+    client_questions,
     control_request,
     event_intake,
     hotfix,
@@ -141,9 +142,12 @@ from .. import (
     release_reviews,
     release_schedule,
     release_start,
+    release_state,
     requests,
+    reviews,
     rollback,
     self_move,
+    site_history,
     sites,
     snapshot_retention,
 )
@@ -7297,6 +7301,137 @@ class TestReleaseReviews(HttpCase):
         )
         return source, reading
 
+    def _check_what_may_still_run(self, lane: LaneReading, pair: DataSet, origin: tuple[RunningInstance, object], fix: str) -> None:
+        def running(found: DataSet) -> DataSet:
+            servers = tuple(server.model_copy(update={"state": InstanceState.RUNNING}) for server in found.databases)
+            return found.model_copy(update={"databases": servers})
+
+        # The earlier version's own database may still run.
+        known = replace(lane, data_sets=(running(pair),))
+        self.assertEqual(release_reviews.release_origin(self.product, known, fix, hotfix=True), origin)
+        # Any other running part could still write, so it is never taken for that database.
+        other = running(pair.model_copy(update={"data_set": "another-data-set"}))
+        web = origin[0].model_copy(update={"state": InstanceState.RUNNING})
+        initializing = running(pair).model_copy(update={"initializer": "first-start"})
+        for refused in (
+            replace(lane, data_sets=(pair, other)),
+            replace(known, instances=(web,)),
+            replace(lane, data_sets=(initializing,)),
+        ):
+            with cast(TestCase, self).assertRaisesRegex(NeedsOperator, "production writers stopped"):
+                release_reviews.release_origin(self.product, refused, fix, hotfix=True)
+        unread = pair.model_copy(update={"storage_ready": False, "storage_error": "Read timed out."})
+        with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "Couldn't read the site's storage"):
+            release_reviews.release_origin(self.product, replace(lane, data_sets=(unread,)), fix, hotfix=True)
+
+    def _closed_by_an_accepted_release(self) -> tuple[ReleaseReview, MoveRequest, release_reviews.ReleaseReading]:
+        _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        review = release_reviews.publish_review(self.env, self.product, reading, "A new checkout")
+        yesterday = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(days=1)
+        review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": yesterday, "reason": "Looks good."})
+        failed = self.store.keep_accepted(review, reading.proof, self.client.ids[0])
+        self._try_and_end(failed, Stands.FAILED)
+        return review, failed, replace(reading, closed_generation=str(failed.generation))
+
+    def _try_and_end(self, row: MoveRequest, stands: Stands) -> None:
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The release did not start.")
+        live = stands == Stands.DONE
+        answer: dict[str, JsonValue] = {"outcome": Outcome.SWITCHED, "build": str(row.build), "data_set": "today"} if live else {}
+        self.store.end(taken.attempt, stands, answer, None, decided=Verdict.COMMITTED if live else Verdict.ABANDONED)
+
+    def _try_again(self, reading: release_reviews.ReleaseReading, key: str, director: int) -> MoveRequest:
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": reading.proof.build,
+            "reason": "A new checkout",
+            "key": key,
+        }
+        with (
+            patch.object(hotfix, "observe", return_value=reading),
+            patch.object(hotfix, "end_closed_failure", return_value="closed-site"),
+        ):
+            opened = hotfix.hotfix_from_session(self.env(user=director, su=False), values)
+        self.assertEqual(opened.status, 202, opened.body)
+        return records(self.env, MoveRequest).browse(cast(int, cast(dict[str, JsonValue], opened.body)["request"]))
+
+    def test_a_second_try_keeps_the_clients_first_yes_and_its_date(self) -> None:
+        first, failed, reading = self._closed_by_an_accepted_release()
+        self.assertEqual(reviews.standing_yes(failed), first)
+        director = self._director().ids[0]
+        with patch.object(release_reviews, "notify_client") as notice:
+            again = self._try_again(reading, "second", director)
+            self.assertFalse(again["release_review_id"].decision)
+            self._try_and_end(again, Stands.FAILED)
+            self.assertFalse(again["release_review_id"].decision)
+            third = self._try_again(replace(reading, closed_generation=str(again.generation)), "third", director)
+            self._try_and_end(third, Stands.DONE)
+            notice.assert_not_called()
+        kept: ReleaseReview = third["release_review_id"]
+        self.assertEqual(kept["first_review_id"], first)
+        for name in ("decision", "decided_by_id", "decided_at", "reason"):
+            self.assertEqual(kept[name], first[name], name)
+        self.assertEqual(client_questions.sort_releases(first | kept), ([], [2 * kept.ids[0] + 1]))
+        question = records(self.env, client_questions.ClientQuestion).browse(2 * kept.ids[0] + 1)
+        self.assertEqual(question.kind, "release")
+        label = client_questions.release_label(kept, third)
+        kept.temporary_hotfix = False
+        self.assertEqual(client_questions.release_label(kept, third), label)
+        kept.temporary_hotfix = True
+        back = self._testing_request(BASELINE, requested=False)
+        back.write({"rollback_of_id": third.id, "release_verdict": Verdict.COMMITTED, "stands": Stands.DONE})
+        self.assertEqual(client_questions.release_label(kept, third), client_questions.STATES[release_state.Stage.UNDONE])
+        told = site_history.tell_who(third)
+        self.assertIn(f"{self.client['name']} accepted it on the first try, ", told)
+        self.assertIn(site_history.eastern(first["decided_at"], show_date=True), told)
+
+    def test_a_second_try_asks_the_client_unless_their_first_yes_still_holds(self) -> None:
+        def undo(first: ReleaseReview) -> None:
+            back = self._testing_request(BASELINE, requested=False)
+            back.write({"rollback_of_id": first._request().id, "release_verdict": Verdict.COMMITTED, "stands": Stands.DONE})  # pyright: ignore[reportPrivateUsage]
+
+        def reject_and_undo(first: ReleaseReview) -> None:
+            rejected = release_reviews.copy_review(first, {"decision": "reject"})
+            rejected["reopened_review_id"] = release_reviews.copy_review(first, {"decision": False})
+
+        def try_another_build(first: ReleaseReview) -> None:
+            for row in (first, first._request()):  # pyright: ignore[reportPrivateUsage]
+                row.write({"build": f"fixture@sha256:{'d' * 64}"})
+
+        earlier = self.env["res.partner"].create({"name": "Earlier Client"})
+        changes: dict[str, Callable[[ReleaseReview], object]] = {
+            "never answered": lambda first: first.write({"decision": False}),
+            "accepted before it was live": lambda first: first.write({"production_use": PRELAUNCH}),
+            "taken back": lambda first: first.write({"decision": "reject"}),
+            "rejected when asked again": lambda first: release_reviews.copy_review(first, {"decision": "reject"}),
+            "a later rejection undone": reject_and_undo,
+            "undone": undo,
+            "another Client": lambda first: first.write({"client_id": earlier.id}),
+            "another build": try_another_build,
+        }
+        director = self._director().ids[0]
+        for name, change in changes.items():
+            for while_it_ran in (False, True):
+                with (
+                    self.subTest(name, while_it_ran=while_it_ran),
+                    self.env.cr.savepoint() as point,
+                    patch.object(release_reviews, "notify_client", wraps=release_reviews.notify_client) as notice,
+                ):
+                    first, _, reading = self._closed_by_an_accepted_release()
+                    if not while_it_ran:
+                        change(first)
+                    again = self._try_again(reading, f"{name}-{while_it_ran}", director)
+                    if while_it_ran:
+                        change(first)
+                    self._try_and_end(again, Stands.DONE)
+                    asked: ReleaseReview = again["release_review_id"]
+                    notice.assert_called_once()
+                    self.assertFalse(asked.decision)
+                    self.assertFalse(asked["first_review_id"])
+                    self.assertTrue(client_questions.is_waiting(asked))
+                    point.rollback()  # pyright: ignore[reportUnknownMemberType]
+
     def test_a_second_hotfix_takes_the_failed_turn_only_after_the_writers_are_stopped(self) -> None:
         original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
         actor = self.env(user=self._director().ids[0], su=False)
@@ -7368,6 +7503,7 @@ class TestReleaseReviews(HttpCase):
             quiet = data.model_copy(update={"networks": (instance.HostNetwork(name="production", is_quiet=True),)})
             lane = replace(lane, data_sets=(quiet,))
             self.assertEqual(release_reviews.release_origin(self.product, lane, fix, hotfix=True), (stopped, pending.generation))
+            self._check_what_may_still_run(lane, quiet, (stopped, pending.generation), fix)
             production.read.return_value.lane.return_value = lane
             pending.release_verdict = Verdict.COMMITTED
             self.assertEqual(release_reviews.review_baseline(self.env, self.product, observed, True).build, observed.baseline)
@@ -8011,6 +8147,39 @@ class TestReleaseReviews(HttpCase):
                                 else:
                                     self.assertEqual(bool(way_on["site_details"]), has_route)
                                     self.assertEqual(bool(way_on["site_requests"]), not has_route)
+
+    def test_a_closed_site_offers_its_own_update_again_and_knows_if_it_was_approved(self) -> None:
+        failed = self._rollback_fixture().original
+        self.product.production_use = LIVE
+        failed.write({"release_original": "source", "release_verdict": Verdict.NONE, "release_switch_sent": False})
+        failed.record_end(Stands.FAILED, {"error": "The storage could not be read."})
+        records(self.env, AttemptRecord).create({"request_id": failed.id, "ended": "failed", "ended_at": failed.ended_at})
+        values = {"product_id": self.product.id, "product": self.product.name, "lane": "production"}
+        lane = cast(LaneRecovery, self.env["launchplane.lane"].new(values))
+        key = str(self.product.name), "production"
+        address = WebAddressJudged(
+            web_address=instance.web_address_of(*key),
+            product=key[0],
+            lane=key[1],
+            sends_to_container=instance.BACK_SOON,
+            answers=False,
+            shows_back_soon_page=True,
+            maintenance_generation=str(failed.generation),
+            error=None,
+            says="",
+            standing=Standing.ON_PURPOSE,
+        )
+        same, other = HotfixTarget(str(failed.build), "update"), HotfixTarget(f"fixture@sha256:{'d' * 64}", "fix")
+        review = failed["release_review_id"]
+        for tested, buttons in ((same, (False, True)), (other, (True, False)), (None, (False, False))):
+            for temporary, decision in ((False, "accept"), (False, "reject"), (True, False)):
+                with self.subTest(tested=tested, temporary=temporary, decision=decision):
+                    review.write({"temporary_hotfix": temporary, "decision": decision})
+                    reading = self._production_recovery(lane, address, tested=tested)
+                    shown = sites.recovery_values(reading)
+                    self.assertEqual((shown["site_hotfix"], shown["site_hotfix_again"]), buttons)
+                    self.assertEqual(reading.again, review.changes if tested == same else "")
+                    self.assertEqual(reading.approved, decision == "accept")
 
     def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
         fixture = self._rollback_fixture()

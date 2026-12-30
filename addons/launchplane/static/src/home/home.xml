@@ -4,145 +4,53 @@
             <attribute name="t-if">this.sidebarImageUrl and this.appMenuService.getCurrentApp() and this.appMenuService.getCurrentApp().xmlid !== 'launchplane.menu_launchplane'</attribute>
         </xpath>
     </t>
-    <t t-name="launchplane.HomeStatus">
-        <span class="lp_home_status" t-att-data-tone="cell.tone" t-att-class="{lp_home_chip: cell.chip and group !== 'calm'}">
-            <span t-if="!cell.chip or group === 'calm'" class="lp_home_dot" aria-hidden="true"/>
-            <t t-out="cell.text || '—'"/>
-        </span>
-    </t>
 
-    <t t-name="launchplane.HomeReading">
-        <span class="lp_home_reading" t-att-class="{'lp_home_with_reason': cell.reason}">
-            <span t-if="cell.reason" class="lp_home_explanation">
-                <span t-if="cell.what" class="lp_home_ellipsis" t-out="cell.what"/>
-                <t t-if="cell.what"> · </t><t t-out="cell.reason"/>
-            </span>
-            <span t-elif="cell.what" class="lp_home_ellipsis" t-out="cell.what"/>
-            <span t-if="withAge and cell.age" class="lp_home_muted" t-out="cell.age"/>
-        </span>
-    </t>
-
-    <t t-name="launchplane.HomeRow">
-        <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.tone === 'danger'}"
-                 t-att-id="'lp_home_product_' + row.id" t-att-data-product="row.name" t-att-data-state="row.state.label">
-            <button type="button" class="lp_home_grid lp_home_toggle" t-att-disabled="!!this.state.watch"
-                    t-on-click="() => this.openSite(row.id)">
-                <span class="lp_home_changed" t-att-title="row.changed ? this.sinceTitle.replace('Since ', 'Changed since ') : undefined">
-                    <span t-if="row.changed" class="lp_home_dot" t-att-aria-label="this.sinceTitle.replace('Since ', 'Changed since ')"/>
-                </span>
-                <span class="lp_home_identity">
-                    <span class="overflow-hidden">
-                        <strong class="d-block lp_home_ellipsis" t-out="row.name"/>
-                        <small t-if="row.stage" class="d-block lp_home_muted" t-out="row.stage"/>
-                    </span>
-                    <span class="lp_home_kind">
-                        <t t-out="row.about"/>
-                    </span>
-                    <span class="lp_home_client" t-out="row.client"/>
-                </span>
-                <span t-foreach="group === 'attention' ? [...row.lanes].reverse().filter((lane) => lane.chip) : row.lanes"
-                      t-as="cell" t-key="cell.column" class="lp_home_cell" t-att-data-column="cell.column">
-                    <span class="lp_home_reading_stack">
-                        <span class="lp_home_cell_top">
-                            <span class="lp_home_mobile_label" t-out="cell.column"/>
-                            <t t-call="launchplane.HomeStatus"/>
-                            <span class="lp_home_mobile_age" t-out="cell.age"/>
-                        </span>
-                        <t t-call="launchplane.HomeReading" t-call-context="{cell, withAge: true}"/>
-                    </span>
-                    <svg t-if="group === 'desktop' and cell.column === 'Live site' and row.spark and cell.label !== 'Not live'"
-                         class="lp_home_spark" width="72" height="26" viewBox="0 0 72 26" role="img"
-                         t-att-aria-label="row.sparkLabel">
-                        <polyline t-att-points="row.spark" fill="none" stroke="currentColor" stroke-width="1.6"/>
-                    </svg>
-                </span>
-                <span class="lp_home_question_count"
-                      t-att-class="{lp_home_question_only: group === 'attention' and !row.lanes.some((lane) => lane.chip)}">
-                    <span t-if="row.questionCount" class="lp_home_badge" role="img" t-att-data-tone="row.questionTone"
-                          t-att-aria-label="'Needs you: ' + row.questionCount">
-                        <t t-if="group === 'attention'">Needs you · </t><t t-out="row.questionCount"/>
-                    </span>
-                </span>
-            </button>
-            <div t-if="row.holds.length" class="lp_home_grid lp_home_holds">
-                <div t-foreach="row.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane">
-                    <span class="lp_home_mobile_label" t-out="hold.place"/>
-                    <span t-out="hold.text"/>
-                    <button t-if="this.state.canEndHolds" type="button" class="btn btn-sm btn-secondary"
-                            t-on-click="() => this.endHold(row.id, hold.lane)" t-out="hold.lane === 'testing' ? 'End hold' : 'Resume'"/>
-                </div>
-            </div>
-            <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
-            <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
-                <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
-                <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
-                <span t-if="cell.request.needs" class="lp_home_muted" t-out="cell.request.needs"/>
-            </p>
-            <p t-foreach="row.incidents || []" t-as="incident" t-key="incident" class="lp_home_request">
-                <a t-attf-href="/odoo/launchplane-requests/{{incident}}">Server didn't answer a rejection</a>
-                <span class="lp_home_muted">Needs you</span>
-            </p>
-            <p t-foreach="row.waits || []" t-as="wait" t-key="wait.id" class="lp_home_request lp_home_wait">
-                <a t-att-href="wait.url" target="_blank" rel="noopener"><t t-out="wait.who"/> wrote to the House Assistant</a>
-                <span class="lp_home_muted"><t t-out="wait.place"/> · <t t-out="wait.age"/><t t-if="!wait.heard"> · No seat is listening</t></span>
-            </p>
-            <button t-if="row.firstQuestion" class="btn btn-link" type="button"
-                    t-on-click="() => this.showQuestions(row.id, row.questionCount === 1 ? row.firstQuestion : null)">
-                Questions
-            </button>
-        </article>
-    </t>
-
-    <t t-name="launchplane.Home">
-        <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
-            <div class="lp_home_page">
-                <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking…</p>
-                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Couldn't refresh<t t-if="this.state.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
-                <t t-if="!this.state.loading and (!this.state.failed or this.state.rows.length)">
-                    <t t-set="dashboard" t-value="this.dashboard"/>
-                    <p t-foreach="this.warnings" t-as="host" t-key="host.name"
-                       role="status" class="alert alert-warning py-2 mb-2">
-                        <a href="/odoo/launchplane-hosts" t-out="host.name"/>
-                        <span> · <t t-out="host.warning"/></span>
-                    </p>
-                    <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Unread GitHub change · <t t-out="this.oldestWake"/></p>
-                    <p t-if="dashboard.held" class="lp_home_held"><t t-out="dashboard.held"/> <t t-out="dashboard.held === 1 ? 'site' : 'sites'"/> on hold</p>
-                    <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
-                        <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
-                            <h2 t-out="tile.title"/>
-                            <div t-att-data-tone="tile.tone" t-att-class="tile.className" t-out="tile.value"/>
-                        </article>
+    <t t-name="launchplane.HomeRows" t-inherit="web.KanbanRenderer" t-inherit-mode="primary">
+        <xpath expr="//div[hasclass('o_kanban_renderer')]" position="before">
+            <div class="lp_home_top p-2">
+                <p t-if="this.home.loading" role="status" class="text-muted">Checking…</p>
+                <p t-elif="this.home.failed" role="status" class="text-muted">Couldn't refresh<t t-if="this.home.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
+                <p t-foreach="this.warnings" t-as="host" t-key="host.name" role="status" class="alert alert-warning py-2 mb-2">
+                    <a href="/odoo/launchplane-hosts" t-out="host.name"/> · <t t-out="host.warning"/>
+                </p>
+                <p t-if="this.oldestWake" class="lp_home_wake text-muted">Unread GitHub change · <t t-out="this.oldestWake"/></p>
+                <p t-if="this.home.questions?.total === null" role="status" class="text-muted">Questions unavailable</p>
+                <t t-if="this.home.at">
+                    <t t-set="mine" t-value="this.rows().filter((row) => row.place &lt;= 1).length"/>
+                    <section class="lp_home_tiles d-flex flex-wrap" aria-label="Overview">
+                        <button type="button" class="lp_home_tile btn btn-light text-start" t-att-aria-pressed="this.home.onlyMine ? 'true' : 'false'" t-on-click="this.showMine">
+                            <span class="small fw-bold">Needs you</span> <span class="h2 m-0" t-attf-class="{{this.tiles[0].tone === 'danger' ? 'text-danger-emphasis' : ''}}" t-out="mine or 'Nothing'"/>
+                        </button>
+                        <div t-foreach="this.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
+                            <span class="small fw-bold" t-out="tile.title"/> <span t-attf-class="h2 m-0 text-{{tile.tone}}-emphasis" t-attf-style="--lp-letters: {{tile.value.length}}" t-out="tile.value"/>
+                        </div>
                     </section>
-                    <section t-else="" class="lp_home_summary" aria-label="Overview">
-                        <strong t-att-data-tone="dashboard.tiles[0].tone"><t t-out="dashboard.tiles[0].title"/> · <t t-out="dashboard.tiles[0].value"/></strong>
-                        <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
-                        <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
-                    </section>
-                    <p t-if="this.state.questions?.total === null" role="status" class="lp_home_muted">Questions unavailable</p>
-                    <p t-if="!this.state.rows.length" class="lp_home_muted">No sites</p>
-                    <t t-else="">
-                        <section t-if="!this.ui.isSmall" class="lp_home_products lp_home_desktop" aria-label="Products">
-                            <div class="lp_home_grid lp_home_columns" aria-hidden="true">
-                                <span/><span>Site</span><span>Preview</span><span>Testing</span><span>Live site</span><span>Needs you</span>
-                            </div>
-                            <t t-set="group" t-value="'desktop'"/>
-                            <t t-foreach="dashboard.desktop" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
-                        </section>
-                        <section t-else="" class="lp_home_phone" aria-label="Products">
-                            <t t-if="dashboard.attention.length">
-                                <h2>Needs a look · <t t-out="dashboard.attention.length"/></h2>
-                                <t t-set="group" t-value="'attention'"/>
-                                <t t-foreach="dashboard.attention" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
-                            </t>
-                            <h2 t-if="dashboard.calm.length">Calm · <t t-out="dashboard.calm.length"/></h2>
-                            <div t-if="dashboard.calm.length" class="lp_home_products lp_home_calm">
-                                <t t-set="group" t-value="'calm'"/>
-                                <t t-foreach="dashboard.calm" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
-                            </div>
-                        </section>
-                    </t>
+                    <p t-if="this.notes" class="lp_home_held text-muted" t-out="this.notes"/>
+                    <p t-if="!this.home.rows.length" class="text-muted">No sites</p>
                 </t>
             </div>
-        </main>
+            <div class="lp_home_grid lp_home_columns row g-0 d-none d-md-flex p-2 small fw-bold text-muted bg-view border-bottom position-sticky top-0 z-1">
+                <span class="col-md-3">Site</span><span class="col-md-2">Preview</span><span class="col-md-2">Testing</span><span class="col-md-4">Live site</span><span class="col-md-1 text-end">Needs you</span>
+            </div>
+        </xpath>
+    </t>
+
+    <t t-name="launchplane.HomeFacts">
+        <p t-foreach="this.facts" t-as="fact" t-key="fact_index" class="lp_home_fact mb-0" t-att-data-tone="fact.tone || 'secondary'">
+            <span t-out="fact.text"/>
+            <a t-if="fact.href" class="btn btn-secondary" t-att-href="fact.href" t-att-target="fact.outside ? '_blank' : undefined" t-att-rel="fact.outside ? 'noopener' : undefined" t-out="fact.link"/>
+            <button t-elif="fact.link" type="button" class="btn btn-secondary" t-on-click="this.openQuestions" t-out="fact.link"/>
+        </p>
+    </t>
+
+    <t t-name="launchplane.HomeSite">
+        <div class="lp_home_open" t-att-data-tone="this.site()?.tone">
+            <div class="lp_home_early">
+                <p t-if="this.state.failed" role="status" class="text-muted">Couldn't open. Try again.</p>
+                <div class="lp_home_box alert"><HomeFacts record="this.props.record"/></div>
+                <HomeFacts record="this.props.record" part="'rest'"/>
+            </div>
+            <View t-if="!this.state.failed" t-props="this.form"/>
+        </div>
     </t>
 </templates>
