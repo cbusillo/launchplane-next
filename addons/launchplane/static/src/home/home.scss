@@ -25,7 +25,7 @@
         background: var(--lp-card);
 
         &[aria-pressed="true"] { border-color: var(--lp-link); background: var(--lp-nav-on); }
-        .small { display: block; margin-bottom: 4px; color: var(--lp-muted); font-size: 12px; line-height: 14px; }
+        .small { display: block; margin-bottom: 4px; color: var(--lp-muted); font-size: 12px; font-weight: 600 !important; line-height: 14px; }
         .h2 { display: block; color: var(--lp-strong); font: 600 clamp(13px, calc(165cqi / var(--lp-letters, 1)), 28px) / 36px $lp-heading-font; white-space: nowrap; }
     }
 
@@ -44,6 +44,7 @@
         border: 1px solid var(--lp-border);
         border-radius: $lp-card-radius $lp-card-radius 0 0;
         font-size: 12px;
+        font-weight: 600 !important;
         line-height: 16px;
     }
 
@@ -82,13 +83,14 @@
     .lp_home_changed { position: absolute; inset: calc(50% - 3px) auto auto -23px; width: 6px; height: 6px; }
 
     .lp_home_cell { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 3px; font-size: 13px; line-height: 18px; }
-    .lp_home_state { font-size: 12px; line-height: 22px; }
+    .lp_home_state { font-size: 12px; line-height: 22px; > .lp_home_dot { margin-inline-end: 2px; } }
     summary .badge { padding: 0 8px; font-size: 12px; font-weight: 600; line-height: 22px; }
     summary .rounded-pill { min-width: 40px; }
-    .lp_home_reading { display: flex; align-items: baseline; gap: 6px; max-width: 100%; }
+    .lp_home_reading { display: flex; align-items: baseline; gap: 6px; width: 100%; }
     .lp_home_what, .lp_home_reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     // The name gives way before the reason does.
     .lp_home_reason { flex: none; max-width: calc(100% - 84px); }
+    .lp_home_what:empty + .lp_home_reason { flex: 0 1 auto; max-width: 100%; }
     .lp_home_what:not(:empty) + .lp_home_reason { margin-inline-start: -3px; }
     .lp_home_what:not(:empty) + .lp_home_reason:not(:empty)::before { content: "· "; }
     .lp_home_what:empty, .lp_home_reason:empty, .lp_home_age:empty { display: none; }
@@ -149,7 +151,7 @@
         margin-inline: -8px !important;
 
         .o_inner_group { gap: 0; padding-inline: 8px; }
-        .o_horizontal_separator { margin: var(--lp-title, 0) 0 4px !important; border: 0; box-shadow: none !important; color: var(--lp-muted); font: 600 12px / 16px $lp-body-font; text-transform: none !important; }
+        .o_horizontal_separator { margin: var(--lp-title, 0) 0 4px !important; border: 0; box-shadow: none !important; color: var(--lp-muted); font: 600 12px / 16px $lp-body-font !important; text-transform: none !important; }
 
         .o_cell, .o_kanban_record {
             min-height: 0;
@@ -165,6 +167,7 @@
         --fieldWidget-display: block;
 
         .o_cell:has(.o_kanban_record) { padding: 0 !important; border: 0 !important; }
+        .o_cell > .o_field_widget { margin: 0; }
         .o_x2m_control_panel, .o_kanban_ghost { display: none; }
     }
 
@@ -230,7 +233,7 @@
             border-radius: 0 !important;
 
             .lp_home_grid { display: flex !important; gap: 8px; padding-block: 0 !important; }
-            .lp_home_name { flex: 1; }
+            .lp_home_name { flex: 1; a { font-size: 14px; } }
             summary .small, .lp_home_label, .lp_home_age, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }
