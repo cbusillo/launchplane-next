@@ -780,11 +780,21 @@ class TestHome(TransactionCase):
 
     def test_a_waiting_release_behind_back_soon_keeps_the_directors_next_action(self) -> None:
         now = datetime.now(UTC)
-        lane = MagicMock(a_move_is_at_work=True, in_maintenance=True)
         page = MagicMock(answers=False, shows_back_soon_page=True)
-        check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
-        waiting = home.managed_check(MagicMock(), check, 1, now, waiting="Open production.")
-        self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
+        # Production's own server doesn't see a release that runs under Testing's.
+        for seen in (True, False):
+            lane = MagicMock(a_move_is_at_work=seen, in_maintenance=True)
+            check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
+            waiting = home.managed_check(MagicMock(), check, 1, now, waiting=home.NEEDS_YOU)
+            self.assertEqual(waiting.reason, home.NEEDS_YOU)
+            self.assertTrue(home.check_unread(waiting.reason))
+            self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
+        # Closed with nobody to wait for is a pause on purpose, or a release under Testing's server. Both stay quiet.
+        for on_purpose in (check, replace(check, paused=True)):
+            waits = home.NEEDS_YOU if on_purpose.paused else ""
+            paused = home.managed_check(MagicMock(), on_purpose, 1, now, waiting=waits)
+            self.assertEqual(paused.reason, home.PAUSED_CHECK)
+            self.assertFalse(home.check_unread(paused.reason))
 
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
@@ -990,6 +1000,7 @@ class TestHome(TransactionCase):
             (paused, Result(Outcome.STUCK, home.LANE_UNVERIFIED, at=now), True),
             (paused, paused, False),
             (paused, updating, False),
+            (paused, Result(Outcome.STUCK, home.NEEDS_YOU, at=now), False),
         ):
             with self.subTest(one=one.reason or one.outcome, other=other.reason):
                 records(self.env, home.PublicCheck).search([]).unlink()

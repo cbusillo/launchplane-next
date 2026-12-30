@@ -1,6 +1,7 @@
 import json
 import os
 import secrets
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,9 +27,10 @@ from tests.bed import (
     request_ended,
     stopped_executor,
     wait_for,
+    wait_until_stopped_at,
 )
 from tests.bed_setup import prepare_paired_host
-from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, in_worker
+from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, bed_file, in_worker
 
 SECOND = os.getenv("LAUNCHPLANE_SECOND_SHELL", "")
 pytestmark = [
@@ -51,6 +53,11 @@ review = env["launchplane.request"].browse(number)["release_review_id"]
 review.write({"temporary_hotfix": not approved, "decision": "accept" if approved else False})
 env.cr.commit()
 print(json.dumps(True))
+"""
+# What the check that alerts the Director last found.
+LAST_CHECK = """
+[site] = payload
+print(json.dumps(env["launchplane.public.check"].search([("product_id.name", "=", site), ("latest", "=", True)]).reason or ""))
 """
 DIRECTOR = """
 login, password, site = payload
@@ -131,27 +138,25 @@ class SitePage:
         expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
         return page
 
-    # A failure keeps what the page showed, what the Director's session reads and what the server said.
+    # A failure keeps what the requests, the alerts and the server said, and then what the page showed.
     @contextmanager
     def explained(self) -> Generator[None]:
         try:
             yield
         except Exception:
-            if PICTURES and (page := self.shown):
+            if PICTURES:
                 folder, number = Path(PICTURES), int(self.url.rpartition("/")[2])
-                if (details := page.get_by_text("See technical details")).count():
-                    details.last.click()
-                page.screenshot(path=folder / "unexpected.png")
-                (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
-                shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
-                why = {
-                    "site": self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number}),
-                    "lanes": self.call(page, "launchplane.lane", "search_read", [[["product", "=", self.site]]]),
-                    "requests": ask("/requests")[1],
-                }
-                (folder / "why.json").write_text(json.dumps(why, indent=1))
-                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
+                rows = [row for kind in ask("/requests")[1].values() for row in kind if row["product"] == self.site]
+                (folder / "requests.json").write_text(json.dumps([reads(row["id"]) for row in rows], indent=1))
+                (folder / "alerts.txt").write_text(on_control(f"cat {odoo_directory()}/holds/discord-notices 2>/dev/null || true"))
+                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 1500 odoo worker")
                 (folder / "odoo.log").write_text(log)
+                if (page := self.shown) and not page.is_closed():
+                    page.screenshot(path=folder / "unexpected.png")
+                    (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
+                    shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
+                    site = self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number})
+                    (folder / "why.json").write_text(json.dumps(site, indent=1))
             raise
 
     def call(self, page: Page, model: str, method: str, args: list[object], **more: object) -> object:
@@ -165,6 +170,7 @@ class SitePage:
             page.get_by_role("button", name=AGAIN).click()
             window = page.get_by_role("dialog")
             expect(window.get_by_text(says)).to_be_visible()
+            expect(page.get_by_text("Needs you · Checked")).to_be_visible()
             if PICTURES:
                 page.wait_for_timeout(500)
                 page.screenshot(path=Path(PICTURES) / f"{name}-{size}.png", animations="disabled")
@@ -222,11 +228,44 @@ def press_again(page: Page) -> None:
 
 def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site: Site, browser: Browser) -> None:
     pages, database = SitePage(browser, site), database_of(site)
-    with pages.explained():
-        go_through(site, pages, database)
+    with bed_file("discord-notices") as notices, pages.explained():
+        go_through(site, pages, database, notices)
 
 
-def go_through(site: Site, pages: SitePage, database: str) -> None:
+# Production's server is not Testing's here, so the check of production doesn't see the release.
+def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) -> None:
+    pages = SitePage(browser, site)
+    with bed_file("discord-notices") as notices, pages.explained():
+        status, tested = move_lane(site.name, "testing", site.other_build)
+        assert status == 200, tested
+        held = f"before.proxy.check_instance?only={site.name}-production"
+        hold(held)
+        try:
+            number = start_hotfix(site, pages)
+            wait_until_stopped_at(held, 240)
+            time.sleep(200)
+            assert reads(number)["stands"] == "working"
+        finally:
+            let_go(held)
+        assert request_ended(number, seconds=300)["stands"] == "done"
+        assert not alerts(notices)
+
+
+# The bed has another live site that nothing checks, and Launchplane reports that one too.
+def alerts(notices: str) -> list[str]:
+    return [line for line in on_control(f"cat {notices}").splitlines() if "Example Shop" in line]
+
+
+def start_hotfix(site: Site, pages: SitePage) -> int:
+    live = pages.open(shows="Start hotfix")
+    live.get_by_role("button", name="Start hotfix").click()
+    window = live.get_by_role("dialog")
+    window.get_by_role("textbox").fill("Fix the checkout.")
+    window.get_by_role("button", name="Start").click()
+    return begun(site, set())
+
+
+def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None:
     in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
     status, tested = move_lane(site.name, "testing", NEW)
     assert status == 200, tested
@@ -234,12 +273,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     old = web_of(site)
     hold(f"refuse.host.start_instance?only={site.name}-production")
     try:
-        live = pages.open(shows="Start hotfix")
-        live.get_by_role("button", name="Start hotfix").click()
-        window = live.get_by_role("dialog")
-        window.get_by_role("textbox").fill("Fix the checkout.")
-        window.get_by_role("button", name="Start").click()
-        number = begun(site, set())
+        number = start_hotfix(site, pages)
         wait_for(lambda: on_scratch(f"docker inspect --format '{{{{.State.Status}}}}' {old}").strip() == "exited", seconds=120)
         on_scratch(f"echo Broken > /tmp/broken.conf && docker cp /tmp/broken.conf {old}:/usr/local/apache2/conf/httpd.conf")
         wait_for(lambda: reads(number)["next_actor"] == "Director" or reads(number)["stands"] == "failed", seconds=400)
@@ -250,6 +284,11 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
     expect(page.get_by_text("Needs you", exact=True)).to_be_visible()
     pages.picture("1-closed")
+    wait_for(lambda: in_worker(LAST_CHECK, site.name).startswith("Needs you"), seconds=120)
+    wait_for(lambda: bool(alerts(notices)), seconds=240)
+    found = alerts(notices)
+    assert len(found) == 1, found
+    assert "Needs you" in found[0], found
     pages.window("1-window", "before the Client approves it")
     in_worker(APPROVE, number, True)
     pages.window("2-window-approved", "live. Today's data stays.")
@@ -274,5 +313,9 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     press_again(pages.open())
     ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
+    # The first try also reports that it failed. That message isn't about the site's state.
+    wait_for(lambda: any("is back" in each for each in alerts(notices)), seconds=180)
+    told = alerts(notices)
+    assert [sum(words in each for each in told) for words in ("Needs you", "is back")] == [1, 1], told
     assert site.answers == SAYS[NEW]
     assert in_database(database_of(site), "SELECT word FROM kept") == "today"
