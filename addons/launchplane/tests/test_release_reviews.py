@@ -7992,7 +7992,7 @@ class TestReleaseReviews(HttpCase):
                 with self.subTest(tested=tested, data_read=data_read):
                     shown = sites.recovery_values(self._production_recovery(lane, address, tested=tested, data_read=data_read))
                     self.assertEqual((shown["site_hotfix"], shown["site_hotfix_again"]), buttons)
-                    self.assertEqual(recovery.DATA_THERE in shown["site_progress"], bool(data_read))
+                    self.assertEqual(shown["site_data_there"], bool(data_read))
 
     def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
         fixture = self._rollback_fixture()

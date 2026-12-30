@@ -106,7 +106,7 @@ class SitePage:
         self.account = {"login": f"director-{uuid4().hex[:6]}", "password": secrets.token_urlsafe()}
         self.url = f"{LAUNCHPLANE_URL}/odoo/launchplane-products/{in_worker(DIRECTOR, *self.account.values(), site.name)}"
 
-    def open(self, size: str = "computer", *, shows: str = "Offline.") -> Page:
+    def open(self, size: str = "computer", *, shows: str = AGAIN) -> Page:
         width, height, scheme = VIEWPORTS[size]
         context = self.browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme)
         context.add_cookies([{"name": "color_scheme", "value": scheme, "url": LAUNCHPLANE_URL}])
