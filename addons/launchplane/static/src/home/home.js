@@ -57,7 +57,7 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
+            questions: null, oldestWake: "", copied: "", watch: null, look: null, hosts: {}, canEndHolds: false,
         });
         this.reading = new Map();
         this.changes = new Map();
@@ -176,6 +176,7 @@ class Home extends Component {
             this.state.canEndHolds = data.canEndHolds;
             this.state.oldestWake = data.oldestWake || "";
             this.state.watch = data.watch || null;
+            this.state.copied = data.copied || "";
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.state.failed = false;
@@ -395,7 +396,8 @@ class Home extends Component {
             attention,
             calm: rows.filter((row) => !attention.includes(row)),
             tiles: [
-                { title: "Live sites", value: productionValue, tone: state?.tone },
+                this.state.copied ? { title: "Copied from the live site", value: this.state.copied }
+                    : { title: "Live sites", value: productionValue, tone: state?.tone },
                 { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : null },
             ].filter((tile) => tile.value !== null),

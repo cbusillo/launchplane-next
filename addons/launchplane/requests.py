@@ -4,23 +4,27 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from itertools import takewhile
-from typing import Any, ClassVar, Literal, Self, cast
+from typing import Any, ClassVar, Final, Literal, Self, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
 from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
+from launchplane.control_release import RELEASES_ITSELF, is_own_production
 from launchplane.down_alert import EASTERN
 from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
-from launchplane.instance import Verdict, new_generation
+from launchplane.instance import TEST_COPY_ONLY, Verdict, is_test_copy, new_generation
 from launchplane.instance import is_routine_lane as is_routine_lane
 from launchplane.judge import Work
 from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
 from .executor import executor_running
+
+# Only Launchplane's own code can hand this over. A caller can send its name, never the object.
+SELF_RELEASE: Final = object()
 
 
 def client_zone(client: models.BaseModel) -> str:
@@ -293,6 +297,12 @@ class MoveRequest(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        if is_test_copy():
+            raise UserError(TEST_COPY_ONLY)
+        releasing = self.env.context.get("self_release") is SELF_RELEASE  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        own = any(is_own_production(vals.get("product"), vals.get("lane")) for vals in vals_list)
+        if own and not releasing:
+            raise Refused(RELEASES_ITSELF)
         # A retry or a rollback finishes work the site already has.
         new = [vals for vals in vals_list if not (vals.get("release_retry") or vals.get("rollback_of_id"))]
         numbers = [vals["product_id"] for vals in new if vals.get("product_id")]

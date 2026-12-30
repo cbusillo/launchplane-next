@@ -10,6 +10,7 @@ from odoo.http import request
 
 from launchplane.down_alert import Outcome
 from launchplane.guest_backup import GuestBackupError
+from launchplane.instance import TEST_COPY_ONLY, is_test_copy
 from launchplane.judge import Work
 from launchplane.record import Asked, Stands
 from launchplane.restart import Restart
@@ -22,6 +23,7 @@ from .description import product_description
 from .holds import product_holds
 from .home import (
     HomeProduct,
+    copied_state,
     describe_backup,
     fresh_observation,
     latest_public_checks,
@@ -206,6 +208,8 @@ class Site(models.Model):
         number = self.ids[0]
         target = production_targets(self.env).get(number)
         row = latest_public_checks(self.env, [number]).get(number)
+        if is_test_copy():
+            return copied_state(row)
         if not target or not row or not same_target(row, target) or not row.observed:
             return "Not checked"
         at = recovery.eastern(row.observed).removesuffix(" ET")
@@ -239,7 +243,7 @@ class Site(models.Model):
                     else:
                         values.update(site._visible_version(product, snapshot))
                 if not values["site_progress"] and not values["site_live"]:
-                    values["site_progress"] = recovery.LIVE_UNKNOWN
+                    values["site_progress"] = TEST_COPY_ONLY if is_test_copy() else recovery.LIVE_UNKNOWN
                 if director:
                     values["site_backup"] = last_backup(product, snapshot)
                 shown = [number for number in (values["site_running"], values["site_return"]) if number]
