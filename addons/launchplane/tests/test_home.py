@@ -604,6 +604,8 @@ class TestHome(TransactionCase):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_wake()
+        with cast(TestCase, self).assertRaises(AccessError):
+            records(self.env, home.HomeProduct).with_user(client).home_seen(datetime.now(UTC).isoformat())
 
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")
