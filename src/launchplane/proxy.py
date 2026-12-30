@@ -21,6 +21,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, C
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
@@ -61,6 +62,7 @@ PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
 CONTROL_HEALTH_PATH: Final = "/web/health"
+SESSION_PATH: Final = "/agent-session/connect"
 PREVIEW_ACCESS_LOG: Final = [
     "--accesslog=true",
     "--accesslog.format=json",
@@ -239,8 +241,14 @@ def host_rule(web_address: str, public_host: str | None, alias: str | None = Non
     return "(" + " || ".join(f"Host(`{name}`)" for name in (web_address, public_host, alias) if name) + ")"
 
 
-def events_rule(host: str) -> str:
-    return f"{host} && PathPrefix(`/websocket`)"
+def events_rule(host: str, *, sessions: bool = False) -> str:
+    return f"{host} && (PathPrefix(`/websocket`) || Path(`{SESSION_PATH}`))" if sessions else f"{host} && PathPrefix(`/websocket`)"
+
+
+# A seat's running session reaches Launchplane's own Testing and previews. The live site has its own door, which stays closed.
+def takes_sessions(web_address: str) -> bool:
+    lane = lane_at_address(web_address)
+    return bool(lane) and lane[0] == CONTROL_PRODUCT and lane[1] != "production"
 
 
 def probe_rule(host: str, events: bool) -> str:
@@ -305,6 +313,7 @@ def route_body(
     bridge: tuple[str, ...] = (),
     public_host: str | None = None,
     alias: str | None = None,
+    sessions: bool | None = None,
 ) -> str:
     host = host_rule(web_address, public_host, alias)
     router: dict[str, object] = {
@@ -345,7 +354,10 @@ def route_body(
         }
     if events:
         event_service = service + EVENTS_SUFFIX
-        routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(host), "service": event_service}
+        routers[web_address + EVENTS_SUFFIX] = router | {
+            "rule": events_rule(host, sessions=takes_sessions(web_address) if sessions is None else sessions),
+            "service": event_service,
+        }
         services[event_service] = {"loadBalancer": {"servers": [{"url": instance_url(container, events_port_for(port))}]}}
     return json.dumps({"http": http}, indent=2)
 
@@ -455,8 +467,14 @@ def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
         return ()
 
 
+# A copy that was opened before sessions could reach it keeps its route until its next switch.
+def known_events_rules(web_address: str, host: str) -> set[str]:
+    return {events_rule(host), events_rule(host, sessions=takes_sessions(web_address))}
+
+
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
-    if len(main) != 1 or main[0].private or router.rule != events_rule(host_rule(address, main[0].public_host, main[0].alias)):
+    host = host_rule(address, main[0].public_host, main[0].alias) if main else ""
+    if len(main) != 1 or main[0].private or router.rule not in known_events_rules(address, host):
         raise ProxyError(f"The websocket route for {address} does not match its web route.")
     [web] = main
     if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
@@ -505,9 +523,11 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                     bridge=bridge,
                     public_host=public_host,
                     alias=alias,
+                    sessions=sessions,
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
+                for sessions in {False, takes_sessions(web_address)}
             ):
                 return WrittenRoute(
                     found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host, alias
