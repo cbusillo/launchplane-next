@@ -35,6 +35,7 @@ def finished(number: int) -> bool:
 
 
 def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Site, browser: Browser) -> None:
+    assert SHOP == "Broken on purpose"
     servers = f"{odoo_directory()}/tls/hosts"
     on_control(f"cp -a {servers}/paired-scratch {servers}/shop-server")
     in_worker(OWN_SERVER, "shop-server")
