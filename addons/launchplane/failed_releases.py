@@ -20,7 +20,7 @@ from launchplane.updating import NOT_FINISHED
 from .controllers import product_form_path
 from .home import PublicCheck, fresh_observation, latest_public_checks, notified_outcomes, read_alert_webhook
 from .release_state import kept_the_old_version
-from .requests import MoveRequest, records
+from .requests import LATE, MoveRequest, records, was_set_aside, why_not_started
 
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
 CHECK_GRACE = timedelta(minutes=3)
@@ -44,7 +44,13 @@ def unreported_failures(env: api.Environment) -> MoveRequest:
         ],
         order="id",
     )
-    return rows.filtered(lambda row: not goes_on_by_itself(row))
+    late = [("lane", "=", "production"), ("stands", "=", Stands.WAITING), ("failure_notified", "=", False)]
+    unstarted = records(env, MoveRequest).search([*late, ("product_id.name", "!=", CONTROL_PRODUCT)], order="id")
+    return rows.filtered(lambda row: not goes_on_by_itself(row)) | unstarted.filtered(was_set_aside)
+
+
+def stopped_at(row: MoveRequest) -> datetime:
+    return cast(datetime, row.waiting_since if was_set_aside(row) else row.ended_at)
 
 
 # An interrupted release is queued again once, as a new request. That one reports how it ends.
@@ -62,22 +68,28 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
     answer: dict[str, object] = row["saved_answer"] or {}
     if went_live_since(row):
         return LATER
-    ended = cast(datetime, row.ended_at)
+    ended = stopped_at(row)
     observed = check.observed if check else None
     outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
     if outcome == Outcome.DOWN:
         return None
     if answer.get("outcome") == MoveOutcome.BACKGROUND_SERVICE_FAILED:
         return JOBS_OFF
-    kept = not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
+    kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
     if outcome == Outcome.HEALTHY:
         return EARLIER if kept else UNKNOWN
     return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else UNKNOWN
 
 
 def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
-    since = check and check.observed and check.observed > cast(datetime, row.ended_at)
+    since = check and check.observed and check.observed > stopped_at(row)
     return bool(check and since and check.outcome == Outcome.DOWN and Outcome.DOWN in notified_outcomes(check))
+
+
+def what_happened(row: MoveRequest) -> str:
+    if was_set_aside(row):
+        return f"'s release didn't start.{why_not_started(row).removeprefix(LATE)}"
+    return " couldn't go back." if row["rollback_to_id"] else "'s release failed."
 
 
 def report_failed_releases(registry: Registry, stopped: Event, now: datetime) -> None:
@@ -100,8 +112,7 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
                 continue
             if (runs := what_runs(row, check, now)) is None:
                 continue
-            failed = " couldn't go back" if row["rollback_to_id"] else "'s release failed"
-            message = f"{product.display_name}{failed}. {runs}"
+            message = f"{product.display_name}{what_happened(row)} {runs}"
             link = urljoin(origin, product_form_path(env, product.id)) if origin else ""
             if post_notice(webhook, product.display_name, Outcome.STUCK, link=link, message=message):
                 row.failure_notified = True

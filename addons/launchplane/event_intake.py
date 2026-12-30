@@ -476,6 +476,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .client_email import send_waiting_emails
     from .failed_releases import report_failed_releases
     from .home import report_check_gaps
+    from .late_releases import set_aside_late_releases
     from .preview_idle import CommentReceipts, refresh_idle_previews
     from .release_reviews import clear_recovered_rejections
     from .snapshot_retention import prune_snapshots
@@ -487,6 +488,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
         try:
             now = datetime.now(UTC)
             report_check_gaps(registry, stopped, started, now)
+            set_aside_late_releases(registry, now)
             report_failed_releases(registry, stopped, now)
             send_waiting_emails(registry, stopped)
             refresh_idle_previews(registry, stopped, published)

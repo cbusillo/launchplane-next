@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+import json
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
@@ -8,6 +8,7 @@ from typing import Any, NamedTuple, Self, cast
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.orm.query import TableSQL
 from odoo.tools import SQL, format_date, html2plaintext, plaintext2html
 from odoo.tools.misc import format_datetime
 from pydantic import BaseModel, ConfigDict, Field
@@ -232,8 +233,8 @@ class Question(models.Model):
     answer = fields.Text(related="current_id.reading")
     withdrawn = fields.Text("Why the seat withdrew it", readonly=True)
     withdrawn_message_id = fields.Many2one("mail.message", readonly=True, ondelete="restrict")
-    waiting_on = fields.Selection(TURNS, compute="_compute_turn", search="_search_waiting_on")  # pyright: ignore[reportArgumentType]
-    since = fields.Datetime(compute="_compute_turn")
+    waiting_on = fields.Selection(TURNS, "Status", compute="_compute_turn", compute_sql="_waiting_on_sql", compute_sudo=False)  # pyright: ignore[reportArgumentType]
+    since = fields.Datetime(compute="_compute_turn", compute_sql="_since_sql", compute_sudo=False)
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
     conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=DIRECTOR)
     brief = fields.Html(compute="_compute_brief", sanitize=False)
@@ -285,12 +286,16 @@ class Question(models.Model):
             question.since = dates[turn.clock] if turn.clock else question["create_date"]
             question["reading_id"] = readings[-1] if readings else False
 
-    def _search_waiting_on(self, operator: str, value: object) -> fields.Domain:
-        if operator not in ("in", "not in", "=", "!="):
-            return NotImplemented
-        wanted = [value] if isinstance(value, str) else list(value) if isinstance(value, Iterable) else []  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
-        matching = [question for question, turn in self._turns(None).items() if turn.waiting_on in wanted]
-        return fields.Domain("id", "not in" if operator in ("not in", "!=") else "in", matching)
+    def _turn_sql(self, table: TableSQL, name: str) -> SQL:
+        values = {question: getattr(turn, name) for question, turn in self._turns(None).items()}
+        return SQL("(%s::jsonb ->> %s::text)", json.dumps(values), table.id)
+
+    def _waiting_on_sql(self, table: TableSQL) -> SQL:
+        return self._turn_sql(table, "waiting_on")
+
+    def _since_sql(self, table: TableSQL) -> SQL:
+        clock = self._turn_sql(table, "clock")
+        return SQL("COALESCE((SELECT date FROM mail_message WHERE id = %s::int), %s)", clock, table.create_date)
 
     @api.depends("decision_ids.state")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_current(self) -> None:

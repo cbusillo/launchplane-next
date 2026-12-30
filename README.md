@@ -341,7 +341,7 @@ To ask to release a product, include `"release_changes":"What changed since prod
 
 Under the Director's standing acceptance the answer is the release itself: one request on production, from the ask until the build is live. It waits there until Launchplane has read both servers and recorded the acceptance, and nothing on production changes before that. Until then it holds up no other work. It is refused while other work waits or runs on production. If anything else changes production while it waits, it ends and says so. When the Client must decide, the answer is a request on testing that holds the question, because a Client has up to 24 hours and production must stay free for other work. The release starts with its own request when they accept.
 
-Whoever accepts a release chooses when it goes live: **Now**, **2:00 AM** (the next one, in the Client's time zone) or **Pick a time**. This is the same for websites and Odoo products, for a Client who accepts and for the Director who presses **Release**. The release waits until that time, then makes every release check again and starts. It starts later than planned if something else is in the way, such as other work on the site or a pause. If the server is running another backup, the release waits, says so and goes on by itself when that ends. The site stays up while it waits. After two hours it reads as stuck. Until it starts, whoever accepted it can use **Change time** to move it or start it now. A Client stops it with **Reject**, and the Director with **Cancel**. A newer version can take a waiting release's place. The window then says so and starts from its time. Saying yes ends the waiting one in the same step, so the two can never both go live. Nothing is replaced without that yes, so a release asked for through the API is still refused while one waits.
+Whoever accepts a release chooses when it goes live: **Now**, **2:00 AM** (the next one, in the Client's time zone) or **Pick a time**. This is the same for websites and Odoo products, for a Client who accepts and for the Director who presses **Release**. The release waits until that time, then makes every release check again and starts. If something else is in the way then, such as other work on the site or a pause, it starts when that ends, for up to an hour. A release more than an hour late doesn't start by itself. Discord gets one message, and the page says why if Launchplane knows, and offers **Change time**. Nothing on the site has changed, and the earlier version keeps running. **Now** has no such limit, and a release that has begun its own work finishes. If the server is running another backup, the release waits, says so and goes on by itself when that ends. The site stays up while it waits. With a picked time, that hour counts here too. With **Now**, it reads as stuck after two hours. Until it starts, whoever accepted it can use **Change time** to move it or start it now. A Client stops it with **Reject**, and the Director with **Cancel**. A newer version can take a waiting release's place. The window then says so and starts from its time. Saying yes ends the waiting one in the same step, so the two can never both go live. Nothing is replaced without that yes, so a release asked for through the API is still refused while one waits.
 
 Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone. Without a time zone, Eastern applies. The hours cover all of the Client’s products and never block or move a release. With hours set, the window says whether the chosen time is during business hours, within an hour of them, or outside them. During business hours and the hour on each side, **2:00 AM** is already chosen. Without hours, **Now** is chosen and nothing is said about the time. A Prelaunch site always starts with **Now**. If a Client's release stopped before it changed anything and is asked for again, it keeps the time the Client picked while that is still ahead.
 
@@ -477,11 +477,11 @@ Supply one `--product` per initial assignment. New keys expire after 90 days and
 
 A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
-The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. Answered and withdrawn questions are in **Settled**, each marked with which it is. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Settled**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
+The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
 If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat.
 
-A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable in **Settled** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Settled**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
+A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable under **Withdrawn** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Withdrawn**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
 
 A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
 
@@ -492,6 +492,45 @@ uv run python -m launchplane.turn_capture <launchplane-url> <transcript.jsonl> <
 ```
 
 The tool returns the turn number. The seat names it as `turn_id` in its reading, and the page quotes the whole reply. Only the Director sees captured turns.
+
+### Look a person up
+
+A Seat asks who someone is with the same scoped key, at the control API address. Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+
+```sh
+curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
+```
+
+HTTP 200 is the only answer about a person, and its `status` says which:
+
+| `status` | What comes with it |
+| --- | --- |
+| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
+| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, email or People ID. |
+| `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
+
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. One word that is someone's nickname or ID and also in someone else's name returns both.
+
+The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
+
+Only the Launchplane Seat role gets an answer. That role is for the Director's own agents. A Client's agents must get a role of their own, and every other role is refused.
+
+**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**. To fill in both once for contacts that have a People ID, put a private JSON file on the control server:
+
+```json
+[{"people_id": "sam-example", "nicknames": ["Sam", "Sammy"], "github": "sam-example"}]
+```
+
+Then run this in the Odoo shell, and delete that file from the server afterward:
+
+```python
+from odoo.addons.launchplane.people_lookup import fill_contacts
+
+print(fill_contacts(env, "/private/people.json"))
+env.cr.commit()
+```
+
+It fills only what is empty, so a second run changes nothing. It never replaces what someone typed, takes a GitHub name from another contact or creates a contact. The result says what it did for each People ID. A file with any other detail in it is refused.
 
 ### Known limits
 
