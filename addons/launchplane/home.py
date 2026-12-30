@@ -992,8 +992,12 @@ def product_row(
     ):
         production = public_card(production, target, public)
     # Reading the server of a site that hangs can run out of time. The check a moment ago still saw it down, and since when.
-    seen_down = public if public and check_surface(public).label == Outcome.DOWN else None
-    if production["label"] in (Outcome.DOWN, UNKNOWN) and seen_down and (since := seen_down.previous_observed or seen_down.observed):
+    current = public if saved_target and same_target(public, saved_target) else None
+    seen_down = current if current and check_surface(current).label == Outcome.DOWN else None
+    address = live.address if (live := checks.get("production")) else None
+    unsure = production["label"] == UNKNOWN and (address is None or address.answers is None)
+    since = seen_down.previous_observed or seen_down.observed if seen_down else None
+    if seen_down and since and (unsure or production["label"] == Outcome.DOWN):
         production |= {
             "label": Outcome.DOWN.value,
             "reason": seen_down.reason or "",
@@ -1042,7 +1046,7 @@ def home_rows(
     env = products.env
     signed_in = not request or current_request.session.uid == env.uid
     public = latest_public_checks(env, products.ids) if signed_in else {}
-    targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
+    targets = production_targets(env(su=True)) if signed_in else {}
     backups = data_health(products, snapshot)
     default_host = default_host_record(env).name or ""
     registered: dict[int, dict[str, str]] = defaultdict(dict)
