@@ -38,6 +38,8 @@ class ReleaseReview(models.Model):
     decided_by_id = fields.Many2one("res.users", ondelete="restrict")
     decided_at = fields.Datetime()
     rejection_host_failed_at = fields.Datetime(readonly=True, copy=False)
+    # The Client's own yes that a second try of the same build stands on.
+    first_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
     reopened_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
 
     def _is_current(self) -> bool:
@@ -141,6 +143,20 @@ class ReleaseReview(models.Model):
                 "rejection_host_failed_at": False,
             }
         )
+
+
+# The Client's yes to this very build, from its first try. A second try stands on it only while it holds.
+def standing_yes(row: MoveRequest) -> ReleaseReview:
+    review = row["release_review_id"]["first_review_id"] or row["release_review_id"]
+    holds = (
+        review.decision == "accept"
+        and review.build == row.build
+        and review["client_id"] == row["product_id"]["client_id"]
+        and review._matches_production_use()  # pyright: ignore[reportPrivateUsage]
+        and not review._superseded()  # pyright: ignore[reportPrivateUsage]
+        and not review._was_rejected()  # pyright: ignore[reportPrivateUsage]
+    )
+    return review if holds else review.browse()
 
 
 # After a failed public check the undone build can be serving again. Failed jobs leave the earlier build serving.

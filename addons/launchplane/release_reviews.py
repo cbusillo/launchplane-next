@@ -103,6 +103,7 @@ from .reviews import (
     has_standing_acceptance,
     open_rejection_incidents,
     review_lock,
+    standing_yes,
     uses_standing_acceptance,
     was_told,
 )
@@ -869,8 +870,22 @@ def own_origin(env: api.Environment) -> str:
     return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
 
 
+# The Client may have changed that answer while the second try ran, so it counts only as it stands now.
+def keeps_first_yes(row: MoveRequest) -> bool:
+    review: ReleaseReview = row["release_review_id"]
+    if not review["first_review_id"]:
+        return False
+    first = standing_yes(row)
+    review["first_review_id"] = first
+    if first:
+        review.write({name: first[name] for name in ("decision", "reason", "decided_by_id", "decided_at")})
+    return bool(first)
+
+
 def tell_hotfix_client(row: MoveRequest) -> None:
     review: ReleaseReview = row["release_review_id"]
+    if keeps_first_yes(row):
+        return
     if (
         review.temporary_hotfix
         and not review["notice_id"]
@@ -1059,7 +1074,8 @@ def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
 
 
 def decision_request(review: ReleaseReview) -> MoveRequest:
-    row = review._request()  # pyright: ignore[reportPrivateUsage]
+    second = review.search([("first_review_id", "=", review.id), ("decision", "=", "accept")], limit=1)
+    row = (second or review)._request()  # pyright: ignore[reportPrivateUsage]
     if review.temporary_hotfix and review.decision == "reject":
         return row.search([("rollback_of_id", "=", row.id)], order="id desc", limit=1)
     return row

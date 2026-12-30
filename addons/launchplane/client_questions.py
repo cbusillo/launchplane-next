@@ -335,7 +335,8 @@ def is_waiting(release: ReleaseReview) -> bool:
 
 def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
     waiting = releases.filtered(is_waiting)
-    decided = releases.filtered(lambda row: bool(row.decision) and not row["reopened_review_id"])
+    # A second try that kept the first answer was never a question of its own.
+    decided = releases.filtered(lambda row: bool(row.decision) and not (row["reopened_review_id"] or row["first_review_id"]))
     return [2 * number + 1 for number in waiting.ids], [2 * number + 1 for number in decided.ids]
 
 

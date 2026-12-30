@@ -76,6 +76,8 @@ def tell_who(row: MoveRequest) -> str:
     when = f" {eastern(ended, show_date=True)}" if ended and verb != "Started" else ""
     who = str(accepted.name) if accepted else asked
     also = f" {asked} asked for it." if accepted and asker and accepted != asker else ""
+    if review["first_review_id"] and review.decision:
+        also = f" {review['decided_by_id'].name} accepted it on the first try, {eastern(review['decided_at'], show_date=True)}."
     return f"{verb} by {who}{when}.{also}" if who else ""
 
 
