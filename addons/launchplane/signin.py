@@ -25,7 +25,7 @@ HOME = "/odoo/launchplane-home"
 # Where Odoo opens when nobody asked for a page.
 STARTS = (HOME, "/odoo", "/web")
 # The Authentik group whose accounts a copy lets in with the Director's roles. Production never asks for it.
-TEST_AGENTS = "Launchplane Test Agents"
+TEST_AGENTS = "Launchplane Watch Viewers"
 
 
 class SignInRequest(Protocol):
