@@ -23,6 +23,7 @@ from .reports import product_named
 from .requests import records
 
 DIRECTOR = "launchplane.group_director"
+AGENT = "launchplane.group_agent"
 CAPTURE = "launchplane.group_turn_capture"
 QUESTION_FIELDS = {
     "subject",
@@ -257,7 +258,9 @@ class Question(models.Model):
     due = fields.Date("By when", help="Only when there is a real date.")
     checked = fields.Char("What I checked", help="One line on what the seat checked. Links are allowed.")
     product_id = fields.Many2one("launchplane.product", ondelete="restrict", help="A seat can send the product's name.")
-    step = fields.Char()
+    step = fields.Char(
+        help="Only when no product fits: a short name for the piece of work this belongs to. Send a product or a step, never both."
+    )
     replaces_id = fields.Many2one(
         "launchplane.decision",
         ondelete="restrict",
@@ -277,7 +280,7 @@ class Question(models.Model):
     waiting_on = fields.Selection(TURNS, "Status", compute="_compute_turn", compute_sql="_waiting_on_sql", compute_sudo=False)  # pyright: ignore[reportArgumentType]
     since = fields.Datetime(compute="_compute_turn", compute_sql="_since_sql", compute_sudo=False)
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
-    conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=DIRECTOR)
+    conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=f"{DIRECTOR},{AGENT}")
     brief = fields.Html(compute="_compute_brief", sanitize=False)
     source = fields.Char(compute="_compute_source")
 
@@ -382,7 +385,7 @@ class Question(models.Model):
             )
 
     @api.depends("message_ids")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    @api.depends_context("tz")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    @api.depends_context("tz", "uid")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_conversation(self) -> None:
         for question in self:
             question.conversation = Markup("").join(question._lines())
@@ -406,7 +409,7 @@ class Question(models.Model):
                 text = _quoted(self.env, str(reading["turn_id"]["text"])) + text
             above = str(message.id) if message["message_type"] == "comment" else ""
             mine = message["author_id"] != seat
-            who = self.env._("You") if mine else str(seat["name"])  # pyright: ignore[reportUnknownMemberType]
+            who = str(message["author_id"]["name"]) if is_seat(self.env) or not mine else self.env._("You")  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyStringConversionWithoutDunderMethod
             when = format_datetime(self.env, message["date"], tz=str(self.env.tz), dt_format="MMM d, h:mm a")
             lines.append(_line(text, f"{who} · {when}", message["message_type"], mine=mine))
@@ -622,7 +625,7 @@ class Decision(models.Model):
 
     question_id = fields.Many2one("launchplane.question", required=True, ondelete="restrict")
     reading = fields.Text("Answer", required=True)
-    turn_id = fields.Many2one("launchplane.turn", "His words", groups=f"{DIRECTOR},launchplane.group_agent", ondelete="restrict")
+    turn_id = fields.Many2one("launchplane.turn", "His words", groups=f"{DIRECTOR},{AGENT}", ondelete="restrict")
     state = fields.Selection([("proposed", "Proposed"), ("decided", "Decided")], required=True, default="proposed")  # pyright: ignore[reportArgumentType]
     confirmed_by = fields.Many2one("res.users", ondelete="restrict")
     confirmed_at = fields.Datetime()
@@ -671,6 +674,9 @@ class Decision(models.Model):
             raise ValidationError(self.env._("Select a numbered question for the reading."))  # pyright: ignore[reportUnknownMemberType]
         question = records(self.env, Question).browse(question_id)
         question.check_access("read")
+        if question.sudo()["create_uid"].id != self.env.uid:
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("Only the seat that asked can send a reading."))  # pyright: ignore[reportUnknownMemberType]
         return question
 
     def _effect(self, older: models.BaseModel, *, replaces: bool) -> str:

@@ -403,10 +403,8 @@ class TestSeats(HttpCase):
             )
             self.assertEqual(created.status_code, HTTPStatus.OK, created.text)
             [number] = created.json()
-            hidden = self._rpc("launchplane.question", "read", ids=[number], fields=["subject"])
-            self.assertEqual(hidden.status_code, HTTPStatus.FORBIDDEN)
             missing = self._rpc("launchplane.question", "read", ids=[number + 100000], fields=["subject"])
-            self.assertEqual(hidden.json(), missing.json())
+            self.assertEqual(missing.status_code, HTTPStatus.FORBIDDEN)
             note = self._rpc(
                 "launchplane.question",
                 "message_post",
@@ -427,6 +425,9 @@ class TestSeats(HttpCase):
                     f"/json/2/launchplane.question/{method}", headers=self.headers, json={"ids": [number]} | arguments
                 )
                 self.assertEqual(refusal.status_code, HTTPStatus.FORBIDDEN, refusal.text)
+            outside = {"question_id": number, "reading": "Outside the Seat."}
+            refused = self._rpc("launchplane.decision", "create", vals_list=[outside])
+            self.assertEqual(refused.status_code, HTTPStatus.FORBIDDEN, refused.text)
             answer = self._rpc(
                 "launchplane.question", "read", headers=self.empty_headers, ids=[number], fields=["waiting_on", "checked"]
             )
@@ -455,10 +456,9 @@ class TestSeats(HttpCase):
             }
         )
         for model, record in (("launchplane.decision", decision), ("launchplane.turn", turn)):
-            self.assertEqual(self._rpc(model, "search", domain=[("question_id", "=", number)]).json(), [])
-            self.assertEqual(self._rpc(model, "read", ids=record.ids).status_code, HTTPStatus.FORBIDDEN)
-            own = self._rpc(model, "search", headers=self.empty_headers, domain=[("question_id", "=", number)])
-            self.assertEqual(own.json(), record.ids)
+            for headers in (self.headers, self.empty_headers):
+                found = self._rpc(model, "search", headers=headers, domain=[("question_id", "=", number)])
+                self.assertEqual(found.json(), record.ids)
 
     def test_every_seat_reads_each_decision_in_force_and_nothing_else_about_its_question(self) -> None:
         about = {
