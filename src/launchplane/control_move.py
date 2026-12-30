@@ -175,7 +175,7 @@ def check_control_backup(
     try:
         guest = bound_control_guest(lanes)
         archive = check_guest_release_backup(guest, facts, read_task, record_task, site_state)
-        check_release_storage(guest, facts, in_maintenance=closed, site_state=site_state)
+        check_release_storage(guest, facts, in_maintenance=closed)
     except GuestBackupTaskFailed:
         raise
     except (ContainerHostError, GuestBackupError, OSError) as error:

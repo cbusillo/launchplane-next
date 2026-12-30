@@ -202,11 +202,12 @@ def install() -> None:
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
-        from . import bed_proxmox
+        from . import bed_notices, bed_proxmox
         from .host_holds import HeldHost
 
         host.connect = HeldHost.connect
         bed_proxmox.install()
+        bed_notices.install()
 
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")

@@ -23,6 +23,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.git_host import GitHostError, linked_change_body
+from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Work, serving_data_set
 from launchplane.odoo import Odoo
@@ -82,6 +83,9 @@ from .requests import (
     records,
     release_check,
     wait_fingerprint,
+    waits_for_other_backup,
+    was_set_aside,
+    why_not_started,
 )
 from .reviews import (
     COUNTED,
@@ -107,6 +111,7 @@ from .store import (
     CLEAR_RELEASE_WINDOW,
     KEEPS_HOTFIX,
     RequestStore,
+    is_late,
     is_planned,
     lock_lane,
     lock_requests,
@@ -718,7 +723,12 @@ def reconcile_opening(store: RequestStore) -> None:
 
 def is_ready_to_open(row: MoveRequest, now: datetime) -> bool:
     due = not row.retry_at or row.retry_at <= now
-    return is_unopened_release(row) and due and release_check(row).stands not in (Stands.WAITING, Stands.WORKING)
+    return (
+        is_unopened_release(row)
+        and due
+        and not is_late(row, now)
+        and release_check(row).stands not in (Stands.WAITING, Stands.WORKING)
+    )
 
 
 def retry_due_opening(store: RequestStore) -> None:
@@ -1761,6 +1771,8 @@ def waits_for_us(move: MoveRequest) -> bool:
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
     from .release_state import waits_for_resume
 
+    if was_set_aside(move):
+        return f"{why_not_started(move)} The old version is still running. Pick a new time."
     if waits_for_resume(move):
         return "Waiting for us."
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
@@ -1768,6 +1780,8 @@ def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
         return f"Goes live {client_time(review['client_id'], move.retry_at)}." if on_time else "Waiting for us."
     if move["blocked_by_id"]:
         return "Waiting its turn."
+    if waits_for_other_backup(move):
+        return OTHER_BACKUP
     now = "Waiting for us." if waits_for_us(move) else "Going back now." if review.decision == "reject" else "Going live now."
     return f"{now} {closed_since(review, move)}".strip()
 

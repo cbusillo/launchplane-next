@@ -55,7 +55,17 @@ from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
-from .requests import PREVIEW, LaneRegistration, MoveRequest, client_time, is_unopened_release, records
+from .requests import (
+    PREVIEW,
+    LaneRegistration,
+    MoveRequest,
+    client_time,
+    is_unopened_release,
+    records,
+    waits_for_other_backup,
+    was_set_aside,
+    why_not_started,
+)
 from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
@@ -758,18 +768,24 @@ def request_problem(
     )
 
 
+def waits_on_a_person(move: MoveRequest) -> Surface | None:
+    if was_set_aside(move):
+        return Surface("Waiting", why_not_started(move), move.ids[0], str(move.next_actor))
+    if move.waiting_for == HOST_OPERATOR and executor_running():
+        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
+    return Surface("Waiting", "Updates are paused.", move.ids[0], "Director") if move.error == RELEASE_HELD else None
+
+
 def move_surface(move: MoveRequest) -> Surface | None:
     from .release_schedule import waits_until
     from .store import waits_for_release_window, waits_for_room
 
     if not move:
         return None
-    if move.waiting_for == HOST_OPERATOR and executor_running():
-        return Surface("Waiting", move.error or "", move.ids[0], HOST_OPERATOR, internal=True)
-    if waits_for_room(move) and executor_running():
+    if waits := waits_on_a_person(move):
+        return waits
+    if (waits_for_room(move) and executor_running()) or (waits_for_other_backup(move) and not move.overdue):
         return Surface("Waiting", move.error or "", move.ids[0])
-    if move.error == RELEASE_HELD:
-        return Surface("Waiting", "Updates are paused.", move.ids[0], "Director")
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):

@@ -57,7 +57,14 @@ from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
-from launchplane.guest_backup import GuestArchiveDamaged, GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
+from launchplane.guest_backup import (
+    OTHER_BACKUP,
+    GuestArchiveDamaged,
+    GuestBackup,
+    GuestBackupError,
+    GuestBackupTaskFailed,
+    GuestSnapshotPending,
+)
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -119,9 +126,11 @@ from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import (
+    client_bar,
     control_request,
     event_intake,
     hotfix,
+    late_releases,
     moves,
     operations,
     preview_idle,
@@ -3621,8 +3630,162 @@ class TestReleaseReviews(HttpCase):
         ):
             serving = self.production_source
             lanes.require_guest_release_backup(guest, target, lane, serving, self.proof.registration, Mock(generation="release"))
-        self.assertEqual(waiting.exception.actor, "Launchplane")
+        self.assertEqual((waiting.exception.actor, str(waiting.exception)), ("Launchplane", OTHER_BACKUP))
         guest.snapshot.assert_not_called()
+
+    def test_a_planned_release_that_meets_another_backup_waits_says_why_and_goes_on_by_itself(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.release_at = row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        accepted = self.store.accepted_release(str(row.generation))
+        self.assertIsNotNone(accepted)
+        lane = LaneReading(str(self.product.name), "production", LaneRoute(None, None))
+        target = LaneBuild(product=lane.product, lane=lane.lane, build=BUILD)
+        active = self.production_source.model_copy(update={"data_set": None})
+        guest = Mock(spec=GuestBackup)
+        guest.start_backup.return_value = None
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        for _ in range(2):
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                raise AssertionError("The worker did not try the release again.")
+            with cast(TestCase, self).assertRaises(RefreshWaiting) as waiting:
+                lanes.require_guest_release_backup(guest, target, lane, active, self.product.ids[0], Mock(generation=row.generation))
+            self.store.leave_open(taken.attempt, str(waiting.exception), waiting_for=waiting.exception.actor)
+            row.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+            row.invalidate_recordset()
+            with patch.object(requests, "executor_running", return_value=True):
+                self.assertFalse(row.overdue, "An hour of another backup is not a stuck release.")
+                self.assertIn(OTHER_BACKUP, self._record()["details"])
+                self.assertEqual(self._record()["state"], "Waiting")
+                self.assertEqual(client_bar.accepted_stage(row["release_review_id"]), ("backup", None))
+            with patch.object(requests, "executor_running", return_value=False):
+                row.invalidate_recordset()
+                self.assertNotIn(OTHER_BACKUP, self._record()["details"], "A stopped worker is what holds it up now.")
+            row.retry_at = False
+        guest.snapshot.assert_not_called()
+        self.assertFalse(row.release_pause_observed_at or row.release_switch_sent)
+        guest.start_backup.return_value = self.snapshot
+        guest.storage_busy.return_value = False
+        guest.snapshot.return_value = None
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release again.")
+        lanes.require_guest_release_backup(guest, target, lane, active, self.product.ids[0], Mock(generation=row.generation))
+        guest.check_snapshot.assert_called_once()
+        self.store.end_other_backup(taken.attempt)
+        row.invalidate_recordset()
+        self.assertNotIn(OTHER_BACKUP, self._record()["details"], "The backup ended, so nothing says it is in the way.")
+
+    def _planned_release(self, *, late: timedelta) -> MoveRequest:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+        row.release_at = row.retry_at = datetime.now(UTC).replace(tzinfo=None) - late
+        return row
+
+    def _set_aside_late(self) -> None:
+        self.env.invalidate_all()
+        late_releases.set_aside_late_releases(Mock(cursor=lambda: nullcontext(self.env.cr)), datetime.now(UTC))
+        self.env.invalidate_all()
+
+    def test_a_planned_release_starts_up_to_an_hour_late_and_not_after(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=59))
+        on_time = row.release_at
+        self._set_aside_late()
+        self.assertFalse(requests.was_set_aside(row))
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61)
+        self.assertIsNone(self.store.take_up(row.ids[0]), "The worker refuses it even before housekeeping has looked.")
+        row.release_at = on_time
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    def test_a_pause_after_the_first_try_does_not_let_a_late_release_start(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release.")
+        self.store.leave_open(taken.attempt, RELEASE_HELD, waiting_for="Control administrator")
+        row.write({"release_at": datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61), "retry_at": False})
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        self._set_aside_late()
+        self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
+
+    def test_a_try_that_crashed_before_doing_anything_does_not_start_late(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61)
+        with patch.object(self.store, "held_back_after_crashes", return_value=row.browse()):
+            self.assertIsNone(self.store.take_up(row.ids[0]))
+        self._set_aside_late()
+        self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
+
+    def test_a_late_release_names_the_work_that_was_ahead_of_it(self) -> None:
+        row = self._planned_release(late=timedelta(hours=2))
+        ahead = {"product": row.product, "product_id": self.product.id, "lane": "production", "lane_id": row["lane_id"].id}
+        records(self.env, MoveRequest).create(ahead | {"work": Work.RESTART, "stands": "working"})
+        self._set_aside_late()
+        self.assertEqual(row.error, f"{requests.LATE} Other work on the site was still running.")
+
+    def test_now_starts_however_long_it_waited(self) -> None:
+        row = self._planned_release(late=timedelta(hours=9))
+        row.release_at = False
+        self._set_aside_late()
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    @patch.object(requests, "executor_running", new=Mock(return_value=True))
+    def test_a_late_release_says_why_and_starts_once_a_new_time_is_picked(self) -> None:
+        row = self._planned_release(late=timedelta(hours=2))
+        review = row["release_review_id"]
+        for held, why in ((True, "Updates were paused."), (False, "")):
+            with self.subTest(why=why):
+                row.write({"error": False, "waiting_for": False})
+                self.product.releases_held = held
+                self._set_aside_late()
+                self.assertEqual(row.error, f"{requests.LATE} {why}".strip())
+        self.assertEqual((row.next_actor, row.overdue), ("Client", False))
+        self.assertEqual(client_bar.accepted_stage(review), ("late", None))
+        self.assertEqual(self._record()["state"], "Didn't start")
+        self.assertIn("Pick a new time.", release_reviews.under_way_line(review, row))
+        self.assertFalse(row["attempt_ids"])
+        self.assertIsNone(self.store.take_up(row.ids[0]))
+        row.failure_notified = True
+        seen = {"request_id": row.id, "product_id": self.product.id, "seen_at": row.release_at, "start": "now"}
+        with patch.object(release_schedule, "accepted_by_reader", return_value=True):
+            cast(release_schedule.ReleaseSchedule, self.env["launchplane.release.schedule"].create(seen)).action_save()
+        self.assertFalse(row.failure_notified, "If it's late again, that is news again.")
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+
+    @patch.object(requests, "executor_running", new=Mock(return_value=True))
+    def test_a_late_release_behind_another_backup_stops_only_before_its_own_work(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker did not try the release.")
+        row.release_backup_task = "UPID:own-backup"
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=90)
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "It isn't stopped in the middle of a try.")
+        self.store.leave_open(taken.attempt, BACKING_UP, waiting_for="Launchplane")
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "Its own backup is its own work.")
+        row.write({"error": OTHER_BACKUP})
+        begun = records(self.env, EventRecord).create(
+            {"attempt_id": taken.attempt, "saved_did": "make the database volume of the data set copy"}
+        )
+        self._set_aside_late()
+        self.assertEqual(row.stands, "working", "It has begun, so it finishes.")
+        begun.saved_did = "check deployment capacity for small"
+        self._set_aside_late()
+        waiting = row["replaced_by_id"]
+        self.assertEqual((row.stands, waiting.stands), ("replaced", "waiting"))
+        self.assertEqual(waiting.error, f"{requests.LATE} Another backup was still running.")
+        self.assertFalse(waiting.release_backup_task, "A backup from before the new time must not count for it.")
+        self.assertTrue(release_schedule.has_open_time(waiting))
+        self.assertIsNone(self.store.take_up(waiting.id))
+        waiting.release_at = False
+        self.assertIsNotNone(self.store.take_up(waiting.id))
 
     def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
         active = self.production_source.model_copy(update={"data_set": None})

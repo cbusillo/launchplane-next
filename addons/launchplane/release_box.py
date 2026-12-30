@@ -30,11 +30,11 @@ from .recovery import (
 )
 from .release_actions import RecordedRelease
 from .release_reviews import CHECKING_ON_FRESH_DATA, bullets
-from .release_schedule import can_change_time, open_schedule, waits_until
+from .release_schedule import can_change_time, has_open_time, late_line, open_schedule, waits_until
 from .release_start import can_still_answer
 from .release_state import UNDER_WAY, ReleaseState, Stage, closed_since, recorded_time, release_state, tell_release, waits_for_resume
 from .reports import Product
-from .requests import MoveRequest, is_unopened_release, records
+from .requests import MoveRequest, is_unopened_release, records, waits_for_other_backup
 from .reviews import ReleaseReview
 from .rollback import signed_in_director
 from .store import is_planned
@@ -114,6 +114,8 @@ def is_going(row: MoveRequest) -> bool:
 def what_waits(row: MoveRequest, state: ReleaseState) -> str:
     if state.stage == Stage.FAILED:
         return why_it_failed(row)
+    if state.stage == Stage.LATE:
+        return late_line(row)
     if row.lane == "testing" and row.stands != Stands.DONE:
         return work_line(row) if who_acts(row.next_actor) else CHECKING_ON_FRESH_DATA
     if row.lane == "testing":
@@ -143,13 +145,13 @@ def follow_release(product: Product) -> ReleaseBox | None:
     if state.stage == Stage.CANCELLED and not row["attempt_ids"]:
         return None
     # The page names the version it finds running. A record can't say that.
-    kept_old = state.stage in (Stage.FAILED, Stage.CANCELLED) and (state.kept_old or not review)
+    kept_old = state.stage == Stage.LATE or (state.stage in (Stage.FAILED, Stage.CANCELLED) and (state.kept_old or not review))
     line = tell_release(state, site_or_bot(product), what_waits(row, state))
     if not line:
         return None
     changes = str(review.changes if review and not review.temporary_hotfix else row.sudo()["saved_release_changes"] or "")
     details = row.browse() if question else row
-    can_cancel = can_cancel_release(row) and bool(is_planned(row.sudo()) or waits_until(row))
+    can_cancel = can_cancel_release(row) and has_open_time(row.sudo())
     return ReleaseBox(state.stage, line, kept_old, can_cancel, can_change_time(row), bullets(without_form_words(changes)), details)
 
 
@@ -167,7 +169,7 @@ def release_steps(job: MoveRequest) -> tuple[str, str, str]:
     step = "checks" if opened else "update" if closed or job.release_switch_sent else "backup"
     finished = (("Backup", closed), ("Update", opened))
     times = " · ".join(f"{name} finished {eastern(at, show_seconds=True)}" for name, at in finished if at)
-    return step, reading.now or work_line(job), times
+    return step, work_line(job) if waits_for_other_backup(job) else reading.now or work_line(job), times
 
 
 # Only a site with a database closes its running version's address first. Without that, the records can't say which step it is.

@@ -73,7 +73,7 @@
                                 <strong><field name="site_release_line" class="w-auto"/><span invisible="not site_release_kept or not site_live"> The <field name="site_live" class="w-auto"/> version is still running.</span></strong>
                                 <div class="my-2" invisible="not site_step or site_step_request != site_release_request">
                                     <field name="site_step" widget="statusbar" class="lp_steps"/>
-                                    <div invisible="not site_step_now"><field name="site_step_now"/></div>
+                                    <div invisible="not site_step_now or site_step_now == site_release_line"><field name="site_step_now"/></div>
                                     <div class="text-muted" invisible="not site_step_times"><field name="site_step_times"/></div>
                                 </div>
                                 <div invisible="not site_offline_since or site_live or site_step_request != site_release_request">Offline for <field name="site_offline_since" widget="launchplane_time_since" class="w-auto"/></div>
@@ -85,7 +85,7 @@
                                     <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
                                             context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>
-                            <div invisible="not site_update_seen or (site_release_busy and site_release != 'scheduled')">
+                            <div invisible="not site_update_seen or (site_release_busy and site_release not in ('scheduled', 'late'))">
                                 <strong invisible="site_update_left">New version ready</strong>
                                 <strong invisible="not site_update_left">You went back from this version</strong>
                                 <field name="site_update" class="mb-2"/>
