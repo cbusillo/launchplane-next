@@ -991,10 +991,14 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
-    if production["label"] in (Outcome.DOWN, UNKNOWN) and public and check_surface(public).label == Outcome.DOWN:
-        # Reading the server of a site that hangs can run out of time. The check a moment ago still saw it down, and since when.
-        since = public.previous_observed or public.observed
-        production |= {"label": Outcome.DOWN.value, "reason": public.reason or "", "checked": since.replace(tzinfo=UTC).isoformat()}
+    # Reading the server of a site that hangs can run out of time. The check a moment ago still saw it down, and since when.
+    seen_down = public if public and check_surface(public).label == Outcome.DOWN else None
+    if production["label"] in (Outcome.DOWN, UNKNOWN) and seen_down and (since := seen_down.previous_observed or seen_down.observed):
+        production |= {
+            "label": Outcome.DOWN.value,
+            "reason": seen_down.reason or "",
+            "checked": since.replace(tzinfo=UTC).isoformat(),
+        }
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING
