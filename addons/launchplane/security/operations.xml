@@ -1,5 +1,6 @@
 <odoo>
     <record id="group_agent" model="res.groups">
         <field name="name">Launchplane Seat</field>
+        <field name="comment">Only for the Director's own agents. A Seat can look up anyone in Contacts and sees every host. Never give this role to a Client's agents.</field>
     </record>
 </odoo>
