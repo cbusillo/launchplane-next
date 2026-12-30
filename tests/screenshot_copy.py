@@ -17,6 +17,7 @@ COPY = re.compile(r"https://(launchplane-testing|pr-[1-9][0-9]*\.launchplane-pre
 SIGN_IN = "https://auth.shinycomputers.com/"
 # Both the account and the name its password has in the Keychain.
 AGENT = "launchplane-watch-viewer"
+SIGNED_OUT = 100
 SUBMIT = re.compile(r"^(continue|log in|sign in|next|submit)$", re.IGNORECASE)
 
 
@@ -107,15 +108,31 @@ def follow_device_colors(context: BrowserContext, origin: str) -> None:
     ask(context, f"{origin}/web/dataset/call_kw/res.users/write", model="res.users", method="write", args=change, kwargs={})
 
 
-# Both sessions would outlive the browser: the copy's and the sign-in server's.
-def sign_out(context: BrowserContext, origin: str) -> None:
-    ending = context.request.post(f"{origin}/web/session/destroy", data={"jsonrpc": "2.0", "method": "call", "params": {}})
+def ends_on_the_copy(context: BrowserContext, origin: str) -> bool:
+    answer = context.request.post(f"{origin}/web/session/destroy", data={"jsonrpc": "2.0", "method": "call", "params": {}})
+    # Odoo reports a refusal inside a good answer. This one means nobody was signed in.
+    return answer.ok and answer.json().get("error", {}).get("code", SIGNED_OUT) == SIGNED_OUT
+
+
+def ends_on_the_sign_in_server(context: BrowserContext, _origin: str) -> bool:
     page = context.new_page()
     page.goto(f"{SIGN_IN}flows/-/default/invalidation/")
     with suppress(TimeoutError):
         page.wait_for_load_state("networkidle", timeout=10_000)
-    if not ending.ok or context.request.get(f"{SIGN_IN}api/v3/core/users/me/").ok:
-        raise RuntimeError("The agent could not be signed out. Any picture named above is fine.")
+    return context.request.get(f"{SIGN_IN}api/v3/core/users/me/").status in (401, 403)
+
+
+# Both sessions would outlive the browser, so each is ended whatever happened to the other.
+def still_signed_in(context: BrowserContext, origin: str) -> str:
+    left: list[str] = []
+    for name, ends in (("the copy", ends_on_the_copy), ("the sign-in server", ends_on_the_sign_in_server)):
+        try:
+            ended = ends(context, origin)
+        except Error, ValueError:
+            ended = False
+        if not ended:
+            left.append(name)
+    return f"The agent may still be signed in on {' and '.join(left)}." if left else ""
 
 
 @contextmanager
@@ -127,9 +144,12 @@ def signed_in(browser: Browser, origin: str, path: str) -> Generator[str]:
         page.close()
         follow_device_colors(context, origin)
         yield next(cookie["value"] for cookie in context.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
-    finally:
-        sign_out(context, origin)
-        context.close()
+    except BaseException as error:
+        if left := still_signed_in(context, origin):
+            error.add_note(left)
+        raise
+    if left := still_signed_in(context, origin):
+        raise RuntimeError(f"{left} The pictures are fine.")
 
 
 def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path]:
@@ -141,26 +161,28 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
     taken: list[Path] = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
-        with signed_in(browser, origin, path) as session:
-            for variant in VIEWPORTS:
-                context = context_for(browser, origin, variant)
-                context.add_cookies([{"name": "session_id", "value": session, "url": origin}])
-                page = context.new_page()
-                page.goto(f"{origin}{path}", wait_until="domcontentloaded")
-                page.locator(ready).first.wait_for()
-                # A page can fill itself in after it opens, and some never stop asking.
-                with suppress(TimeoutError):
-                    page.wait_for_load_state("networkidle", timeout=5_000)
-                if variant == "dark" and place.startswith("/odoo"):
-                    page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
-                page.evaluate("document.fonts.ready")
-                if page.url.partition("?")[0] != f"{origin}{place}":
-                    raise RuntimeError(f"{place} opened {urlsplit(page.url).path} instead.")
-                picture = folder / f"{name}-{variant}.png"
-                page.screenshot(path=picture, animations="disabled")
-                taken.append(picture)
-                context.close()
-        browser.close()
+        try:
+            with signed_in(browser, origin, path) as session:
+                for variant in VIEWPORTS:
+                    context = context_for(browser, origin, variant)
+                    context.add_cookies([{"name": "session_id", "value": session, "url": origin}])
+                    page = context.new_page()
+                    page.goto(f"{origin}{path}", wait_until="domcontentloaded")
+                    page.locator(ready).first.wait_for()
+                    # A page can fill itself in after it opens, and some never stop asking.
+                    with suppress(TimeoutError):
+                        page.wait_for_load_state("networkidle", timeout=5_000)
+                    if variant == "dark" and place.startswith("/odoo"):
+                        page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
+                    page.evaluate("document.fonts.ready")
+                    if page.url.partition("?")[0] != f"{origin}{place}":
+                        raise RuntimeError(f"{place} opened {urlsplit(page.url).path} instead.")
+                    picture = folder / f"{name}-{variant}.png"
+                    page.screenshot(path=picture, animations="disabled")
+                    taken.append(picture)
+                    context.close()
+        finally:
+            browser.close()
     return taken
 
 

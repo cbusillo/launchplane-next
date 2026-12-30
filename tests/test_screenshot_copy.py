@@ -14,7 +14,7 @@ FIRST = '<input name="uidField"><button onclick="{done}">Continue</button>'
 SECOND = """<ak-stage-password><input type="password"></ak-stage-password>
 <button onclick="if (document.querySelector('input').value === 'fixture-only') {{ {done} }}">Log in</button>"""
 HOME = "/odoo/launchplane-home"
-SIGN_OUT, WHO = "/flows/-/default/invalidation/", "/api/v3/core/users/me/"
+DESTROY, SIGN_OUT, WHO = "/web/session/destroy", "/flows/-/default/invalidation/", "/api/v3/core/users/me/"
 # A page of the copy itself, whose own No must stay unpressed.
 NO_BUTTON = """<body><button onclick="location.href='/pressed'">No</button></body>"""
 Site = Callable[[dict[str, str]], str]
@@ -46,7 +46,7 @@ def site(visited: list[str]) -> Generator[Site]:
                 place = self.path.partition("?")[0]
                 visited.append(place)
                 if place == WHO and SIGN_OUT in visited:
-                    self.send_error(403)
+                    self.send_error(int(pages.get(WHO, 403)))
                     return
                 signed_out = place == HOME and "session_id=signed-in" not in self.headers.get("Cookie", "")
                 body = "/web/login" if signed_out else pages.get(place, NO_BUTTON)
@@ -63,7 +63,7 @@ def site(visited: list[str]) -> Generator[Site]:
                 self.rfile.read(int(self.headers["Content-Length"]))
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"result": {"uid": 7}}')
+                self.wfile.write(pages.get(self.path, '{"result": {"uid": 7}}').encode())
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -81,9 +81,14 @@ def go(address: str) -> str:
     return f"location.href='{address}'"
 
 
+# What the sign-in server serves.
 @pytest.fixture
-def copy(site: Site, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    steps: dict[str, str] = {}
+def steps() -> dict[str, str]:
+    return {}
+
+
+@pytest.fixture
+def copy(site: Site, steps: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     server = site(steps)
     pages = {"/authentik/login": f"{server}/flow", "/callback": HOME}
     origin = site(pages)
@@ -103,7 +108,7 @@ def test_the_agent_signs_in_and_the_pictures_never_show_or_print_the_password(
     taken = screenshot_copy.take_pictures(copy["origin"], f"{HOME}?token=private", "button", tmp_path)
     assert [picture.name for picture in taken] == [f"127-odoo-launchplane-home-{variant}.png" for variant in VIEWPORTS]
     assert all(picture.stat().st_size for picture in taken)
-    assert {"/web/session/destroy", SIGN_OUT} <= set(visited), "The agent stayed signed in."
+    assert {DESTROY, SIGN_OUT} <= set(visited), "The agent stayed signed in."
     said = capfd.readouterr()
     assert "fixture-only" not in said.out + said.err
 
@@ -113,7 +118,35 @@ def test_a_page_that_opens_another_one_gives_no_picture(copy: dict[str, str], vi
     with pytest.raises(RuntimeError, match="/odoo/gone opened /odoo/other instead"):
         screenshot_copy.take_pictures(copy["origin"], "/odoo/gone", "button", tmp_path)
     assert not list(tmp_path.iterdir())
-    assert {"/web/session/destroy", SIGN_OUT} <= set(visited), "The agent stayed signed in."
+    assert {DESTROY, SIGN_OUT} <= set(visited), "The agent stayed signed in."
+
+
+@pytest.mark.parametrize("path", [HOME, "/odoo/gone"])
+@pytest.mark.parametrize(
+    ("place", "answer"), [("the copy", '{"error": {"code": 0}}'), ("the copy", "not an answer"), ("the sign-in server", "500")]
+)
+def test_a_failed_sign_out_is_told_and_stops_neither_the_other_nor_the_first_error(
+    copy: dict[str, str],
+    steps: dict[str, str],
+    visited: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    place: str,
+    answer: str,
+) -> None:
+    monkeypatch.setattr(screenshot_copy, "VIEWPORTS", ["desktop"])
+    copy |= {"/odoo/gone": "/odoo/other", HOME: NO_BUTTON}
+    if place == "the copy":
+        copy[DESTROY] = answer
+    else:
+        steps[WHO] = answer
+    with pytest.raises(RuntimeError) as failed:
+        screenshot_copy.take_pictures(copy["origin"], path, "button", tmp_path)
+    told = [str(failed.value), *getattr(failed.value, "__notes__", [])]
+    assert told[-1].startswith(f"The agent may still be signed in on {place}.")
+    assert ("opened /odoo/other instead" in told[0]) == (path != HOME)
+    assert {DESTROY, SIGN_OUT} <= set(visited)
 
 
 def test_a_refused_agent_is_told_so(copy: dict[str, str], page: Page) -> None:
