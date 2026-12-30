@@ -135,8 +135,19 @@ class TestPeopleLookup(HttpCase):
         self.assertEqual((found["person"]["call_them"], found["person"]["role"]), ("Perry", "Call"))
         add_person(self.company, "nameless@marrowby.example", email="nameless@marrowby.example")
         self.assertEqual(self._find("nameless@marrowby.example")["person"]["name"], "Unnamed contact")
+        self.assertEqual(self._find("Unnamed contact"), {"status": "not_found"})
         add_person(self.company, "Thaddeus Marrowby (555/010/0177)", people_id="thaddeus")
         self.assertEqual(self._find("thaddeus")["person"]["name"], "Thaddeus Marrowby")
+
+    def test_a_github_name_with_a_long_number_is_returned_whole(self) -> None:
+        add_person(self.company, "Isolde Marrowby", github="isolde12345678")
+        self.assertEqual(self._find("Isolde Marrowby")["person"]["github"], "isolde12345678")
+
+    def test_a_one_word_people_id_does_not_hide_someone_with_that_first_name(self) -> None:
+        add_person(self.company, "Corwin Marrowby", people_id="corwin")
+        add_person(self.company, "Corwin Quillfeather")
+        self.assertEqual(self._find("corwin")["names"], ["Corwin Marrowby", "Corwin Quillfeather"])
+        self.assertEqual(self._find("people:corwin")["person"]["name"], "Corwin Marrowby")
 
     def test_two_email_addresses_in_one_search_find_nobody(self) -> None:
         self.assertEqual(self._find("stranger@marrowby.example, odalys@quillfeather.example"), {"status": "not_found"})
@@ -238,8 +249,11 @@ class TestContactFill(TransactionCase):
         self.assertEqual([self._facts(contact) for contact in (self.empty, self.typed)], expected)
 
     def test_a_blank_nickname_in_the_file_is_not_written(self) -> None:
-        self._fill([{"people_id": "tamsin", "nicknames": ["", " "]}])
-        self.assertFalse(self._facts(self.empty)[0])
+        with patch.object(self.env.registry["res.partner"], "write", side_effect=AssertionError("A blank nickname was written.")):
+            self._fill([{"people_id": "tamsin", "nicknames": ["", " "]}])
+
+    def test_a_duplicated_contact_does_not_take_the_nicknames_along(self) -> None:
+        self.assertFalse(self.typed.copy()[NICKNAMES])
 
     def test_filling_never_takes_a_github_name_from_another_contact(self) -> None:
         result = self._fill([{"people_id": "tamsin", "github": " @Typed-Here "}])

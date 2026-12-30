@@ -19,7 +19,10 @@ class Contact(models.Model):
     comment = fields.Html(groups=CONTACT_STAFF_GROUPS)
     launchplane_private_notes = fields.Text(string="Private notes", groups="launchplane.group_director", copy=False)
     launchplane_nicknames = fields.Char(
-        string="Nicknames", groups=CONTACT_STAFF_GROUPS, help="Separate them with commas. The first is what to call them."
+        string="Nicknames",
+        groups=CONTACT_STAFF_GROUPS,
+        copy=False,
+        help="Separate them with commas. The first is what to call them.",
     )
     launchplane_release_calendar_id = fields.Many2one(
         "resource.calendar", string="Business hours", groups="base.group_system", ondelete="restrict", copy=False

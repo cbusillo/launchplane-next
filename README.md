@@ -509,7 +509,7 @@ HTTP 200 is the only answer about a person, and its `status` says which:
 | `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, email or People ID. |
 | `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
 
-Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. A nickname that is also someone else's name returns both.
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. One word that is someone's nickname or ID and also in someone else's name returns both.
 
 The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
 

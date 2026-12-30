@@ -21,14 +21,18 @@ CLOSE_ENOUGH = 0.75
 
 
 class Fit(Enum):
-    EXACT = auto()
-    NICKNAME = auto()
+    WHOLE = auto()
+    ONE_WORD = auto()
     PART = auto()
     CLOSE = auto()
 
 
 def shown(value: str | Literal[False]) -> str:
     return EMAIL_OR_PHONE.sub("", value or "").strip(" <>(),;:-")
+
+
+def whole_or_nothing(name: str) -> str:
+    return "" if "@" in name or EMAIL_OR_PHONE.fullmatch(name) else name
 
 
 def words(text: str) -> list[str]:
@@ -59,7 +63,7 @@ class Person:
     def read(cls, contact: models.BaseModel) -> Self:
         return cls(
             contact=contact,
-            name=shown(contact["name"]) or "Unnamed contact",
+            name=shown(contact["name"]),
             nicknames=[name for each in split_nicknames(contact[NICKNAMES]) if (name := shown(each))],
             github=outside_ids(contact, "github"),
             people_ids=outside_ids(contact, "people"),
@@ -75,39 +79,38 @@ class Person:
         return bool({asked, f"@{asked}", f"people:{asked}"}.intersection(people_ids + github))
 
     def fit(self, query: str) -> Fit | None:
-        if self.is_identified_by(query):
-            return Fit.EXACT
-        asked = words(query)
+        asked, name = words(query), words(self.name)
+        if self.is_identified_by(query) or (asked and asked in (name, *map(words, self.nicknames))):
+            return Fit.WHOLE if len(asked) > 1 else Fit.ONE_WORD
         if not asked or "@" in query or query.casefold().startswith("people:"):
             return None
-        name = words(self.name)
-        if asked == name:
-            return Fit.EXACT
-        if asked in map(words, self.nicknames):
-            return Fit.NICKNAME
         if set(asked) <= set(name):
             return Fit.PART
         known = name + words(" ".join(self.nicknames))
         return Fit.CLOSE if all(get_close_matches(word, known, 1, CLOSE_ENOUGH) for word in asked) else None
 
+    @property
+    def label(self) -> str:
+        return self.name or "Unnamed contact"
+
     def describe(self) -> dict[str, object]:
         company = self.contact["commercial_partner_id"]
         products = self.contact.env["launchplane.product"].search([("client_id", "=", self.contact.id)])
         return {
-            "name": self.name,
-            "call_them": next(iter(self.nicknames), self.name),
+            "name": self.label,
+            "call_them": next(iter(self.nicknames), self.label),
             "role": shown(self.contact["function"]),
             "company": shown(company["name"]) if company != self.contact else "",
-            "github": next(map(shown, self.github), ""),
-            "client_of": [shown(product["name"]) for product in products],
+            "github": next(map(whole_or_nothing, self.github), ""),
+            "client_of": [whole_or_nothing(product["name"]) for product in products],
         }
 
 
-# Someone else's first name can be this person's nickname, so both are offered.
+# One word can be one person's nickname and another's first name, so both are offered.
 def best_fits(fits: Collection[Fit]) -> set[Fit]:
-    if Fit.EXACT in fits:
-        return {Fit.EXACT, Fit.NICKNAME}
-    return {Fit.NICKNAME, Fit.PART} if Fit.NICKNAME in fits else {Fit.PART, Fit.CLOSE}
+    if Fit.WHOLE in fits:
+        return {Fit.WHOLE}
+    return {Fit.ONE_WORD, Fit.PART} if Fit.ONE_WORD in fits else {Fit.PART, Fit.CLOSE}
 
 
 def look_up(env: api.Environment, query: str) -> dict[str, object]:
@@ -117,11 +120,11 @@ def look_up(env: api.Environment, query: str) -> dict[str, object]:
         if fit := person.fit(query):
             fitting.setdefault(fit, []).append(person)
     found = [person for fit in best_fits(fitting) for person in fitting.get(fit, [])]
-    near = fitting.keys().isdisjoint({Fit.EXACT, Fit.NICKNAME})
+    near = fitting.keys().isdisjoint({Fit.WHOLE, Fit.ONE_WORD})
     if not found:
         return {"status": "not_found"}
     if len(found) > 1:
-        return {"status": "ambiguous", "near_match": near, "names": sorted(person.name for person in found)}
+        return {"status": "ambiguous", "near_match": near, "names": sorted(person.label for person in found)}
     return {"status": "matched", "near_match": near, "person": found[0].describe()}
 
 
