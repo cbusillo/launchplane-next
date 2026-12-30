@@ -5888,6 +5888,14 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
         self.assertIn("couldn't restart", record.end.call_args.args[3])
 
+    def test_a_bot_that_came_back_after_failed_tries_is_checked_and_needs_nobody(self) -> None:
+        host, heartbeat, record = self._refuse_bot(restart_sent=True, already_failed=True)
+        heartbeat.assert_called()
+        host.start_part.assert_not_called()
+        host.stop_part.assert_not_called()
+        record.leave_open.assert_not_called()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+
     def _refuse_bot(
         self, *, restart_sent: bool = False, already_failed: bool = False, check_error: Exception | None = None
     ) -> tuple[Mock, Mock, Mock]:

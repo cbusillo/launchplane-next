@@ -1499,7 +1499,7 @@ class Lanes:
                 self.return_to_previous(target, ran, previous, recovery, witness)
             raise
         if previous and result.outcome is steps.Outcome.CHECK_FAILED and not requested_rollback:
-            self.resume_writer(previous, recovery, witness)
+            self.resume_writer(previous, recovery, witness, keep_trying=kept_closed)
         return result
 
     # A candidate the gate never switched to holds the lane's Discord identity without being accepted there, so it stops
@@ -1516,7 +1516,7 @@ class Lanes:
         if current is not None:
             by.hold()
             self.host.stop_part(current.container, by)
-        self.resume_writer(previous, product, by)
+        self.resume_writer(previous, product, by, keep_trying=target.lane == "production")
 
     # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
     def writer(self, name: str, lane: str, *, previous: RunningInstance | None = None) -> RunningInstance | None:
@@ -1592,7 +1592,7 @@ class Lanes:
         parts = self.host.read_for_move((target.product, target.lane)).instances
         previous = next((part for part in parts if part.container in by.failed_bot_restarts), None)
         if previous and not self.proxy.read().route_of(web_address_of(target.product, target.lane)).in_maintenance:
-            self.resume_writer(previous, product, by)
+            self.resume_writer(previous, product, by, keep_trying=True)
             raise Stopped("The new version failed its check. The previous version is running again.")
 
     @staticmethod
@@ -1605,12 +1605,12 @@ class Lanes:
                 "another Discord session, so the Director checks it first."
             )
 
-    def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        if previous.lane != "production":
+    def resume_writer(self, previous: RunningInstance, product: Product, by: Witness, *, keep_trying: bool = False) -> None:
+        if not keep_trying:
             self.require_restart(previous.container, by)
         running = previous.lane and self.writer(previous.product, previous.lane)
         if running and running.container == previous.container and by.failed_bot_restarts:
-            return self.verify_restarted_writer(previous, product, by)
+            return self.verify_restarted_writer(previous, product, by, keep_trying=keep_trying)
         if previous.lane is None or running:
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
@@ -1618,15 +1618,17 @@ class Lanes:
             raise Stopped("The earlier instance changed. Check its identity before recovery.")
         by.hold()
         self.host.start_part(previous.container, by)
-        self.verify_restarted_writer(previous, product, by)
+        self.verify_restarted_writer(previous, product, by, keep_trying=keep_trying)
 
-    def verify_restarted_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
+    def verify_restarted_writer(
+        self, previous: RunningInstance, product: Product, by: Witness, *, keep_trying: bool = False
+    ) -> None:
         result = self.check(product.check(previous.container), with_log=False)
         if isinstance(result, steps.CheckRefused):
             by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
             self.host.stop_part(previous.container, by)
-            if previous.lane == "production":
+            if keep_trying:
                 raise RefreshWaiting(PREVIOUS_KEEPS_FAILING, "Launchplane")
             raise Stopped(f"The previous version couldn't restart on today's data. {result.report}")
         by.tell(f"Verified the earlier build on {previous.lane} after the failed handoff", None)
