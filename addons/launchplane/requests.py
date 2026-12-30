@@ -11,8 +11,7 @@ from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_lin
 from odoo.exceptions import AccessError, UserError
 from odoo.tools.misc import format_datetime
 
-from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import RELEASES_ITSELF
+from launchplane.control_release import RELEASES_ITSELF, is_own_production
 from launchplane.down_alert import EASTERN
 from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
@@ -300,7 +299,7 @@ class MoveRequest(models.Model):
         if is_test_copy():
             raise UserError(TEST_COPY_ONLY)
         releasing = self.env.context.get("self_release") is SELF_RELEASE  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        own = any((vals.get("product"), vals.get("lane")) == (CONTROL_PRODUCT, "production") for vals in vals_list)
+        own = any(is_own_production(vals.get("product"), vals.get("lane")) for vals in vals_list)
         if own and not releasing:
             raise Refused(RELEASES_ITSELF)
         # A retry or a rollback finishes work the site already has.
