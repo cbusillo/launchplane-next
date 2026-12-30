@@ -83,7 +83,7 @@ The question page follows the shape the Director tried on December 21, 2026:
 
 From about 1200 pixels wide, the question and its answer buttons sit on the left and the conversation with its box on the right, each kept to about 75 characters a line. The conversation and its box stay in view while a long question scrolls, and the conversation scrolls on its own, opening at the newest message. Narrower screens keep one column. This is CSS only.
 
-In the box, Enter sends on a computer and Shift+Enter or Alt+Enter starts a new line; Cmd+Enter and Ctrl+Enter send too. On a phone-sized screen, return starts a new line and **Send** sends. Nothing is sent while an input method is composing, when the box is empty, or a second time while a message is sending, and the cursor stays in the box.
+In the box, Enter sends on a computer or tablet and Shift+Enter or Alt+Enter starts a new line; Cmd+Enter and Ctrl+Enter send too. On a phone, return starts a new line and **Send** sends. Nothing is sent while an input method is composing, when the box is empty, or a second time while a message is sending, and the cursor stays in the box.
 
 The answer area and the box are a small view widget, `launchplane_answer_box`, placed twice: once for the answer and once for the box. A native form cannot keep **Change answer** open without storing a status, and it saves the record before a button runs, which the Director cannot do. The widget checks for new messages every 5 seconds while the page is in view and reloads only when one arrived, so a seat's reply appears without a reload. Each open question page costs one small read every 5 seconds, and nothing while the page is hidden. After a change, its buttons ignore taps for 1.5 seconds so nothing new lands under a finger.
 
