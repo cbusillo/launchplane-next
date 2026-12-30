@@ -67,6 +67,7 @@ KINDS = [("change", "Change"), ("release", "New version"), ("urgent", "Urgent fi
 # A label for where a release stands, in the words of the Director's own page.
 STATES = {
     Stage.SCHEDULED: "Scheduled",
+    Stage.LATE: "Didn't start",
     Stage.GOING: "Going live",
     Stage.LIVE: "Released",
     Stage.WENT_BACK: "Went back",

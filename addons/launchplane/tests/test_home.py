@@ -63,7 +63,7 @@ from ..hosts import Host, HostRecord
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
-from ..requests import LaneRegistration, MoveRequest, records
+from ..requests import LATE, LaneRegistration, MoveRequest, records
 from ..reviews import ReleaseReview
 from ..store import RequestStore
 
@@ -1157,6 +1157,8 @@ class TestHome(TransactionCase):
         self._move(overtaken, release_verdict=Verdict.COMMITTED)
         prelaunch = next(product for name, product in products.items() if name.startswith("Unchecked"))
         prelaunch.production_use = reports.PRELAUNCH
+        late: dict[str, Any] = {"stands": "waiting", "ended_at": False, "waiting_for": "Release window", "waiting_since": ended}
+        unstarted = site("Late fixture", **late, error=f"{LATE} Updates were paused.")
         site("Cancelled fixture", stands="cancelled", cancel_asked_at=ended)
         site("Keys fixture", settings_source_id=self._move(self._product("Keys source")).id)
         again = self._move(self._product("Queued source"))
@@ -1188,7 +1190,11 @@ class TestHome(TransactionCase):
         self.assertFalse(early, "The site's check hasn't had its say yet.")
         self.assertIn(posted[0], posted[1:], "It tries again until Discord takes it.")
         self.assertCountEqual(
-            [message for message, _link in posted[1:]], [f"{name}'s release failed. {runs}" for name, runs in expected.items()]
+            [message for message, _link in posted[1:]],
+            [
+                *(f"{name}'s release failed. {runs}" for name, runs in expected.items()),
+                f"{unstarted}'s release didn't start. Updates were paused. {failed_releases.EARLIER}",
+            ],
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
 
