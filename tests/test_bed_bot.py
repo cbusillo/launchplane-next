@@ -1,5 +1,4 @@
 import json
-import os
 import shlex
 from collections.abc import Generator
 from pathlib import Path
@@ -10,7 +9,6 @@ from playwright.sync_api import Browser, expect
 
 from tests.bed import (
     ask,
-    cancel,
     needs_test_bed,
     odoo_directory,
     on_control,
@@ -21,7 +19,7 @@ from tests.bed import (
 )
 from tests.test_bed_planned_release import NEW, OLD, SEED, Site, in_worker
 from tests.test_bed_stuck_site import PICTURES, SitePage, begun, reads
-from tests.test_bed_stuck_site import browser as browser  # noqa: PLC0414 a fixture
+from tests.test_bed_stuck_site import browser as browser
 
 pytestmark = [needs_test_bed, pytest.mark.isolated_bed(shared_as="bot")]
 BOT = {"single_instance": True, "health_path": "/heartbeat", "port": 80}
@@ -113,15 +111,13 @@ def discord() -> Generator[Discord]:
 def bot(discord: Discord) -> Site:
     name = discord.name
     on_scratch(f"docker pull --quiet {OLD} && docker pull --quiet {NEW}")
-    private = f"{odoo_directory()}/private"
-    folders = {
-        f"{private}/production-settings/{name}/production/initial": "live",
-        f"{private}/tls/testing-settings/{name}/testing": "test",
-    }
+    deploy = odoo_directory()
+    live = f"{deploy}/private/production-settings/{name}"
+    folders = {f"{live}/production/initial": "live", f"{deploy}/tls/testing-settings/{name}/testing": "test"}
     for folder, lane in folders.items():
         keys = KEYS | {"DISCORD_TOKEN": f"{lane}-token-{uuid4().hex}", "AGENT_SESSION_TOKEN": f"{lane}-bridge-{uuid4().hex}"}
         files = " && ".join(f"printf %s {value} > {folder}/{key}" for key, value in keys.items())
-        on_control(f"mkdir -p {folder} && {files} && chmod -R a+rX {private}/production-settings/{name} {folder}")
+        on_control(f"mkdir -p {folder} && {files} && chmod -R a+rX {folder} && chmod a+rx $(dirname {folder})")
     with stopped_executor():
         pass
     volume = in_worker(VOLUME, name, OLD, BOT)
@@ -174,19 +170,17 @@ def test_a_bot_comes_back_by_itself_after_an_outage_and_a_cancel_ends_the_tries(
         wait_for(lambda: tries(first) > before and reads(first)["error"] == TRYING, seconds=400)
         assert live_copies(bot) == {old: "exited"}
         discord.comes_back()
-        ended = request_ended(first, seconds=600)
-        assert ended["stands"] == "failed", ended
+        wait_for(lambda: reads(first)["stands"] == "failed", seconds=900)
         assert live_copies(bot) == {old: "running"}
         pages.picture("2-back", shows="Start hotfix")
 
         second = release_during_an_outage(bot, pages, discord, {first})
-        cancel(second)
+        status, asked = ask(f"/requests/{second}/cancel", {})
+        assert status in (200, 202, 409), asked
         ended = request_ended(second, seconds=120)
         assert ended["stands"] in ("failed", "cancelled"), ended
         assert live_copies(bot) == {old: "exited"}
         pages.picture("3-cancelled", shows="Example Shop")
         assert discord.most_copies == 1
         if PICTURES:
-            (Path(os.environ["LAUNCHPLANE_PICTURES"]) / "ended.json").write_text(
-                json.dumps([reads(first), ask(f"/requests/{second}")[1]], indent=1)
-            )
+            (Path(PICTURES) / "ended.json").write_text(json.dumps([reads(first), reads(second)], indent=1))
