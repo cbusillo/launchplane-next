@@ -165,6 +165,14 @@ def ask(line: Line, question: Path) -> str:
     )
 
 
+def took(line: Line, number: str, choice: str, message: int) -> str:
+    answer = line.post("took", {"question": int(number.upper().removeprefix("Q")), "choice": choice, "message": message})
+    return (
+        f"{answer['number']} now shows: I took that as {answer['reading']}. That is your reading, not Chris's decision.\n"
+        "Go on only with what can be undone. Chris still confirms or corrects it, and you hear which."
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Talk with Chris through this session's Launchplane chat.")
     parser.add_argument("--settings", type=Path, default=os.environ.get("LAUNCHPLANE_SEAT_CHAT"))
@@ -172,6 +180,10 @@ def main() -> int:
     commands.add_parser("wait", help="Run in the background. Ends when Chris writes in Launchplane, and prints it.")
     commands.add_parser("open", help="Show which questions are still open.")
     commands.add_parser("ask", help="File a question and get its number.").add_argument("question", type=Path)
+    take = commands.add_parser("took", help="Show Chris how you took a message that did not settle a question by itself.")
+    take.add_argument("question", help="Its number, such as Q1789.")
+    take.add_argument("choice", help="The choice you took it for, exactly as the question names it.")
+    take.add_argument("message", type=int, help="The number in the message's own mark, launchplane-message:NUMBER:...")
     options = parser.parse_args()
     if not options.settings:
         parser.error("Name the settings file with --settings or LAUNCHPLANE_SEAT_CHAT.")
@@ -181,6 +193,8 @@ def main() -> int:
             said = wait(line)
         elif options.command == "ask":
             said = ask(line, options.question)
+        elif options.command == "took":
+            said = took(line, options.question, options.choice, options.message)
         else:
             said = shown(line.look() | {"messages": []})
     except (RefusedError, OSError, ValueError) as error:
