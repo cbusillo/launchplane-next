@@ -3,12 +3,13 @@ import os
 import re
 import subprocess
 import sys
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlencode, urlsplit
 
-from playwright.sync_api import BrowserContext, Error, Page, TimeoutError, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Error, Page, TimeoutError, sync_playwright
 
 from .screenshot_view import READY, VIEWPORTS, context_for
 
@@ -27,7 +28,8 @@ Look at a page yourself before you send the Director its link:
 2. uv run python -m tests.screenshot_copy ADDRESS --output FOLDER
    ADDRESS is a page on Launchplane's Testing, or on a preview: https://pr-NUMBER.launchplane-preview.shinycomputers.com/odoo/...
    FOLDER is your task's private evidence folder.
-3. Open the three pictures it names: a computer, a phone and dark mode. Look for what a person would trip over.
+3. Open the pictures it names: a computer, a phone, an iPad upright and sideways, and dark mode.
+   The Director mostly works on an iPad. Look for what a person would trip over.
 4. The pictures show real names and tickets. Never post them, and delete them when you're done.
 
 If the Keychain asks for permission, stop. Only the Director answers that.
@@ -105,6 +107,31 @@ def follow_device_colors(context: BrowserContext, origin: str) -> None:
     ask(context, f"{origin}/web/dataset/call_kw/res.users/write", model="res.users", method="write", args=change, kwargs={})
 
 
+# Both sessions would outlive the browser: the copy's and the sign-in server's.
+def sign_out(context: BrowserContext, origin: str) -> None:
+    ending = context.request.post(f"{origin}/web/session/destroy", data={"jsonrpc": "2.0", "method": "call", "params": {}})
+    page = context.new_page()
+    page.goto(f"{SIGN_IN}flows/-/default/invalidation/")
+    with suppress(TimeoutError):
+        page.wait_for_load_state("networkidle", timeout=10_000)
+    if not ending.ok or context.request.get(f"{SIGN_IN}api/v3/core/users/me/").ok:
+        raise RuntimeError("The agent could not be signed out. Any picture named above is fine.")
+
+
+@contextmanager
+def signed_in(browser: Browser, origin: str, path: str) -> Generator[str]:
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        sign_in(page, origin, path)
+        page.close()
+        follow_device_colors(context, origin)
+        yield next(cookie["value"] for cookie in context.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    finally:
+        sign_out(context, origin)
+        context.close()
+
+
 def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path]:
     # With either of these set, Playwright would print every step, the password with it.
     for name in ("DEBUG", "DEBUGP"):
@@ -114,12 +141,7 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
     taken: list[Path] = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
-        try:
-            signed_in = browser.new_context()
-            sign_in(signed_in.new_page(), origin, path)
-            session = next(cookie["value"] for cookie in signed_in.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
-            follow_device_colors(signed_in, origin)
-            signed_in.close()
+        with signed_in(browser, origin, path) as session:
             for variant in VIEWPORTS:
                 context = context_for(browser, origin, variant)
                 context.add_cookies([{"name": "session_id", "value": session, "url": origin}])
@@ -138,8 +160,7 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
                 page.screenshot(path=picture, animations="disabled")
                 taken.append(picture)
                 context.close()
-        finally:
-            browser.close()
+        browser.close()
     return taken
 
 

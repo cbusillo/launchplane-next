@@ -7,12 +7,14 @@ import pytest
 from playwright.sync_api import Page, sync_playwright
 
 from tests import screenshot_copy
+from tests.screenshot_view import VIEWPORTS
 
 COPY = "https://pr-7.launchplane-preview.shinycomputers.com"
 FIRST = '<input name="uidField"><button onclick="{done}">Continue</button>'
 SECOND = """<ak-stage-password><input type="password"></ak-stage-password>
 <button onclick="if (document.querySelector('input').value === 'fixture-only') {{ {done} }}">Log in</button>"""
 HOME = "/odoo/launchplane-home"
+SIGN_OUT, WHO = "/flows/-/default/invalidation/", "/api/v3/core/users/me/"
 # A page of the copy itself, whose own No must stay unpressed.
 NO_BUTTON = """<body><button onclick="location.href='/pressed'">No</button></body>"""
 Site = Callable[[dict[str, str]], str]
@@ -28,15 +30,24 @@ def page() -> Generator[Page]:
         browser.close()
 
 
+@pytest.fixture
+def visited() -> list[str]:
+    return []
+
+
 # Serves each path as a page, or as a redirect when it holds an address. The callback signs in, and Home needs that.
 @pytest.fixture
-def site() -> Generator[Site]:
+def site(visited: list[str]) -> Generator[Site]:
     servers: list[ThreadingHTTPServer] = []
 
     def serve(pages: dict[str, str]) -> str:
         class Answer(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 place = self.path.partition("?")[0]
+                visited.append(place)
+                if place == WHO and SIGN_OUT in visited:
+                    self.send_error(403)
+                    return
                 signed_out = place == HOME and "session_id=signed-in" not in self.headers.get("Cookie", "")
                 body = "/web/login" if signed_out else pages.get(place, NO_BUTTON)
                 moved = body.startswith(("http", "/"))
@@ -48,6 +59,7 @@ def site() -> Generator[Site]:
                 self.wfile.write(b"" if moved else body.encode())
 
             def do_POST(self) -> None:
+                visited.append(self.path)
                 self.rfile.read(int(self.headers["Content-Length"]))
                 self.send_response(200)
                 self.end_headers()
@@ -83,25 +95,25 @@ def copy(site: Site, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 
 
 def test_the_agent_signs_in_and_the_pictures_never_show_or_print_the_password(
-    copy: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    copy: dict[str, str], visited: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     for name in ("DEBUG", "DEBUGP"):
         monkeypatch.setenv(name, "pw:*")
     copy[HOME] = NO_BUTTON.replace("<body>", "<body><link href='/assets_web_dark.css'>")
     taken = screenshot_copy.take_pictures(copy["origin"], f"{HOME}?token=private", "button", tmp_path)
-    assert [picture.name for picture in taken] == [
-        f"127-odoo-launchplane-home-{variant}.png" for variant in ("desktop", "phone", "dark")
-    ]
+    assert [picture.name for picture in taken] == [f"127-odoo-launchplane-home-{variant}.png" for variant in VIEWPORTS]
     assert all(picture.stat().st_size for picture in taken)
+    assert {"/web/session/destroy", SIGN_OUT} <= set(visited), "The agent stayed signed in."
     said = capfd.readouterr()
     assert "fixture-only" not in said.out + said.err
 
 
-def test_a_page_that_opens_another_one_gives_no_picture(copy: dict[str, str], tmp_path: Path) -> None:
+def test_a_page_that_opens_another_one_gives_no_picture(copy: dict[str, str], visited: list[str], tmp_path: Path) -> None:
     copy["/odoo/gone"] = "/odoo/other"
     with pytest.raises(RuntimeError, match="/odoo/gone opened /odoo/other instead"):
         screenshot_copy.take_pictures(copy["origin"], "/odoo/gone", "button", tmp_path)
     assert not list(tmp_path.iterdir())
+    assert {"/web/session/destroy", SIGN_OUT} <= set(visited), "The agent stayed signed in."
 
 
 def test_a_refused_agent_is_told_so(copy: dict[str, str], page: Page) -> None:
