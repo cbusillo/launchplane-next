@@ -118,7 +118,10 @@ server {
         if ($http_authorization = "Bearer person-key") { return 403; }
         return 401;
     }
-    location / { return 200 "$request_method $request_uri host=$host cookie=[$http_cookie] key=[$http_authorization]"; }
+    location / {
+        add_header Set-Cookie "session_id=nobody";
+        return 200 "$request_method $request_uri host=$host cookie=[$http_cookie] key=[$http_authorization]";
+    }
 }
 """
 QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
@@ -231,16 +234,19 @@ def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tm
         *("/launchplane/static/app/icon.svg", "/scoped_app_icon_png?app_id=web"),
     ]
     calls = [
-        *(call_door("GET", f"{path}?debug=1", cookie="session_id=person") for path in files),
+        *(call_door("GET", f"{path}?debug=1", cookie="session_id=person").replace("-s", "-s -D /dev/stderr", 1) for path in files),
         *(call_door("GET", path) for path in beside),
         call_door("POST", "/favicon.ico"),
     ]
-    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls)).stdout.splitlines()
-    answers = [line for line in said if re.search(r" \d{3}$", line)]
+    door = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls))
+    answers = [line for line in door.stdout.splitlines() if re.search(r" \d{3}$", line)]
 
     assert answers[: len(files)] == [f"GET {path} host={SITE} cookie=[] key=[] 200" for path in files.values()]
     assert {line.rpartition(" ")[2] for line in answers[len(files) : -1]} <= {"401", "404"}
     assert answers[-1].endswith("405")
+    # A new sign-in cookie here would sign the person out.
+    assert door.stderr.count("HTTP/1.1 200") == len(files)
+    assert "set-cookie" not in door.stderr.lower()
 
 
 def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:

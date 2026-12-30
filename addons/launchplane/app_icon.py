@@ -46,4 +46,4 @@ class AppManifest(WebManifest):
     )
     def app_icon(self, name: str) -> http.Response:
         icon = Path(file_path(f"{app_folder()}/{name}")).read_bytes()
-        return http.Response(icon, content_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+        return http.Response(icon, content_type="image/png")
