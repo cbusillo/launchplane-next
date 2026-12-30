@@ -36,7 +36,7 @@ from .merges import note_title
 from .models import data_health
 from .moves import Moves, cancel_request
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import is_director
+from .people import is_director, who_is_needed
 from .production_secrets import worker_settings
 from .release_box import failed_build, is_going
 from .release_reviews import bullets
@@ -387,9 +387,12 @@ class SiteUpdate(models.Model):
         for row in self:
             job, site = cast(MoveRequest, row), row["product_id"]
             row.site_state = False if job.stands == Stands.DONE else str(job.stands).capitalize()
-            if is_going(job):
-                needed = job.needs_operator and recovery.who_is_needed(self.env, job.next_actor)
-                row.site_state = needed or "Working"
+            # A Client reads this list too, and nobody tells them who does the work.
+            stuck = job.stands in recovery.ACTIVE and job.needs_operator and is_director(self.env)
+            if stuck and (needed := who_is_needed(self.env, job.next_actor)):
+                row.site_state = needed
+            elif is_going(job):
+                row.site_state = "Working"
             if job.work == Work.RESTART and recovery.restart_state(job) == "stuck":
                 row.site_state = "Stuck"
             elif row.id and row.id == site["site_running"]:
