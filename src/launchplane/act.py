@@ -285,7 +285,7 @@ class ReleaseRecoveryWaiting(NeedsOperator):
     pass
 
 
-class StorageUnread(Exception):
+class StorageUnreadError(Exception):
     pass
 
 
@@ -1417,13 +1417,13 @@ class Lanes:
     def read_data(self, found: DataSet) -> DataSet:
         read = self.host.inspect_data(found)
         if read.storage_error:
-            raise StorageUnread(updating.storage_problem(read))
+            raise StorageUnreadError(updating.storage_problem(read))
         return read
 
     def decide_release(self, move: plan.Move, cancel: Cancel | None) -> updating.Decided:
         try:
             step = updating.decide(move, cancel, self.read_data)
-        except StorageUnread as error:
+        except StorageUnreadError as error:
             return steps.Reread(str(error))
         if move.open_to_new_writes and isinstance(step, steps.EditRoute) and step.to == BACK_SOON:
             failure = move.lane.web_address_failure

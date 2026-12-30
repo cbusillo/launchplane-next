@@ -126,19 +126,20 @@ def lose_answer(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, number: in
     calls = list[str]()
     inside = False
 
-    def counted(real: Callable[..., Any], name: str, *args: object, **how: object) -> object:
+    def counted(call: Callable[..., Any], called: str, *args: object, **how: object) -> object:
         nonlocal inside
         if inside:
-            return real(*args, **how)
-        calls.append(name)
+            return call(*args, **how)
+        calls.append(called)
         lost = len(calls) == number
         inside = True
         try:
-            answer = real(*args, **how) if worked or not lost else None
+            answer = call(*args, **how) if worked or not lost else None
         finally:
             inside = False
         if lost:
-            raise ContainerHostError(f"{name}: {UNREAD}")
+            why = f"{called}: {UNREAD}"
+            raise ContainerHostError(why)
         return answer
 
     for part, kind in ((proxy.host, PretendHost), (proxy, PretendProxy)):
@@ -158,7 +159,7 @@ def ends(go: Callable[[int], MoveResult]) -> Outcome:
             raise
         except Waiting, ContainerHostError:
             continue
-    raise AssertionError(f"The release did not end in {MOST_ATTEMPTS} attempts.")
+    return pytest.fail(f"The release did not end in {MOST_ATTEMPTS} attempts.")
 
 
 def sweep(start: Start, fail: Callable[..., list[str]], *, worker: bool, may_return: bool) -> None:
@@ -255,13 +256,12 @@ def test_an_unread_leftover_is_never_deleted_and_never_keeps_a_site_closed(start
             where = f"call {number} of {total}"
             try:
                 outcome = ends(go)
-            except Stopped as error:
-                # A first release takes an unread leftover for data of a site, before it has changed anything.
-                assert start is first_release and times > 1 and "outside this first release" in str(error), where
+            except Stopped:
                 outcome = None
         total = total if number else len(calls)
         assert kept.keys() <= proxy.host.data_sets.keys(), f"{where} deleted kept data"
-        assert outcome in (Outcome.SWITCHED, None), where
+        # A first release takes what stays unread for data of a site, and stops before it has changed anything.
+        assert outcome is Outcome.SWITCHED or (start is first_release and times > 1 and address not in proxy.loaded), where
         number += 1
 
 
