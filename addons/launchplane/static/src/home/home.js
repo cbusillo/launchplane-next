@@ -162,12 +162,19 @@ class HomeRows extends KanbanRenderer {
             }
         });
         const timer = window.setInterval(() => this.update(), 1000);
-        // The next tick refreshes, so a burst of progress costs one read.
-        const unsubscribe = usePlugin(BusPlugin).subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; });
+        const bus = usePlugin(BusPlugin);
+        const unsubscribe = [
+            // The next tick refreshes, so a burst of progress costs one read.
+            bus.subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; }),
+            bus.subscribe("launchplane.wake", (since) => {
+                this.home.oldestWake = since;
+                this.wakeTold = clock();
+            }),
+        ];
         onWillDestroy(() => {
             window.clearInterval(timer);
             this.attached = [];
-            unsubscribe();
+            unsubscribe.forEach((stop) => stop());
         });
         onMounted(() => this.refresh());
     }
@@ -185,8 +192,6 @@ class HomeRows extends KanbanRenderer {
         }
         if (!this.refreshing && waited >= READ_EVERY) {
             void this.refresh();
-        } else if (!this.refreshing) {
-            void this.pollWake();
         }
     }
 
@@ -214,30 +219,8 @@ class HomeRows extends KanbanRenderer {
         this.home.now = clock();
     }
 
-    async pollWake() {
-        if (this.pollingWake || this.home.loading || this.home.failed) {
-            return;
-        }
-        this.pollingWake = true;
-        const received = this.home.received;
-        try {
-            const wake = await this.orm.call("launchplane.product", "home_wake");
-            if (received === this.home.received) {
-                this.home.oldestWake = wake;
-            }
-        } catch {
-            if (received === this.home.received) {
-                this.home.oldestWake = null;
-            }
-        } finally {
-            this.pollingWake = false;
-        }
-    }
-
     get oldestWake() {
-        return this.home.oldestWake === null
-            ? "Unknown"
-            : this.home.oldestWake ? humanAge(this.age(this.home.oldestWake)) : "";
+        return this.home.oldestWake ? humanAge(this.age(this.home.oldestWake)) : "";
     }
 
     async refresh() {
@@ -260,7 +243,10 @@ class HomeRows extends KanbanRenderer {
             this.home.rows = data.rows;
             this.home.questions = data.questions;
             this.home.canEndHolds = data.canEndHolds;
-            this.home.oldestWake = data.oldestWake || "";
+            // A slow answer doesn't undo what a message said after it was asked for.
+            if (!(this.wakeTold >= attempt.at)) {
+                this.home.oldestWake = data.oldestWake || "";
+            }
             this.home.copied = data.copied;
             this.home.at = Date.parse(data.at);
             // Counted from the question, so a slow answer never makes a check look newer.
