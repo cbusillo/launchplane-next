@@ -149,8 +149,18 @@ class Turns(NamedTuple):
     floor: int
 
 
-def whose_turn(director: int | None, reply: int | None, reading: int | None, answered: int | None, withdrawn: int | None) -> Turns:
+def whose_turn(
+    director: int | None,
+    reply: int | None,
+    reading: int | None,
+    answered: int | None,
+    withdrawn: int | None,
+    replaced: bool = False,
+) -> Turns:
     director, reply, reading = director or 0, reply or 0, reading or 0
+    if replaced:
+        # He can't confirm a reading here any more, but the seat did respond.
+        reply, reading = max(reply, reading), 0
     settled = answered or withdrawn
     if settled:
         if director > max(settled, reply, reading):
@@ -163,8 +173,8 @@ def whose_turn(director: int | None, reply: int | None, reading: int | None, ans
     return Turns("you", max(reply, reading), director)
 
 
-# Message ids order the conversation: a decision and a seat's reading each log a line. A reading does not count while
-# the answer to another question replaces this one.
+# Message ids order the conversation: a decision and a seat's reading each log a line. The last column says whether the
+# answer to another question replaces this one.
 LATEST_MESSAGES = """
 SELECT q.id,
        (SELECT max(m.id) FROM mail_message m
@@ -173,14 +183,14 @@ SELECT q.id,
        (SELECT max(m.id) FROM mail_message m
          WHERE m.model = 'launchplane.question' AND m.res_id = q.id AND m.message_type = 'comment'
            AND m.author_id = u.partner_id),
-       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'proposed'
-           AND NOT EXISTS (
-               SELECT FROM launchplane_decision older
-                 JOIN launchplane_decision newer ON newer.overturned_id = older.id AND newer.state = 'decided'
-                WHERE older.question_id = q.id AND NOT EXISTS (
-                    SELECT FROM launchplane_decision later WHERE later.predecessor_id = newer.id AND later.state = 'decided'))),
+       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'proposed'),
        (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'decided'),
-       q.withdrawn_message_id
+       q.withdrawn_message_id,
+       EXISTS (
+           SELECT FROM launchplane_decision older
+             JOIN launchplane_decision newer ON newer.overturned_id = older.id AND newer.state = 'decided'
+            WHERE older.question_id = q.id AND NOT EXISTS (
+                SELECT FROM launchplane_decision later WHERE later.predecessor_id = newer.id AND later.state = 'decided'))
   FROM launchplane_question q
   JOIN res_users u ON u.id = q.create_uid
  WHERE %s IS NULL OR q.id = ANY(%s)
@@ -296,9 +306,9 @@ class Question(models.Model):
             return {}
         for model in ("mail.message", "launchplane.decision", "launchplane.question"):
             self.env[model].flush_model()
-        query = SQL(LATEST_MESSAGES, ids, ids)
+        found: object = self.env.execute_query(SQL(LATEST_MESSAGES, ids, ids))  # pyright: ignore[reportUnknownMemberType]
         # noinspection PyUnnecessaryCast
-        rows = cast(list[tuple[int, int | None, int | None, int | None, int | None, int | None]], self.env.execute_query(query))  # pyright: ignore[reportUnknownMemberType]
+        rows = cast(list[tuple[int, int | None, int | None, int | None, int | None, int | None, bool]], found)
         return {row[0]: whose_turn(*row[1:]) for row in rows}
 
     def _decisions(self, state: str) -> list[Decision]:

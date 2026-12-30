@@ -412,7 +412,7 @@ class TestDecisions(TransactionCase):
         self.assertEqual(self._waiting_on(self.question), "you")
         self._press_seen(newer, "action_choose", 0)
         self.env.invalidate_all()
-        self.assertNotEqual(self._waiting_on(self.question), "you")
+        self.assertEqual(self._waiting_on(self.question), "answered")
         self.assertFalse(self.question["reading_id"])
         self._press_seen(newer, "action_choose", 1, changing=True)
         self.env.invalidate_all()
