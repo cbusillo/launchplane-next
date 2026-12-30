@@ -70,13 +70,18 @@ env["launchplane.request"].create({
 env.cr.commit()
 print(json.dumps(True))
 """
-# Stands in for Discord: while it is up, every running copy hears from it. It also counts the live copies.
+# Stands in for Discord: while it is up, every running copy hears from it. A stopped copy forgets what it heard, as a bot
+# that starts again has to connect first. It also counts the live copies.
 DISCORD = """
+echo '{"status":"down"}' > /tmp/NAME.down
 ok='{"status":"ok","components":{"discord":{"status":"ok","gateway":{"reason":"recent_ack"}}}}'
 while :; do
     if [ -e /tmp/NAME.up ]; then says=$ok; else says='{"status":"down"}'; fi
     for copy in $(docker ps -q --filter label=launchplane.product=NAME); do
         printf %s "$says" | docker exec -i "$copy" sh -c 'cat > /usr/local/apache2/htdocs/heartbeat' 2>/dev/null
+    done
+    for copy in $(docker ps -aq --filter label=launchplane.product=NAME --filter status=exited); do
+        docker cp -q /tmp/NAME.down "$copy:/usr/local/apache2/htdocs/heartbeat" 2>/dev/null
     done
     docker ps -q --filter label=launchplane.product=NAME --filter label=launchplane.lane=production | wc -l >> /tmp/NAME.copies
     sleep 0.5
