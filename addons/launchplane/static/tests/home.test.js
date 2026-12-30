@@ -92,18 +92,15 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
 
     wake = at.toISOString();
     clock = 1000;
-    await advanceTime(1000);
-    await advanceFrame();
+    await settle(1);
     expect(".lp_home_wake").toHaveText(/just now/);
 
     clock = 61000;
-    await advanceTime(1000);
-    await advanceFrame();
+    await settle();
     expect(".lp_home_wake").toHaveText(/1 min ago/);
 
     wake = "";
-    await advanceTime(1000);
-    await advanceFrame();
+    await settle();
     expect(".lp_home_wake").toHaveCount(0);
 });
 
