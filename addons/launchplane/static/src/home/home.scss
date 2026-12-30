@@ -106,8 +106,8 @@
         .o_form_view, .o_content, .o_form_renderer, .o_kanban_renderer { height: auto; min-height: 0; padding: 0; overflow: visible; background: none; }
         .o_form_sheet_bg, .o_form_sheet { min-height: 0; max-width: none; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; font-size: 13px; }
         .o_form_sheet { display: grid; gap: 12px; > * { margin: 0 !important; } > div:not(:has(*)) { display: none; } > .d-flex { flex-wrap: wrap; strong { flex: none; } } }
-        .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: $lp-control-radius; font-size: 13px; font-weight: 600; }
-        .btn:not(.btn-primary, .btn-link) { border: 1px solid var(--lp-border); background: transparent; color: var(--lp-text); }
+        .btn:not(.o_arrow_button) { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: $lp-control-radius; font-size: 13px; font-weight: 600; }
+        .btn:not(.btn-primary, .btn-link, .o_arrow_button) { border: 1px solid var(--lp-border); background: transparent; color: var(--lp-text); }
         // One blue button per row.
         .lp_home_box:has([name="action_go_back"], [name="action_retry_rollback"], [name="action_hotfix"]) ~ div .btn-primary { border: 1px solid var(--lp-border); background: transparent; color: var(--lp-text); }
     }
@@ -201,7 +201,7 @@
         .lp_home_grid { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px !important; }
         summary .lp_home_grid { min-height: 48px; }
 
-        .o_widget_launchplane_home_site { padding: 0 12px 12px; .btn { flex: 1 1 120px; min-height: 44px; } --lp-title: 10px; }
+        .o_widget_launchplane_home_site { padding: 0 12px 12px; .btn:not(.o_arrow_button) { flex: 1 1 120px; min-height: 44px; } --lp-title: 10px; }
         .lp_home_facts > :last-child { display: flex; flex-wrap: wrap; gap: 0 16px !important; > :first-child { flex-basis: 100%; } .o_cell { border: 0 !important; } }
 
         .lp_home_product {
