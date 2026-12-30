@@ -13,6 +13,7 @@ from odoo.tools import SQL, format_date, html2plaintext, plaintext2html
 from odoo.tools.misc import format_datetime
 from pydantic import BaseModel, ConfigDict, Field
 
+from launchplane.instance import is_test_copy
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
@@ -286,7 +287,7 @@ class Question(models.Model):
         from .operations import OperationsUnavailable, call_operation
         from .rollback import signed_in_director
 
-        if not http.request or not signed_in_director():
+        if not http.request or not signed_in_director() or is_test_copy():
             return {"reminders": [], "unavailable": False}
         try:
             answer = call_operation(self.env, "store_odoo_secrets", {"action": "reminders"}, seconds=20)

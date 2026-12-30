@@ -540,14 +540,20 @@ test("a copy keeps its sites up as they were, however long it stays open", async
     const at = "2026-12-04T18:00:00Z";
     let clock = 0;
     let answers = true;
+    const copy = { ...twoServers(at), copied: "Dec 4 at 1:00 PM ET", hosts: [] };
+    Object.assign(copy.rows[0], { previews: [], preview: { label: "" }, testing: { label: "" }, production: { label: "Healthy", observed: at, checked: at } });
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_dashboard", () => answers ? { ...twoServers(at), copied: "Dec 4 at 1:00 PM ET", hosts: [] } : new Promise(() => {}));
+    onRpc("launchplane.product", "home_dashboard", () => answers ? copy : new Promise(() => {}));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     const up = '.lp_home_product [data-column="Live site"] .lp_home_status[data-tone="healthy"]';
     const shown = queryAll(up).length;
     expect(shown).toBeGreaterThan(0);
-    expect(".lp_home_held").toHaveText("Copied from the live site Dec 4 at 1:00 PM ET");
+    expect(".lp_home_held").toHaveText(/^Copied from the live site Dec 4 at 1:00 PM ET/);
+    for (const { textContent: reading } of queryAll(".lp_home_product:first .lp_home_reading")) {
+        expect(reading).not.toMatch(/ago|just now|—/);
+    }
+    expect('.lp_home_product:first [data-column="Live site"]').toHaveText(/checked Dec 4/);
     expect(".lp_home_tiles").toHaveText(/Live sites/);
 
     // A slow refresh must not make the copy look old.
