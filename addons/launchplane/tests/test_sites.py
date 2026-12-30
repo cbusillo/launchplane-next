@@ -204,7 +204,6 @@ class TestSites(TransactionCase):
                 self.sites,
                 call_operation=MagicMock(return_value=reply),
                 is_director_session=MagicMock(return_value=True),
-                production_backup_host=MagicMock(side_effect=lambda site: host if site == self.site else None),
                 default_host_record=MagicMock(return_value=host.browse()),
             ):
                 lines.append(self.sites.last_backup(self.site, None))
@@ -226,7 +225,6 @@ class TestSites(TransactionCase):
                 self.sites,
                 read_guest_backup=asked,
                 is_director_session=MagicMock(return_value=director),
-                production_backup_host=MagicMock(return_value=own),
                 default_host_record=MagicMock(return_value=default),
             ):
                 shown.append(self.site.id in self.site.home_backups(own.id))

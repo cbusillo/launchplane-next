@@ -241,8 +241,9 @@ class Site(models.Model):
         if not is_director_session(self.env) or host == default_host_record(self.env):
             return {}
         lanes = records(self.env, LaneRegistration).search([("host_id", "=", host.id), ("name", "=", "production")])
-        here = fields.Domain("host_id", "=", host.id) | fields.Domain("id", "in", lanes["product_id"].ids)
-        live = records(self.env, Product).search(here & fields.Domain("production_use", "=", LIVE))
+        live = records(self.env, Product).search(
+            [("production_use", "=", LIVE), "|", ("host_id", "=", host.id), ("id", "in", lanes["product_id"].ids)]
+        )
         backups = {site.ids[0]: read_guest_backup(site) for site in live if production_backup_host(site) == host}
         return {site: backup | {"backup_reason": f"{backup['backup_reason']}."} for site, backup in backups.items() if backup}
 
