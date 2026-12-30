@@ -15,6 +15,8 @@ from tests.bed import (
     let_go,
     move_lane,
     needs_test_bed,
+    odoo_directory,
+    on_control,
     on_scratch,
     request_ended,
     stopped_executor,
@@ -81,7 +83,13 @@ class SitePage:
             expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
         except AssertionError:
             if PICTURES:
+                details = page.get_by_text("See technical details")
+                if details.count():
+                    details.last.click()
                 page.screenshot(path=Path(PICTURES) / "unexpected.png")
+                (Path(PICTURES) / "unexpected.txt").write_text(page.locator("body").inner_text())
+                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
+                (Path(PICTURES) / "odoo.log").write_text(log)
             raise
         return page
 
