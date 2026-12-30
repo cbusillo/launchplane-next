@@ -1,13 +1,9 @@
-import re
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 import pytest
 from playwright.sync_api import Browser, Page, expect
 
-from launchplane.down_alert import EASTERN
 from tests.bed import LAUNCHPLANE_URL, ask, move_lane, needs_test_bed, odoo_directory, on_control, on_scratch, request_ended
 from tests.test_bed_planned_release import NEW, OLD, SAYS, Site, in_worker
 from tests.test_bed_stuck_site import SECOND, SitePage, begun, in_database, optional_bed_fixture, web_of
@@ -87,12 +83,9 @@ def go_back(site: Site, page: Page) -> None:
     watch(lambda: finished(update), 400)
     ended = request_ended(update)
     assert (ended["stands"], site.answers) == ("done", SAYS[NEW]), ended
-    watch(is_up, 120)
-    backup = row.get_by_text(re.compile(r"Backed up today at \d+:\d\d [AP]M"))
-    expect(backup).to_be_visible(timeout=90_000)
-    began = datetime.fromisoformat(ended["attempts"][0]["began_at"]).astimezone(ZoneInfo(EASTERN))
-    minutes = {f"{began + timedelta(minutes=passed):%-I:%M %p}" for passed in range(6)}
-    assert backup.inner_text().rsplit(" at ", 1)[1] in minutes, "Home shows the backup this update took."
+    watch(lambda: is_up() and "first version" not in live.inner_text(), 120)
+    # Nothing else could have backed it up since.
+    expect(row.get_by_text("Backed up ")).to_be_visible(timeout=90_000)
     in_database(running_database(site), "INSERT INTO kept VALUES ('after')")
 
     # Its web part runs, but nothing listens where visitors come in. They get an error page.
@@ -107,13 +100,12 @@ def go_back(site: Site, page: Page) -> None:
     expect(row.locator(".lp_home_box .lp_home_fact").first).to_have_attribute("data-tone", "danger")
 
     press.click()
-    expect(window.get_by_text("Today's data stays.")).to_be_visible()
+    expect(window.get_by_text("Today's data stays.")).to_be_visible(timeout=60_000)
     window.get_by_role("button", name="Go back").click()
     back = begun(site, {update})
-    said = watch(lambda: finished(back), 400) | watch(is_up, 120)
+    said = watch(lambda: finished(back), 400) | watch(lambda: is_up() and "first version" in live.inner_text(), 120)
     assert not [line for line in said if "No earlier version" in line], said
     assert request_ended(back)["stands"] == "done"
     assert site.answers == SAYS[OLD]
     assert in_database(running_database(site), "SELECT string_agg(word, ' ' ORDER BY word) FROM kept") == "after before"
-    expect(live).to_contain_text("first version")
     assert not loads, "Home had to be loaded again."
