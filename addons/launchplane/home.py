@@ -991,7 +991,7 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
-    if production["label"] == Outcome.DOWN and public and public.outcome == Outcome.DOWN and public.previous_observed:
+    if production["label"] == Outcome.DOWN and public and check_surface(public).label == Outcome.DOWN and public.previous_observed:
         # When it went down says more than when it was last looked at.
         production = production | {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
     preview = {"lane": "preview", "label": "", "reason": ""}

@@ -1721,7 +1721,7 @@ class TestHome(TransactionCase):
         self.assertEqual(stuck["request"]["id"], wake.id)
         self.assertEqual(stuck["url"], paused["url"])
 
-    def test_a_private_bot_has_no_site_link(self) -> None:
+    def test_a_private_bot_has_no_site_link_and_says_how_long_it_has_been_down(self) -> None:
         product = self._product("private-bot")
         product.write({"description": {"single_instance": True, "health_path": "/health", "port": 8787}})
         observed = LaneAnswer(
@@ -1751,8 +1751,26 @@ class TestHome(TransactionCase):
         )
         testing = home.LaneCheck(observed, address, None, datetime.now(UTC), serving=True, paused=False)
         state = home.Observed(checks={(product.ids[0], "testing"): testing})
-        row = home.product_row(product, state, {}, {}, {}, {}, lane_models.DataHealth(False, "", ""), None)
+        data = lane_models.DataHealth(False, "", "")
+        row = home.product_row(product, state, {}, {}, {}, {}, data, None)
         self.assertFalse(row["testing"]["url"])
+
+        now = datetime.now(UTC)
+        down = replace(testing, address=address.model_copy(update={"answers": False}), at=now)
+        state = home.Observed(checks={(product.ids[0], "production"): down})
+        naive = now.replace(tzinfo=None, microsecond=0)
+        saved = {"product_id": product.id, "address": "https://down.example", "health_path": "/", "outcome": "Down", "latest": True}
+        check = self.env["launchplane.public.check"].create(
+            [saved | {"observed": naive, "previous_observed": naive - timedelta(hours=9)}]
+        )
+        for seen, since in ((naive, naive - timedelta(hours=9)), (naive - timedelta(hours=8), now.replace(tzinfo=None))):
+            check["observed"] = seen
+            live = home.product_row(product, state, {}, {}, {}, {}, data, cast(home.PublicCheck, check))["production"]
+            self.assertEqual(
+                (live["label"], live["checked"]),
+                ("Down", since.replace(tzinfo=UTC).isoformat()),
+                "Only an outage still going on tells when it began.",
+            )
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)
