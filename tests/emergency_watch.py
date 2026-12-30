@@ -1,4 +1,4 @@
-"""Leaves a release stuck: ends its driver the first time the server is seen at the named point."""
+"""Ends a release's driver the first time the server is seen at the named point. Unless told "goes-on", it stays ended."""
 
 import json
 import subprocess
@@ -34,7 +34,8 @@ def main() -> None:
             sys.exit("The release never got there.")
         time.sleep(0.05)
     subprocess.run(["/usr/bin/docker", "kill", DRIVER], check=False)  # noqa: S603
-    subprocess.run(["/usr/bin/systemctl", "stop", f"{DRIVER}.service"], check=True)  # noqa: S603
+    if sys.argv[2:] != ["goes-on"]:
+        subprocess.run(["/usr/bin/systemctl", "stop", f"{DRIVER}.service"], check=True)  # noqa: S603
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ install -d "$deploy/offline-backups"
 previous=$base
 receipt=
 index=300
-for name in steady mute repaired before-switch after-switch later last; do
+for name in steady mute repaired before-switch after-switch later last down-in-public cut-before cut-after; do
     index=$((index + 1))
     printf '%s\n' "$name" > emergency-fixture
     git add emergency-fixture
@@ -25,6 +25,7 @@ for name in steady mute repaired before-switch after-switch later last; do
     # This one serves well and can't release what comes after it.
     broken=true
     if [[ $name == mute ]]; then broken='echo "raise SystemExit(1)" > /opt/project/src/launchplane/control_entry.py'; fi
+    if [[ $name == down-in-public ]]; then broken="echo $(base64 -w0 tests/down_in_public.py) | base64 -d | /venv/bin/python -"; fi
     docker build -q --tag "$registry:$name" - <<DOCKERFILE
 FROM launchplane-control:$base
 USER root
