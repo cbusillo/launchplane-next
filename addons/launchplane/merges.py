@@ -1224,7 +1224,7 @@ def page_to_look_at(product: Product, number: int) -> str:
             note = client_note(host.change(number).body, keep_links=True)
     except GitHostError, ProductError:
         return "/"
-    return next((change.path for change in read_changes(note) if change.path), "/")
+    return next(filter(None, (change.path for change in read_changes(note))), "/")
 
 
 def first_line(note: str) -> str:

@@ -1224,7 +1224,7 @@ class TestPreviewReview(HttpCase):
     def test_open_preview_lands_on_the_page_the_change_names(self) -> None:
         login = "preview-look"
         review = self._review_fixture(login)
-        records(self.env, LaneRegistration).create({"product_id": review["product_id"].id, "name": f"preview-{CHANGE.number}"})
+        records(self.env, LaneRegistration).create([{"product_id": review["product_id"].id, "name": f"preview-{CHANGE.number}"}])
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         address = "pr-42.shop-preview.example.com"
         host = Mock(spec=MergeHost, identity=FIXTURE)
