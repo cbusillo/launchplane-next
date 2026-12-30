@@ -20,7 +20,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
-from githubkit.exception import RequestFailed
+from githubkit.exception import RequestError, RequestFailed
+from httpx import Request
 
 from launchplane import git_host
 from launchplane.down_alert import eastern_time
@@ -474,8 +475,10 @@ def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeyp
 
 
 def test_an_app_that_can_only_read_is_told_apart_from_a_git_host_that_did_not_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    for status, expected in ((422, CannotComment), (502, RequestFailed)):
-        monkeypatch.setattr("launchplane.git_host.app_client", MagicMock(side_effect=RequestFailed(MagicMock(status_code=status))))
+    token, comment = "/app/installations/1/access_tokens", "/repos/example/site/issues/7/comments"
+    for path, status, expected in ((token, 422, CannotComment), (token, 502, RequestError), (comment, 422, RequestError)):
+        failed = RequestFailed(MagicMock(status_code=status, raw_request=Request("POST", f"https://api.github.com{path}")))
+        monkeypatch.setattr("launchplane.git_host.app_client", MagicMock(side_effect=RequestError(failed)))
         with pytest.raises(expected):
             publish_preview_comment(REPOSITORY, 7, "Awake")
 

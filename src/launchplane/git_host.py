@@ -129,8 +129,7 @@ def publish_preview_comment(repository: str, number: int, body: str, *, create: 
     try:
         return write_preview_comment(repository, number, body, create=create)
     except GitHubException as error:
-        # GitHub's answer when an App asks for a right it was not given.
-        if refusal_status(error) == HTTPStatus.UNPROCESSABLE_ENTITY:
+        if refused_token(error):
             raise CannotComment(f"Launchplane's GitHub App can only read {repository}.") from None
         raise
 
@@ -683,9 +682,24 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
         yield MergeHost(client, RepositoryIdentity(repository=repository, repository_id=known_id))
 
 
-def refusal_status(error: GitHubException) -> int | None:
+def refusal_of(error: GitHubException) -> RequestFailed | None:
     refusal = error if isinstance(error, RequestFailed) else getattr(error, "exc", None)
-    return refusal.response.status_code if isinstance(refusal, RequestFailed) else None
+    return refusal if isinstance(refusal, RequestFailed) else None
+
+
+def refusal_status(error: GitHubException) -> int | None:
+    refusal = refusal_of(error)
+    return refusal.response.status_code if refusal else None
+
+
+# GitHub's answer when an App asks for a token with a right it was not given.
+def refused_token(error: GitHubException) -> bool:
+    refusal = refusal_of(error)
+    return bool(
+        refusal
+        and refusal.request.url.path.endswith("/access_tokens")
+        and refusal.response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    )
 
 
 @contextmanager
