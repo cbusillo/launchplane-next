@@ -1,13 +1,38 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime, click, waitForNone } from "@odoo/hoot-dom";
-import { Component, proxy, xml } from "@odoo/owl";
+import { advanceFrame, advanceTime, click, queryAllAttributes, queryOne } from "@odoo/hoot-dom";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
+import "@launchplane/recovery/recovery";
+
+class Site extends models.Model {
+    _name = "launchplane.product";
+    site_hold = fields.Char();
+    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2 }];
+    _views = {
+        // What Home works out for a row, without the real view's layout.
+        "kanban,launchplane.home_rows": /* language=XML */ `<kanban js_class="launchplane_home" can_open="0"><templates><t t-name="card">
+            <h2 t-if="site and site.heading" t-out="site.heading"/>
+            <details t-if="site" class="lp_home_product" t-att-data-product="site.name" t-att-data-state="site.state.label" t-att-open="site.open">
+                <summary>
+                    <span t-foreach="site.lanes" t-as="cell" t-key="cell.column" t-att-data-column="cell.column">
+                        <span class="lp_home_status" t-att-data-tone="cell.tone" t-out="cell.text or '—'"/> <span class="lp_home_reading"><t t-out="cell.what"/> <t t-out="cell.age"/></span>
+                    </span>
+                    <p t-foreach="site.holds" t-as="hold" t-key="hold.lane" class="lp_home_hold" t-att-data-lane="hold.lane"><t t-out="hold.text"/></p>
+                    <p t-foreach="site.waits" t-as="wait" t-key="wait.id" class="lp_home_wait" t-out="[wait.who, wait.place, wait.age, wait.heard].join()"/>
+                </summary>
+                <widget t-if="site.open" name="launchplane_home_site"/>
+            </details>
+        </t></templates></kanban>`,
+        "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/>
+            <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
+    };
+}
 
 defineMailModels();
+defineModels([Site]);
 
 test("an open Home tab stops trusting the backup report when the host reading expires", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
@@ -128,7 +153,8 @@ test("Home records another look when a tab is visible again for ten seconds", as
     onRpc("launchplane.product", "home_seen", ({ args }) => {
         expect(args).toEqual(["2026-12-04T18:00:00Z"]);
         looks++;
-        return null;
+        // The mock server takes null for no answer and fails the call.
+        return true;
     });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
@@ -159,11 +185,11 @@ test("Home records another look when a tab is visible again for ten seconds", as
     setHidden(true);
     await tick(55_000);
     setHidden(false);
-    await tick(64_000);
+    await tick(63_000);
     expect(looks).toBe(1);
     await tick(66_000);
     expect(looks).toBe(2);
-    expect(".lp_home_release_count").toHaveText("3 updates · 1 failed");
+    expect("[aria-label=Overview]").toHaveText(/\b3 updates · 1 failed$/);
 });
 
 function twoServers(at) {
@@ -362,12 +388,12 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
         expect(`${cell("Live site")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Testing")} .lp_home_status`).toHaveText("Up");
         expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(0);
-        expect(".lp_home_page > [role=status]").toHaveText(/refresh/);
+        expect(".lp_home_top > [role=status]").toHaveText(/refresh/);
     };
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
 
     answer = "error";
-    await wait(25_000);
+    await wait(15_000);
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
     await wait(6_000);
     await wait(300_000);
@@ -377,7 +403,7 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     answer = "good";
     await wait(31_000);
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
-    expect(".lp_home_page > [role=status]").toHaveCount(0);
+    expect(".lp_home_top > [role=status]").toHaveCount(0);
 
     answer = "silence";
     await wait(31_000);
@@ -391,72 +417,36 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     answer = "good";
     await wait(31_000);
     expect(`${cell("Live site")} .lp_home_status[data-tone="healthy"]`).toHaveCount(1);
-    expect(".lp_home_page > [role=status]").toHaveCount(0);
+    expect(".lp_home_top > [role=status]").toHaveCount(0);
 });
 
-test("a held site stays Up, is counted once, and its hold ends from Home after one confirmation", async () => {
+test("a held site stays Up and is counted once until its hold ends", async () => {
     const at = "2026-12-04T18:00:00Z";
     let clock = 0;
-    const holds = { production: "On hold · Pat", testing: "On hold · Sam" };
+    let holds = { production: "On hold · Pat", testing: "On hold · Sam" };
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
-        const data = { ...twoServers(at), canEndHolds: true };
-        data.rows[0].holds = { ...holds };
+        const data = twoServers(at);
+        data.rows[0].holds = holds;
         return data;
     });
     onRpc("launchplane.product", "home_host", ({ args: [id] }) => reading(id / 10, at, { label: "Healthy" }));
-    onRpc("launchplane.product", "action_resume", ({ args }) => {
-        expect(args).toEqual([[1]]);
-        delete holds.production;
-        return true;
-    });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     const row = (name) => `.lp_home_product[data-product="${name}"]`;
-    const hold = (lane) => `${row("Quick")} .lp_home_hold[data-lane="${lane}"]`;
     expect(".lp_home_held").toHaveText("1 site on hold");
     for (const [column, lane, who] of [["Live site", "production", /Pat/], ["Testing", "testing", /Sam/]]) {
         expect(`${row("Quick")} [data-column="${column}"] .lp_home_status`).toHaveText("Up");
-        expect(hold(lane)).toHaveText(who);
+        expect(`${row("Quick")} .lp_home_hold[data-lane="${lane}"]`).toHaveText(who);
     }
     expect(`${row("Slow")} .lp_home_hold`).toHaveCount(0);
 
-    await click(`${hold("production")} button`);
-    await advanceFrame();
-    expect(hold("production")).toHaveCount(1);
-    await click(".modal-footer .btn-primary");
-    await advanceFrame(3);
-    clock = 1000;
+    holds = {};
+    clock = 21_000;
     await advanceTime(1000);
     await advanceFrame(3);
-    expect(hold("production")).toHaveCount(0);
-    expect(hold("testing")).toHaveCount(1);
-});
-
-test("a hold question closes with Home instead of staying open and doing nothing", async () => {
-    class Page extends Component {
-        static components = { Home: registry.category("actions").get("launchplane.home") };
-        static template = xml`<Home t-if="this.state.shown"/>`;
-        setup() {
-            this.state = proxy({ shown: true });
-        }
-    }
-    onRpc("launchplane.product", "home_wake", () => "");
-    onRpc("launchplane.product", "home_dashboard", () => {
-        const data = { ...twoServers("2026-12-04T18:00:00Z"), hosts: [], canEndHolds: true };
-        data.rows[0].holds = { production: "On hold · Pat" };
-        return data;
-    });
-    const page = await mountWithCleanup(Page);
-    await advanceFrame();
-    await click(".lp_home_hold button");
-    await advanceFrame(3);
-    expect(".modal-content").toHaveCount(1);
-    page.state.shown = false;
-    await advanceFrame(3);
-    expect(".lp_home").toHaveCount(0);
-    await waitForNone(".modal-content");
+    expect(":is(.lp_home_held, .lp_home_hold)").toHaveCount(0);
 });
 
 test("Home says nothing about holds when there are none", async () => {
@@ -482,7 +472,103 @@ test("Home says who is waiting for the House Assistant and that no seat is liste
     }));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    expect(".lp_home_wait a").toHaveText("Pat Example wrote to the House Assistant");
-    expect(".lp_home_wait a").toHaveAttribute("href", person.url);
-    expect(".lp_home_wait span").toHaveText("PR #12 · 8 min ago · No seat is listening");
+    expect(".lp_home_wait").toHaveText("Pat Example,PR #12,8 min ago,false");
+});
+
+function openHome(change = () => {}) {
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const data = { ...twoServers(new Date().toISOString()), hosts: [] };
+        change(data);
+        return data;
+    });
+    return mountWithCleanup(registry.category("actions").get("launchplane.home"));
+}
+
+async function settle(seconds = 3) {
+    for (let round = 0; round < seconds; round++) {
+        await advanceFrame(3);
+        await advanceTime(1000);
+    }
+    await advanceFrame(3);
+}
+
+const siteRow = (name) => `.lp_home_product[data-product="${name}"]`;
+const order = () => queryAllAttributes(".lp_home_product", "data-product");
+
+test("a site that waits for you comes before the rest, and an open row keeps its form when its site moves", async () => {
+    let down = false;
+    await openHome((data) => {
+        data.questions = { total: 1, by_product: { 2: { count: 1, first: 7 } } };
+        data.rows[0].production.label = down ? "Down" : "Healthy";
+    });
+    await settle();
+    expect(order()).toEqual(["Slow", "Quick"]);
+    expect("h2").toHaveCount(2);
+
+    await click(`${siteRow("Quick")} summary`);
+    await settle();
+    const form = queryOne(`${siteRow("Quick")} .o_form_view`);
+    down = true;
+    await settle(21);
+    expect(order()).toEqual(["Quick", "Slow"]);
+    expect(queryOne(`${siteRow("Quick")} .o_form_view`)).toBe(form);
+    await click(`${siteRow("Quick")} summary`);
+    await settle();
+});
+
+test("Needs you opens only the sites that wait for you, and pressing it again brings back the rest closed", async () => {
+    await openHome((data) => { data.questions = { total: 1, by_product: { 2: { count: 1, first: 7 } } }; });
+    await settle();
+    await click("[aria-label=Overview] button");
+    await settle();
+    expect(order()).toEqual(["Slow"]);
+    expect(`${siteRow("Slow")} .o_form_view`).toHaveCount(1);
+    await click("[aria-label=Overview] button");
+    await settle();
+    expect(order()).toEqual(["Slow", "Quick"]);
+    expect(".o_form_view").toHaveCount(0);
+});
+
+test("a closed row reads no form, and one that can't be read says so and leaves the rest working", async () => {
+    const asked = [];
+    onRpc("launchplane.product", "web_read", ({ args: [[id]] }) => {
+        asked.push(id);
+        if (id === 1) {
+            throw new Error("No answer");
+        }
+    });
+    await openHome();
+    await settle();
+    expect(asked).toEqual([]);
+    await click(`${siteRow("Quick")} summary`);
+    await click(`${siteRow("Slow")} summary`);
+    await settle();
+    expect(`${siteRow("Quick")} [role=status]`).toHaveCount(1);
+    expect(`${siteRow("Slow")} .o_form_view`).toHaveCount(1);
+    await click(`${siteRow("Quick")} summary`);
+    await click(`${siteRow("Slow")} summary`);
+    await settle();
+    expect(".o_form_view").toHaveCount(0);
+});
+
+test("a green dot ends a minute after its check while a refresh hangs, also when the computer slept", async () => {
+    let clock = 0;
+    let hangs = false;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => hangs ? new Promise(() => {}) : { ...twoServers("2026-12-04T18:00:00Z"), hosts: [] });
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await settle();
+    const green = `${siteRow("Quick")} .lp_home_status[data-tone="healthy"]`;
+    expect(green).toHaveCount(1);
+    hangs = true;
+    clock = 20_000;
+    await settle(1);
+    expect(green).toHaveCount(1);
+    // The browser's own timer stands still during sleep. The wall clock doesn't.
+    const now = Date.now;
+    patch(Date, { now: () => now() + 60_000 });
+    await settle(2);
+    expect(green).toHaveCount(0);
 });

@@ -1,11 +1,15 @@
 import { BusPlugin } from "@bus/services/bus_plugin";
-import { Component, onMounted, onPatched, onWillDestroy, proxy, useListener, usePlugin } from "@odoo/owl";
-import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
+import { Component, computed, onError, onMounted, onPatched, onWillDestroy, proxy, t, useListener, usePlugin, useProps, xml } from "@odoo/owl";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
+import { useSubEnv } from "@web/owl2/utils";
+import { KanbanRecord } from "@web/views/kanban/kanban_record";
+import { KanbanRenderer } from "@web/views/kanban/kanban_renderer";
+import { kanbanView } from "@web/views/kanban/kanban_view";
+import { getDefaultConfig, View } from "@web/views/view";
 
 const MINUTE = 60_000;
-const DASHBOARD_INTERVAL = 30_000;
+const READ_EVERY = 20_000;
 const LOOK_DELAY = 10_000;
 const LIVE = "Live site";
 const statuses = {
@@ -14,12 +18,12 @@ const statuses = {
     "Check problem": { rank: 1, tone: "warning" },
     Stuck: { rank: 1, tone: "warning" },
     "Backup overdue": { rank: 1, tone: "warning", text: "Backup problem" },
-    "Backup unread": { rank: 3, tone: "waiting", text: "Backup unknown" },
-    Unknown: { rank: 3, tone: "waiting" },
+    "Backup unread": { rank: 3, tone: "secondary", text: "Backup unknown" },
+    Unknown: { rank: 3, tone: "secondary" },
     Deploying: { rank: 2, tone: "info", text: "Updating" },
-    Waiting: { rank: 3, tone: "waiting" },
+    Waiting: { rank: 3, tone: "secondary" },
     Scheduled: { rank: 2, tone: "info" },
-    "Awaiting approval": { rank: 3, tone: "waiting" },
+    "Awaiting approval": { rank: 3, tone: "secondary" },
     "Not live": { rank: 5, tone: "idle" },
     Paused: { rank: 5, tone: "idle" },
     Healthy: { rank: 6, tone: "healthy", text: "Up" },
@@ -47,18 +51,74 @@ function humanAge(ms) {
     return `${amount} ${unit}${amount === 1 ? "" : "s"} ago`;
 }
 
-class Home extends Component {
-    static template = "launchplane.Home";
+// Rows stay open when someone comes back to Home.
+const opened = proxy(new Set());
+let [elapsed, wall, steady] = [0, Date.now(), performance.now()];
+
+// Counts the time a computer slept, and never runs backward when its clock is set.
+function clock() {
+    const [nowWall, nowSteady] = [Date.now(), performance.now()];
+    elapsed += Math.max(nowWall - wall, nowSteady - steady);
+    [wall, steady] = [nowWall, nowSteady];
+    return elapsed;
+}
+
+class HomeCard extends KanbanRecord {
+    // Redraws only when what this row says changes, not when another site answers.
+    said = computed(() => JSON.stringify(this.props.record.model.home.sites().get(this.props.record.resId) || null));
+    site = computed(() => JSON.parse(this.said()));
 
     setup() {
-        this.orm = useService("orm");
-        this.action = useService("action");
-        this.dialog = useService("dialog");
-        this.ui = useService("ui");
-        this.state = proxy({
-            rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            questions: null, oldestWake: "", watch: null, look: null, hosts: {}, canEndHolds: false,
+        super.setup();
+        onMounted(() => {
+            const card = this.rootRef();
+            card.addEventListener("toggle", ({ target }) => opened[target.open ? "add" : "delete"](this.props.record.resId), true);
+            // Odoo's list takes the space bar to select a card. Here it opens a row or presses a button.
+            card.addEventListener("keydown", (ev) => { if (ev.key === " ") { ev.stopPropagation(); } });
+            // A button's own press must not open or close its row too.
+            card.addEventListener("click", (ev) => { if (ev.target.closest("summary button")) { ev.preventDefault(); } });
         });
+    }
+
+    onTouchStart() {}
+
+    get renderingContext() {
+        return { ...super.renderingContext, site: this.site() };
+    }
+}
+
+// The site page's own form without its title and tabs.
+class HomeSite extends Component {
+    static template = "launchplane.HomeSite";
+    static components = { View };
+
+    setup() {
+        const { record } = useProps({ record: t.any() });
+        useSubEnv({ config: getDefaultConfig() });
+        this.form = {
+            type: "form", resModel: record.resModel, resId: record.resId, display: { controlPanel: false },
+            context: { form_view_ref: "launchplane.product_quick_look" },
+        };
+        this.state = proxy({ failed: false });
+        onError(() => { this.state.failed = true; });
+    }
+}
+registry.category("view_widgets").add("launchplane_home_site", { component: HomeSite });
+
+class HomeRows extends KanbanRenderer {
+    static template = "launchplane.HomeRows";
+    static components = { ...KanbanRenderer.components, KanbanRecord: HomeCard };
+
+    setup() {
+        super.setup();
+        this.props.list.model.home = this;
+        this.orm = useService("orm");
+        this.home = proxy({
+            rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
+            questions: null, oldestWake: "", look: null, hosts: {}, canEndHolds: false,
+        });
+        this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
+        this.sites = computed(() => this.shownSites());
         this.reading = new Map();
         this.changes = new Map();
         this.refreshes = 0;
@@ -69,7 +129,7 @@ class Home extends Component {
         });
         this.linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
         onPatched(() => {
-            if (this.linkedProduct && this.state.rows.length) {
+            if (this.linkedProduct && this.home.rows.length) {
                 document.getElementById(`lp_home_product_${this.linkedProduct}`)?.scrollIntoView({ block: "nearest" });
                 this.linkedProduct = 0;
             }
@@ -80,7 +140,6 @@ class Home extends Component {
         onWillDestroy(() => {
             window.clearInterval(timer);
             unsubscribe();
-            this.closeQuestion?.();
         });
         onMounted(() => this.refresh());
     }
@@ -90,26 +149,24 @@ class Home extends Component {
             return;
         }
         this.checkLook();
-        const waited = performance.now() - this.lastAttempt;
-        if (this.refreshing && performance.now() - this.refreshing.at >= DASHBOARD_INTERVAL) {
+        this.tick();
+        const waited = clock() - this.lastAttempt;
+        if (this.refreshing && clock() - this.refreshing.at >= READ_EVERY) {
             this.missRefresh();
             this.refreshing = null;
         }
-        if (!this.refreshing && waited >= DASHBOARD_INTERVAL) {
+        if (!this.refreshing && waited >= READ_EVERY) {
             void this.refresh();
-            return;
-        }
-        this.tick();
-        if (!this.refreshing) {
+        } else if (!this.refreshing) {
             void this.pollWake();
         }
     }
 
     checkLook() {
-        if (document.hidden || !this.lookAt || this.state.failed || this.recordingLook || this.lookSaved) {
+        if (document.hidden || !this.lookAt || this.home.failed || this.recordingLook || this.lookSaved) {
             return;
         }
-        const now = performance.now();
+        const now = clock();
         this.visibleSince ??= now;
         if (now - this.visibleSince >= LOOK_DELAY) {
             this.recordingLook = true;
@@ -126,23 +183,23 @@ class Home extends Component {
     }
 
     tick() {
-        this.state.now = performance.now();
+        this.home.now = clock();
     }
 
     async pollWake() {
-        if (this.pollingWake || this.state.loading || this.state.failed || this.state.watch) {
+        if (this.pollingWake || this.home.loading || this.home.failed) {
             return;
         }
         this.pollingWake = true;
-        const received = this.state.received;
+        const received = this.home.received;
         try {
             const wake = await this.orm.call("launchplane.product", "home_wake");
-            if (received === this.state.received) {
-                this.state.oldestWake = wake;
+            if (received === this.home.received) {
+                this.home.oldestWake = wake;
             }
         } catch {
-            if (received === this.state.received) {
-                this.state.oldestWake = null;
+            if (received === this.home.received) {
+                this.home.oldestWake = null;
             }
         } finally {
             this.pollingWake = false;
@@ -150,16 +207,16 @@ class Home extends Component {
     }
 
     get oldestWake() {
-        return this.state.oldestWake === null
+        return this.home.oldestWake === null
             ? "Unknown"
-            : this.state.oldestWake ? humanAge(this.age(this.state.oldestWake)) : "";
+            : this.home.oldestWake ? humanAge(this.age(this.home.oldestWake)) : "";
     }
 
     async refresh() {
         if (this.refreshing) {
             return;
         }
-        const attempt = this.refreshing = { at: performance.now() };
+        const attempt = this.refreshing = { at: clock() };
         this.lastAttempt = attempt.at;
         try {
             const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
@@ -169,19 +226,26 @@ class Home extends Component {
             }
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
-            this.state.look = data.look || null;
+            this.home.look = data.look || null;
             this.noteChanges(data.rows);
-            this.state.rows = data.rows;
-            this.state.questions = data.questions;
-            this.state.canEndHolds = data.canEndHolds;
-            this.state.oldestWake = data.oldestWake || "";
-            this.state.watch = data.watch || null;
-            this.state.at = Date.parse(data.at);
-            this.state.received = performance.now();
-            this.state.failed = false;
-            this.state.loading = false;
+            this.home.rows = data.rows;
+            this.home.questions = data.questions;
+            this.home.canEndHolds = data.canEndHolds;
+            this.home.oldestWake = data.oldestWake || "";
+            this.home.at = Date.parse(data.at);
+            // Counted from the question, so a slow answer never makes a check look newer.
+            this.home.received = attempt.at;
+            if (this.home.loading) {
+                data.rows.filter(({ production }) => production.label === "Down").forEach(({ id }) => opened.add(id));
+            }
+            this.home.failed = false;
+            this.home.loading = false;
             this.tick();
             this.readHosts(data.hosts || []);
+            const drawn = new Set(this.props.list.records.map(({ resId }) => resId));
+            if (data.rows.some(({ id }) => !drawn.has(id))) {
+                void this.props.list.model.load();
+            }
         } catch {
             if (this.refreshing === attempt) {
                 this.missRefresh();
@@ -195,8 +259,8 @@ class Home extends Component {
     }
 
     missRefresh() {
-        this.state.failed = true;
-        this.state.loading = false;
+        this.home.failed = true;
+        this.home.loading = false;
         this.visibleSince = undefined;
         this.tick();
     }
@@ -205,7 +269,7 @@ class Home extends Component {
         this.refreshes++;
         const recorded = (row) => new Map([row.testing, row.production, row.preview, ...(row.previews || [])]
             .map((card) => [card?.lane, `${card?.label}/${card?.request?.id}`]));
-        for (const known of this.state.rows) {
+        for (const known of this.home.rows) {
             const row = rows.find(({ id }) => id === known.id);
             const [before, now] = [recorded(known), recorded(row || {})];
             for (const lane of new Set([...before.keys(), ...now.keys()])) {
@@ -218,9 +282,9 @@ class Home extends Component {
 
     readHosts(hosts) {
         this.attached = hosts;
-        for (const id of Object.keys(this.state.hosts)) {
+        for (const id of Object.keys(this.home.hosts)) {
             if (!hosts.includes(Number(id))) {
-                delete this.state.hosts[id];
+                delete this.home.hosts[id];
             }
         }
         hosts.forEach((id) => void this.readHost(id));
@@ -232,12 +296,12 @@ class Home extends Component {
             return;
         }
         this.reading.set(id, false);
-        const [asked, at] = [this.refreshes, performance.now()];
+        const [asked, at] = [this.refreshes, clock()];
         try {
             const { name, warning, read, rows } = await this.orm.silent.call("launchplane.product", "home_host", [id]);
             if (this.attached.includes(id)) {
-                const good = read ? [] : (this.state.hosts[id]?.answers || []).filter((answer) => answer.read);
-                this.state.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }] };
+                const good = read ? [] : (this.home.hosts[id]?.answers || []).filter((answer) => answer.read);
+                this.home.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }] };
             }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
@@ -251,7 +315,7 @@ class Home extends Component {
     }
 
     get warnings() {
-        return Object.values(this.state.hosts).filter((host) => host.warning);
+        return Object.values(this.home.hosts).filter((host) => host.warning);
     }
 
     // A server's answer counts for a minute, unless the recorded state changed after it was asked for.
@@ -259,7 +323,7 @@ class Home extends Component {
     fresher(id, saved, answers) {
         const counted = answers.filter(({ asked, card }) => card && asked >= (this.changes.get(`${id}/${card.lane}`) || 0));
         const good = counted.find(({ read }) => read);
-        const recent = ({ at, card }) => this.state.received - at < MINUTE && !(card["observed"] && this.expired(card["observed"]));
+        const recent = ({ at, card }) => this.home.received - at < MINUTE && !(card["observed"] && this.expired(card["observed"]));
         const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
@@ -267,7 +331,7 @@ class Home extends Component {
     }
 
     withReadings(saved) {
-        const answers = Object.values(this.state.hosts)
+        const answers = Object.values(this.home.hosts)
             .flatMap((host) => host.answers)
             .map((answer) => ({ ...answer, part: answer.rows.find(({ id }) => id === saved.id) }))
             .filter(({ part }) => part)
@@ -286,28 +350,22 @@ class Home extends Component {
     }
 
     expired(value, limit = MINUTE) {
-        return this.state.at - Date.parse(value) >= limit;
+        return this.home.at - Date.parse(value) >= limit;
     }
 
     get lastRead() {
-        return humanAge(this.state.now - this.state.received);
+        return humanAge(this.home.now - this.home.received);
     }
 
     get sinceTitle() {
-        if (this.state.watch) {
-            return "Since 8:15 AM";
-        }
-        if (!this.state.look) {
-            return "Updates since last look";
-        }
-        const date = new Date(this.state.look.at);
+        const date = new Date(this.home.look.at);
         const today = date.toDateString() === new Date().toDateString();
         const format = today ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" };
         return `Since ${date.toLocaleString(undefined, format)}`;
     }
 
     age(value) {
-        return this.state.at - Date.parse(value) + (this.state.now - this.state.received);
+        return this.home.at - Date.parse(value) + (this.home.now - this.home.received);
     }
 
     cell(value, column) {
@@ -315,16 +373,20 @@ class Home extends Component {
         const label = stale ? "Unknown" : value.label;
         const chip = rank({ label }) <= 3;
         const serving = label === "Release failed" && value.serving ? `Still up on ${value.serving}` : value.serving;
+        const { text = label, tone } = statuses[label] || {};
+        const reason = stale ? `Checked ${humanAge(this.age(value["observed"]))}` : value.reason;
+        const off = ["Not live", "Paused"].includes(label);
+        const old = label === "Healthy" && !(value["observed"] && this.age(value["observed"]) < MINUTE);
         return {
             ...value,
             column,
             label,
-            text: statuses[label]?.text || label,
-            reason: stale ? `Checked ${humanAge(this.age(value["observed"]))}` : value.reason,
-            tone: this.state.failed && statuses[label] ? (chip ? "waiting" : "idle") : statuses[label]?.tone,
+            text,
+            tone: tone && (old || this.home.failed) ? (chip ? "secondary" : "idle") : tone,
             chip,
-            what: value.what ?? (column === "Preview" ? value.name : serving),
-            age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
+            off,
+            what: [column === "Preview" ? value.name : serving, reason].filter(Boolean).join(" · ") || (chip || off ? "" : text || "—"),
+            age: value.checked ? humanAge(this.age(value.checked)) : "",
         };
     }
 
@@ -336,106 +398,97 @@ class Home extends Component {
         return row["backup_status"] ? { label: row["backup_status"], reason: `Up. ${reason}` } : {};
     }
 
-    get rows() {
-        const questions = this.state.questions;
-        return this.state.rows.map((saved) => {
-            const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
-            const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
-            const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-            const testing = this.cell(row.testing, "Testing");
-            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
-            const production = this.cell(live, LIVE);
-            const lanes = [preview, testing, production];
-            const state = worst(lanes);
-            const openQuestions = questions?.by_product[row.id];
-            const questionCount = row.questionCount ?? (questions?.total === null ? null : (openQuestions?.count ?? 0));
-            return {
-                ...row,
-                incidents,
-                waits: (waits.people || []).map((wait) => ({ ...wait, age: humanAge(this.age(wait.since)), heard: waits.heard })),
-                about: [row.kind, row.client].filter(Boolean).join(" · "),
-                holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
-                previews,
-                testing,
-                production,
-                lanes,
-                state,
-                questionCount,
-                questionTone: state.tone === "danger" ? "danger" : state.tone === "warning" ? "warning" : "waiting",
-                firstQuestion: openQuestions?.first,
-            };
-        });
+    row(saved) {
+        const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
+        const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
+        const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
+        const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
+        const production = this.cell(live, LIVE);
+        const lanes = [preview, this.cell(row.testing, "Testing"), production];
+        const state = worst(lanes);
+        const questions = this.home.questions?.by_product[row.id];
+        const people = waits.people || [];
+        const down = production.label === "Down";
+        const asks = (questions?.count || 0) + incidents.length + people.length + lanes.filter(({ request }) => request?.needs === "Needs you").length;
+        return {
+            id: row.id,
+            name: row.name,
+            stage: row.stage,
+            about: [row.kind, row.client].filter(Boolean).join(" · "),
+            changed: row.changed && this.sinceTitle.replace("Since ", "Changed since "),
+            lanes,
+            state,
+            production,
+            incidents,
+            questions,
+            waits: people.map((wait) => ({ ...wait, age: humanAge(this.age(wait.since)), heard: waits.heard })),
+            holds: Object.entries(holds).map(([lane, text]) => ({ lane, text, place: lane === "testing" ? "Testing" : LIVE })),
+            canEndHolds: this.home.canEndHolds,
+            asks: asks || (down ? 1 : 0),
+            // Down first, then what waits for the person looking, then other trouble. Order, count and filter all use this.
+            place: down ? 0 : asks ? 1 : rank(state) <= 1 || rank(state) === 3 ? 2 : 3,
+            open: opened.has(row.id),
+        };
     }
 
-    get dashboard() {
-        const rows = this.rows;
-        const pinned = rows.filter((row) => rank(row.production) <= 1);
-        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0 || row.incidents.length || row.waits.length);
-        attention.sort((a, b) => rank(a.state) - rank(b.state));
-        const production = rows.map((row) => row.production);
-        const checked = production.filter((cell) => cell.label && !["Not live", "Checking"].includes(cell.label));
+    shownSites() {
+        // An open row stays, so a window it opened can finish.
+        const shown = this.rows().filter(({ place, open }) => !this.home.onlyMine || place <= 1 || open);
+        const calm = shown.findIndex(({ place }) => place === 3);
+        const trouble = calm < 0 ? shown.length : calm;
+        return new Map(shown.map((site, index) => {
+            const heading = index === trouble ? `Calm · ${shown.length - trouble}` : index ? "" : `Needs a look · ${trouble}`;
+            return [site.id, { ...site, heading }];
+        }));
+    }
+
+    showMine() {
+        this.home.onlyMine = !this.home.onlyMine;
+        opened.clear();
+        if (this.home.onlyMine) {
+            this.rows().filter(({ place }) => place <= 1).forEach(({ id }) => opened.add(id));
+        }
+    }
+
+    // Odoo gives each record a new key at every reload. The site's own number keeps an open row open.
+    getGroupsOrRecords() {
+        const records = new Map(this.props.list.records.map((record) => [record.resId, record]));
+        const order = this.home.rows.length ? [...this.sites().keys()].filter((id) => records.has(id)) : [...records.keys()];
+        return order.map((key) => ({ key, record: records.get(key) }));
+    }
+
+    get tiles() {
+        const rows = this.rows();
+        const live = rows.map((row) => row.production);
+        const checked = live.filter(({ label }) => label && !["Not live", "Checking"].includes(label));
         const count = (label, word) => {
             const found = checked.filter((cell) => cell.label === label).length;
             return found ? [`${found} ${word}`] : [];
         };
-        const trouble = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ");
         const state = checked.length ? worst(checked) : null;
-        const watching = this.state.watch;
-        const notLive = production.length - checked.length;
-        const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
-        const productionValue = trouble || (allHealthy ? "All up" :
+        const allHealthy = checked.length && live.every(({ label }) => ["Healthy", "Not live"].includes(label));
+        const value = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ") || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
-        const serving = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
-        const look = this.state.look;
-        const total = look ? `${look.releases} ${look.releases === 1 ? "update" : "updates"}` : null;
-        const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);
-        const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
-        return {
-            desktop: [...pinned, ...rows.filter((row) => !pinned.includes(row))],
-            attention,
-            calm: rows.filter((row) => !attention.includes(row)),
-            tiles: [
-                { title: "Live sites", value: productionValue, tone: state?.tone },
-                { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
-                { title: "Awaiting approval", value: watching ? awaiting : null },
-            ].filter((tile) => tile.value !== null),
-            held: rows.filter((row) => row.holds.length).length,
-            summaryLive: watching ? `${serving} of ${checked.length} up · ${notLive} not live` : "",
-            summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
-        };
+        const { look } = this.home;
+        const tiles = [{ title: "Live sites", value, tone: state?.tone }];
+        if (look) {
+            const updates = `${look.releases} ${look.releases === 1 ? "update" : "updates"}`;
+            tiles.push({ title: this.sinceTitle, value: look.failed ? `${updates} · ${look.failed} failed` : updates });
+        }
+        return tiles;
     }
+}
 
-    showQuestions(product, question = null) {
-        const { id, path, ...action } = this.state.questions.action;
-        return this.action.doAction({
-            ...action,
-            domain: [...action.domain, ["product_id", "=", product]],
-            ...(question === null ? {} : {
-                views: action.views.filter(([, type]) => type === "form"),
-                res_id: question,
-            }),
-        });
-    }
+registry.category("views").add("launchplane_home", { ...kanbanView, Renderer: HomeRows, display: { controlPanel: false } });
 
-    endHold(id, lane) {
-        const [method, title, body, confirmLabel] = lane === "testing"
-            ? ["action_end_testing_hold", "End hold?", "Agents can change the version on Testing again, and its data can be refreshed.", "End hold"]
-            : ["action_resume", "Resume updates?", "New versions, going back and key changes can go ahead again.", "Resume"];
-        this.closeQuestion = this.dialog.add(ConfirmationDialog, {
-            title,
-            body,
-            confirmLabel,
-            cancelLabel: "Cancel",
-            confirm: async () => {
-                await this.orm.call("launchplane.product", method, [[id]]);
-                this.lastAttempt = -Infinity;
-            },
-            cancel: () => {},
-        });
-    }
+// An earlier build can be put back on today's data without an Odoo update. The menu entry stays one it can open.
+class Home extends Component {
+    static template = xml`<View t-props="this.view"/>`;
+    static components = { View };
 
-    openSite(id) {
-        return this.action.doAction("launchplane.action_products", { props: { resId: id }, viewType: "form" });
+    setup() {
+        const { className } = useProps({ className: t.string().optional("") });
+        this.view = { type: "kanban", resModel: "launchplane.product", context: { kanban_view_ref: "launchplane.home_rows" }, className };
     }
 }
 

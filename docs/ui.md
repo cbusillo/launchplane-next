@@ -6,13 +6,14 @@ Launchplane is an Odoo app. Every screen follows these rules. They come from the
 
 The home screen is a dashboard, not a to-do list.
 
-- Home opens on the last recorded checks with their age, and asks no server first. Each server is then read on its own and its facts replace the recorded ones, so a slow or dead server holds up only its own sites. Its last answer stays on screen for a minute, then reads Unknown. A failed update shows its reason once its server has answered.
-- Home shows whether the live sites are up and, after the first visit, changes since the previous look. Only the watch fixture supplies an approval count.
-- Below them, one row per site, in a fixed order. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge. Each row shows the site's kind and Client under its name, and a week of production uptime as a small line.
+- Home opens on the last recorded checks with their age, and asks no server first. Each server is then read on its own and its facts replace the recorded ones, so a slow or dead server holds up only its own sites. Its last answer stays on screen for a minute, then reads Unknown. A green dot also ends a minute after its check, whatever else happens, and time a computer sleeps counts. A failed update shows its reason once its server has answered.
+- The boxes on top say how many sites need you, whether the live sites are up and, after the first visit, changes since the previous look. Pressing **Needs you** shows only those sites and opens them. Pressing it again brings back the rest.
+- Below them, one row per site. A site that is down comes first, then what needs you, then other trouble, then the rest. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge, which counts open questions, work that waits for you and people waiting. The column headings stay in view. Each row shows the site's kind and Client under its name.
+- Home is Odoo's own kanban view with styling. Only what keeps it live is ours: it fills the rows, reads each server by itself every 20 seconds, and orders them.
 - Under the product name, Prelaunch and Going live identify sites still preparing for real use. The production check shows whether the site answers independently.
-- A row opens its site. The issue, failed update and question links stay on Home.
+- A row opens in place and closes again, and several can be open. It shows the top of the site's own page: the same Odoo form without its title and tabs, so a change to the page changes both. A closed row asks no server and not the git host. A site that is down when Home opens starts open. An open row keeps its place in the form when its site moves, and is still open after going to another page and back. The name opens the site's page. The issue, failed update and question links stay on Home.
 - A person who waits for an answer from a test site's House Assistant shows under the site's row, with who, where and since when. It appears and goes as soon as Launchplane knows, on every open Home. It adds **No seat is listening** while that is so. That goes as soon as a seat starts, and comes back within three minutes after one stops. Only the Director sees it.
-- On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
+- On a phone the same rows stand under **Needs a look** and **Calm**. A calm site is one line.
 - Odoo’s app menu opens Sites, Helpdesk and Administration. A Client’s has Sites and Helpdesk. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
 ## Sites
@@ -96,7 +97,7 @@ The Director set the first four on December 26, 2026.
 2. **No sentence sits beside a button.** If it helps, it is the button's tooltip. A phone shows no tooltip, so nothing a person needs may live only there.
 3. **What will happen is said once, in the confirmation.** A page that acts with no confirmation says it beside the button.
 4. **Other text appears only when something is wrong or waiting.** Reassurance goes. How things work goes behind **Details** or in these docs. An error text written for agents also goes behind **Details**; the page says **Needs you** or **Needs an agent**.
-5. **Color only where there is news.** A healthy cell is a small dot and a label. Red: Down. Amber: Stuck, Update failed, Check problem, Backup problem. Blue: Updating. Gray: waiting on someone, on hold, or not known.
+5. **Color only where there is news.** A healthy live site is one small green dot, and nothing says Healthy. Red: Down. Amber: Stuck, Update failed, Check problem, Backup problem. Blue: Updating. Gray: waiting on someone, on hold, or not known.
 6. **One fixed set of states, each with one meaning:** Up, Updating, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
 7. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age.
@@ -104,7 +105,7 @@ The Director set the first four on December 26, 2026.
 
 Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and dots show finished lane moves and public-check changes including gaps long enough to make the last result stale.
 
-For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
+For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 

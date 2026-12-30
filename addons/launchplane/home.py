@@ -1085,15 +1085,10 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    viewer = is_watch_viewer(env)
-    if not (is_director_session(env) or viewer):
+    if not (is_director_session(env) or is_watch_viewer(env)):
         return None
     try:
         with env.cr.savepoint(flush=False):
-            action_model = env.ref("launchplane.action_needs_you")
-            if viewer:
-                action_model = action_model.sudo()
-            action = action_model.read(["context", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
             domain = fields.Domain("waiting_on", "=", "you") & scope
             # noinspection PyProtectedMember
@@ -1103,11 +1098,10 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
             )
     except (AccessError, MissingError, ProgrammingError, QueryCanceled, ValueError, SyntaxError) as error:
         _logger.warning("Could not read open questions for Home (%s)", type(error).__name__)
-        return {"total": None, "by_product": {}, "action": None}
+        return {"total": None, "by_product": {}}
     return {
         "total": sum(count for _, count, _ in groups),
         "by_product": {product.id: {"count": count, "first": first} for product, count, first in groups if product},
-        "action": {**action, "domain": list(scope)},
     }
 
 
@@ -1221,6 +1215,11 @@ class HomeProduct(models.Model):
             and has_group(self.env, "base.group_system")
             and (not request or current_request.session.uid == self.env.uid)
         )
+
+    def action_questions(self) -> dict[str, Any]:
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        action = cast(Any, self.env["ir.actions.actions"])._for_xml_id("launchplane.action_needs_you")
+        return action | {"context": {"search_default_you": True, "search_default_product_id": self.id}}
 
     @api.model
     @api.readonly

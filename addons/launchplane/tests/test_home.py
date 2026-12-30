@@ -1663,10 +1663,8 @@ class TestHome(TransactionCase):
             counts = self._dashboard()["questions"]
             self.assertEqual(counts["total"], 3)
             self.assertEqual(counts["by_product"], {product.id: {"count": 2, "first": first.id}})
-            self.assertCountEqual(questions.search(counts["action"]["domain"]).ids, [first.id, second.id, step.id])
             settled = questions.with_user(agent).create(QUESTION | {"product_id": product.id}).with_user(director)
             settled.action_choose(0)
-            self.assertIn(settled, questions.search(counts["action"]["domain"]))
             self.assertEqual(self._dashboard()["questions"]["total"], 3)
             self.assertNotIn(calm.id, counts["by_product"])
             first.action_choose(0)
@@ -1691,7 +1689,6 @@ class TestHome(TransactionCase):
             dashboard = self._dashboard()
         self.assertIn(product.id, {row["id"] for row in dashboard["rows"]})
         self.assertIsNone(dashboard["questions"]["total"])
-        self.assertIsNone(dashboard["questions"]["action"])
 
     def test_home_question_data_requires_director_session_even_for_an_admin(self) -> None:
         admin = self.env.ref("base.user_admin")

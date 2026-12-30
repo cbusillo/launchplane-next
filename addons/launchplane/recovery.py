@@ -16,6 +16,7 @@ from launchplane.steps import Outcome
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
+from .assistant_waits import refresh_homes
 from .backup_work import (
     can_hand_over_closed_release,
     can_replace_with,
@@ -522,10 +523,12 @@ class SiteActions(models.Model):
     def action_resume(self) -> None:
         self._check_director()
         self["releases_held"] = False
+        refresh_homes(self.env)
 
     def action_end_testing_hold(self) -> None:
         self._check_director()
         set_testing_hold(self.env, cast(Product, self), keep=False)
+        refresh_homes(self.env)
 
     def action_testing(self) -> dict[str, Any]:
         self._check_director()
