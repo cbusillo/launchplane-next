@@ -140,6 +140,14 @@ uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 
 Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
+To check a page on Launchplane's own Testing or a preview before the Director gets its link, open it as the agent:
+
+```sh
+uv run python -m tests.screenshot_copy https://launchplane-testing.shinycomputers.com/odoo/launchplane-home --output /path/to/private/task-evidence
+```
+
+It signs in through Authentik as `launchplane-watch-viewer` and saves the same three pictures. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens no other site and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in the checkout. Keep them private and delete them when the check is done.
+
 The watch instance uses the beds Authentik application. Set `watch_viewer_login` in the trusted guest's `/etc/launchplane-watch/settings.json` to the existing viewer's verified Authentik address. On an already installed slot, run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` once from the trusted driver. Subsequent fresh slots prepare the same viewer before taking traffic. A setup refusal keeps the old slot serving. Correct the address in the guest settings and retry the installation. Omitting the field leaves viewer setup manual.
 
 ## Launchplane theme
