@@ -8,7 +8,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Browser, Page, Request, expect
 
 from tests.bed import (
     LAUNCHPLANE_URL,
@@ -55,11 +55,16 @@ class Home:
         self.said: list[str] = []
         self.began = time.monotonic()
         self.page.on("pageerror", lambda error: self.note(f"PAGE ERROR {error}"))
+        self.loads = 0
+        self.page.on("request", self.count_loads)
         self.page.goto(f"{LAUNCHPLANE_URL}/odoo/launchplane-home", wait_until="domcontentloaded")
         self.row = self.page.locator(f'details[data-product="{SHOP}"]')
         self.live = self.row.locator('[data-column="Live site"]')
-        # A reload would lose this.
-        self.page.evaluate("window.sameHome = true")
+
+    def count_loads(self, request: Request) -> None:
+        if request.is_navigation_request() and request.frame == self.page.main_frame:
+            self.loads += 1
+            self.note(f"PAGE LOAD {request.url}")
 
     def note(self, line: str) -> None:
         self.said.append(f"{time.monotonic() - self.began:6.1f} s  {line}")
@@ -138,6 +143,7 @@ def go_back(site: Site, home: Home) -> None:
     home.watch(lambda: "No backup" in home.live.inner_text(), 120)
     home.open()
     home.picture("0-before")
+    loads = home.loads
     home.note("--- update from the open row")
     row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
     window = page.get_by_role("dialog")
@@ -174,6 +180,13 @@ def go_back(site: Site, home: Home) -> None:
     home.note(f"visitors get: {visitors_get(site)}; the web part is {state}")
     home.watch(lambda: "Down" in home.live.inner_text(), 180)
     home.open()
+    seen = len(home.said)
+    until = time.monotonic() + 45
+    home.watch(lambda: time.monotonic() > until, 60)
+    assert all("Down No answer" in line for line in home.said[seen:]), home.said[seen:]
+    assert row.get_attribute("data-place") == "0", "A down site leads the page."
+    lead = row.locator(".lp_home_box .lp_home_fact").first
+    assert lead.get_attribute("data-tone") == "danger", lead.inner_text()
     press = row.get_by_role("button", name="Go back")
     expect(press).to_be_visible(timeout=90_000)
     expect(row.get_by_text("An earlier version is ready.")).to_be_visible()
@@ -191,6 +204,7 @@ def go_back(site: Site, home: Home) -> None:
     press.click()
     page.get_by_role("dialog").get_by_role("button", name="Go back").click()
     back = begun(site, {update})
+    pressed = len(home.said)
     page.wait_for_timeout(3000)
     home.picture("4-going-back")
     home.watch(lambda: ask(f"/requests/{back}")[1]["stands"] not in ("waiting", "working"), 400)
@@ -200,7 +214,8 @@ def go_back(site: Site, home: Home) -> None:
     home.watch(home.is_up, 120)
     home.picture("5-back")
 
-    assert page.evaluate("window.sameHome === true"), "Home was loaded again."
+    assert home.loads == loads, home.said
+    assert not [line for line in home.said[pressed:] if "No earlier version" in line], home.said[pressed:]
     assert site.answers == SAYS[OLD]
     words = in_database(running_database(site), "SELECT string_agg(word, ', ' ORDER BY word) FROM kept")
     home.note(f"data now: {words}")
