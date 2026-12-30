@@ -63,8 +63,9 @@ def wait_fingerprint(error: str) -> str:
 EXPECTED_WORK_SECONDS = 60
 BACKING_UP = "Backing up."
 # Our own backup takes a few minutes. The server's scheduled one covers every guest. One that hangs must still read as stuck.
-LATE = "It didn't start within an hour of its time."
 EXPECTED_BACKUPS = {BACKING_UP: timedelta(minutes=10), OTHER_BACKUP: timedelta(hours=2)}
+LATE_LIMIT = timedelta(hours=1)
+LATE = "It didn't start within an hour of its time."
 KEEPS_CRASHING = "The worker keeps stopping during this request. It tries again, with longer pauses. Check the worker's log."
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 ACTOR_GROUPS = "base.group_system,launchplane.group_director,launchplane.group_staff,launchplane.group_agent"
@@ -330,7 +331,8 @@ class MoveRequest(models.Model):
         if phase in (Stands.WAITING, Stands.WORKING):
             actor = self.next_actor or self.waiting_for
             if actor == "Release window" and isinstance(self.retry_at, datetime):
-                return f"Goes live {client_time(contact, self.retry_at)}."
+                ahead = self.retry_at > datetime.now(UTC).replace(tzinfo=None)
+                return f"Goes live {client_time(contact, self.retry_at)}." if ahead else "Waiting its turn."
             if actor == "Client":
                 return "Waiting for your decision."
             if actor == "Launchplane":
@@ -406,7 +408,7 @@ class MoveRequest(models.Model):
                     ahead = previous["attempt_ids"][-1:]["create_date"] if previous and previous["attempt_ids"] else None
                     deadline = max(since, ahead) + window if ahead else since + window
                     if actor == "Release window" and isinstance(row.retry_at, datetime):
-                        deadline = row.retry_at
+                        deadline = row.retry_at + LATE_LIMIT
                     elif reason in EXPECTED_BACKUPS:
                         deadline = since + max(window, EXPECTED_BACKUPS[reason])
                     elif was_set_aside(row) or (actor in ("Director", "Launchplane") and not row.retry_at):

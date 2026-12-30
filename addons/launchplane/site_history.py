@@ -81,7 +81,8 @@ def tell_who(row: MoveRequest) -> str:
 
 # It stopped after its first try, and the same version waits for a new time in its own update.
 def ended_late(row: MoveRequest) -> bool:
-    return row.stands == Stands.REPLACED and why_not_started(row).startswith(LATE)
+    same = row["replaced_by_id"]["release_review_id"] == row["release_review_id"]
+    return row.stands == Stands.REPLACED and same and why_not_started(row).startswith(LATE)
 
 
 # Only a fresh check can say what is live now, so a past release tells what it did.

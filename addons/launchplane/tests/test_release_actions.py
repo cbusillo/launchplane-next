@@ -216,6 +216,9 @@ class TestReleaseActions(TransactionCase):
         job = self.release(release_review_id=review.id, release_client_id=client, release_at=at, retry_at=at, **waits)
         self.assertEqual(tell_steps(job), {})
         self.assertIn(f"Goes live {eastern(at, show_date=True)}.", tell_outcome(job))
+        passed = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=20)
+        job.write({"release_at": passed, "retry_at": passed})
+        self.assertIn("Waiting its turn.", tell_outcome(job), "Other work is still ahead of it.")
         why = f"{LATE} Updates were paused."
         job.write({"release_at": at - timedelta(hours=9), "retry_at": False, "error": why})
         self.assertEqual(tell_steps(job), {})
@@ -223,7 +226,10 @@ class TestReleaseActions(TransactionCase):
         self.assertIn("pick a new time.", tell_outcome(job).lower())
         self.assertFalse(self.site.site_step_now)
         job.stands = "replaced"
+        job.replaced_by_id = following = self.release(release_review_id=review.id, **waits)
         self.assertEqual(tell_outcome(job), f"{LATE} Continues in the next update.")
+        following.release_review_id = review.copy()
+        self.assertEqual(tell_outcome(job), "Replaced by a newer one.")
 
     def test_a_product_named_after_a_destination_is_still_tested(self) -> None:
         job = self.release()

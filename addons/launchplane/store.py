@@ -98,6 +98,7 @@ from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, has_client_release, pr
 from .reports import Product as ProductRecord
 from .requests import (
     LANE_WORK,
+    LATE_LIMIT,
     PREVIEW,
     UNOPENED_RELEASE,
     AttemptRecord,
@@ -190,7 +191,6 @@ def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
         raise Refused(f"{reason} Next actor: {actor}.")
 
 
-LATE_LIMIT = timedelta(hours=1)
 CLEAR_RELEASE_WINDOW = {"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False}
 
 
@@ -212,7 +212,7 @@ def is_late(row: MoveRequest, now: datetime) -> bool:
         return has_changed_nothing(row)
     if row.stands != Stands.WORKING or row.cancel_asked_at:
         return False
-    between_tries = row.sudo()["attempt_ids"][-1:]["saved_ended"] == "unfinished"
+    between_tries = row.sudo()["attempt_ids"][-1:]["saved_ended"] in ("unfinished", "interrupted")
     # Its own backup is its own work, unless someone else's is what it waits for.
     begun = row.release_backup_task and not waits_for_other_backup(row)
     return between_tries and not begun and has_changed_nothing(row)
@@ -2160,13 +2160,8 @@ class RequestStore:
             if unready or row in self.held_back_after_crashes(env, now):
                 return None
             again = row.stands == "working"
-            if not again:
-                try:
-                    if self.wait_for_release_hold(row, now) or self.wait_for_release_time(row, now):
-                        return None
-                except Refused as error:
-                    self.wait_for_administrator(row, str(error))
-                    return None
+            if not again and self.waits_to_release(row, now):
+                return None
             if not again and row.agent_move:
                 if waiting_for:
                     self.wait_on_routine_move(row, now, *waiting_for)
@@ -2176,10 +2171,20 @@ class RequestStore:
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
             )
+            # A crashed try can be weighed only once it is over.
+            if again and is_late(row, now):
+                return None
             waiting = CLEAR_RELEASE_WINDOW if waits_for_release_window(row) or waits_for_room(row) else {}
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    def waits_to_release(self, row: MoveRequest, now: datetime) -> bool:
+        try:
+            return self.wait_for_release_hold(row, now) or self.wait_for_release_time(row, now)
+        except Refused as error:
+            self.wait_for_administrator(row, str(error))
+            return True
 
     def passes_over(self, row: MoveRequest) -> bool:
         try:

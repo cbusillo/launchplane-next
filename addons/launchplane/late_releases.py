@@ -8,8 +8,8 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.record import Stands
 
-from .requests import LATE, MoveRequest, records, waits_for_other_backup, was_set_aside
-from .store import CLEAR_RELEASE_WINDOW, LATE_LIMIT, RequestStore, another_production_request_goes_first, is_late, lock_requests
+from .requests import LATE, LATE_LIMIT, MoveRequest, records, waits_for_other_backup, was_set_aside
+from .store import CLEAR_RELEASE_WINDOW, RequestStore, another_production_request_goes_first, is_late, lock_requests
 
 
 def why_late(row: MoveRequest) -> str:

@@ -3712,6 +3712,15 @@ class TestReleaseReviews(HttpCase):
         self._set_aside_late()
         self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
 
+    def test_a_try_that_crashed_before_doing_anything_does_not_start_late(self) -> None:
+        row = self._planned_release(late=timedelta(minutes=30))
+        self.assertIsNotNone(self.store.take_up(row.ids[0]))
+        row.release_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=61)
+        with patch.object(self.store, "held_back_after_crashes", return_value=row.browse()):
+            self.assertIsNone(self.store.take_up(row.ids[0]))
+        self._set_aside_late()
+        self.assertTrue(requests.was_set_aside(row["replaced_by_id"]))
+
     def test_a_late_release_names_the_work_that_was_ahead_of_it(self) -> None:
         row = self._planned_release(late=timedelta(hours=2))
         ahead = {"product": row.product, "product_id": self.product.id, "lane": "production", "lane_id": row["lane_id"].id}
