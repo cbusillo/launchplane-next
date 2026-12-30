@@ -10,9 +10,8 @@ import { kanbanView } from "@web/views/kanban/kanban_view";
 import { getDefaultConfig, View } from "@web/views/view";
 
 const MINUTE = 60_000;
-const DASHBOARD_INTERVAL = 30_000;
+const DASHBOARD_INTERVAL = 20_000;
 const LOOK_DELAY = 10_000;
-const GREEN_LASTS = 90_000;
 const LIVE = "Live site";
 const statuses = {
     Down: { rank: 0, tone: "danger" },
@@ -90,7 +89,7 @@ class HomeSite extends Component {
         this.state = proxy({ open: false, failed: false });
         onMounted(() => {
             const row = this.rootRef().closest("details");
-            row.addEventListener("toggle", () => { this.state.open = row.open; });
+            row.addEventListener("toggle", () => { Object.assign(this.state, { open: row.open, failed: false }); });
         });
         onError(() => { this.state.failed = true; });
     }
@@ -105,7 +104,7 @@ class Home extends KanbanRenderer {
         super.setup();
         this.props.list.model.home = window.lpHome = this; // PROOF: window.lpHome lets the probes reload the view
         this.refreshSoon = () => { this.lastAttempt = -Infinity; };
-        this.sites = computed(() => new Map(this.dashboard.desktop.map((row) => [row.id, row])));
+        this.sites = computed(() => new Map(this.rows.map((row) => [row.id, { ...row, place: this.place(row) }])));
         this.orm = useService("orm");
         this.action = useService("action");
         this.dialog = useService("dialog");
@@ -145,6 +144,7 @@ class Home extends KanbanRenderer {
             return;
         }
         this.checkLook();
+        this.tick();
         const waited = clock() - this.lastAttempt;
         if (this.refreshing && clock() - this.refreshing.at >= DASHBOARD_INTERVAL) {
             this.missRefresh();
@@ -154,7 +154,6 @@ class Home extends KanbanRenderer {
             void this.refresh();
             return;
         }
-        this.tick();
         if (!this.refreshing) {
             void this.pollWake();
         }
@@ -232,11 +231,16 @@ class Home extends KanbanRenderer {
             this.home.oldestWake = data.oldestWake || "";
             this.home.watch = data.watch || null;
             this.home.at = Date.parse(data.at);
-            this.home.received = clock();
+            // Counted from the question, so a slow answer never makes a check look newer.
+            this.home.received = attempt.at;
             this.home.failed = false;
             this.home.loading = false;
             this.tick();
             this.readHosts(data.hosts || []);
+            const shown = new Set(this.props.list.records.map(({ resId }) => resId));
+            if (data.rows.some(({ id }) => !shown.has(id))) {
+                void this.props.list.model.load();
+            }
         } catch {
             if (this.refreshing === attempt) {
                 this.missRefresh();
@@ -366,7 +370,7 @@ class Home extends KanbanRenderer {
     }
 
     greenExpired(value, label) {
-        return label === "Healthy" && !(value["observed"] && this.age(value["observed"]) < GREEN_LASTS);
+        return label === "Healthy" && !(value["observed"] && this.age(value["observed"]) < MINUTE);
     }
 
     cell(value, column) {
@@ -426,11 +430,19 @@ class Home extends KanbanRenderer {
         });
     }
 
+    // Down first, then what waits for the person looking, then other trouble. Order, count and filter all use this.
+    place({ production, lanes, questionCount, incidents, waits, state }) {
+        if (production.label === "Down") {
+            return 0;
+        }
+        const yours = questionCount || incidents.length || waits.length || lanes.some(({ request }) => request?.needs === "Needs you");
+        return yours ? 1 : rank(state) <= 1 || rank(state) === 3 ? 2 : 3;
+    }
+
     // Odoo gives each record a new key at every reload. The site's own number keeps an open row open.
     getGroupsOrRecords() {
         const records = new Map(this.props.list.records.map((record) => [record.resId, record]));
-        const { attention, calm } = this.dashboard;
-        const order = [...attention, ...calm].map(({ id }) => id).filter((id) => records.has(id));
+        const order = [...this.sites().values()].sort((a, b) => a.place - b.place).map(({ id }) => id).filter((id) => records.has(id));
         return (order.length ? order : [...records.keys()]).map((key) => ({ key, record: records.get(key) }));
     }
 
