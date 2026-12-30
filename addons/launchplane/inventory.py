@@ -20,7 +20,7 @@ from pydantic import BaseModel, ValidationError
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
-from launchplane.instance import InstanceState, LaneReading, OnHost, Reading, Unread
+from launchplane.instance import TEST_COPY_ONLY, InstanceState, LaneReading, OnHost, Reading, Unread, is_test_copy
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
@@ -143,6 +143,8 @@ def relative_time(value: datetime, now: datetime) -> str:
 
 
 def describe_host(env: api.Environment, row: HostRecord) -> Card:
+    if is_test_copy():
+        return Card("", "Not checked", "", "", TEST_COPY_ONLY, "")
     now = datetime.now(UTC)
     try:
         target = host_connection(row)

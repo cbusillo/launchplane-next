@@ -26,6 +26,7 @@ from werkzeug.wrappers import Request
 
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_secrets import HostSecrets
+from launchplane.instance import is_test_copy
 from launchplane.record import Gate, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
 
@@ -219,6 +220,9 @@ def history_for_request(row: MoveRequest, body: JsonValue, checks: HistoryChecks
 def mask_history(row: MoveRequest, body: dict[str, JsonValue], checks: HistoryChecks) -> dict[str, JsonValue]:
     from .moves import request_host
 
+    # A copy has no server to ask what to hide. The key scan passed before it opened.
+    if is_test_copy():
+        return cast(dict[str, JsonValue], cleaned_value(body, process_secrets.secrets_seen()))
     try:
         target = request_host(row)
     except ContainerHostError:

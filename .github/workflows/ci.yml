@@ -49,16 +49,22 @@ jobs:
       - name: Open a failed release and run the screens' browser tests
         run: uv run python -m tests.home_release_browser
 
-  publish-production:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  publish:
+    # Launchplane's own release finds the main build by this name.
+    name: ${{ github.event_name == 'push' && 'publish-production' || 'publish-preview' }}
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    env:
+      SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Publish the production image
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+      - name: Publish the image
         id: publish
         shell: bash
         env:
@@ -71,14 +77,22 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
           metadata="$RUNNER_TEMP/production-image.json"
           docker compose -f deploy/odoo/compose.yaml build --print \
-            --build-arg "LAUNCHPLANE_REVISION=$GITHUB_SHA" \
+            --build-arg "LAUNCHPLANE_REVISION=$SOURCE_COMMIT" \
             --build-arg "LAUNCHPLANE_RUN_ID=$GITHUB_RUN_ID" \
             --build-arg "LAUNCHPLANE_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" odoo |
             docker buildx bake --file - --set odoo.output=type=registry --metadata-file "$metadata" odoo
           digest=$(jq -er '.odoo["containerimage.digest"]' "$metadata")
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          jq -n --arg commit "$SOURCE_COMMIT" --arg repository "$repository" --arg digest "$digest" \
+            '{source_commit: $commit, image: {repository: $repository, digest: $digest}}' > "$RUNNER_TEMP/artifact-manifest.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: artifact-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifact-manifest.json
+          if-no-files-found: error
       - name: Production image ${{ steps.publish.outputs.digest }}
+        if: github.event_name == 'push'
         env:
           DIGEST: ${{ steps.publish.outputs.digest }}
         run: '[[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]'

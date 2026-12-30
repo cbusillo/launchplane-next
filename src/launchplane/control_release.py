@@ -15,6 +15,11 @@ def is_control(product: str, lane: str) -> bool:
     return product == PRODUCT and lane != "production"
 
 
+# Its own release changes it, from its own server. Nothing else may ask, and no worker takes the work up.
+def is_own_production(product: object, lane: object) -> bool:
+    return (product, lane) == (PRODUCT, "production")
+
+
 def save_control_file(path: Path, contents: str) -> None:
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
