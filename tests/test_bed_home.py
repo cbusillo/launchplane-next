@@ -61,9 +61,9 @@ def go_back(site: Site, page: Page) -> None:
 
     def watch(reached: Callable[[], bool], seconds: float) -> set[str]:
         said: set[str] = set()
-        until = time.monotonic() + seconds
+        ends = time.monotonic() + seconds
         while not reached():
-            assert time.monotonic() < until, f"Home did not get there in {seconds} s. It said: {said}"
+            assert time.monotonic() < ends, f"Home did not get there in {seconds} s. It said: {said}"
             said.add(" ".join(row.inner_text().split()))
             page.wait_for_timeout(500)
         return said
