@@ -7,6 +7,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
 from pydantic import BaseModel, ConfigDict, Field
 
+from launchplane.instance import is_test_copy
 from launchplane.secret_scan import SecretScanUnavailable, transcript_matches
 
 from .decisions import is_director_session, refuse_secrets
@@ -35,6 +36,7 @@ class Event(BaseModel):
     type: str
     session_id: str = Field(pattern=NAME)
     session_epoch: str = Field(pattern=NAME)
+    session_kind: str = "spawned"
     message: str | None = None
     assistant_message: str | None = None
     command_id: str | None = None
@@ -47,9 +49,14 @@ def words_typed_in(body: object) -> str:
     if not isinstance(body, Markup):
         return body if isinstance(body, str) else ""
     page: Any = html.fragment_fromstring(str(body), create_parent="div")
-    for line_break in page.iter("br"):
-        line_break.tail = "\n" + (line_break.tail or "")
-    return str(page.text_content()).replace("\N{NO-BREAK SPACE}", " ")
+    for ends_a_line in page.iter("br", "p", "div", "li"):
+        ends_a_line.tail = "\n" + (ends_a_line.tail or "")
+    return str(page.text_content()).replace("\N{NO-BREAK SPACE}", " ").removesuffix("\n")
+
+
+# A copy lets an agent's own trial in, under its true label.
+def was_started_by_an_agent(hello: Event) -> bool:
+    return hello.session_kind != "director" and not is_test_copy()
 
 
 def without_secrets(text: str) -> str:
@@ -102,7 +109,7 @@ class SessionLine(models.Model):
 
     def _begin(self, hello: Event, connection: str) -> bool:
         self._wait_for_a_turn()
-        if self._is_held_by_another(hello.session_id):
+        if self._is_held_by_another(hello.session_id) or was_started_by_an_agent(hello):
             return False
         self.write(
             {
@@ -124,7 +131,9 @@ class SessionLine(models.Model):
             self._copy(event)
         if self.connection != connection:
             return
-        self.write({"heard_at": now()} | ({"session": False, "epoch": False} if event.type == "session_end" else {}))
+        self.write(
+            {"heard_at": now()} | ({"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {})
+        )
 
     def _copy(self, event: Event) -> None:
         typed = event.type == "user_message"
@@ -143,26 +152,27 @@ class SessionLine(models.Model):
     def _next_message(self, connection: str) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:
             return None
-        waiting = records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id", limit=1)
-        return (
-            {
-                "type": "command",
-                "kind": "reply",
-                "command_id": f"{COMMAND}{waiting.id}",
-                "session_id": self.session,
-                "session_epoch": self.epoch,
-                "text": waiting.text,
-                "issued_by": "Launchplane",
-            }
-            if waiting
-            else None
-        )
+        waiting = self._first_waiting()
+        if not waiting:
+            return None
+        return {
+            "type": "command",
+            "kind": "reply",
+            "command_id": f"{COMMAND}{waiting.id}",
+            "session_id": self.session,
+            "session_epoch": self.epoch,
+            "text": waiting.text,
+            "issued_by": "Launchplane",
+        }
+
+    def _first_waiting(self) -> SessionMessage:
+        return records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id", limit=1)
 
     def _settle(self, event: Event, connection: str) -> None:
-        if self.connection != connection:
-            return
-        waiting = records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id", limit=1)
-        if event.command_id != f"{COMMAND}{waiting.id}":
+        self._wait_for_a_turn()
+        waiting = self._first_waiting()
+        given = (self.connection, self.session, self.epoch, f"{COMMAND}{waiting.id}")
+        if given != (connection, event.session_id, event.session_epoch, event.command_id):
             return
         if event.type == "command_ack":
             waiting.show_as_reached()

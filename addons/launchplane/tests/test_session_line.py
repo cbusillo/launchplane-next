@@ -41,9 +41,9 @@ class TestSessionLine(TransactionCase):
         self.line: Any = records(self.env, SessionLine)._open_for(self.seat)  # pyright: ignore[reportPrivateUsage]
         self._begins("first")
 
-    def _begins(self, session: str, connection: str = "now", capabilities: list[str] | None = None) -> bool:
-        offered = ["reply"] if capabilities is None else capabilities
-        return self.line._begin(Event(type="hello", session_id=session, session_epoch="one", capabilities=offered), connection)
+    def _begins(self, session: str, connection: str = "now", **more: Any) -> bool:  # noqa: ANN401
+        hello: dict[str, Any] = {"session_kind": "director", "capabilities": ["reply"]} | more
+        return self.line._begin(Event(type="hello", session_id=session, session_epoch="one", **hello), connection)
 
     def _hears(self, kind: str, connection: str = "now", epoch: str = "one", **more: Any) -> None:  # noqa: ANN401
         self.line._hear(Event(type=kind, session_id="first", session_epoch=epoch, **more), connection)
@@ -139,6 +139,18 @@ class TestSessionLine(TransactionCase):
         self.assertTrue(self._begins("second"))
         self.assertTrue(self.line._is_held_by_another("first"))
 
+    def test_a_session_an_agent_started_gets_in_only_on_a_copy_and_a_missing_label_counts_as_an_agent(self) -> None:
+        self._hears("session_end")
+        unlabelled = Event(type="hello", session_id="second", session_epoch="one", capabilities=["reply"])
+        self.assertFalse(self._begins("second", session_kind="spawned"))
+        self.assertFalse(self.line._begin(unlabelled, "now"))
+        with patch.object(session_line, "is_test_copy", return_value=True):
+            self.assertTrue(self.line._begin(unlabelled, "now"))
+
+    def test_pasted_paragraphs_and_lists_keep_their_lines(self) -> None:
+        self._writes(Markup("<p>Do this.</p><p>Not that.</p><ul><li>one</li><li>two &lt;br&gt;</li></ul>"))
+        self.assertEqual(self._next(), "Do this.\nNot that.\none\ntwo <br>")
+
     def test_a_session_that_says_it_ended_leaves_the_conversation_free_at_once(self) -> None:
         self._hears("session_end")
         self._writes("Anyone there?")
@@ -172,21 +184,23 @@ class TestSessionLine(TransactionCase):
 
 
 class TestSessionSocket(TransactionCase):
-    def test_a_message_that_could_not_be_handed_over_is_tried_again_at_the_next_heartbeat(self) -> None:
+    def test_a_message_not_handed_over_or_not_confirmed_goes_again_at_the_next_heartbeat(self) -> None:
         socket: Any = SessionSocket.__new__(SessionSocket)
         socket.name, socket.on_its_way, socket.one_at_a_time = "now", None, Lock()
         message = {"command_id": "message-1"}
         beat = Event(type="heartbeat", session_id="first", session_epoch="one").model_dump_json()
         with (
-            patch.object(SessionSocket, "with_line", side_effect=[PoolError("busy"), None, message, None, message]),
+            patch.object(SessionSocket, "with_line", side_effect=[PoolError("busy"), None, message, message, None, message]),
             patch.object(SessionSocket, "say") as say,
         ):
             with TestCase.assertRaises(self, PoolError):
                 socket.hand_over()
             socket.hear(beat)
             say.assert_called_once_with(message)
-            socket.hear(beat)
+            socket.hand_over()
             say.assert_called_once_with(message)
+            socket.hear(beat)
+            self.assertEqual(say.call_count, 2)
 
 
 class TestSessionAddress(HttpCase):

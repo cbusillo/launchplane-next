@@ -504,7 +504,8 @@ odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
 This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. The live site's front door doesn't pass that address on yet, so from outside it works only on a copy without that door.
 
 - What is typed in the terminal, and each finished answer, shows in the chat. A line from the terminal says so, because it rests on the seat's key. It decides nothing.
-- Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed.
+- Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
+- A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
 - Permission prompts stay in the terminal, and the chat says that the session waits there.
 

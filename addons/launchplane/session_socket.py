@@ -36,10 +36,14 @@ class SessionSocket(Websocket):
         self.name = uuid4().hex
         self.on_its_way: object = None
         self.one_at_a_time = Lock()
+        self.is_called = False
 
     # Odoo's bus calls this when the Director has written something. The same thread serves every open page.
     def send(self, payload: object, opcode: object = None) -> None:
-        Thread(target=self.hand_over, daemon=True).start()
+        if not self.is_called:
+            self.is_called = True
+            with suppress(RuntimeError):
+                Thread(target=self.hand_over, daemon=True).start()
 
     def say(self, message: dict[str, object]) -> None:
         with suppress(InvalidStateException):
@@ -63,9 +67,10 @@ class SessionSocket(Websocket):
             return None
         return act(line)
 
-    # A hand-over that fails is tried again at the next heartbeat.
+    # What fails or stays unconfirmed is handed over again at the next heartbeat. The client knows a repeat by its ID.
     def hand_over(self) -> None:
         with self.one_at_a_time:
+            self.is_called = False
             message = self.with_line(lambda line: line._next_message(self.name))
             if message and message["command_id"] != self.on_its_way:
                 self.on_its_way = message["command_id"]
@@ -95,6 +100,7 @@ class SessionSocket(Websocket):
                 self.with_line(lambda line: line._settle(event, self.name))
         else:
             self.with_line(lambda line: line._hear(event, self.name))
+            self.on_its_way = None if event.type == "heartbeat" else self.on_its_way
         if event.type in ("command_ack", "command_reject", "heartbeat"):
             self.hand_over()
 
