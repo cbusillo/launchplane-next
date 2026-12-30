@@ -4,7 +4,6 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from logging.config import dictConfig
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -501,18 +500,22 @@ def test_production_jobs_are_separate_from_testing_approvals_and_generic_service
         Product.model_validate(facts)
 
 
-@pytest.mark.parametrize("folder", ["/tmp", "/missing"])  # noqa: S108 the start command's own folder
-def test_a_site_starts_with_its_log_layout_and_without_it_when_that_cannot_be_written(folder: str) -> None:
+@pytest.mark.parametrize("folder", ["there", "missing"])
+def test_a_site_starts_with_its_log_layout_and_without_it_when_that_cannot_be_written(folder: str, tmp_path: Path) -> None:
+    (tmp_path / "there").mkdir()
     shell, flag, script, *_server = TK.run.command
-    says = 'import json, os, sys; print(json.dumps([sys.argv[1:], os.getenv("ODOO_LOG_CONFIG")]))'
+    # The stand-in server loads the layout as Odoo does, in its own process.
+    server = """
+import json, logging.config, os, sys
+layout = os.getenv("ODOO_LOG_CONFIG")
+if layout:
+    logging.config.dictConfig(json.load(open(layout)))
+print(json.dumps([sys.argv[1:], bool(layout)]))
+"""
     started = subprocess.run(  # noqa: S603
-        [shell, flag, script.replace("/tmp", folder), sys.executable, "-c", says, "--workers=3", "a b"],  # noqa: S108
+        [shell, flag, script.replace("/tmp", str(tmp_path / folder)), sys.executable, "-c", server, "--workers=3", "a b"],  # noqa: S108
         capture_output=True,
         text=True,
         check=True,
     )
-    arguments, layout = json.loads(started.stdout)
-    assert arguments == ["--workers=3", "a b"]
-    assert (layout is not None) == (folder != "/missing")
-    if layout:
-        dictConfig(json.loads(Path(layout).read_text()))
+    assert json.loads(started.stdout) == [["--workers=3", "a b"], folder == "there"]
