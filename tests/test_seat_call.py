@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 README = Path(__file__).parents[1] / "README.md"
-SEAT = "https://seats.example.test"
+LIVE = "https://launchplane-production.shinycomputers.com"
 TESTING = "https://launchplane-testing.shinycomputers.com"
 PREVIEW = "https://pr-7.launchplane-preview.shinycomputers.com"
 
@@ -18,8 +18,8 @@ def call(tmp_path: Path, shell: str, *arguments: str, test_key: bool = True) -> 
     if test_key:
         key.with_name("seat.key.test").write_text("test\n")
     curl = 'curl() { for each in "$@"; do case $each in @*) cat "${each#@}";; esac; done; }'
-    script = f'{curl}\n{function}\nLAUNCHPLANE_KEY_FILE=$1 LAUNCHPLANE_SEAT_URL=$2; shift 2; seat_call "$@"'
-    return subprocess.run([shell, "-c", script, "call", str(key), SEAT, *arguments], capture_output=True, text=True, check=False)  # noqa: S603
+    script = f'{curl}\n{function}\nLAUNCHPLANE_KEY_FILE=$1; shift; seat_call "$@"'
+    return subprocess.run([shell, "-c", script, "call", str(key), *arguments], capture_output=True, text=True, check=False)  # noqa: S603
 
 
 @pytest.mark.parametrize("shell", ["/bin/bash", "/bin/zsh"])
@@ -27,17 +27,17 @@ def test_a_seat_sends_each_key_only_where_it_belongs(tmp_path: Path, shell: str)
     if not Path(shell).exists():
         pytest.skip(f"{shell} is not on this machine.")
     for arguments, sent in (
-        ([f"{SEAT}/decisions"], "own"),
+        ([f"{LIVE}/decisions"], "own"),
         ([f"{TESTING}/decisions"], "test"),
         ([f"{PREVIEW}/people", "-d", '{"who": "https://github.com/pat"}'], "test"),
     ):
         assert call(tmp_path, shell, *arguments).stdout == f"Authorization: Bearer {sent}\n"
     for arguments in (
-        [f"{SEAT}.evil.test/decisions"],
+        [f"{LIVE}.evil.test/decisions"],
         ["https://pr-7.evil.test/.launchplane-preview.shinycomputers.com/"],
         ["http://launchplane-testing.shinycomputers.com/decisions"],
-        [f"{SEAT}/decisions", f"{TESTING}/decisions"],
-        ["-X", "POST", f"{SEAT}/people"],
+        [f"{LIVE}/decisions", f"{TESTING}/decisions"],
+        ["-X", "POST", f"{LIVE}/people"],
     ):
         refused = call(tmp_path, shell, *arguments)
         assert (refused.returncode, refused.stdout) == (1, ""), arguments

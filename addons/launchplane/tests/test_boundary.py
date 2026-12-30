@@ -1,10 +1,11 @@
 import json
+import logging
 import os
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from socketserver import UnixStreamServer
 from tempfile import TemporaryDirectory
@@ -27,6 +28,7 @@ from launchplane.guest_backup import GuestBinding
 from launchplane.instance import Verdict
 from launchplane.record import CarriesASecret, Gate, Reply, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
+from launchplane.slowness import Traffic
 from launchplane.worker import Worker
 
 from .. import backups, boundary, executor, hosts, inventory, moves, operations, self_move
@@ -253,6 +255,26 @@ class TestSavedOutcome(TransactionCase):
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestAnswerBoundary(HttpCase):
+    def test_a_logged_request_keeps_its_timing_but_no_address_key_or_session(self) -> None:
+        written = StringIO()
+        handler = logging.StreamHandler(written)
+        handler.setFormatter(logging.Formatter(" %(name)s: %(message)s"))
+        key = reader_key(self.env, self.env.ref("base.user_admin").ids[0])
+        logging.getLogger().addHandler(handler)
+        try:
+            self.url_open("/auth_oauth/signin?access_token=drill-token", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+            self.url_open("/launchplane/seat", headers={"Authorization": f"Bearer {key}"})  # pyright: ignore[reportUnknownMemberType]
+        finally:
+            logging.getLogger().removeHandler(handler)
+        lines = [line for line in written.getvalue().splitlines() if " odoo.http.server: " in line]
+        traffic = Traffic()
+        for line in lines:
+            traffic.count(line.encode())
+        self.assertEqual((traffic.requests, traffic.unreadable), (len(lines), 0))
+        self.assertGreaterEqual(len(lines), 2)
+        for private in ("drill-token", "auth_oauth", key[:8], "S/", "B/"):
+            self.assertNotIn(private, "\n".join(lines))
+
     def test_an_administrator_cannot_release_the_control_site_through_the_lane_api(self) -> None:
         admin = self.env.ref("base.user_admin")
         headers = {

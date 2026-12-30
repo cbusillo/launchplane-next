@@ -51,6 +51,27 @@ SETTINGS: Final = {
     "ODOO_LIST_DB": "False",
     "ODOO_MAX_CRON_THREADS": "0",
 }
+# A sign-in callback carries its tokens in the address, and Odoo adds the start of a key or session. Of each request the
+# web writes only what the slow-site check reads. Every other line keeps Odoo's own layout.
+REQUEST_LINE: Final = (
+    '%(asctime)s %(process)d %(levelname)s %(dbname)s %(name)s: - "- HTTP/?" %(http_response_status)s %(http_response_body)s'
+    " %(query_count)s %(query_time).3f %(remaining_time).3f %(cursor_mode)s"
+)
+LOG_LAYOUT: Final = json.dumps(
+    {
+        "version": 1,
+        "keep_odoo_default": True,
+        "formatters": {"request": {"format": REQUEST_LINE}},
+        "handlers": {"request": {"class": "logging.StreamHandler", "formatter": "request"}},
+        "loggers": {"odoo.http.server": {"handlers": ["request"], "propagate": False}},
+    }
+)
+# Odoo refuses to start when the layout it is told to read is missing. So each start writes it, and starts without it when
+# that fails.
+START: Final = (
+    f"if printf %s {shlex.quote(LOG_LAYOUT)} > /tmp/launchplane-log.json; "
+    'then export ODOO_LOG_CONFIG=/tmp/launchplane-log.json; fi; exec "$0" "$@"'
+)
 # How long an update may take. Its lane shows the back soon page for that long.
 UPDATE_DEADLINE_SECONDS: Final = 600
 READ_ADDON_SCOPE: Final = r"""import json
@@ -959,7 +980,8 @@ ODOO
 
     @property
     def run(self) -> Run:
-        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}, USER, FILES_PATH)
+        environment = SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}
+        return Run(("sh", "-c", START, SERVER), environment, USER, FILES_PATH)
 
     @property
     def addon_paths(self) -> str:

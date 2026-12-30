@@ -134,16 +134,8 @@ def configure_watch(slot: str, variables: dict[str, str], nginx: str) -> str:
 
 
 def render_ports(nginx: str, base: int) -> str:
-    address = "127.0.0.1:" if base else ""
-    ports = {
-        "@LISTEN@": f"{address}{base + 8780}",
-        "@SEATS@": f"{address}{base + 8781}",
-        "@WEB@": str(base + 8701),
-        "@SOCKET@": str(base + 8702),
-    }
-    for name, listener in ports.items():
-        nginx = nginx.replace(name, listener)
-    return nginx
+    listen = f"127.0.0.1:{base + 8780}" if base else "8780"
+    return nginx.replace("@LISTEN@", listen).replace("@WEB@", str(base + 8701)).replace("@SOCKET@", str(base + 8702))
 
 
 def render_control_door(installed_settings: Path, proxy_port: int) -> str:
