@@ -264,7 +264,7 @@ class SeatChat(models.Model):
         question.write({"chat_id": self.id})
         return question
 
-    def _take(self, number: int, choice: str, message: int) -> Question:
+    def _take(self, number: int, choice: str, message: int) -> None:
         self._make_overlapping_calls_retry()
         question = self._open_questions().filtered(lambda row: row.ids[0] == number)
         if not question:
@@ -277,16 +277,18 @@ class SeatChat(models.Model):
         if choice not in labels:
             # noinspection PyProtectedMember
             raise UserError(self.env._("Name one of its choices: %s.", ", ".join(labels)))  # pyright: ignore[reportUnknownMemberType]
-        said = [("chat_id", "=", self.id), ("chat_message_id", "=", message), ("author_id", "=", self._director().id)]
+        said: list[Any] = [("chat_id", "=", self.id), ("chat_message_id", "=", message), ("harness", "=", "launchplane")]
         turn = records(self.env, Turn).sudo().search(said)
         if not turn:
             # noinspection PyProtectedMember
             raise UserError(self.env._("That is not a message the Director wrote in this chat."))  # pyright: ignore[reportUnknownMemberType]
-        shown = question["reading_id"].sudo()
-        if (shown["reading"], shown["turn_id"]) != (choice, turn):
-            taken = {"question_id": number, "reading": choice, "turn_id": turn.id}
-            records(self.env(su=False), Decision).create([taken])
-        return question
+        taken = question["decision_ids"].filtered(lambda row: row["turn_id"] == turn)
+        if taken and (taken != question["reading_id"] or taken["reading"] != choice):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("You already took that message for this question. Ask what was meant."))  # pyright: ignore[reportUnknownMemberType]
+        if not taken:
+            reading = {"question_id": number, "reading": choice, "turn_id": turn.id}
+            records(self.env(su=False), Decision).create([reading])
 
     def _waiting(self) -> Turn:
         written: list[Any] = [("harness", "=", "launchplane"), ("chat_id", "=", self.id)]

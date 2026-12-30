@@ -166,9 +166,9 @@ def ask(line: Line, question: Path) -> str:
 
 
 def took(line: Line, number: str, choice: str, message: int) -> str:
-    shown = line.post("took", {"question": int(number.upper().removeprefix("Q")), "choice": choice, "message": message})
+    answer = line.post("took", {"question": int(number.upper().removeprefix("Q")), "choice": choice, "message": message})
     return (
-        f"{shown['number']} now shows: I took that as {shown['reading']}. That is your reading, not Chris's decision.\n"
+        f"{answer['number']} now shows: I took that as {answer['reading']}. That is your reading, not Chris's decision.\n"
         "Go on only with what can be undone. Chris still confirms or corrects it, and you hear which."
     )
 

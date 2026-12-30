@@ -230,8 +230,12 @@ class TestSeatChat(TransactionCase):
 
     def test_not_quite_takes_the_reading_away_and_leaves_the_question_open(self) -> None:
         [paint] = self._asks("Paint it?", "Paint it?")
-        self._takes(paint, "Yes", self._writes("sure, go on then").ids[0])
+        said = self._writes("sure, go on then").ids[0]
+        self._takes(paint, "Yes", said)
         self._presses(paint, "action_not_quite", reading_id=self._question(paint)["reading_id"].id)
+        for choice in ("Yes", "No"):
+            with self.subTest(choice), TestCase.assertRaises(self, UserError):
+                self._takes(paint, choice, said)
         self.assertFalse(self._question(paint)["reading_id"])
         self.assertEqual(self._answers(), {})
         self._takes(paint, "No", self._writes("no, leave it").ids[0])
@@ -250,19 +254,24 @@ class TestSeatChat(TransactionCase):
         [paint] = self._asks("Paint it?", "Paint it?")
         said = self._writes("sure, go on then").ids[0]
         self._takes(paint, "Yes", said)
+        shown = self._question(paint)["reading_id"]
         self._takes(paint, "Yes", said)
-        self.assertEqual(len(self._question(paint)["decision_ids"]), 1)
+        self.assertEqual((self._question(paint)["decision_ids"], self._question(paint)["reading_id"]), (shown, shown))
+        self.assertEqual(self._answers(), {})
 
     def test_a_session_reads_only_his_words_here_into_its_own_open_questions(self) -> None:
         paint, sell = self._asks("Paint it? Sell it?", "Paint it?", "Sell it?")
         said = self._writes(f"{sell} no").ids[0]
         own_words = self.chat.message_ids[-1:].id
+        self._says("typed-1", "director", "go on then")
+        typed = self.chat.message_ids[:1].id
         other_seat = person(self.env, "other", "launchplane.group_agent")
         other: Any = cast(Any, records(self.env, SeatChat))._of_seat(other_seat)
         with self._signed_in():
             elsewhere = other.with_user(self.director).message_post(body="yes", message_type="comment").id
         cases = {
             "the seat's own words": (paint, "Yes", own_words),
+            "words only the seat's key vouches for": (paint, "Yes", typed),
             "words from another chat": (paint, "Yes", elsewhere),
             "a choice it does not have": (paint, "Maybe", said),
             "a question already answered": (sell, "Yes", said),
@@ -280,8 +289,10 @@ class TestSeatChat(TransactionCase):
         choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
         replaces = {"replaces_id": self._question(paint)["current_id"].id, "replaces_why": "The green ran out."}
         blue = self._ask(question("Paint it blue?", choices=choices, **replaces))
-        with TestCase.assertRaisesRegex(self, UserError, "older decision"):
-            self._takes(blue, "Yes", self._writes("sure").ids[0])
+        said = self._writes("sure").ids[0]
+        with TestCase.assertRaises(self, UserError):
+            self._takes(blue, "Yes", said)
+        self.assertFalse(self._question(blue)["decision_ids"])
 
     def test_an_answer_that_would_replace_an_older_decision_needs_its_button(self) -> None:
         [paint] = self._asks("Paint it?", "Paint it?")
@@ -326,6 +337,9 @@ class TestSeatChatKey(HttpCase):
             asked = self.url_open("/launchplane/seat-chat/ask", headers=headers, json=question(role))  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(asked.status_code, 200, asked.text)
             self.assertRegex(asked.json()["number"], r"^Q\d+$")
+            guess = {"question": int(asked.json()["number"][1:]), "choice": "Yes", "message": 0}
+            took = self.url_open("/launchplane/seat-chat/took", headers=headers, json=guess)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(took.status_code, 422, took.text)
             for wrong, why in (({"step": ""}, "step"), ({"why": ""}, "why is required")):
                 body = question("Anything?") | wrong
                 asked = self.url_open("/launchplane/seat-chat/ask", headers=headers, json=body)  # pyright: ignore[reportUnknownMemberType]
