@@ -171,10 +171,9 @@ def go_back(site: Site, home: Home) -> None:
 
     web = web_of(site)
     home.note("--- the new version breaks")
-    on_scratch(
-        f"echo Broken > /tmp/broken.conf && docker cp /tmp/broken.conf {web}:/usr/local/apache2/conf/httpd.conf "
-        f"&& docker restart {web} >/dev/null"
-    )
+    # Its web part runs, but nothing listens where visitors come in. They get an error page.
+    config = "/usr/local/apache2/conf/httpd.conf"
+    on_scratch(f"docker exec {web} sed -i 's/^Listen 80$/Listen 8081/' {config} && docker restart {web} >/dev/null")
     wait_for(lambda: visitors_get(site) != SAYS[NEW], seconds=30)
     state = on_scratch(f"docker inspect --format '{{{{.State.Status}}}}' {web}").strip()
     home.note(f"visitors get: {visitors_get(site)}; the web part is {state}")
