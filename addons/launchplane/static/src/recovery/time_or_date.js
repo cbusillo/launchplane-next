@@ -1,6 +1,6 @@
 import { Component, useProps, xml } from "@odoo/owl";
 import { registry } from "@web/core/registry";
-import { dateField } from "@web/views/fields/datetime/datetime_field";
+import { dateTimeField } from "@web/views/fields/datetime/datetime_field";
 import { formatDateTime } from "@web/views/fields/formatters";
 import { standardFieldProps } from "@web/views/fields/standard_field_props";
 
@@ -10,13 +10,15 @@ class TimeOrDate extends Component {
 
     get text() {
         const at = this.props.record.data[this.props.name];
-        const isUnderADayOld = at > luxon.DateTime.now().minus({ hours: 24 });
-        return formatDateTime(at, { showTime: isUnderADayOld, showDate: !isUnderADayOld });
+        const now = luxon.DateTime.now();
+        const isUnderADayOld = at > now.minus({ hours: 24 });
+        const text = formatDateTime(at, { showTime: isUnderADayOld, showDate: !isUnderADayOld });
+        return isUnderADayOld && at < now.startOf("day") ? `Yesterday, ${text}` : text;
     }
 }
 
 registry.category("fields").add("launchplane_time_or_date", {
     component: TimeOrDate,
     supportedTypes: ["datetime"],
-    listViewWidth: dateField.listViewWidth,
+    listViewWidth: dateTimeField.listViewWidth,
 });
