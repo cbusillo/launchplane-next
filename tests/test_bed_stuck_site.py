@@ -138,27 +138,25 @@ class SitePage:
         expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
         return page
 
-    # A failure keeps what the page showed, what the Director's session reads and what the server said.
+    # A failure keeps what the requests, the alerts and the server said, and then what the page showed.
     @contextmanager
     def explained(self) -> Generator[None]:
         try:
             yield
         except Exception:
-            if PICTURES and (page := self.shown):
+            if PICTURES:
                 folder, number = Path(PICTURES), int(self.url.rpartition("/")[2])
-                if (details := page.get_by_text("See technical details")).count():
-                    details.last.click()
-                page.screenshot(path=folder / "unexpected.png")
-                (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
-                shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
-                why = {
-                    "site": self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number}),
-                    "lanes": self.call(page, "launchplane.lane", "search_read", [[["product", "=", self.site]]]),
-                    "requests": ask("/requests")[1],
-                }
-                (folder / "why.json").write_text(json.dumps(why, indent=1))
-                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
+                rows = [row for kind in ask("/requests")[1].values() for row in kind if row["product"] == self.site]
+                (folder / "requests.json").write_text(json.dumps([reads(row["id"]) for row in rows], indent=1))
+                (folder / "alerts.txt").write_text(on_control(f"cat {odoo_directory()}/holds/discord-notices 2>/dev/null || true"))
+                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 1500 odoo worker")
                 (folder / "odoo.log").write_text(log)
+                if (page := self.shown) and not page.is_closed():
+                    page.screenshot(path=folder / "unexpected.png")
+                    (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
+                    shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
+                    site = self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number})
+                    (folder / "why.json").write_text(json.dumps(site, indent=1))
             raise
 
     def call(self, page: Page, model: str, method: str, args: list[object], **more: object) -> object:
@@ -230,14 +228,14 @@ def press_again(page: Page) -> None:
 
 def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site: Site, browser: Browser) -> None:
     pages, database = SitePage(browser, site), database_of(site)
-    with pages.explained(), bed_file("discord-notices") as notices:
+    with bed_file("discord-notices") as notices, pages.explained():
         go_through(site, pages, database, notices)
 
 
 # Production's server is not Testing's here, so the check of production doesn't see the release.
 def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) -> None:
     pages = SitePage(browser, site)
-    with pages.explained(), bed_file("discord-notices") as notices:
+    with bed_file("discord-notices") as notices, pages.explained():
         status, tested = move_lane(site.name, "testing", site.other_build)
         assert status == 200, tested
         held = f"before.proxy.check_instance?only={site.name}-production"
