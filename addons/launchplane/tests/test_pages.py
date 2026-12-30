@@ -88,21 +88,29 @@ class TestPages(ClientBarCase):
             if name not in known[model]["fields"]:
                 raise PageError(f"The view of {model} uses {name}, which this person can't read.")
             facts = known[model]["fields"][name]
-            asked[name] = {"fields": self._asked(field, facts["relation"], known)} if len(field) and "relation" in facts else {}
+            asked[name] = {}
+            if facts["type"] == "many2one":
+                asked[name] = {"fields": {"display_name": {}}}
+            elif len(field) and "relation" in facts:
+                asked[name] = {"fields": self._asked(field, facts["relation"], known)}
         return asked
 
     # Reads one page as its reader's browser does, and answers how many records it showed.
-    def _read_page(self, model: str, views: list[tuple[int | bool, str]]) -> int:
+    def _read_page(self, model: str, views: list[tuple[int | bool, str]], record: int | None = None) -> int:
         sent = self._rpc(model, "get_views", views=views, options={})
-        numbers: list[int] = self._rpc(model, "search", [], limit=20)
+        numbers: list[int] = [record] if record else self._rpc(model, "search", [], limit=20)
         for kind, view in sent["views"].items():
             if kind not in ("form", "list", "kanban"):
                 continue
             asked = self._asked(etree.fromstring(view["arch"]), model, sent["models"])
-            for number in numbers:
-                reading = {"site_reading": number} if model == "launchplane.product" else {}
-                for context in ({}, reading) if reading else ({},):
-                    self._rpc(model, "web_read", [number], specification=asked, context=context)
+            # A list reads its rows together, and a site's page reads again for what its servers say.
+            reads: list[tuple[list[int], dict[str, int]]] = (
+                [([number], {}) for number in numbers] if kind == "form" else [(numbers, {})]
+            )
+            if model == "launchplane.product" and kind == "form":
+                reads += [([number], {"site_reading": number}) for number in numbers]
+            for rows, context in reads:
+                self.assertEqual(len(self._rpc(model, "web_read", rows, specification=asked, context=context)), len(rows))
         return len(numbers)
 
     def _pages(self, person: models.BaseModel) -> dict[str, tuple[str, list[tuple[int | bool, str]]]]:
@@ -134,6 +142,17 @@ class TestPages(ClientBarCase):
                         self.fail(str(error))
                     if model.startswith("launchplane.") or model == "helpdesk.ticket":
                         self.assertTrue(shown, "This page had no records, so nothing was proven.")
+
+    def test_a_client_can_open_both_answers_to_a_question(self) -> None:
+        self.authenticate(self.client["login"], self.client["login"])  # pyright: ignore[reportUnknownMemberType]
+        [site] = self._rpc("launchplane.product", "web_read", self.product.ids, specification={"site_waiting": {}})
+        questions = site["site_waiting"]
+        self.assertEqual(len(questions), 2, "One about a release and one about a change.")
+        for question in questions:
+            for button in ("action_agree", "action_refuse"):
+                with self.subTest(question=question, button=button):
+                    window = self._rpc("launchplane.client.question", button, [question])
+                    self.assertTrue(self._read_page(window["res_model"], window["views"], window["res_id"]))
 
 
 class PageError(Exception):
