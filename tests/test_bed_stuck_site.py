@@ -56,6 +56,8 @@ params.search([("key", "=", "launchplane.production_admin")]).unlink()
 params.create({"key": "launchplane.production_admin", "value": str(user.id)})
 # Odoo's welcome tour opens a window, and the site page holds still while one is open.
 user.tour_enabled = False
+env["res.users.settings"]._find_or_create_for_user(user).dark_mode_device_dependent = True
+env["launchplane.product"].search([("name", "=", site)]).label = "Example Shop"
 env.cr.commit()
 print(json.dumps(env["launchplane.product"].search([("name", "=", site)]).id))
 """
@@ -153,6 +155,8 @@ class SitePage:
     def picture(self, name: str) -> None:
         for size in VIEWPORTS if PICTURES else ():
             page = self.open(size)
+            if size == "dark":
+                page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
             page.wait_for_timeout(1500)
             page.screenshot(path=Path(PICTURES) / f"{name}-{size}.png", animations="disabled")
             page.context.close()
@@ -227,11 +231,15 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
     expect(page.get_by_text(THERE)).to_be_visible()
     pages.picture("1-closed")
-    page.get_by_role("button", name=AGAIN).click()
-    if PICTURES:
-        page.wait_for_timeout(800)
-        page.screenshot(path=Path(PICTURES) / "1-window-computer.png")
-    page.get_by_role("button", name="Cancel").click()
+    for size in VIEWPORTS:
+        page = pages.open(size)
+        page.get_by_role("button", name=AGAIN).click()
+        window = page.get_by_role("dialog")
+        expect(window.get_by_text("Today's data stays.")).to_be_visible()
+        if PICTURES:
+            page.wait_for_timeout(500)
+            page.screenshot(path=Path(PICTURES) / f"1-window-{size}.png", animations="disabled")
+        window.get_by_role("button", name="Cancel").click()
 
     # The site's own database came up again, as after a restart of the server.
     on_scratch(f"docker start {database}")
