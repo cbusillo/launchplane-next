@@ -180,6 +180,11 @@ def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_o
     assert len(set(refusals[:-1])) == 1
 
 
+def test_a_seat_call_is_no_larger_than_it_needs_to_be(tmp_path: Path) -> None:
+    call = call_door("POST", "/people", key="seat-key").replace("curl -s", "head -c 1100000 /dev/zero | curl -s --data-binary @-")
+    assert ask_door(tmp_path, SEAT_ROUTE, call).stdout.strip().endswith("413")
+
+
 def test_a_signed_in_person_uses_the_same_paths_without_a_key_as_before(tmp_path: Path) -> None:
     paths = [("GET", "/decisions"), ("POST", "/people"), ("POST", f"{QUESTION}/create"), ("GET", "/odoo?a=1"), ("POST", "/running")]
     said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(from_everywhere(paths, "", "session_id=person"))).stdout.splitlines()

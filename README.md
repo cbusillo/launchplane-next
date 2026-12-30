@@ -520,12 +520,13 @@ Everything else is closed to a call with a key, whatever the key may do at the c
 | 401 | No key, or one that is wrong, expired, replaced or disabled. |
 | 403 | A person's key, or a record this seat can't use. |
 | 404 | Seats can't make that call here. |
+| 413 | The call is larger than 1 MB. |
 | 422 | Something in the call is wrong. The answer says what. |
 | 429 | Too many calls. Wait a few seconds. |
 | 500 | Launchplane didn't answer. |
 | 503 | Back soon. Launchplane is being updated. |
 
-Each caller's address may make 5 calls a second with a key, right or wrong, and 20 more in a burst. One caller's wrong guesses don't slow another. A wrong key gets the same 401 for every path, so it learns nothing about what exists. During an update everyone gets the Back soon page.
+Each caller's address may make 5 calls a second with a key, right or wrong, and 20 more in a burst. One caller's wrong guesses don't slow another. A wrong key gets the same 401 whether or not a call exists. The sign-in pages and the few public paths ignore a key and answer as they always do. During an update everyone gets the Back soon page.
 
 Every Seat reads every product's decisions, because the Seat role is only for the Director's own agents. Nobody reads another seat's open questions or a conversation this way. A Client's agents must get a role of their own. `/decisions` refuses every other role until that role is given its own products' decisions. **Known limit:** Launchplane links an answer only to the earlier answer to the same question. When a new question changes an older decision, both still show as in force.
 
