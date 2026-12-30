@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import closing
@@ -173,24 +174,39 @@ def masks_for_admission(env: api.Environment, arguments: dict[str, JsonValue]) -
     )
 
 
-# A sign-in callback carries its tokens in the address, and Odoo adds the start of a key or session. The slow-site check
-# reads only what is left.
+# A sign-in callback carries its tokens after the "?", and Odoo adds the start of a key or session. The rest names the page
+# and the data call. A part of the path that isn't a plain word or number may be a secret, so it is hidden.
 REQUEST_LINE = (
-    '"- HTTP/?" %(http_response_status)s %(http_response_body)s %(query_count)s'
+    '"%(page)s HTTP/?" %(http_response_status)s %(http_response_body)s %(query_count)s'
     " %(query_time).3f %(remaining_time).3f %(cursor_mode)s"
 )
+PLAIN_PART = re.compile(r"(?:[a-z][a-z_.-]{0,60}(?:-[0-9]{1,6})?|[0-9]{1,9})?")
+DATA_CALL = re.compile(r"#[a-z_]+(?:[.][a-z0-9_]+)+$")
 
 
-def keep_only_timing(record: logging.LogRecord) -> bool:
+def page_of(request_line: str) -> str:
+    method, target, *_ = [*request_line.split(" "), "-"]
+    path = re.split("[?#]", target, maxsplit=1)[0]
+    parts = [part if PLAIN_PART.fullmatch(part) else "*" for part in path.split("/")]
+    called = DATA_CALL.search(target)
+    return f"{method} {'/'.join(parts)}{called[0] if called else ''}"
+
+
+def name_only_the_page(record: logging.LogRecord) -> bool:
     if hasattr(record, "http_request_line"):
-        record.msg = vars(record)["colored_message"] = f"- {REQUEST_LINE % vars(record)}"
+        shown = vars(record) | {"page": page_of(vars(record)["http_request_line"])}
+        record.msg = vars(record)["colored_message"] = f"- {REQUEST_LINE % shown}"
     return True
 
 
 def install() -> None:
     process_secrets.note(os.environ.get(name, "") for name in ("PGPASSWORD", "LAUNCHPLANE_REGISTRY_PASSWORD"))
+    requests = logging.getLogger("odoo.http.server")
+    # The log layout every Odoo site starts with can't name the page, so here these lines go the ordinary way again.
+    requests.handlers.clear()
+    requests.propagate = True
+    requests.addFilter(name_only_the_page)
     clean_logs(process_secrets)
-    logging.getLogger("odoo.http.server").addFilter(keep_only_timing)
     install_pool_check()
 
 
