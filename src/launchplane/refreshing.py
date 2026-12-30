@@ -132,7 +132,7 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
         return Update(build, f"{move.fresh.container}-{name}", use, call, move.generation)
 
     wrote = build_of_data(move, snapshot)
-    before = [update("scrub", testing.scrub, wrote)]
+    before = [update("scrub", (testing.without_declarations() if wrote != move.target else testing).scrub, wrote)]
     if legacy:
         before.append(update("remove-private-records", odoo.legacy_records(check_pair=True)))
     before.append(update("restore-check", odoo.check_data([]), wrote))
@@ -144,8 +144,8 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
             before.append(update("update", odoo.update_command(scope)))
             if legacy:
                 before.append(update("remove-updated-private-records", odoo.legacy_records()))
-            else:
-                before.append(update("scrub-updated", testing.scrub))
+        if wrote != move.target:
+            before.append(update("scrub-updated", testing.scrub))
     if legacy:
         before.append(update("verify-private-records", odoo.legacy_records(check=True)))
     checks = testing.prepare_testing(move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True)
