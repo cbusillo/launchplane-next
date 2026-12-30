@@ -7,13 +7,12 @@ from unittest.mock import DEFAULT, Mock
 
 import pytest
 
-from launchplane import plan
-from launchplane.act import NeedsOperator, ReleaseWriteCheck, Stopped, Waiting
+from launchplane import updating
+from launchplane.act import MOST_STORAGE_READS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import BACK_SOON, DataSet, OnHost, web_address_of
-from launchplane.judge import Finding, Kind, Shown
+from launchplane.instance import BACK_SOON, DataSet, InstanceState, OnHost, web_address_of
 from launchplane.product import BackgroundService
-from launchplane.steps import MoveResult, Outcome, Reread
+from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK
 from tests.pretend_host import GENERATION, PretendHost, PretendProxy
@@ -86,18 +85,31 @@ def control_release(monkeypatch: pytest.MonkeyPatch, *, worker: bool) -> Release
     return control.proxy, web_address_of(CONTROL_PRODUCT, "production"), control.old, go
 
 
-def fail_storage_read(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, number: int) -> list[str]:
-    read, calls = proxy.host.read_for_move, list[str]()
+# As a real server's: the containers are listed, and nothing is known of what is on the disk.
+def unread(found: DataSet) -> DataSet:
+    nothing = {"storage_ready": False, "storage_error": UNREAD, "overlay_state": None, "testing_copy": False}
+    return found.model_copy(update=nothing)
+
+
+def fail_storage_read(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, number: int, *, times: int = 1) -> list[str]:
+    read, inspect, calls = proxy.host.read_for_move, proxy.host.inspect_data, list[str]()
+
+    def is_lost(name: str) -> bool:
+        calls.append(name)
+        return number <= len(calls) < number + times
 
     def read_for_move(lane: tuple[str, str] | str) -> OnHost:
         found = read(lane)
-        calls.append("read_for_move")
-        if len(calls) == number:
-            unread = {"storage_ready": False, "storage_error": UNREAD}
-            found.data_sets[:] = [each.model_copy(update=unread) for each in found.data_sets]
+        if is_lost("read_for_move"):
+            found.data_sets[:] = [unread(each) for each in found.data_sets]
         return found
 
+    def inspect_data(found: DataSet) -> DataSet:
+        seen = inspect(found)
+        return unread(seen) if is_lost("inspect_data") else seen
+
     monkeypatch.setattr(proxy.host, "read_for_move", read_for_move)
+    monkeypatch.setattr(proxy.host, "inspect_data", inspect_data)
     return calls
 
 
@@ -145,6 +157,7 @@ def sweep(start: Start, fail: Callable[..., list[str]], *, worker: bool, may_ret
     while number <= total:
         with pytest.MonkeyPatch.context() as patch:
             proxy, address, old, go = start(patch, worker=worker)
+            own_data = proxy.host.instances[old].data_set
             calls = fail(patch, proxy, number)
             where = f"call {number} of {total}"
             try:
@@ -154,9 +167,12 @@ def sweep(start: Start, fail: Callable[..., list[str]], *, worker: bool, may_ret
         total = total if number else len(calls)
         returned = may_return and outcome is Outcome.NOT_UPDATED
         assert outcome is Outcome.SWITCHED or returned, where
-        assert (proxy.loaded_to(address) == old) == returned, where
-        assert proxy.loaded_to(address) != BACK_SOON, where
-        assert not worker or proxy.host.background_services, where
+        serves = proxy.loaded_to(address)
+        assert (serves == old) == returned, where
+        assert serves in proxy.host.instances, where
+        assert proxy.host.instances[str(serves)].data_set == own_data, f"{where}: the site runs on a copy"
+        workers = [each.generation for each in proxy.host.background_services.values() if each.state is InstanceState.RUNNING]
+        assert not worker or workers == [proxy.host.instances[str(serves)].generation], where
         number += 1
     assert total > 1
 
@@ -185,10 +201,52 @@ def test_a_control_release_stopped_after_its_database_opened_goes_on_when_asked_
     assert go(2).outcome is Outcome.SWITCHED
 
 
-def test_only_an_unread_storage_is_asked_again_and_a_wrong_one_still_stops() -> None:
-    found = DataSet.model_construct(data_set="data-1", storage_error=UNREAD)
-    unread = Finding(subject="data-1", kind=Kind.UNREAD, sentence="It could not be read.", shown=Shown.UNREAD)
-    wrong = Finding(subject="data-1", kind=Kind.DOUBLED, sentence="It has two databases.", shown=Shown.WRONG)
-    assert isinstance(plan.read_storage_again(found, [unread]), Reread)
-    assert plan.read_storage_again(found, [unread, wrong]) is None
-    assert plan.read_storage_again(found.model_copy(update={"storage_error": None}), [wrong]) is None
+@pytest.mark.parametrize("start", [product_release, control_release])
+def test_a_storage_that_stays_unread_ends_the_attempt_with_its_reason_and_the_next_goes_on(
+    monkeypatch: pytest.MonkeyPatch, start: Start
+) -> None:
+    proxy, address, old, go = start(monkeypatch, worker=True)
+    fail_storage_read(monkeypatch, proxy, 1, times=MOST_STORAGE_READS + 1)
+    with pytest.raises(RefreshWaiting, match="could not be read: Read timed out") as waiting:
+        go(1)
+    assert waiting.value.actor == "Launchplane"
+    assert proxy.loaded_to(address) == old
+
+    assert go(2).outcome is Outcome.SWITCHED
+
+
+def test_a_release_never_says_done_while_the_live_site_runs_on_an_unmerged_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(updating, "unread_storage", Mock(return_value=None))
+    said: list[str] = []
+    for number in range(1, 45):
+        with pytest.MonkeyPatch.context() as patch:
+            proxy, address, old, go = product_release(patch, worker=False)
+            own_data = proxy.host.instances[old].data_set
+            fail_storage_read(patch, proxy, number)
+            try:
+                outcome = ends(go)
+            except Stopped as error:
+                said.append(str(error))
+                continue
+        serves = proxy.loaded_to(address)
+        assert outcome is not Outcome.SWITCHED or proxy.host.instances[str(serves)].data_set == own_data
+    assert any("a copy that was never merged into its own data" in each for each in said)
+
+
+def test_a_control_release_whose_public_check_fails_once_its_database_is_open_can_be_checked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+
+    def goes_down_once_open(database: str, *, returning: bool) -> None:
+        control.reopen(database, returning=returning)
+        control.failed = True
+
+    control.barrier.reopen_database.side_effect = goes_down_once_open
+    with pytest.raises(NeedsOperator, match=r"can't come back\. HTTP 503"):
+        control.release()
+    assert control.serving not in (BACK_SOON, control.old)
+    control.barrier.open_door.assert_not_called()
+
+    control.failed = False
+    assert control.release(attempt=2).outcome is Outcome.SWITCHED

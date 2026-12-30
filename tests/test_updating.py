@@ -1070,7 +1070,8 @@ def test_a_control_writer_that_will_not_stay_up_after_the_switch_is_stopped_in_m
     with pytest.raises(NeedsOperator, match="did not stay up"):
         control.release()
 
-    assert control.proxy.written[web_address_of(CONTROL_PRODUCT, "production")] == BACK_SOON
+    # Its database is open, so the next attempt goes on from the new site. The door keeps visitors out until then.
+    assert control.serving not in (BACK_SOON, control.old)
     assert host.background_services
     assert all(part.state is STOPPED for part in host.background_services.values())
     control.barrier.open_door.assert_not_called()
