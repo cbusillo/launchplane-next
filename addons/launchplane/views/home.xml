@@ -29,7 +29,7 @@
                                                 <span class="lp_home_age text-muted" t-out="cell.age"/>
                                             </span>
                                         </div>
-                                        <div class="lp_home_asks col-md-1 text-end">
+                                        <div t-attf-class="lp_home_asks col-md-1 text-end {{site.waiting ? 'lp_home_waiting' : ''}}">
                                             <span t-if="site.asks" t-attf-class="badge rounded-pill bg-{{site.tone}}-subtle text-{{site.tone}}-emphasis" role="img" t-attf-aria-label="Needs you: {{site.asks}}"><span class="d-md-none">Needs you · </span><t t-out="site.asks"/></span>
                                         </div>
                                     </t>

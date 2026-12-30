@@ -10,7 +10,9 @@ import "@launchplane/recovery/recovery";
 class Site extends models.Model {
     _name = "launchplane.product";
     site_hold = fields.Char();
-    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2 }];
+    site_release = fields.Char();
+    site_release_request = fields.Integer();
+    _records = [{ id: 1, site_hold: "On hold · Pat" }, { id: 2, site_release: "failed", site_release_request: 5 }];
     _views = {
         // What Home works out for a row, without the real view's layout.
         "kanban,launchplane.home_rows": /* language=XML */ `<kanban js_class="launchplane_home" can_open="0"><templates><t t-name="card">
@@ -24,7 +26,7 @@ class Site extends models.Model {
                 <widget t-if="site.open" name="launchplane_home_site"/>
             </details>
         </t></templates></kanban>`,
-        "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/>
+        "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/><field name="site_release"/><field name="site_release_request"/>
             <div class="lead"><widget name="launchplane_home_facts"/></div><div class="rest"><widget name="launchplane_home_facts" part="rest"/></div>
             <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
     };
@@ -594,5 +596,24 @@ test("an open row leads with the worst, then says who waits, with their links an
     expect(`${open("rest")}:first a`).toHaveAttribute("href", person.url);
     expect(`${open("rest")}:last a`).toHaveAttribute("href", "/odoo/launchplane-needs-you/7");
     await click(`${siteRow("Quick")} summary`);
+    await settle();
+});
+
+test("a release the form tells about is not told twice, and what else waits leads instead", async () => {
+    await openHome((data) => {
+        for (const row of data.rows) {
+            Object.assign(row.production, { label: "Release failed", request: { id: 5, reason: "It didn't start.", needs: "Needs an agent" } });
+        }
+        data.questions = { total: 1, by_product: { 2: { count: 1, first: 7 } } };
+    });
+    await settle();
+    await click(`${siteRow("Quick")} summary`);
+    await click(`${siteRow("Slow")} summary`);
+    await settle();
+    expect(`${siteRow("Quick")} .o_form_view .lead .lp_home_fact`).toHaveText(/Update failed · It didn't start/);
+    expect(`${siteRow("Slow")} .o_form_view .lead .lp_home_fact`).toHaveText(/A question waits for you/);
+    expect(`${siteRow("Slow")} .o_form_view`).not.toHaveText(/Update failed/);
+    await click(`${siteRow("Quick")} summary`);
+    await click(`${siteRow("Slow")} summary`);
     await settle();
 });

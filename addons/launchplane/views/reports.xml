@@ -198,21 +198,21 @@
                 <div class="lp_home_box alert" role="status">
                     <div class="lp_home_says">
                         <widget name="launchplane_home_facts"/>
-                        <field name="site_progress" class="mb-0" invisible="not site_progress or site_progress in (site_release_line, 'Live version unknown.') or (site_release_busy and site_details == site_release_request)"/>
+                        <field name="site_progress" class="mb-0" invisible="not site_progress or (site_now and site_progress == 'Live version unknown.') or (not site_stop and (site_progress == site_release_line or (site_release_busy and site_details == site_release_request)))"/>
                         <t groups="base.group_system">
                             <field name="site_now" invisible="1"/>
                             <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_return">An earlier version is ready.</span>
-                            <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_read or site_return">No earlier version to go back to.</span>
+                            <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or site_return or not (site_now or site_live)">No earlier version to go back to.</span>
                         </t>
                     </div>
-                    <button name="action_retry_rollback" type="object" class="btn-primary" string="Try again" invisible="not site_retry"/>
-                    <button name="action_cancel_rollback" type="object" string="Stop update" invisible="not site_stop or site_retry"/>
+                    <button name="action_retry_rollback" type="object" class="lp_home_keep btn-primary" string="Try again" invisible="not site_retry"/>
+                    <button name="action_cancel_rollback" type="object" string="Stop update" class="lp_home_keep btn-secondary" invisible="not site_stop or site_retry"/>
                     <button name="action_go_back" type="object" class="btn-primary" string="Go back" context="{'back_to': site_return}" groups="base.group_system"
                             invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_return or site_retry or site_stop"/>
-                    <button name="action_hotfix" type="object" class="btn-primary" string="Start hotfix" groups="base.group_system"
+                    <button name="action_hotfix" type="object" class="lp_home_keep btn-primary" string="Start hotfix" groups="base.group_system"
                             invisible="not site_hotfix or site_retry or site_stop or ((site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) and site_return)"/>
-                    <button name="action_testing" type="object" string="Testing" invisible="not site_testing or site_details"/>
-                    <button name="action_details" type="object" string="Details" class="btn-secondary" invisible="site_details and site_details == site_release_request"/>
+                    <button name="action_testing" type="object" string="Testing" invisible="not site_testing"/>
+                    <button name="action_details" type="object" string="Details" class="btn-secondary" invisible="site_details == site_release_request if site_details else not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check))"/>
                 </div>
                 <widget name="launchplane_home_facts" part="rest"/>
             </xpath>
