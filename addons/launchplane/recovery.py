@@ -16,6 +16,7 @@ from launchplane.steps import Outcome
 from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
+from .assistant_waits import refresh_homes
 from .backup_work import (
     can_hand_over_closed_release,
     can_replace_with,
@@ -530,10 +531,12 @@ class SiteActions(models.Model):
     def action_resume(self) -> None:
         self._check_director()
         self["releases_held"] = False
+        refresh_homes(self.env)
 
     def action_end_testing_hold(self) -> None:
         self._check_director()
         set_testing_hold(self.env, cast(Product, self), keep=False)
+        refresh_homes(self.env)
 
     def action_testing(self) -> dict[str, Any]:
         self._check_director()
@@ -542,6 +545,10 @@ class SiteActions(models.Model):
             message = "No testing site found."
             raise UserError(message)
         return open_form("launchplane.lane", lane.ids[0], "Testing")
+
+    def action_go_back(self) -> dict[str, Any]:
+        target = cast(Any, self.env)["launchplane.request"].browse(cast(Any, self.env).context.get("back_to"))
+        return target.action_back()
 
     def action_hotfix(self) -> dict[str, Any]:
         return self._recovery_dialog("hotfix")

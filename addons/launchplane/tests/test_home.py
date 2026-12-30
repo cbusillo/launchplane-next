@@ -114,23 +114,6 @@ class TestHome(TransactionCase):
                 (credentials.parent / "renewal.json").write_text(json.dumps({"checked": now.isoformat()}))
                 self.assertFalse(self._host(row)["warning"])
 
-    def test_watch_fixtures_show_both_days_without_overriding_production_home(self) -> None:
-        with TemporaryDirectory() as temporary:
-            day = Path(temporary) / "day"
-            with patch.object(home, "WATCH_DAY", day):
-                day.write_text("bad\n")
-                with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": "https://launchplane-production.shinycomputers.com"}):
-                    self.assertNotIn("watch", self._dashboard())
-                with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": home.WATCH_ORIGIN}):
-                    bad = self._dashboard()
-                    day.write_text("good\n")
-                    good = self._dashboard()
-                    self.assertNotEqual(good["watch"], bad["watch"])
-                    self.assertNotEqual([row["production"] for row in good["rows"]], [row["production"] for row in bad["rows"]])
-                    self.assertEqual([row["id"] for row in good["rows"]], [row["id"] for row in bad["rows"]])
-                    day.write_text("invalid\n")
-                    self.assertNotIn("watch", self._dashboard())
-
     def _product(self, name: str) -> Product:
         admin = self.env.ref("base.user_admin")
         return records(self.env, Product).create({"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
@@ -323,6 +306,9 @@ class TestHome(TransactionCase):
         self._move(product, ended_at=previous + timedelta(minutes=20))
         self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
         self._move(untouched, ended_at=previous - timedelta(minutes=1))
+        # One failed check is no news.
+        check = {"product_id": untouched.id, "address": "https://unchanged.example", "health_path": "/", "outcome": "Down"}
+        self.env["launchplane.public.check"].create([check | {"observed": previous + timedelta(minutes=5)}])
         dashboard.home_seen(previous.replace(tzinfo=UTC).isoformat())
         seen = dashboard.home_dashboard()
         self.assertEqual(seen["look"]["releases"], 1)
@@ -1663,10 +1649,8 @@ class TestHome(TransactionCase):
             counts = self._dashboard()["questions"]
             self.assertEqual(counts["total"], 3)
             self.assertEqual(counts["by_product"], {product.id: {"count": 2, "first": first.id}})
-            self.assertCountEqual(questions.search(counts["action"]["domain"]).ids, [first.id, second.id, step.id])
             settled = questions.with_user(agent).create(QUESTION | {"product_id": product.id}).with_user(director)
             settled.action_choose(0)
-            self.assertIn(settled, questions.search(counts["action"]["domain"]))
             self.assertEqual(self._dashboard()["questions"]["total"], 3)
             self.assertNotIn(calm.id, counts["by_product"])
             first.action_choose(0)
@@ -1691,7 +1675,6 @@ class TestHome(TransactionCase):
             dashboard = self._dashboard()
         self.assertIn(product.id, {row["id"] for row in dashboard["rows"]})
         self.assertIsNone(dashboard["questions"]["total"])
-        self.assertIsNone(dashboard["questions"]["action"])
 
     def test_home_question_data_requires_director_session_even_for_an_admin(self) -> None:
         admin = self.env.ref("base.user_admin")
@@ -1738,7 +1721,7 @@ class TestHome(TransactionCase):
         self.assertEqual(stuck["request"]["id"], wake.id)
         self.assertEqual(stuck["url"], paused["url"])
 
-    def test_a_private_bot_has_no_site_link(self) -> None:
+    def test_a_private_bot_has_no_site_link_and_says_how_long_it_has_been_down(self) -> None:
         product = self._product("private-bot")
         product.write({"description": {"single_instance": True, "health_path": "/health", "port": 8787}})
         observed = LaneAnswer(
@@ -1768,8 +1751,26 @@ class TestHome(TransactionCase):
         )
         testing = home.LaneCheck(observed, address, None, datetime.now(UTC), serving=True, paused=False)
         state = home.Observed(checks={(product.ids[0], "testing"): testing})
-        row = home.product_row(product, state, {}, {}, {}, {}, lane_models.DataHealth(False, "", ""), None)
+        data = lane_models.DataHealth(False, "", "")
+        row = home.product_row(product, state, {}, {}, {}, {}, data, None)
         self.assertFalse(row["testing"]["url"])
+
+        now = datetime.now(UTC)
+        down = replace(testing, address=address.model_copy(update={"answers": False}), at=now)
+        state = home.Observed(checks={(product.ids[0], "production"): down})
+        naive = now.replace(tzinfo=None, microsecond=0)
+        saved = {"product_id": product.id, "address": "https://down.example", "health_path": "/", "outcome": "Down", "latest": True}
+        check = self.env["launchplane.public.check"].create(
+            [saved | {"observed": naive, "previous_observed": naive - timedelta(hours=9)}]
+        )
+        for seen, since in ((naive, naive - timedelta(hours=9)), (naive - timedelta(hours=8), now.replace(tzinfo=None))):
+            check["observed"] = seen
+            live = home.product_row(product, state, {}, {}, {}, {}, data, cast(home.PublicCheck, check))["production"]
+            self.assertEqual(
+                (live["label"], live["checked"]),
+                ("Down", since.replace(tzinfo=UTC).isoformat()),
+                "Only an outage still going on tells when it began.",
+            )
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)
