@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import requests
 
+from launchplane.odoo import CURRENT_SCHEMA
 from tests.bed import odoo_shell, on_control, optional_bed_fixture, wait_for
 
 URL = os.getenv("LAUNCHPLANE_RELEASE_WATCH", "")
@@ -136,6 +137,8 @@ def seed_release_data() -> list[str]:
 if not env['ir.attachment'].search_count([('name', '=', 'step43-paired.bin')]):
     env['ir.attachment'].create({'name': 'step43-paired.bin', 'raw': b'paired control data', 'mimetype': 'application/octet-stream'})
 env['ir.config_parameter'].set_str('step43.release-proof', 'original')
+# An addon from the base image gained this column after the site was installed.
+env.cr.execute('ALTER TABLE helpdesk_ticket_category DROP COLUMN IF EXISTS default_team_id')
 env.cr.commit()
 """
     )
@@ -206,6 +209,7 @@ def check_candidates(door: requests.Session, original: list[str], cases: tuple[s
 def check_release_data_and_backups() -> None:
     attachment = odoo_shell("print(env['ir.attachment'].search([('name','=','step43-paired.bin')], limit=1).raw.content.decode())")
     assert attachment.strip() == "paired control data"
+    assert odoo_shell(f"{CURRENT_SCHEMA}print('current')").strip() == "current"
     archive_count = on_control(f"find {DEPLOY}/offline-backups -name control.zip").splitlines()
     assert len(archive_count) == 3
     assert not on_control(f"find {DEPLOY}/offline-backups -name control.zip.partial").strip()

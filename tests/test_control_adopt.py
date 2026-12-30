@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -8,7 +9,7 @@ import pytest
 
 from deploy.odoo import host_access
 from launchplane import control_adopt
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import CommandResult, ContainerHostRefused
 from tests.test_production_release_branch import executable
 
 ADOPT = Path(__file__).resolve().parents[1] / "deploy/odoo/production/adopt-control"
@@ -63,6 +64,16 @@ def test_adoption_copies_nothing_while_the_installed_site_still_runs(monkeypatch
     host = Mock(find_container=Mock(return_value=Mock(status="running")))
     with pytest.raises(ContainerHostRefused, match="still running"):
         control_adopt.stopped_control_pair(host, "database", "web")
+
+
+def test_a_refused_adoption_says_which_check_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    for step in ("clear", "stopped_control_pair", "place_pair", "update_pair"):
+        monkeypatch.setattr(control_adopt, step, Mock())
+    why = "The database does not store these fields as this build reads them: a.b."
+    host, proxy = Mock(run_in=Mock(return_value=CommandResult(1, why))), Mock()
+    with pytest.raises(ContainerHostRefused, match=re.escape(why)):
+        control_adopt.adopt(host, proxy, control_adopt.InstalledSite("build", "host", "database", "web"))
+    proxy.switch.assert_not_called()
 
 
 def test_host_renewal_follows_the_control_site_after_adoption(monkeypatch: pytest.MonkeyPatch) -> None:

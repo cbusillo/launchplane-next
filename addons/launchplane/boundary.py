@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable
@@ -165,9 +166,24 @@ def masks_for_admission(env: api.Environment, arguments: dict[str, JsonValue]) -
     )
 
 
+# A sign-in callback carries its tokens in the address, and Odoo adds the start of a key or session. The slow-site check
+# reads only what is left.
+REQUEST_LINE = (
+    '"- HTTP/?" %(http_response_status)s %(http_response_body)s %(query_count)s'
+    " %(query_time).3f %(remaining_time).3f %(cursor_mode)s"
+)
+
+
+def keep_only_timing(record: logging.LogRecord) -> bool:
+    if hasattr(record, "http_request_line"):
+        record.msg = vars(record)["colored_message"] = f"- {REQUEST_LINE % vars(record)}"
+    return True
+
+
 def install() -> None:
     process_secrets.note(os.environ.get(name, "") for name in ("PGPASSWORD", "LAUNCHPLANE_REGISTRY_PASSWORD"))
     clean_logs(process_secrets)
+    logging.getLogger("odoo.http.server").addFilter(keep_only_timing)
     install_pool_check()
 
 
@@ -501,7 +517,7 @@ class IrHttp(models.AbstractModel):
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
         if incoming.path.startswith("/json/2/") and is_seat(request.env):
             return seat_rpc_error(exception, incoming.path)
-        if incoming.path.lstrip("/").partition("/")[0] in {"lanes", "launchplane", "people", "requests", "running"}:
+        if incoming.path.lstrip("/").partition("/")[0] in {"decisions", "lanes", "launchplane", "people", "requests", "running"}:
             status = getattr(exception, "code", None) or getattr(exception, "http_status", HTTPStatus.INTERNAL_SERVER_ERROR)
             return request.make_json_response(  # pyright: ignore[reportUnknownMemberType]
                 {"error": "Launchplane could not complete this request."}, status=status, headers=[("Cache-Control", "no-store")]

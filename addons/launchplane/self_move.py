@@ -140,6 +140,7 @@ from .store import RequestStore, active_lane_request_domain, check_retirement
 
 # Mounted in the worker alone, with the key to its own server's backups.
 EXECUTOR_FILES = Path("/run/launchplane/executor-tls")
+TESTING_IS_CHANGING = "Testing is changing. The preview will retry from the current checked copy."
 
 
 class InvitationCheck(RefreshWaiting):
@@ -1502,13 +1503,7 @@ class BedLanes(Lanes):
 
     def new_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         product = self.operation_product(target.product, generation)
-        if product.odoo is None:
-            return None
-        source = self.preview_source(target.product, witness)
-        if source is None:
-            # An existing preview keeps its data, so one opened on an empty site would never show the live site's.
-            if self.has_live_data(target.product):
-                raise RefreshWaiting("Testing has no copy of the live data yet. Refresh Testing first.", "Testing operator")
+        if product.odoo is None or (source := self.preview_source(target.product, witness)) is None:
             return None
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
@@ -1519,17 +1514,13 @@ class BedLanes(Lanes):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
                 if held is None or self.preview_source(target.product, witness) != source or not held():
-                    raise RefreshWaiting("Testing is changing. The preview will retry from the current checked copy.", "Launchplane")
+                    raise RefreshWaiting(TESTING_IS_CHANGING, "Launchplane")
                 self.scratch.restore_data_set(action)
                 if not held():
                     raise RefreshWaiting("Testing changed during the copy. The preview will retry.", "Launchplane")
                 return action
 
         return self.restore_copy(prepared, product, generation, attempt, witness, source, take)
-
-    def has_live_data(self, name: str) -> bool:
-        with self.store.transaction() as env:
-            return self.store.registration(env, name)["production_use"] != PRELAUNCH
 
     def restore_copy(
         self,
@@ -1553,6 +1544,10 @@ class BedLanes(Lanes):
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
+    def testing_is_changing(self, product: str) -> bool:
+        with self.store.transaction() as env:
+            return bool(records(env, MoveRequest).search_count(active_lane_request_domain(product, "testing"), limit=1))
+
     def preview_source(self, product: str, witness: Witness = NOBODY) -> Snapshot | None:
         from .hosts import lane_host
 
@@ -1561,9 +1556,13 @@ class BedLanes(Lanes):
         if host is not None and host.address != self.scratch.address:
             raise Stopped("Place this preview on the testing host to use its checked data.")
         self.gate(witness)
+        changing = self.testing_is_changing(product)
         testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
         data_set = serving_data_set(testing)
         if isinstance(data_set, Unread):
+            # While a move or refresh switches Testing, it serves nothing to copy from. It may also have ended since the reading.
+            if changing or self.testing_is_changing(product):
+                raise RefreshWaiting(TESTING_IS_CHANGING, "Launchplane")
             raise Stopped(str(data_set))
         if data_set is not None:
             return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), data_set)

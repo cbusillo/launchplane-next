@@ -80,7 +80,7 @@ On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to
 }
 ```
 
-Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install. There are two exceptions. `/client-bar` tells a Client's Testing site what its [release bar](docs/odoo.md#show-a-release-on-the-clients-testing-site) shows. It only reads, and without that release's pass it says nothing. `/house-assistant` lets a test site say that [someone wrote to its House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant). It takes none of their words.
+Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install. A [seat's call with its key](#reach-launchplane-as-a-seat) and two paths are the exceptions. `/client-bar` tells a Client's Testing site what its [release bar](docs/odoo.md#show-a-release-on-the-clients-testing-site) shows. It only reads, and without that release's pass it says nothing. `/house-assistant` lets a test site say that [someone wrote to its House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant). It takes none of their words.
 
 Repeat the same command with the recorded revision and unchanged settings to finish an interrupted install. It reuses the recorded local image ID, database and filestore and checks the sign-in configuration again. Changed settings are refused; they must go through the verified release path. A missing recorded image or a pending offline upgrade refuses the installer; finish the recorded upgrade or recover the exact recorded image first.
 
@@ -465,7 +465,7 @@ An archived site keeps its name and gives up its addresses. To bring it back, fi
 
 ## Questions and decisions
 
-A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Seats own their questions and conversations, and their name appears on moves and release requests.
+A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Without a login on the control server, a seat calls [Launchplane's normal address](#reach-launchplane-as-a-seat). Seats own their questions and conversations, and their name appears on moves and release requests.
 
 On the control operator's Odoo environment, use the seat command with the control configuration and an existing private directory owned by the Odoo user.
 
@@ -477,11 +477,13 @@ odoo launchplane_seat disable example-seat -c /etc/odoo.conf
 
 Supply one `--product` per initial assignment. New keys expire after 90 days and go to new owner-readable files. Rotation writes the new file and revokes the old keys. Disabling an account revokes its keys and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
 
-A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
+A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. `product_id` takes the name of a product the seat holds, or its number. When an answer would change a decision made under another question, send that decision's `id` from `GET /decisions` as `replaces_id`, say what changed and what it costs in `replaces_why`, and add `"keeps": true` to each choice that leaves the older decision as it is. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
 The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
-If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat.
+If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
+
+The question page shows him what his answer would replace: the older answer, its date, his words then, and what changed. Only his answer links the two, and only a choice or reading that replaces. An older question whose answer was replaced points to the newer one and is changed there. An answer that keeps the older decision decides nothing of its own, so `/decisions` lists only the older one. When his words keep part of it and change part, send a reading with the whole result and `replaces` true. If he changes the newer answer to one that keeps the older decision, that one is in force again. A seat can only name a decision in force, on a product it holds or on no product.
 
 A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable under **Withdrawn** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Withdrawn**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
 
@@ -495,9 +497,46 @@ uv run python -m launchplane.turn_capture <launchplane-url> <transcript.jsonl> <
 
 The tool returns the turn number. The seat names it as `turn_id` in its reading, and the page quotes the whole reply. Only the Director sees captured turns.
 
+### Reach Launchplane as a seat
+
+A seat calls Launchplane's normal HTTPS address with its key, from anywhere. A call without a key is treated as a browser's, as always. Keep the key in a private file and put the file's path in the seat's settings, never the key itself. In bash or zsh, this reads the decisions in force without showing the key to other programs:
+
+```sh
+LAUNCHPLANE_KEY_FILE=~/.config/launchplane/seat.key
+curl -sS --fail-with-body https://launchplane-production.shinycomputers.com/decisions \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(<"$LAUNCHPLANE_KEY_FILE")")
+```
+
+| Call | What it does |
+| --- | --- |
+| `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
+| `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`, on the seat's own questions. |
+| `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on the seat's own questions. |
+| `POST /json/2/launchplane.decision/…` | `create` a reading, and `read` or `search_read` the answers to the seat's own questions. |
+
+Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
+
+| Answer | Meaning |
+| --- | --- |
+| 401 | No key, or one that is wrong, expired, replaced or disabled. |
+| 403 | A person's key, or a record this seat can't use. |
+| 404 | Seats can't make that call here. |
+| 413 | The call is larger than 1 MB. |
+| 422 | Something in the call is wrong. The answer says what. |
+| 429 | Too many calls. Wait a few seconds. |
+| 500 | Launchplane didn't answer. |
+| 503 | Back soon. Launchplane is being updated. |
+
+Each caller's address may make 5 calls a second with a key, right or wrong, and 20 more in a burst. One caller's wrong guesses don't slow another. A wrong key gets the same 401 whether or not a call exists. The sign-in pages and the few public paths ignore a key and answer as they always do. During an update everyone gets the Back soon page.
+
+Every Seat reads every product's decisions, because the Seat role is only for the Director's own agents. Nobody reads another seat's open questions or a conversation this way. A Client's agents must get a role of their own. `/decisions` refuses every other role until that role is given its own products' decisions.
+
+The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
+
 ### Look a person up
 
-A Seat asks who someone is with the same scoped key, at the control API address. Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
 
 ```sh
 curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'

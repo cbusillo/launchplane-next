@@ -1070,7 +1070,8 @@ def test_a_control_writer_that_will_not_stay_up_after_the_switch_is_stopped_in_m
     with pytest.raises(NeedsOperator, match="did not stay up"):
         control.release()
 
-    assert control.proxy.written[web_address_of(CONTROL_PRODUCT, "production")] == BACK_SOON
+    # Its database is open, so the next attempt goes on from the new site. The door keeps visitors out until then.
+    assert control.serving not in (BACK_SOON, control.old)
     assert host.background_services
     assert all(part.state is STOPPED for part in host.background_services.values())
     control.barrier.open_door.assert_not_called()
@@ -1408,6 +1409,17 @@ def test_failed_reopen_of_first_production_closes_its_new_route(monkeypatch: pyt
         lanes.move_with_backup(target, GENERATION, 2, first(2), backup=(1, Mock()), placed_data=winner.data_set)
     assert proxy.loaded_to(address) == BACK_SOON
     assert proxy.host.instances[winner.container].state == STOPPED
+
+    missed = [PageFailure(PageState.UNREAD, "The Back soon page did not answer.")]
+
+    def misses_back_soon_once(_site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        return missed.pop() if container == BACK_SOON and missed else None
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", misses_back_soon_once)
+    result = lanes.move_with_backup(target, GENERATION, 3, first(3), backup=(1, Mock()), placed_data=winner.data_set)
+    assert result.outcome is Outcome.SWITCHED
+    assert not missed
+    assert proxy.loaded_to(address) == winner.container
 
 
 def rehearsal_data(target: LaneBuild, rehearsal: str) -> dict[str, DataSet]:
