@@ -805,7 +805,8 @@ class ContainerHost:
     def asked(self, database: DataSetDatabase, held: Set[str]) -> DataSetDatabase:
         self.require_inventory_time()
         try:
-            accepting = self.accepts_connections(database.container)
+            # A busy database can miss one question.
+            accepting = self.accepts_connections(database.container) or self.accepts_connections(database.container)
         except ContainerHostRefused as error:
             unheld = Unread(asked=f"The logins of the database {database.container}", why=str(error))
             return database.model_copy(update={"unheld_logins": unheld})

@@ -86,57 +86,65 @@ def awake(product: str) -> set[str]:
     return set(on_scratch(f"docker ps --filter label=launchplane.product={product} --format '{label}'").split())
 
 
+def expect_done(ended: tuple[int, dict[str, Any]]) -> None:
+    status, answer = ended
+    assert status == 200, answer
+
+
 def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use(
     product: str, record_property: Callable[[str, object], None]
 ) -> None:
     first, second = heavy(WEBSITE_A), heavy(WEBSITE_B)
-    assert move_lane(product, "testing", first)[0] == 200
+    expect_done(move_lane(product, "testing", first))
     before = room(product)
     # A neighbor with a promised size takes the rest, so the server fits this Testing site and two of its previews.
     promised = before["free"] - before["preview"] * 5 // 2
     on_scratch(f"docker run -d --name {product}-neighbor --memory {promised} --memory-swap {promised} {WEBSITE_A}")
     record_property("room", before | {"promised": promised})
-    assert move_lane(product, "preview-1", first)[0] == 200
+    expect_done(move_lane(product, "preview-1", first))
 
-    assert move_lane(product, "preview-2", first)[0] == 200
+    expect_done(move_lane(product, "preview-2", first))
 
     # No memory: both were just started, so neither is put to sleep, and Testing still gets its next version.
     third = ask_lane(product, "preview-3", "move", {"build": first})
     waits_for_room(third)
-    assert move_lane(product, "testing", second)[0] == 200
+    expect_done(move_lane(product, "testing", second))
     assert awake(product) == {"testing", "preview-1", "preview-2"}
 
     # The older preview has a visitor, so the other one makes room once its own visitors would have left.
     asked = time.monotonic()
     with request_loop(lambda: server_answering(web_address_of(product, "preview-1"))) as visitor:
-        assert request_ended(third)["stands"] == "done"
+        ended = request_ended(third)
+        assert ended["stands"] == "done", ended
         record_property("seconds until the unused preview made room", round(time.monotonic() - asked))
         assert awake(product) == {"testing", "preview-1", "preview-3"}
         woken = ask_lane(product, "preview-2", "maintenance/end", {})
         waits_for_room(woken)
-        assert retire(product, "preview-3")[0] == 200
+        expect_done(retire(product, "preview-3"))
         closed = time.monotonic()
-        assert request_ended(woken)["stands"] == "done"
+        ended = request_ended(woken)
+        assert ended["stands"] == "done", ended
         record_property("seconds from a closed change to an open preview", round(time.monotonic() - closed))
     assert not visitor.failures and len(set(visitor.answers_in_order())) == 1
     assert awake(product) == {"testing", "preview-1", "preview-2"}
     record_property("room with two previews", room(product))
 
     # With room for one copy, the old one stops before the new one starts.
-    assert retire(product, "preview-1")[0] == 200
+    expect_done(retire(product, "preview-1"))
     promised += before["preview"]
     on_scratch(f"docker update --memory {promised} --memory-swap {promised} {product}-neighbor")
     assert 0 <= room(product)["free"] < before["preview"]
     updated = time.monotonic()
-    assert move_lane(product, "preview-2", second)[0] == 200
+    expect_done(move_lane(product, "preview-2", second))
     record_property("seconds to update where one copy fits", round(time.monotonic() - updated))
     # The one before it comes back after a version that fails its check, and after one that Docker cannot start.
     status, failed = move_lane(product, "preview-2", website_without_listener())
-    assert (status, failed["outcome"]) == (422, "check failed"), failed
+    assert (status, failed.get("outcome")) == (422, "check failed"), failed
     assert awake(product) == {"testing", "preview-2"}
     unstartable = f"{WEBSITE_A}-unstartable"
     on_scratch(f"docker build -q --network none -t {unstartable} -", given=f'FROM {WEBSITE_A}\nENTRYPOINT ["/missing"]\n')
-    assert move_lane(product, "preview-2", unstartable)[0] >= 400
+    status, failed = move_lane(product, "preview-2", unstartable)
+    assert status >= 400, failed
     assert server_answering(web_address_of(product, "preview-2")) == server_answering(web_address_of(product, "testing"))
     assert awake(product) == {"testing", "preview-2"}
     record_property("room at the end", room(product))
