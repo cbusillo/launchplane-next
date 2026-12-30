@@ -501,7 +501,7 @@ class IrHttp(models.AbstractModel):
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
         if incoming.path.startswith("/json/2/") and is_seat(request.env):
             return seat_rpc_error(exception, incoming.path)
-        if incoming.path.lstrip("/").partition("/")[0] in {"lanes", "launchplane", "people", "requests", "running"}:
+        if incoming.path.lstrip("/").partition("/")[0] in {"decisions", "lanes", "launchplane", "people", "requests", "running"}:
             status = getattr(exception, "code", None) or getattr(exception, "http_status", HTTPStatus.INTERNAL_SERVER_ERROR)
             return request.make_json_response(  # pyright: ignore[reportUnknownMemberType]
                 {"error": "Launchplane could not complete this request."}, status=status, headers=[("Cache-Control", "no-store")]
