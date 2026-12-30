@@ -16,6 +16,8 @@ from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
 from ..reports import LIVE, PRELAUNCH
+from ..requests import LaneRegistration, records
+from . import test_home
 
 
 class TestSites(TransactionCase):
@@ -40,6 +42,11 @@ class TestSites(TransactionCase):
             ]
         )
         self.now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+
+    def _own_server(self) -> models.BaseModel:
+        host = test_home.TestHome._external_host(cast(test_home.TestHome, self), "own-server")  # pyright: ignore[reportPrivateUsage]
+        records(self.env, LaneRegistration).create([{"product_id": self.site.id, "name": "production", "host_id": host.id}])
+        return host
 
     def test_initial_read_is_local_and_does_not_present_old_success_as_current(self) -> None:
         site = self.site.with_user(self.admin)
@@ -189,7 +196,7 @@ class TestSites(TransactionCase):
                 unread = self.sites.site_backups(self.env, self.site.id)
                 source.attached.connect.return_value.close.assert_called()
         self.site.production_use = LIVE
-        host = self.env["launchplane.host"].browse(7)
+        host = self._own_server()
         lines: list[str] = []
         warned: list[bool] = []
         for reply in (found, failed, overdue, empty, unread):
@@ -210,7 +217,7 @@ class TestSites(TransactionCase):
         self.assertEqual(len({line.split(" at ")[0].split(" today")[0] for line in lines}), len(lines))
 
     def test_home_asks_for_backups_only_for_the_director_a_live_site_and_a_server_of_its_own(self) -> None:
-        own, main = (self.env["launchplane.host"].browse(number) for number in (7, 8))
+        own, main = self._own_server(), self.env["launchplane.host"]
         asked = MagicMock(return_value={"backup_status": "", "backup_reason": "Backed up today"})
         shown: list[bool] = []
         for director, live, default in ((True, True, main), (False, True, main), (True, False, main), (True, True, own)):

@@ -44,7 +44,7 @@ from .release_box import failed_build, is_going
 from .release_reviews import bullets
 from .release_start import RELEASE_LANES, is_unchanged, read_release
 from .reports import LIVE, Product
-from .requests import MoveRequest, records
+from .requests import LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
 from .rollback import signed_in_director
 
@@ -240,7 +240,9 @@ class Site(models.Model):
         host = records(self.env, HostRecord).browse(number)
         if not is_director_session(self.env) or host == default_host_record(self.env):
             return {}
-        live = records(self.env, Product).search([("production_use", "=", LIVE)])
+        lanes = records(self.env, LaneRegistration).search([("host_id", "=", host.id), ("name", "=", "production")])
+        here = fields.Domain("host_id", "=", host.id) | fields.Domain("id", "in", lanes["product_id"].ids)
+        live = records(self.env, Product).search(here & fields.Domain("production_use", "=", LIVE))
         backups = {site.ids[0]: read_guest_backup(site) for site in live if production_backup_host(site) == host}
         return {site: backup | {"backup_reason": f"{backup['backup_reason']}."} for site, backup in backups.items() if backup}
 
