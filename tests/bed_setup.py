@@ -123,7 +123,9 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
             command.extend(["30", scratch_ip])
         subprocess.run(command, stdout=sys.stderr, check=True)  # noqa: S603
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
-        on_bed(control, "systemctl start launchplane-host-renewal.service")
+        # A renewal that was already running doesn't know this server and leaves its new key closed. The next one opens it.
+        renew = "systemctl start launchplane-host-renewal.service"
+        on_bed(control, f"{renew} && {{ test -f {root}/renewal.json || {renew}; }}")
     on_bed(control, verify)
     docker_address = on_bed(control, f"cat {root}/address")
     if urlsplit(docker_address).hostname != address:
