@@ -358,7 +358,7 @@ class TestDecisions(TransactionCase):
         replacing = newer["current_id"]
         self.assertEqual(self._in_force(), {replacing.id})
         # noinspection PyProtectedMember
-        told = replacing.sudo()._describe()["replaced"]
+        told = cast(dict[str, object], replacing.sudo()._describe()["replaced"])
         self.assertEqual(
             (told["question"], told["answer"], told["why"]), (self.question["subject"], older["reading"], "Clients ask.")
         )
@@ -457,7 +457,7 @@ class TestDecisions(TransactionCase):
     def test_a_question_that_names_an_older_decision_says_why_and_which_choice_keeps_it(self) -> None:
         self._press(self.question, "action_choose", 0)
         older = self.question["current_id"]
-        every = [choice | {"keeps": True} for choice in CHOICES]
+        every = [each | {"keeps": True} for each in CHOICES]
         for values in ({"replaces_why": ""}, {"choices": CHOICES}, {"choices": every}, {"replaces_id": False}):
             with self.subTest(values=values), TestCase.assertRaises(self, ValidationError):
                 self._newer(older, **values)
