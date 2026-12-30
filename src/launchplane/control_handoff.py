@@ -1,5 +1,6 @@
 import sys
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -85,11 +86,12 @@ class PendingControlMove:
         save_control_file(self.file, handoff.model_dump_json())
         self.handoff = handoff
 
-    # The service's log gives each step its time.
+    # The service's log gives each step its time. A log that can't be written never stops a release.
     def log(self, did: str, error: str | None = None) -> None:
         said = f"{did}: {error}" if error else did
-        sys.stdout.write(f"{self.clean(said).partition('\n')[0]}\n")
-        sys.stdout.flush()
+        with suppress(OSError, ValueError):
+            sys.stdout.write(f"{self.clean(said).partition('\n')[0]}\n")
+            sys.stdout.flush()
 
     def note(self, did: str, error: str | None) -> None:
         self.log(did, error)

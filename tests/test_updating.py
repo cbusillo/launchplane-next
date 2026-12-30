@@ -642,6 +642,9 @@ def test_a_self_release_logs_each_step_on_one_line_without_its_secrets(
     assert not any(control.old in line for line in log)
     pending.note("Checked the site", "It failed\nwith a long log")
     assert capsys.readouterr().out == "Checked the site: It failed\n"
+    for failure in (OSError("No space left on device"), ValueError("I/O operation on closed file.")):
+        with patch.object(control_handoff.sys, "stdout", Mock(write=Mock(side_effect=failure))):
+            pending.note("Checked the site", None)
 
 
 def test_control_handoff_resumes_failed_release_cleanup_without_trying_the_build_again(
