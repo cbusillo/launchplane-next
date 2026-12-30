@@ -1618,7 +1618,7 @@ class Lanes:
             and move.target.lane == "production"
             and move.target.product != CONTROL_PRODUCT
             and move.backup_registration is not None
-            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= PUBLIC_REREADS
+            and plan.page_rereads(move.done) >= PUBLIC_REREADS
         ):
             reason = f"{step.reason} The route stayed open."
             raise ReleaseRecoveryWaiting(reason)

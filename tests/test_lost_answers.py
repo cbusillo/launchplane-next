@@ -1,6 +1,6 @@
 """Loses one answer at a time through a whole production release, so a new call can't leave a live site closed."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 from typing import Any
 from unittest.mock import DEFAULT, Mock
@@ -8,7 +8,7 @@ from unittest.mock import DEFAULT, Mock
 import pytest
 
 from launchplane import act
-from launchplane.act import MOST_STORAGE_READS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
+from launchplane.act import MOST_STORAGE_READS, PUBLIC_REREADS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import (
     BACK_SOON,
@@ -384,3 +384,41 @@ def test_one_wrong_answer_from_the_new_site_never_sends_a_release_back(start: St
         outcomes.add(outcome)
         number += 1
     assert (Outcome.PUBLIC_CHECK_FAILED in outcomes) == (times > 1)
+
+
+# A page that could not be read for a while says nothing about the outage after it.
+@pytest.mark.parametrize("unread", [0, PUBLIC_REREADS])
+def test_a_new_site_that_stays_broken_goes_back_while_the_earlier_one_is_there(unread: int) -> None:
+    returned = 0
+    for good in range(20):
+        with pytest.MonkeyPatch.context() as patch:
+            proxy, address, old, go = product_release(patch, worker=True)
+            page, answers = proxy.why_web_address_fails, iter([PageState.UNREAD] * unread + [None] * good)
+
+            def answered(
+                web_address: str,
+                container: str,
+                port: int = 80,
+                health_path: str = "/",
+                page: Callable[..., PageFailure | None] = page,
+                answers: Iterator[PageState | None] = answers,
+                old: str = old,
+            ) -> PageFailure | None:
+                failure = page(web_address, container, port, health_path)
+                if container in (old, BACK_SOON) or failure:
+                    return failure
+                state = next(answers, PageState.DOWN)
+                return PageFailure(state, "HTTP 502") if state else None
+
+            patch.setattr(proxy, "why_web_address_fails", answered)
+            patch.setattr("launchplane.act.time.sleep", Mock())
+            try:
+                outcome = ends(go)
+            except NeedsOperator:
+                assert old not in proxy.host.instances, f"stayed open on a broken site after {good} good answers"
+                continue
+        if outcome is Outcome.PUBLIC_CHECK_FAILED:
+            [worker] = proxy.host.background_services.values()
+            assert (proxy.loaded_to(address), worker.instance, worker.state) == (old, old, InstanceState.RUNNING)
+            returned += 1
+    assert returned

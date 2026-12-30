@@ -12,13 +12,13 @@ from launchplane.plan import (
     is_turned_back,
     left_for_a_move,
     login_step,
+    page_rereads,
     prepared,
     problems_switching_to,
     put_back_or_what_is_left,
     route_step,
     sentences,
     unread_route,
-    was_page_just_read_again,
 )
 from launchplane.plan import (
     background_service_step as reconcile_background_service,
@@ -280,7 +280,7 @@ def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) ->
     if serving is None or lane.route.in_maintenance:
         return Stop("The original production route is unconfirmed. Its scheduled jobs are stopped.")
     if failure := lane.web_address_failure:
-        if not was_page_just_read_again(done):
+        if not page_rereads(done):
             return ReadPageAgain(failure.why, once=True)
         return Stop(f"The original production route failed its public check. Its scheduled jobs are stopped. {failure.why}")
     start = own_background_service(lane, serving, product, None)
