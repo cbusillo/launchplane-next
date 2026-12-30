@@ -11,12 +11,19 @@ from launchplane import updating
 from launchplane.act import MOST_STORAGE_READS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import BACK_SOON, DataSet, InstanceState, OnHost, web_address_of
-from launchplane.product import BackgroundService
+from launchplane.product import BackgroundService, Database, Product
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK
-from tests.pretend_host import GENERATION, PretendHost, PretendProxy
-from tests.test_updating import CONTROL_PRODUCT, ControlRelease, mount_release_overlays, serving
+from tests.pretend_host import GENERATION, PretendHost, PretendProxy, lanes_on
+from tests.test_updating import (
+    CONTROL_PRODUCT,
+    ControlRelease,
+    first_database_release_target,
+    mount_release_overlays,
+    rehearsal_data,
+    serving,
+)
 
 type Release = tuple[PretendProxy, str, str, Callable[[int], MoveResult]]
 type Start = Callable[..., Release]
@@ -91,7 +98,9 @@ def unread(found: DataSet) -> DataSet:
     return found.model_copy(update=nothing)
 
 
-def fail_storage_read(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, number: int, *, times: int = 1) -> list[str]:
+def fail_storage_read(
+    monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, number: int, *, times: int = 1, only: str | None = None
+) -> list[str]:
     read, inspect, calls = proxy.host.read_for_move, proxy.host.inspect_data, list[str]()
 
     def is_lost(name: str) -> bool:
@@ -101,12 +110,12 @@ def fail_storage_read(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, numb
     def read_for_move(lane: tuple[str, str] | str) -> OnHost:
         found = read(lane)
         if is_lost("read_for_move"):
-            found.data_sets[:] = [unread(each) for each in found.data_sets]
+            found.data_sets[:] = [unread(each) if only in (None, each.data_set) else each for each in found.data_sets]
         return found
 
     def inspect_data(found: DataSet) -> DataSet:
         seen = inspect(found)
-        return unread(seen) if is_lost("inspect_data") else seen
+        return unread(seen) if is_lost("inspect_data") and only in (None, found.data_set) else seen
 
     monkeypatch.setattr(proxy.host, "read_for_move", read_for_move)
     monkeypatch.setattr(proxy.host, "inspect_data", inspect_data)
@@ -213,6 +222,26 @@ def test_a_storage_that_stays_unread_ends_the_attempt_with_its_reason_and_the_ne
     assert proxy.loaded_to(address) == old
 
     assert go(2).outcome is Outcome.SWITCHED
+
+
+@pytest.mark.parametrize("only", ["earlier", "offline"])
+def test_a_failed_read_never_lets_a_release_delete_data_that_is_kept(only: str) -> None:
+    number, total = 0, 1
+    while number <= total:
+        with pytest.MonkeyPatch.context() as patch:
+            proxy = PretendProxy(PretendHost())
+            proxy.host.unopened_generations.add(GENERATION)
+            product = Product(database=Database(image="postgres:18"))
+            lanes, target = lanes_on(proxy, product), first_database_release_target(product)
+            kept = rehearsal_data(target, "with copy")
+            proxy.host.data_sets.update(kept)
+            calls = fail_storage_read(patch, proxy, number, only=only)
+            writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+            result = lanes.move_with_backup(target, GENERATION, 1, by(1), backup=(11, Mock()), first_production=True, writes=writes)
+        total = total if number else len(calls)
+        assert result.outcome is Outcome.SWITCHED, f"call {number} of {total}"
+        assert kept.keys() <= proxy.host.data_sets.keys(), f"call {number} of {total} deleted kept data"
+        number += 1
 
 
 def test_a_release_never_says_done_while_the_live_site_runs_on_an_unmerged_copy(monkeypatch: pytest.MonkeyPatch) -> None:

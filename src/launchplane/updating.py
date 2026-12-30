@@ -402,13 +402,10 @@ def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
     return steps.DeleteDataSet(old, automatic=True) if old is not None else None
 
 
-# Every step rests on the state of these. A storage that did not answer looks like one with no copy to merge.
-def unread_storage(lane: LaneReading, generation: str) -> str | None:
-    own = {found.data_set for found in lane.data_sets if found.generation == generation}
-    own |= {part.data_set for part in lane.instances if part.data_set}
-    own |= {found.copy_of for found in lane.data_sets if found.data_set in own and found.copy_of}
-    failed = next((found for found in lane.data_sets if found.storage_error and found.data_set in own), None)
-    return storage_problem(failed) if failed else None
+# A storage that did not answer looks like a copy with nothing to merge, or one that nobody asked to keep.
+def unread_storage(lane: LaneReading) -> str | None:
+    unread = next((found for found in lane.data_sets if found.storage_error), None)
+    return storage_problem(unread) if unread else None
 
 
 def storage_problem(found: DataSet) -> str:
@@ -417,8 +414,8 @@ def storage_problem(found: DataSet) -> str:
 
 # Testing and previews serve from a copy. A live site only ever serves from its own data.
 def unmerged_copy_in_use(move: Move) -> str | None:
-    active = move.lane.active
-    serving = move.lane.data_set(active.data_set) if active and move.target.lane == "production" else None
+    active = move.lane.active if move.target.lane == "production" else None
+    serving = move.lane.data_set(active.data_set) if active else None
     return serving.data_set if serving and serving.overlay_state in ("mounted", "sealed") else None
 
 

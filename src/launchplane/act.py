@@ -538,9 +538,9 @@ def stopped_at(step: Stop, unread: list[str]) -> Stopped:
 
 
 # No step of a release is decided from a storage that did not answer.
-def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[MoveResult]:
+def once_storage_is_read(decide: Decide[MoveResult]) -> Decide[MoveResult]:
     def decided(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
-        unread = updating.unread_storage(judged.lane, generation)
+        unread = updating.unread_storage(judged.lane)
         return steps.Reread(unread) if unread else decide(judged, done, cancel)
 
     return decided
@@ -754,8 +754,9 @@ def writer_generations(barrier: ControlWriteBarrier | None, witness: Witness, ea
 def is_open_to_new_writes(barrier: ControlWriteBarrier | None) -> bool:
     try:
         receipt = barrier.receipt() if barrier is not None else None
+    # A receipt that can't be read may say it is open, and the door is closed either way.
     except BarrierUnproven:
-        return False
+        return True
     return receipt is not None and receipt.phase == "checked"
 
 
@@ -1120,7 +1121,7 @@ class Lanes:
             result = self.settle_move(
                 target,
                 product,
-                once_storage_is_read(next_step, generation),
+                once_storage_is_read(next_step),
                 take_step,
                 witness,
                 ran=(generation, attempt),
@@ -1399,7 +1400,6 @@ class Lanes:
                 HOST_OPERATOR,
             )
 
-    # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
     def read_data(self, found: DataSet) -> DataSet:
         read = self.host.inspect_data(found)
         if read.storage_error:
@@ -1422,6 +1422,7 @@ class Lanes:
             )
         return step
 
+    # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
     def settle_move(
         self,
         target: LaneBuild,
