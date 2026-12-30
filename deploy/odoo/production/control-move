@@ -23,7 +23,7 @@ run_driver() {
         echo 'The saved release does not name its working image.' >&2
         return 1
     fi
-    if [[ $1 != recover && -f $files/revision ]]; then new=$files/files; fi
+    if [[ $1 != recover && $1 != publish && -f $files/revision ]]; then new=$files/files; fi
     { render_roles "$new" && render_roles "$deploy"; } |
         docker run --rm --init --interactive --pull never --name launchplane-control-move --network host --user root \
         --hostname "$(hostname -s)" \
@@ -76,11 +76,11 @@ install_files() {
     serving=$(routed_revision) && revision=$(<"$files/revision") || return
     if [[ $serving != "$revision" ]]; then return; fi
     python3 "$files/files/production/host_files.py" replace "$files/files" "$deploy" || return
-    for unit in production/launchplane-control-move.service launchplane-odoo.service launchplane-host-renewal.{service,timer}; do
+    for unit in production/launchplane-control-{move.service,source.service,source.timer} launchplane-odoo.service launchplane-host-renewal.{service,timer}; do
         install -m 0644 "$unit" "/etc/systemd/system/${unit##*/}.new" &&
             mv "/etc/systemd/system/${unit##*/}.new" "/etc/systemd/system/${unit##*/}" || return
     done
-    systemctl daemon-reload || return
+    systemctl daemon-reload && systemctl enable --now launchplane-control-source.timer || return
     refresh_door "$revision" || return
     mv "$files" "$files.done" && rm -rf "$files.done"
 }
@@ -90,6 +90,11 @@ exec 8>private/control-move.lock
 if ! flock -w 10 8; then
     echo 'Another release or an emergency repair is running. This one will wait its turn.' >&2
     exit 75
+fi
+
+if [[ $# == 1 && $1 == --publish ]]; then
+    if [[ ! -f $state ]]; then run_driver "$(serving_image)" publish; fi
+    exit
 fi
 
 if [[ $# == 1 && $1 == --resume ]]; then

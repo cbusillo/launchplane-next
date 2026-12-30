@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep Launchplane told what its own server runs
+
+[Timer]
+OnBootSec=2min
+OnActiveSec=5s
+OnUnitInactiveSec=4min
+
+[Install]
+WantedBy=timers.target

@@ -18,7 +18,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBinding
 from launchplane.host_secrets import HostSecrets
-from launchplane.instance import PREVIEW
+from launchplane.instance import PREVIEW, TEST_COPY_ONLY, is_test_copy
 
 from .people import visible_products
 from .reports import product_named
@@ -170,6 +170,8 @@ class HostRecord(models.Model):
 
 def host_connection(host: HostRecord) -> Host:
     host.ensure_one()
+    if is_test_copy():
+        raise ContainerHostError(TEST_COPY_ONLY)
     row = host.sudo()
     failure = f"The private configuration for {row.name} no longer matches the attached host."
     try:

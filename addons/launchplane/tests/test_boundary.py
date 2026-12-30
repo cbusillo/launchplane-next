@@ -259,11 +259,13 @@ class TestAnswerBoundary(HttpCase):
             "Authorization": f"Bearer {reader_key(self.env, admin.ids[0])}",
             "Content-Type": "application/json",
         }
-        payload = json.dumps({"build": f"sha256:{'a' * 64}"})
-        for lane in ("testing", "preview-1"):
+        contact = self.env["res.partner"].create([{"name": "Control Client"}])
+        self.env["launchplane.product"].create([{"name": CONTROL_PRODUCT, "client_id": contact.id, "responsible_id": admin.id}])
+        build = {"build": f"sha256:{'a' * 64}"}
+        for lane, asked in (("production", build), ("testing", build | {"release_changes": "Something new"})):
             with self.subTest(lane=lane):
                 path = f"/lanes/{CONTROL_PRODUCT}/{lane}/move"
-                result = self.url_open(path, data=payload, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+                result = self.url_open(path, data=json.dumps(asked), headers=headers)  # pyright: ignore[reportUnknownMemberType]
                 self.assertEqual(result.status_code, 403)
         self.assertFalse(self.env["launchplane.request"].search_count([("product", "=", CONTROL_PRODUCT)]))
 

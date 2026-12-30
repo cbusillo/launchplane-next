@@ -15,7 +15,8 @@ from launchplane.control_release import RELEASES_ITSELF, is_own_production
 from launchplane.down_alert import EASTERN
 from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
-from launchplane.instance import Verdict, new_generation
+from launchplane.instance import TEST_COPY_ONLY, Verdict, is_test_copy, new_generation
+from launchplane.instance import is_routine_lane as is_routine_lane
 from launchplane.judge import Work
 from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
@@ -296,6 +297,8 @@ class MoveRequest(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        if is_test_copy():
+            raise UserError(TEST_COPY_ONLY)
         releasing = self.env.context.get("self_release") is SELF_RELEASE  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         own = any(is_own_production(vals.get("product"), vals.get("lane")) for vals in vals_list)
         if own and not releasing:
@@ -477,13 +480,20 @@ class MoveRequest(models.Model):
 
 
 def applied_settings_request(request: MoveRequest) -> MoveRequest:
-    if request.work == Work.REFRESH:
+    is_preview = bool(PREVIEW.fullmatch(request.lane or ""))
+    if request.work == Work.REFRESH or (is_preview and request.work == Work.MOVE):
         return request
+    return last_settings_request(request["lane_id"], is_preview=is_preview)
+
+
+def last_settings_request(lane: LaneRegistration, *, is_preview: bool = False) -> MoveRequest:
     source = fields.Domain("work", "=", Work.REFRESH)
-    if request.lane == "testing":
+    if is_preview:
+        source |= fields.Domain("work", "=", Work.MOVE)
+    elif lane.name == "testing":
         source |= fields.Domain("testing_settings_move", "=", True)
-    lane = fields.Domain([("lane_id", "=", request["lane_id"].id), ("release_verdict", "=", Verdict.COMMITTED)])
-    return request.search(lane & source, order="ended_at desc, id desc", limit=1)
+    committed = fields.Domain([("lane_id", "=", lane.id), ("release_verdict", "=", Verdict.COMMITTED)])
+    return records(lane.env, MoveRequest).search(committed & source, order="ended_at desc, id desc", limit=1)
 
 
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:
@@ -552,10 +562,6 @@ class EventRecord(models.Model):
     def _compute_display_name(self) -> None:
         for event in self:
             event.display_name = event.did or SECRET_REMOVED
-
-
-def is_routine_lane(lane: str) -> bool:
-    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
 
 
 def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:

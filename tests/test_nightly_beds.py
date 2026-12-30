@@ -196,6 +196,31 @@ def test_retirement_waits_for_a_clone_that_proxmox_is_still_making(monkeypatch: 
     assert pool.deleted == [412, 413]
 
 
+@pytest.mark.parametrize(
+    ("kind", "error", "state", "goes_on"),
+    [
+        ("vzstart", "unable to get PID for CT 412 (not running?)", "running", True),
+        ("vzstart", "unable to get PID for CT 412 (not running?)", "stopped", False),
+        ("vzstart", "startup for container '412' failed", "running", False),
+        ("vzstop", "unable to get PID for CT 412 (not running?)", "running", False),
+    ],
+)
+def test_a_start_proxmox_lost_track_of_counts_only_if_the_server_runs(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str, error: str, state: str, *, goes_on: bool
+) -> None:
+    pool = PretendPool()
+    ended = GuestTask.model_validate({"type": kind, "id": "412", "status": "stopped", "exitstatus": error})
+    monkeypatch.setattr(pool, "host", Mock(task=Mock(return_value=ended)))
+    monkeypatch.setattr(pool, "ask", Mock(return_value={"status": state}))
+    monkeypatch.setattr(bed_host.time, "sleep", Mock())
+    if goes_on:
+        bed_host.Pool.finish(pool, "job")
+        assert "CT 412" in capsys.readouterr().err
+    else:
+        with pytest.raises(RuntimeError, match="CT 412"):
+            bed_host.Pool.finish(pool, "job")
+
+
 def test_retirement_refuses_to_touch_any_guest_when_the_other_guest_lost_ownership() -> None:
     pool, pair = PretendPool(), bed_host.Pair(410)
     pool.hold(pair)

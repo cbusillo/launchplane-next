@@ -10,7 +10,7 @@ from launchplane.act import Lanes, Scope
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import RELEASES_ITSELF, is_own_production
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import InstanceState, LaneReading, Unread
+from launchplane.instance import TEST_COPY_ONLY, InstanceState, LaneReading, Unread, is_test_copy
 from launchplane.judge import Work
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import SITE_ARCHIVED, Gate
@@ -75,6 +75,8 @@ def sizing_lines(env: api.Environment, product: Product) -> str:
     rows = records(env, LaneRegistration).search([("product_id", "=", product.id)], order="name")
     if not rows or not request:
         return ""
+    if is_test_copy():
+        return TEST_COPY_ONLY
     with suppress(OperationsUnavailable):
         reply = call_operation(env, "sizing", {"product": product.ids[0]}, seconds=12)
         if reply.status == 200 and isinstance(reply.body, str):

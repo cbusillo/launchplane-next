@@ -4,7 +4,7 @@ import { Component, proxy, xml } from "@odoo/owl";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { getMockEnv, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
 
 defineMailModels();
@@ -128,7 +128,8 @@ test("Home records another look when a tab is visible again for ten seconds", as
     onRpc("launchplane.product", "home_seen", ({ args }) => {
         expect(args).toEqual(["2026-12-04T18:00:00Z"]);
         looks++;
-        return null;
+        // The mock server takes null for no answer and fails the call.
+        return true;
     });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
@@ -163,7 +164,7 @@ test("Home records another look when a tab is visible again for ten seconds", as
     expect(looks).toBe(1);
     await tick(66_000);
     expect(looks).toBe(2);
-    expect(".lp_home_release_count").toHaveText("3 updates · 1 failed");
+    expect("[aria-label=Overview]").toHaveText(/\b3 updates · 1 failed$/);
 });
 
 function twoServers(at) {
@@ -305,8 +306,12 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
         await advanceFrame();
     };
     expect(`${cell("Live site")} .lp_home_status`).toHaveText("Backup problem");
-    expect(`${cell("Testing")} .lp_home_status`).toHaveText("—");
-    expect(cell("Preview")).toHaveText(/PR #7/);
+    if (getMockEnv().services.ui.isSmall) {
+        expect(`:is(${cell("Testing")}, ${cell("Preview")})`).toHaveCount(0);
+    } else {
+        expect(`${cell("Testing")} .lp_home_status`).toHaveText("—");
+        expect(cell("Preview")).toHaveText(/PR #7/);
+    }
 
     answer = {
         ...answer, read: false,
@@ -372,7 +377,10 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     await wait(6_000);
     await wait(300_000);
     expectLastAnswers();
-    expect(`${cell("Live site")} .lp_home_reading`).toHaveText(/6 min ago/);
+    expect(".lp_home_page > [role=status]").toHaveText(/last read 5 min ago/);
+    if (!getMockEnv().services.ui.isSmall) {
+        expect(`${cell("Live site")} .lp_home_reading`).toHaveText(/6 min ago/);
+    }
 
     answer = "good";
     await wait(31_000);

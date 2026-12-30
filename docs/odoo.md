@@ -168,7 +168,7 @@ Put the change's name in everyday words on the first line under `## Client test 
 
 When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line appears only once.
 
-The Client opens the change from [their site's page](ui.md#sites) or from a link to it. When the preview has a web page, **Open preview** also wakes it after an idle pause.
+The Client opens the change from [their site's page](ui.md#sites) or from a link to it. When the preview has a web page, **Open preview** also wakes it after an idle pause. It opens the first page the [change's notes link to](#show-a-release-on-the-clients-testing-site), and the front page if they link to none or GitHub can't be read.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. Declining the reviewed change needs no running preview. On the form the Client has to say what is wrong. A call to `/change-reviews/<number>/decline` may send that as `reason`, in up to 2,000 characters. Approval still requires the reviewed build to serve. An administrator can prepare the current preview again.
 
@@ -254,6 +254,16 @@ A clone with its network and no database server can still be prepared. The worke
 The data set of an Odoo lane has a files volume beside the database's: `launchplane-data-<data set>-files`, labelled like the database volume and with `launchplane.part=files`. It is made after the database volume and before the server, shows in `GET /running` as the data set's `files`, and is deleted with the data set. An instance that does not have it mounted shows as wrong.
 
 **A description without `first_start` uses the manual bed fixture.** Launchplane makes its data set and installs nothing in it. The first move of a new lane therefore answers `check failed` with Odoo's `Database app not initialized`, and leaves the data set. `python -m tests.bed_odoo seed <product> <lane>` then installs the declared modules with Odoo's own `--init`, with invented data only, from a container on the data set's network that holds a login Launchplane removes at the next move.
+
+## Launchplane's own Testing and previews
+
+Launchplane is the product `launchplane`. Its Testing and previews are ordinary lanes on a test server, made from [its own published builds](#a-build-is-a-publishing-run). Three things stay different, on production only: it [updates itself](../README.md#release-the-control-site-through-its-own-gate) from its own server, it doesn't merge its own changes, and nothing else may ask to change its production. **Restart**, a release request and going back all answer "Launchplane updates itself."
+
+**Its data.** Launchplane is not connected to its own server. `launchplane-control-source.timer` there writes `private/host-backups/launchplane.serving.json` every few minutes, saying which build and data serve. It expires after ten minutes. A refresh reads it before it picks a backup, takes one or switches, and waits while it is missing. A self-release takes the file back and then goes ahead. While one runs, a refresh waits, and a self-release asked for while a refresh is taking a backup or switching says to ask again in a minute. The control site has to be [moved to its own gated release](../README.md#move-the-control-site-to-its-own-gated-release) first. The move starts the timer.
+
+**What a copy keeps.** It gets the cleaning every Odoo copy gets, and keeps names, tickets, files, what Clients wrote and conversations. Unfinished requests are cancelled, House Assistant chats waiting on other sites are dropped, and the live web address goes.
+
+**What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home says "Up when copied" with the time, and never that a site is up now. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
 
 ## Known and not fixed
 

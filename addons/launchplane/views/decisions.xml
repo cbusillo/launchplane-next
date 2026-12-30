@@ -37,6 +37,8 @@
                 <field name="current_id" invisible="1"/>
                 <field name="reading_id" invisible="1"/>
                 <field name="answer" invisible="1"/>
+                <field name="older_id" invisible="1"/>
+                <field name="replaced_by_id" invisible="1"/>
                 <field name="choices" invisible="1"/>
                 <field name="withdrawn" invisible="1"/>
                 <sheet>
@@ -46,6 +48,7 @@
                                 <field name="product_id" class="text-muted" options="{'no_open': True}" invisible="not product_id"/>
                                 <h2><field name="subject"/></h2>
                             </div>
+                            <field name="older_note" nolabel="1" class="d-block" invisible="not older_note"/>
                             <field name="brief" nolabel="1" class="d-block"/>
                             <field name="source" class="d-block text-muted small mt-2"/>
                             <widget name="launchplane_answer_box" part="answer" class="lp_answer" groups="launchplane.group_director"/>

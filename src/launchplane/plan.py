@@ -1,5 +1,6 @@
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import takewhile
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
@@ -364,6 +365,8 @@ class Move:
     original: Product | None = None
     testing_settings_change: bool = False
     rollback_verified: bool = False
+    # Launchplane's own release opened its new database, so the earlier build cannot come back.
+    open_to_new_writes: bool = False
     original_instance: RunningInstance | None = None
     public_address: str | None = None
     previous_public_host: str | Literal[False] | None = False
@@ -608,6 +611,11 @@ def jobs_require_service(move: Move, serving: RunningInstance) -> bool:
     )
 
 
+# One wrong answer about a page never decides anything. A good answer in between starts the count again.
+def page_rereads(done: tuple[Event, ...]) -> int:
+    return sum(1 for _ in takewhile(lambda event: isinstance(event, ReadPageAgain), reversed(done)))
+
+
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         jobs_started = jobs_require_service(move, serving)
@@ -616,7 +624,7 @@ def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | N
         only_winner = move.lane.instances == (serving,) and not move.first_production and not reopened
         if failure.unconfirmed or ((jobs_started or only_winner) and move.backup_registration is not None):
             return ReadPageAgain(failure.why, once=move.backup_registration is not None)
-        if (jobs_started or move.placed_data) and not any(isinstance(event, ReadPageAgain) for event in move.done):
+        if not page_rereads(move.done):
             return ReadPageAgain(failure.why, once=True)
         if move.gate.verdict is Verdict.COMMITTED:
             why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
@@ -647,7 +655,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     ):
         return Stop("Testing still serves its previous settings. Refresh testing to check and apply the declared services.")
     if (
-        move.target.lane == "testing"
+        move.target.lane != "production"
         and (endpoints := move.product.run.testing_web_endpoints)
         and egress_name(serving.container) not in serving.networks
     ):
