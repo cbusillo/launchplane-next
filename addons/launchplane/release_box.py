@@ -223,8 +223,10 @@ class ReleasedProduct(models.Model):
             )
             steps = release_steps(job.sudo()) if planned(job) and records_steps(job) else (False, False, False)
             site.site_step, site.site_step_now, site.site_step_times = steps
-            site.site_offline_since = closed_since(job["release_review_id"], job.sudo()) if job else False
-            site.site_step_request = job.id if site.site_step or site.site_offline_since else False
+            # Only administrators may read these fields back, and everyone's page computes them.
+            offline = closed_since(job["release_review_id"], job.sudo()) if job else None
+            site.site_offline_since = offline or False
+            site.site_step_request = job.id if steps[0] or offline else False
 
     def action_release_details(self) -> dict[str, Any]:
         cast(SiteActions, self)._check_director()  # pyright: ignore[reportPrivateUsage]
