@@ -864,6 +864,13 @@ class TestDecisions(TransactionCase):
         turns = records(self.env, decisions.Turn).with_user(other).search([])
         self.assertIn("Keep the old alias for a week", turns.mapped("text"))  # pyright: ignore[reportUnknownMemberType]
         self.assertNotIn(captured, turns)
+        for seat, question in (
+            (self.agent, self.question),
+            (other, self.questions.with_user(other).create(self._question_values())),
+        ):
+            self.decisions.with_user(seat).create({"question_id": question.id, "reading": "Guessing.", "turn_id": captured.id})
+            self.assertNotIn("no question holds", plain(question.with_user(seat)["conversation"]))
+            self.assertIn("no question holds", plain(question.with_user(self.director)["conversation"]))
 
     def test_clients_cannot_read_questions_or_decisions(self) -> None:
         client = self._user("client", "launchplane.group_client")
