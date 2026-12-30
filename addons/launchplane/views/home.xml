@@ -26,6 +26,10 @@
                                                 <span class="lp_home_what" t-out="cell.what"/>
                                                 <span class="lp_home_age text-muted" t-out="cell.age"/>
                                             </span>
+                                            <svg t-if="cell.column === 'Live site' and site.week" t-attf-class="lp_home_week d-none d-md-block text-{{cell.tone === 'danger' ? 'danger' : 'success'}}" width="72" height="26" viewBox="0 0 72 26" role="img" t-att-aria-label="site.week.label">
+                                                <title t-out="site.week.label"/>
+                                                <polyline t-att-points="site.week.line" fill="none" stroke="currentColor" stroke-width="1.6"/>
+                                            </svg>
                                         </div>
                                         <div class="lp_home_asks col-md-1 text-end">
                                             <span t-if="site.asks" t-attf-class="badge rounded-pill bg-{{site.state.tone}}-subtle text-{{site.state.tone}}-emphasis" role="img" t-attf-aria-label="Needs you: {{site.asks}}" t-out="site.asks"/>

@@ -1,13 +1,20 @@
-from datetime import datetime, timedelta
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
+from typing import Any
 
 from odoo import api, fields, models
+from odoo.http import request
 
 from launchplane.down_alert import Outcome
 
-from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck
+from .controllers import current
+from .home import CHECK_FRESHNESS, JOBS_OFF, HomeProduct, PublicCheck
+from .reports import LIVE, Product
 from .requests import records
 
+WEEK = timedelta(days=7)
+HALF_DAYS = 14
 STATES = [("up", "Up"), ("down", "Down"), ("unchecked", "Not checked")]
 
 
@@ -27,6 +34,42 @@ def last_seen_before(following: PublicCheck) -> datetime | None:
     if not at or following.latest or not previous:
         return at or None
     return previous if at - previous > CHECK_FRESHNESS else at
+
+
+type Spans = list[tuple[bool, datetime, datetime]]
+
+
+# When each site was seen up or down this week. Time nobody checked is left out.
+def week_spans(env: api.Environment, products: list[int], since: datetime) -> dict[int, Spans]:
+    checks = records(env, PublicCheck).sudo()
+    ours = fields.Domain("product_id", "in", products)
+    earlier = ours & fields.Domain("observed", "<", since) & fields.Domain("latest", "=", False)
+    # noinspection PyProtectedMember
+    before = [number for _, number in checks._read_group(earlier, ["product_id"], ["id:max"])]  # pyright: ignore[reportPrivateUsage]
+    week = ours & (fields.Domain("id", "in", before) | fields.Domain("observed", ">=", since))
+    spans: dict[int, Spans] = defaultdict(list)
+    for row, following in pairwise(checks.search(week, order="product_id, observed, latest, id")):
+        end = last_seen_before(following)
+        if row["product_id"] == following["product_id"] and row["state"] != "unchecked" and end and end > since:
+            spans[row["product_id"].id].append((row["state"] == "up", max(row["observed"], since), end))
+    return spans
+
+
+def share_up(spans: Spans, start: datetime, end: datetime) -> float | None:
+    seen = [(up, min(stop, end) - max(begin, start)) for up, begin, stop in spans if begin < end and stop > start]
+    total = sum((span for _, span in seen), timedelta())
+    return sum((span for up, span in seen if up), timedelta()) / total if total else None
+
+
+# Rounded down, so a week with a short outage never reads 100%.
+def percent(share: float) -> str:
+    return f"{int(share * 10000) / 100:g}%"
+
+
+def week_line(spans: Spans, since: datetime) -> str:
+    step = WEEK / HALF_DAYS
+    shares = [(part, share_up(spans, since + step * part, since + step * (part + 1))) for part in range(HALF_DAYS)]
+    return " ".join(f"{part * 72 / (HALF_DAYS - 1):.1f},{24 - share * 11:.1f}" for part, share in shares if share is not None)
 
 
 class UptimeRow(models.Model):
@@ -63,3 +106,19 @@ class SiteUptime(models.Model):
     site_uptime = fields.One2many(
         "launchplane.public.check", "product_id", domain=[("latest", "=", False)], groups="base.group_system"
     )
+
+    @api.model
+    @api.readonly
+    def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
+        shown: dict[str, Any] = super().home_dashboard(last_look)
+        if "watch" in shown or (request and current.session.uid != self.env.uid):
+            return shown
+        now = datetime.now(UTC).replace(tzinfo=None)
+        live = records(self.env, Product).search([("production_use", "=", LIVE)])
+        spans = week_spans(self.env, live.ids, now - WEEK)
+        for row in shown["rows"]:
+            seen = spans.get(row["id"], [])
+            if (share := share_up(seen, now - WEEK, now)) is not None:
+                row["week"] = {"line": week_line(seen, now - WEEK), "label": f"{percent(share)} up in the last 7 days"}
+        every = share_up([span for site in spans.values() for span in site], now - WEEK, now)
+        return shown | {"week": percent(every) if every is not None else ""}

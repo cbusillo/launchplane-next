@@ -115,7 +115,7 @@ class HomeRows extends KanbanRenderer {
         this.orm = useService("orm");
         this.home = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
-            questions: null, oldestWake: "", look: null, hosts: {}, canEndHolds: false,
+            questions: null, oldestWake: "", look: null, week: "", hosts: {}, canEndHolds: false,
         });
         this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
         this.sites = computed(() => this.shownSites());
@@ -227,6 +227,7 @@ class HomeRows extends KanbanRenderer {
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
             this.home.look = data.look || null;
+            this.home.week = data.week;
             this.noteChanges(data.rows);
             this.home.rows = data.rows;
             this.home.questions = data.questions;
@@ -419,6 +420,7 @@ class HomeRows extends KanbanRenderer {
             lanes,
             state,
             production,
+            week: production.label !== "Not live" && row.week,
             incidents,
             questions,
             waits: people.map((wait) => ({ ...wait, age: humanAge(this.age(wait.since)), heard: waits.heard })),
@@ -471,6 +473,9 @@ class HomeRows extends KanbanRenderer {
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
         const { look } = this.home;
         const tiles = [{ title: "Live sites", value, tone: state?.tone }];
+        if (this.home.week) {
+            tiles.push({ title: "Last 7 days", value: this.home.week });
+        }
         if (look) {
             const updates = `${look.releases} ${look.releases === 1 ? "update" : "updates"}`;
             tiles.push({ title: this.sinceTitle, value: look.failed ? `${updates} · ${look.failed} failed` : updates });
