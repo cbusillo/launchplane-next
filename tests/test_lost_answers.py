@@ -394,6 +394,7 @@ def test_a_new_site_that_stays_broken_goes_back_while_the_earlier_one_is_there(u
         with pytest.MonkeyPatch.context() as patch:
             proxy, address, old, go = product_release(patch, worker=True)
             page, answers = proxy.why_web_address_fails, iter([PageState.UNREAD] * unread + [None] * good)
+            broken: list[str] = []
 
             def answered(
                 web_address: str,
@@ -403,11 +404,14 @@ def test_a_new_site_that_stays_broken_goes_back_while_the_earlier_one_is_there(u
                 page: Callable[..., PageFailure | None] = page,
                 answers: Iterator[PageState | None] = answers,
                 old: str = old,
+                broken: list[str] = broken,
             ) -> PageFailure | None:
                 failure = page(web_address, container, port, health_path)
                 if container in (old, BACK_SOON) or failure:
                     return failure
                 state = next(answers, PageState.DOWN)
+                if state is PageState.DOWN:
+                    broken.append(container)
                 return PageFailure(state, "HTTP 502") if state else None
 
             patch.setattr(proxy, "why_web_address_fails", answered)
@@ -417,7 +421,8 @@ def test_a_new_site_that_stays_broken_goes_back_while_the_earlier_one_is_there(u
             except NeedsOperator:
                 assert old not in proxy.host.instances, f"stayed open on a broken site after {good} good answers"
                 continue
-        if outcome is Outcome.PUBLIC_CHECK_FAILED:
+        assert (outcome is Outcome.PUBLIC_CHECK_FAILED) == bool(broken), f"after {good} good answers"
+        if broken:
             [worker] = proxy.host.background_services.values()
             assert (proxy.loaded_to(address), worker.instance, worker.state) == (old, old, InstanceState.RUNNING)
             returned += 1
