@@ -3,7 +3,7 @@ from typing import Final
 
 from launchplane import plan, steps, updating
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.instance import DataSet, DataSetUse, InstanceState, Verdict
+from launchplane.instance import DataSet, DataSetUse, InstanceState, LaneBuild, Verdict
 from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.odoo import Odoo
 from launchplane.steps import Action, Stop, Update
@@ -115,18 +115,27 @@ if status:
 """
 
 
+# Odoo can't start on data that lacks a new build's columns, and no new code runs on data that still holds live keys. So the
+# build that wrote the data cleans it first.
+def build_of_data(move: plan.Move, snapshot: Snapshot) -> LaneBuild:
+    if snapshot.facts.lane == LEGACY_SOURCE:
+        return move.target
+    return move.target.model_copy(update={"build": snapshot.facts.build})
+
+
 def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update | steps.ReadOdooUpdate, ...]:
     legacy = snapshot.facts.lane == LEGACY_SOURCE
     testing = odoo.without_anonymization() if legacy else odoo
 
-    def update(name: str, command: tuple[str, ...]) -> Update:
+    def update(name: str, command: tuple[str, ...], build: LaneBuild = move.target) -> Update:
         call = private_import_command(name, command) if legacy else command
-        return Update(move.target, f"{move.fresh.container}-{name}", use, call, move.generation)
+        return Update(build, f"{move.fresh.container}-{name}", use, call, move.generation)
 
-    before = [update("scrub", testing.scrub)]
+    wrote = build_of_data(move, snapshot)
+    before = [update("scrub", testing.scrub, wrote)]
     if legacy:
         before.append(update("remove-private-records", odoo.legacy_records(check_pair=True)))
-    before.append(update("restore-check", odoo.check_data([])))
+    before.append(update("restore-check", odoo.check_data([]), wrote))
     if snapshot.facts.build != move.target.build:
         scope = updating.update_scope(move, use.database_container)
         if isinstance(scope, steps.ReadOdooUpdate):
@@ -135,6 +144,8 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
             before.append(update("update", odoo.update_command(scope)))
             if legacy:
                 before.append(update("remove-updated-private-records", odoo.legacy_records()))
+            else:
+                before.append(update("scrub-updated", testing.scrub))
     if legacy:
         before.append(update("verify-private-records", odoo.legacy_records(check=True)))
     checks = testing.prepare_testing(move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True)
@@ -233,6 +244,8 @@ def decide(move: plan.Move, cancel: steps.Cancel | None, snapshot: Snapshot | No
         return plan.Done(move.answer(outcome=steps.Outcome.CHECKED)) if private and isinstance(step, steps.Switch) else step
     if (left := plan.own_part_step(move, repairs=False)) is not None:
         return left
-    if steps.PrepareBuild(move.target) not in move.done:
-        return steps.PrepareBuild(move.target)
+    needed = (move.target, build_of_data(move, snapshot)) if move.product.odoo else (move.target,)
+    for build in needed:
+        if steps.PrepareBuild(build) not in move.done:
+            return steps.PrepareBuild(build)
     return prepare_copy(move, snapshot, private=private)

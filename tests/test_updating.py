@@ -2500,6 +2500,24 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     assert any(update.testing_endpoints for update in configured)
 
 
+@pytest.mark.parametrize("wrote", [BUILD_A.build, BUILD_B.build])
+def test_a_new_build_first_meets_copied_data_after_the_build_that_wrote_it_cleaned_it(wrote: str) -> None:
+    assert TK.odoo is not None
+    move = Mock(spec=Move, product=TK, target=BUILD_B, generation=GENERATION, fresh=FreshNames("replacement", "copy"))
+    use = DataSetUse("copy", "quiet-copy", "copied-db", "copied-files")
+    move.done = (steps.ReadOdooUpdate(BUILD_B, use.database_container, ("tk_website",)),)
+    snapshot = Mock(facts=Mock(lane="production", build=wrote))
+    ran = [
+        (step.command, step.target.build)
+        for step in refreshing.steps_on_copy(move, snapshot, use, TK.odoo)
+        if isinstance(step, Update)
+    ]
+    cleaned, checked = (TK.odoo.scrub, wrote), (TK.odoo.check_data([]), wrote)
+    assert ran[:2] == [cleaned, checked]
+    updated = [(TK.odoo.update_command(("tk_website",)), BUILD_B.build), (TK.odoo.scrub, BUILD_B.build)]
+    assert ran[2:4] == updated if wrote != BUILD_B.build else all(step not in ran for step in updated[:1])
+
+
 @pytest.mark.parametrize("private", [True, False])
 def test_a_private_copy_stops_where_a_refresh_would_switch(monkeypatch: pytest.MonkeyPatch, private: bool) -> None:
     move = Mock(done=())
