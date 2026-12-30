@@ -23,11 +23,12 @@ from tests.test_bed_stuck_site import browser as browser
 
 pytestmark = [needs_test_bed, pytest.mark.isolated_bed(shared_as="bot")]
 BOT = {"single_instance": True, "health_path": "/heartbeat", "port": 80}
+# Launchplane hides these values wherever they appear, so they are as long as real ones.
 KEYS = {
-    "DISCORD_BLUE_GUILD_ID": "1",
-    "DISCORD_BLUE_BOT_CHANNEL_ID": "2",
-    "DISCORD_BLUE_SPAWNED_CHANNEL_ID": "3",
-    "DISCORD_BLUE_AUTO_JOIN_USER_IDS": "4",
+    "DISCORD_BLUE_GUILD_ID": "418273650918273641",
+    "DISCORD_BLUE_BOT_CHANNEL_ID": "527384961027384952",
+    "DISCORD_BLUE_SPAWNED_CHANNEL_ID": "638495072138495063",
+    "DISCORD_BLUE_AUTO_JOIN_USER_IDS": "749506183249506174",
 }
 TRYING = "The previous version couldn't restart. Trying again."
 VOLUME = """
