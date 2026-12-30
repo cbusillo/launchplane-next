@@ -242,6 +242,9 @@
     "tests/test_bed_stuck_site.py::test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page",
     "tests/test_bed_stuck_site.py::test_a_release_that_takes_long_sends_no_alert"
   ],
+  "isolated-7": [
+    "tests/test_bed_home.py::test_go_back_from_home_returns_the_earlier_version_with_todays_data"
+  ],
   "production-release-preflight": [
     "tests/test_bed_production_release.py::test_tip_release_keeps_data_and_recovers_before_activation"
   ],

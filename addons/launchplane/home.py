@@ -391,8 +391,12 @@ def notified_outcomes(row: PublicCheck) -> set[str]:
     return set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
 
 
+# Names the version that runs, not the step back or key change that put it there.
 def serving_name(move: MoveRequest) -> str:
-    return move["site_note"] or f"the {move['site_title']} version"
+    from .recovery import first_release
+
+    version = first_release(move)
+    return version["site_note"] or f"the {version['site_title']} version"
 
 
 def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
