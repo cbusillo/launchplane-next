@@ -93,7 +93,7 @@
     .lp_home_what:empty, .lp_home_age:empty { display: none; }
     .lp_home_age { flex: none; white-space: nowrap; }
 
-    .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; }
+    @include media-breakpoint-up(md) { .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; } }
     .lp_home_week { position: absolute; inset: calc(50% - 13px) 0 auto auto; color: var(--lp-idle) !important; }
     .lp_home_week.text-success { color: var(--lp-green) !important; }
     .lp_home_week.text-danger { color: var(--lp-red) !important; }
