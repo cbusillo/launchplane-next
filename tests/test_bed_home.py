@@ -32,6 +32,14 @@ pytestmark = [
     optional_bed_fixture(not SECOND, reason="needs a second server for Testing"),
 ]
 SHOP = "Example Shop"
+# Production has no default server. The setting names one, so another name for this pair's server takes that role away.
+OWN_SERVER = """
+[name] = payload
+env.cr.execute("UPDATE launchplane_host SET name = %s WHERE name = 'paired-scratch' RETURNING id", [name])
+[[number]] = env.cr.fetchall()
+env.cr.commit()
+print(json.dumps(number))
+"""
 
 
 class Home:
@@ -99,6 +107,7 @@ def visitors_get(site: Site) -> str:
 
 
 def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Site, browser: Browser) -> None:
+    give_the_site_its_own_server()
     home = Home(browser, site)
     try:
         go_back(site, home)
@@ -114,13 +123,21 @@ def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Si
             (Path(PICTURES) / "home-said.txt").write_text("\n".join(home.said) + "\n")
 
 
+def give_the_site_its_own_server() -> None:
+    folder = f"{odoo_directory()}/tls/hosts"
+    on_control(f"cp -a {folder}/paired-scratch {folder}/shop-server")
+    in_worker(OWN_SERVER, "shop-server")
+
+
 def go_back(site: Site, home: Home) -> None:
     page, row = home.page, home.row
     in_database(running_database(site), "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('before the update')")
     status, tested = move_lane(site.name, "testing", NEW)
     assert status == 200, tested
-    home.watch(home.is_up, 120)
+    # No update yet, so its server has never backed it up.
+    home.watch(lambda: "No backup" in home.live.inner_text(), 120)
     home.open()
+    home.picture("0-before")
     home.note("--- update from the open row")
     row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
     window = page.get_by_role("dialog")
@@ -153,9 +170,8 @@ def go_back(site: Site, home: Home) -> None:
         f"&& docker restart {web} >/dev/null"
     )
     wait_for(lambda: visitors_get(site) != SAYS[NEW], seconds=30)
-    home.note(
-        f"visitors get: {visitors_get(site)}; the web part is {on_scratch(f'docker inspect --format {{{{.State.Status}}}} {web}').strip()}"
-    )
+    state = on_scratch(f"docker inspect --format '{{{{.State.Status}}}}' {web}").strip()
+    home.note(f"visitors get: {visitors_get(site)}; the web part is {state}")
     home.watch(lambda: "Down" in home.live.inner_text(), 180)
     home.open()
     press = row.get_by_role("button", name="Go back")
