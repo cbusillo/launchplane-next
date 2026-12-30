@@ -50,7 +50,7 @@ from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
+from .people import has_group, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import (
@@ -974,16 +974,15 @@ def product_row(
         cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
-    details = product.sudo() if is_watch_viewer(product.env) else product
-    host = details["host_id"]
+    host = product["host_id"]
     if observed.pending:
         down = public and public.outcome == Outcome.DOWN and production["label"] not in {"Paused", "Deploying"}
         if saved_target and (down or production["label"] in {"", CHECKING}):
             production = public_card(production, saved_target, public)
     elif (
         not description.single_instance
-        and (details.production_use == LIVE or not checks)
-        and (target := public_target(details, registered))
+        and (product.production_use == LIVE or not checks)
+        and (target := public_target(product, registered))
         and (
             "production" not in registered
             or production["label"] == Outcome.HEALTHY
@@ -1001,16 +1000,16 @@ def product_row(
         preview |= {"label": UNKNOWN, "reason": HOST_UNREAD}
     backup = (
         describe_backup(
-            details.backup_binding or "",
+            product.backup_binding or "",
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
         if product.name == CONTROL_PRODUCT
         or (
             not data.before_production
             and not (observed.pending and "production" in registered)
-            and (details.backup_binding or description.database is not None)
+            and (product.backup_binding or description.database is not None)
             and (
-                details.production_use != LIVE
+                product.production_use != LIVE
                 or not registered.get("production")
                 or registered["production"] == environ.get("LAUNCHPLANE_DEFAULT_HOST")
             )
@@ -1021,7 +1020,7 @@ def product_row(
         "id": product_id,
         "name": product.display_name,
         "kind": "Bot" if description.single_instance else kind,
-        "stage": "" if details.production_use == LIVE else dict(PRODUCTION_USES).get(str(details.production_use), ""),
+        "stage": "" if product.production_use == LIVE else dict(PRODUCTION_USES).get(str(product.production_use), ""),
         "client": product["client_id"].name or "",
         "testing": testing,
         "production": production,
@@ -1103,7 +1102,7 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    if not (is_director_session(env) or is_watch_viewer(env)):
+    if not is_director_session(env):
         return None
     try:
         with env.cr.savepoint(flush=False):
@@ -1192,7 +1191,7 @@ class HomeProduct(models.Model):
         return request_restart(records(self.env, Product).browse(self.ids), workers, memory_mib)
 
     def _check_home_access(self) -> None:
-        if not (has_group(self.env, "base.group_system") or is_watch_viewer(self.env)):
+        if not has_group(self.env, "base.group_system"):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
 

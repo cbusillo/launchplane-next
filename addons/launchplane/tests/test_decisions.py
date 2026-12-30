@@ -735,11 +735,7 @@ class TestDecisions(TransactionCase):
     def test_staff_cannot_search_the_conversation_on_a_question(self) -> None:
         self._write(self.question, "Private words for the seat")
         staff = self._user("staff", "base.group_user", "launchplane.group_staff")
-        watch = self._user("watch", "launchplane.group_watch_viewer")
-        for user in (staff, watch):
-            with self.subTest(user=user["name"]):
-                self.assertFalse(self.env["mail.message"].with_user(user).search([("body", "ilike", "Private words")]))
-        self.assertFalse(self.env["mail.message"].with_user(watch).search([("model", "=", "launchplane.question")]))
+        self.assertFalse(self.env["mail.message"].with_user(staff).search([("body", "ilike", "Private words")]))
 
     def test_no_one_writes_edits_or_deletes_question_messages_around_its_checks(self) -> None:
         message = self._write(self.question, "Original words")
