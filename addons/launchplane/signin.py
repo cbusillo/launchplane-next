@@ -138,9 +138,9 @@ class Users(models.Model):
     @api.model
     def _auth_oauth_signin(self, provider: int, validation: dict[str, Any], params: dict[str, Any]) -> str | None:
         # The shared callback refreshes the token before it reconciles groups.
-        users = self.with_context(launchplane_client_sign_in=self._signs_in_as_client(provider, validation))  # pyright: ignore[reportUnknownMemberType]
         with self.env.cr.savepoint() as attempt:
             self._admit_test_agent(provider, validation)
+            users = self.with_context(launchplane_client_sign_in=self._signs_in_as_client(provider, validation))  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
             login = cast(str | None, super(Users, users)._auth_oauth_signin(provider, validation, params))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             if not login:
@@ -148,7 +148,7 @@ class Users(models.Model):
             return login
 
     # Production refuses an agent outright: it matches people by address, and an agent's could be somebody's there.
-    # Every new copy starts without an account for it.
+    # On a copy it always gets its own account, whoever held its sign-in on the live site.
     def _admit_test_agent(self, provider: int, validation: dict[str, Any]) -> None:
         configured = self.env["auth.oauth.provider"].sudo().browse(provider)
         claims = self._normalize_authentik_validation(validation)
@@ -160,8 +160,11 @@ class Users(models.Model):
         users = self.sudo().with_context({"active_test": False, "no_reset_password": True})  # pyright: ignore[reportUnknownMemberType]
         director = users.browse(production_id(self.env, "admin")).exists()
         identity = {"oauth_provider_id": provider, "oauth_uid": claims.get("user_id")}
-        if not director or users.search_count([(name, "=", value) for name, value in identity.items()], limit=1):
+        linked = users.search([(name, "=", value) for name, value in identity.items()])
+        if not director or linked["login"] == claims["preferred_username"]:
             return
+        linked.write({"oauth_uid": False})
+        linked.flush_recordset()
         roles = {"group_ids": [fields.Command.set(director["group_ids"].ids)], "action_id": director["action_id"].id}
         users.create(identity | roles | {"name": claims["name"], "login": claims["preferred_username"]})
 

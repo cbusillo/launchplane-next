@@ -220,16 +220,20 @@ class TestClientSignin(TransactionCase):
         director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups=roles))  # pyright: ignore[reportUnknownArgumentType]
         parameters: Any = self.env["ir.config_parameter"]
         parameters.set_int("launchplane.production_admin", director.ids[0])
-        # Its address is also somebody's on the live site.
-        someone = cast(models.BaseModel, new_test_user(self.env, login="agent@example.test", groups="launchplane.group_staff"))  # pyright: ignore[reportUnknownArgumentType]
         address: dict[str, object] = {"email": "agent@example.test", "email_verified": True}
         named: dict[str, object] = {"sub": "agent", "preferred_username": "test-agent", "groups": [signin.TEST_AGENTS]}
         agent = named | address
+        # Its address, and even its sign-in, already belong to somebody on the live site.
+        clients = "base.group_user,launchplane.group_client"
+        someone = cast(models.BaseModel, new_test_user(self.env, login="agent@example.test", groups=clients))  # pyright: ignore[reportUnknownArgumentType]
         before = users.search_count([])
-        for claims in (agent, named, agent | {"groups": [signin.TEST_AGENTS, "Launchplane Clients"]}):
-            with self.subTest(claims=claims), TestCase.assertRaises(self, AccessDenied):
-                self._signin(**claims)
-        self.assertFalse(someone["oauth_uid"])
+        linked = {"oauth_provider_id": self.provider.id, "oauth_uid": "agent"}
+        for shape in ({"active": True}, {"active": True} | linked, {"active": False} | linked):
+            someone.write(shape)
+            for claims in (agent, named, agent | {"groups": [signin.TEST_AGENTS, "Launchplane Clients"]}):
+                with self.subTest(shape=shape, claims=claims), TestCase.assertRaises(self, AccessDenied):
+                    self._signin(**claims)
+            self.assertEqual((someone["active"], bool(someone["oauth_access_token"])), (shape["active"], False))
         with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
             for groups in ([], ["Launchplane Staff"], ["Somebody else"]):
                 with self.subTest(groups=groups), TestCase.assertRaises(self, AccessDenied):
@@ -238,6 +242,7 @@ class TestClientSignin(TransactionCase):
             self.assertEqual([self._signin(**agent), self._signin(**agent)], ["test-agent", "test-agent"])
             account = users.search([("login", "=", "test-agent")])
             self.assertEqual((account["group_ids"], users.search_count([])), (director["group_ids"], before + 1))
+            self.assertFalse(someone["active"])
             self.assertTrue(is_director(self.env(user=account.ids[0], su=False)))
         self.assertTrue(is_director(self.env(user=director.ids[0], su=False)))
         self.assertFalse(is_director(self.env(user=account.ids[0], su=False)))
