@@ -2313,6 +2313,8 @@ class RequestStore:
             row.write({"ended": "unfinished", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
             request = row["request_id"]
             error = self.gate.clean(why)
+            if isinstance(error, str) and PREVIOUS_KEEPS_FAILING in error:
+                error = PREVIOUS_KEEPS_FAILING
             now = datetime.now(UTC).replace(tzinfo=None)
             since = request.waiting_since if request.error == error and request.waiting_since else now
             if waiting_for and works_on_a_copy(str(request.work)):

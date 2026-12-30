@@ -5871,22 +5871,24 @@ class TestReleaseReviews(HttpCase):
         heartbeat.assert_called_once()
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
 
-    def test_a_refused_release_does_not_repeat_a_restart_that_failed_its_heartbeat(self) -> None:
+    def test_a_refused_release_keeps_trying_its_earlier_bot_once_per_attempt(self) -> None:
         from launchplane.proxy import CheckFailed
 
-        host, _, record = self._refuse_bot(check_error=CheckFailed("The fixture heartbeat failed."))
-        host.start_part.assert_called_once()
-        host.stop_part.assert_called_once()
-        record.leave_open.assert_not_called()
-        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
-        self.assertIn("The fixture heartbeat failed", record.end.call_args.args[3])
+        for already_failed in (False, True):
+            with self.subTest(already_failed=already_failed), self.env.cr.savepoint() as point:
+                failure = CheckFailed("The fixture heartbeat failed.")
+                host, _, record = self._refuse_bot(already_failed=already_failed, check_error=failure)
+                host.start_part.assert_called_once()
+                host.stop_part.assert_called_once()
+                record.end.assert_not_called()
+                self.assertIn(PREVIOUS_KEEPS_FAILING, record.leave_open.call_args.args[1])
+                self.assertEqual(record.leave_open.call_args.kwargs["waiting_for"], "Launchplane")
+                point.rollback()  # pyright: ignore[reportUnknownMemberType]
 
-    def test_cleanup_does_not_restart_the_bot_after_the_move_already_refused_its_heartbeat(self) -> None:
-        host, heartbeat, record = self._refuse_bot(already_failed=True)
+    def test_a_cancelled_release_never_starts_its_earlier_bot_again(self) -> None:
+        host, heartbeat, _ = self._refuse_bot(already_failed=True, cancelled=True)
         host.start_part.assert_not_called()
         heartbeat.assert_not_called()
-        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
-        self.assertIn("couldn't restart", record.end.call_args.args[3])
 
     def test_a_bot_that_came_back_after_failed_tries_is_checked_and_needs_nobody(self) -> None:
         host, heartbeat, record = self._refuse_bot(restart_sent=True, already_failed=True)
@@ -5897,7 +5899,12 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
 
     def _refuse_bot(
-        self, *, restart_sent: bool = False, already_failed: bool = False, check_error: Exception | None = None
+        self,
+        *,
+        restart_sent: bool = False,
+        already_failed: bool = False,
+        cancelled: bool = False,
+        check_error: Exception | None = None,
     ) -> tuple[Mock, Mock, Mock]:
         from launchplane.act import Lanes
         from launchplane.gate import Answer
@@ -5972,7 +5979,7 @@ class TestReleaseReviews(HttpCase):
         kept = Kept(**request.model_dump(), attempts=[], events=events)
         record = Mock(read=Mock(return_value=kept))
         worker = Worker(record, lanes, host)
-        by = Witness(generation=generation, attempt=2)
+        by = Witness(generation=generation, attempt=2, cancel_asked=lambda: cancelled)
         heartbeat = Mock(side_effect=check_error)
         with (
             patch.object(ProductionStorage, "for_product", return_value=connection),
@@ -7391,7 +7398,7 @@ class TestReleaseReviews(HttpCase):
             row["attempt_ids"][-1:]["event_ids"].create(
                 {"attempt_id": taken.attempt, "did": f"{BOT_RESTART_REFUSED}earlier-bot", "error": "No heartbeat."}
             )
-            self.store.leave_open(taken.attempt, PREVIOUS_KEEPS_FAILING, waiting_for="Launchplane")
+            self.store.leave_open(taken.attempt, f"The move stopped. {PREVIOUS_KEEPS_FAILING}", waiting_for="Launchplane")
             self.assertNotIn(row.id, [request.id for request in self.store.next_up()])
             self.assertIsInstance(row.retry_at, datetime)
             pause = cast(datetime, row.retry_at) - datetime.now(UTC).replace(tzinfo=None)

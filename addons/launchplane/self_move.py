@@ -1980,7 +1980,7 @@ class BedLanes(Lanes):
         previous = current_production(lane)
         if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.commanded("start")):
             return None
-        if original in by.failed_bot_restarts and previous.state is InstanceState.STOPPED:
+        if original in by.failed_bot_restarts and by.cancel_asked():
             return "The previous version couldn't restart on today's data."
         try:
             self.recover_bot_writer(production, lane, previous, by)
