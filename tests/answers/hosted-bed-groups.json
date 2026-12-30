@@ -277,5 +277,8 @@
     "tests/test_bed_emergency.py::test_a_release_stuck_before_the_switch_is_ended_from_any_cut",
     "tests/test_bed_emergency.py::test_a_release_stuck_after_the_switch_is_ended",
     "tests/test_bed_emergency.py::test_a_build_that_cannot_run_on_todays_data_leaves_back_soon_up"
+  ],
+  "preview-diag": [
+    "tests/test_bed_preview_diag.py::test_the_step_that_lost_its_answer"
   ]
 }
