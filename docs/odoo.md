@@ -190,8 +190,9 @@ Defined once for the kind, in `src/launchplane/odoo.py`. The product declares on
 
 | | |
 | --- | --- |
-| Command | `/odoo/odoo-bin`, as the user `ubuntu` |
-| Settings | From the environment alone, with `ODOO_RC=/dev/null`: no configuration file is written |
+| Command | A one-line shell script that ends in `/odoo/odoo-bin`, as the user `ubuntu` |
+| Log | The script writes a log layout to `/tmp` and tells Odoo to use it. A request keeps only its status, size and timing, because a sign-in callback carries tokens in its address. If the layout can't be written, Odoo starts with its normal log. Launchplane's own site also names the page and the data call, without anything after the `?` and with `*` for a part of the path that could be a secret |
+| Settings | From the environment alone, with `ODOO_RC=/dev/null`: no Odoo configuration file is written |
 | Database | The instance's own [login](data-sets.md#logins), through `PGHOST`, `PGPORT`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`, which Odoo reads itself. `PGDATABASE_SYSTEM=app`, because Odoo looks whether its database exists at every start, and the login may connect to `app` alone |
 | Port | 80 on every address, as every instance |
 | Files | The data set's files volume at `/volumes/data`. Odoo keeps attachments under `filestore/app` there |

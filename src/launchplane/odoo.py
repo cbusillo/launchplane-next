@@ -51,6 +51,27 @@ SETTINGS: Final = {
     "ODOO_LIST_DB": "False",
     "ODOO_MAX_CRON_THREADS": "0",
 }
+# A sign-in callback carries its tokens in the address, and Odoo adds the start of a key or session. Of each request the
+# web writes only what the slow-site check reads. Every other line keeps Odoo's own layout.
+REQUEST_LINE: Final = (
+    '%(asctime)s %(process)d %(levelname)s %(dbname)s %(name)s: - "- HTTP/?" %(http_response_status)s %(http_response_body)s'
+    " %(query_count)s %(query_time).3f %(remaining_time).3f %(cursor_mode)s"
+)
+LOG_LAYOUT: Final = json.dumps(
+    {
+        "version": 1,
+        "keep_odoo_default": True,
+        "formatters": {"request": {"format": REQUEST_LINE}},
+        "handlers": {"request": {"class": "logging.StreamHandler", "formatter": "request"}},
+        "loggers": {"odoo.http.server": {"handlers": ["request"], "propagate": False}},
+    }
+)
+# Odoo refuses to start when the layout it is told to read is missing. So each start writes it, and starts without it when
+# that fails.
+START: Final = (
+    f"if printf %s {shlex.quote(LOG_LAYOUT)} > /tmp/launchplane-log.json; "
+    'then export ODOO_LOG_CONFIG=/tmp/launchplane-log.json; fi; exec "$0" "$@"'
+)
 # How long an update may take. Its lane shows the back soon page for that long.
 UPDATE_DEADLINE_SECONDS: Final = 600
 READ_ADDON_SCOPE: Final = r"""import json
@@ -297,6 +318,13 @@ def approved_fields(declarations):
     return approved
 
 
+# People sign in to a copy with their own password and second factor. Each is let through only as Odoo stores it.
+peoples_sign_in = {
+    ("res_users", "password"): r"^[$]pbkdf2-sha512[$][0-9]+[$][A-Za-z0-9./]+[$][A-Za-z0-9./]+$",
+    ("res_users", "totp_secret"): r"^[A-Z2-7]+=*$",
+}
+
+
 def check_model_credentials(credential, declarations=None, *, restored=True, parameter_problem=False):
     blocked = {"ir.config_parameter"} if parameter_problem else set()
     approved = approved_fields(declarations or {})
@@ -333,6 +361,8 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             tests.setdefault(table, []).append(SQL(
                 "access_token IS DISTINCT FROM coalesce(partner_id::text, substring(access_token from '^[0-9a-f]{32}$'))"
             ))
+        elif pair in peoples_sign_in:
+            tests.setdefault(table, []).append(SQL("(%s <> '' AND %s !~ %s)", column, column, peoples_sign_in[pair]))
         elif pair not in approved and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
@@ -507,8 +537,7 @@ if "mail.push.device" in env:
     env["mail.push.device"].sudo().search([]).unlink()
     parameters.search([("key", "in", ["mail.web_push_vapid_private_key", "mail.web_push_vapid_public_key"])]).unlink()
 env.cr.flush()
-env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
-for name in ("totp_secret", "oauth_access_token", "authentik_session_key"):
+for name in ("oauth_access_token", "authentik_session_key"):
     if ("res_users", name) in columns:
         column = SQL.identifier(name)
         env.cr.execute(SQL("UPDATE res_users SET %s = NULL WHERE %s IS NOT NULL", column, column))
@@ -951,7 +980,8 @@ ODOO
 
     @property
     def run(self) -> Run:
-        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}, USER, FILES_PATH)
+        environment = SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}
+        return Run(("sh", "-c", START, SERVER), environment, USER, FILES_PATH)
 
     @property
     def addon_paths(self) -> str:
