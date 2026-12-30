@@ -370,6 +370,7 @@ def main() -> None:
         host = connected
         run_entry(connected, args)
     except (BarrierUnproven, Stopped, CouldNotPutBack, OSError, ValueError, *HOST_RETRY) as error:
+        __import__('traceback').print_exc()
         retry, actor = next_action(error) if args.action == "resume" else (False, "Control administrator")
         sys.stderr.write(f"{journal_reason(error, args.action)} Next actor is {actor}.\n")
         raise SystemExit(EX_TEMPFAIL if retry else 1) from None
