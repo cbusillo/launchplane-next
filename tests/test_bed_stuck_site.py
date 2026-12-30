@@ -1,0 +1,152 @@
+import os
+import secrets
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+import pytest
+from playwright.sync_api import Browser, Page, expect, sync_playwright
+
+from tests.bed import LAUNCHPLANE_URL, ask, hold, let_go, needs_test_bed, on_scratch, request_ended, stopped_executor, wait_for
+from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, in_a_moment, in_worker
+
+pytestmark = [needs_test_bed, pytest.mark.isolated_bed(shared_as="stuck_site")]
+PICTURES = os.getenv("LAUNCHPLANE_PICTURES", "")
+DIRECTOR = """
+login, password, site = payload
+user = env["res.users"].with_context(no_reset_password=True).create({
+    "login": login, "name": "Director", "password": password, "tz": "America/New_York",
+    "group_ids": [(6, 0, [env.ref("base.group_system").id, env.ref("launchplane.group_director").id])],
+})
+env.cr.commit()
+print(json.dumps(env["launchplane.product"].search([("name", "=", site)]).id))
+"""
+VIEWPORTS: dict[str, tuple[int, int, Literal["light", "dark"]]] = {
+    "computer": (1440, 1000, "light"),
+    "phone": (390, 844, "light"),
+    "dark": (1440, 1000, "dark"),
+}
+AGAIN = "Try this update again"
+THERE = "The data is still there."
+
+
+@pytest.fixture(scope="module")
+def site() -> Site:
+    name = f"stuck-{uuid4().hex[:8]}"
+    on_scratch(f"docker pull --quiet {OLD} && docker pull --quiet {NEW}")
+    # The worker reads the stand-in for the server's backups when it starts.
+    with stopped_executor():
+        pass
+    return Site(name, in_worker(SEED, [name], OLD, {"database": {"image": "postgres:18"}})[name])
+
+
+@pytest.fixture(scope="module")
+def browser() -> Generator[Browser]:
+    with sync_playwright() as playwright:
+        opened = playwright.chromium.launch()
+        yield opened
+        opened.close()
+
+
+class SitePage:
+    def __init__(self, browser: Browser, site: Site) -> None:
+        self.browser = browser
+        self.account = {"login": f"director-{uuid4().hex[:6]}", "password": secrets.token_urlsafe()}
+        self.url = f"{LAUNCHPLANE_URL}/odoo/launchplane-products/{in_worker(DIRECTOR, *self.account.values(), site.name)}"
+
+    def open(self, size: str = "computer") -> Page:
+        width, height, scheme = VIEWPORTS[size]
+        context = self.browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme)
+        context.add_cookies([{"name": "color_scheme", "value": scheme, "url": LAUNCHPLANE_URL}])
+        signed_in = context.request.post(
+            f"{LAUNCHPLANE_URL}/web/session/authenticate",
+            data={"jsonrpc": "2.0", "params": {"db": "launchplane_odoo", **self.account}},
+        )
+        assert signed_in.json().get("result", {}).get("uid"), "The Director could not sign in."
+        page = context.new_page()
+        page.goto(self.url, wait_until="domcontentloaded")
+        expect(page.get_by_text("Offline.").first).to_be_visible(timeout=60_000)
+        return page
+
+    def picture(self, name: str) -> None:
+        for size in VIEWPORTS if PICTURES else ():
+            page = self.open(size)
+            page.wait_for_timeout(1500)
+            page.screenshot(path=Path(PICTURES) / f"{name}-{size}.png", animations="disabled")
+            page.context.close()
+
+
+def database_of(site: Site) -> str:
+    return on_scratch(f"docker ps -a --filter name=^/{site.name}-production-database- --format '{{{{.Names}}}}'").split()[0]
+
+
+def in_database(database: str, statement: str) -> str:
+    return on_scratch(f'docker exec {database} psql -XAt -U postgres -d app -c "{statement}"').strip()
+
+
+def reads(number: int) -> dict[str, Any]:
+    return ask(f"/requests/{number}")[1]
+
+
+def press_again(page: Page) -> None:
+    page.get_by_role("button", name=AGAIN).click()
+    page.get_by_role("button", name="Try again", exact=True).click()
+
+
+def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site: Site, browser: Browser) -> None:
+    pages, database = SitePage(browser, site), database_of(site)
+    in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
+    question = site.offer(NEW)
+    # Neither the new version nor the old one can start, so the site stays closed.
+    hold(f"refuse.host.start_instance?only={site.name}-production")
+    hold(f"refuse.host.start_part?only={site.name}-production")
+    try:
+        number = site.accept(question, in_a_moment(20))
+        wait_for(lambda: reads(number)["needs_operator"] or reads(number)["stands"] == "failed", seconds=300)
+    finally:
+        let_go("refuse.host.start_instance")
+        let_go("refuse.host.start_part")
+
+    page = pages.open()
+    expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
+    expect(page.get_by_text(THERE)).to_be_visible()
+    pages.picture("1-closed")
+    page.get_by_role("button", name=AGAIN).click()
+    if PICTURES:
+        page.wait_for_timeout(800)
+        page.screenshot(path=Path(PICTURES) / "1-window-computer.png")
+    page.get_by_role("button", name="Cancel").click()
+
+    # The site's own database came up again, as after a restart of the server.
+    on_scratch(f"docker start {database}")
+    page = pages.open()
+    expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
+    pages.picture("2-database-runs")
+
+    on_scratch("docker pause launchplane-folder-reader")
+    try:
+        unread = pages.open()
+        expect(unread.get_by_text(THERE)).to_have_count(0)
+        press_again(unread)
+        expect(unread.get_by_text("Couldn't read the site's storage. Try again.")).to_be_visible(timeout=60_000)
+        if PICTURES:
+            unread.screenshot(path=Path(PICTURES) / "3-storage-unread-computer.png")
+    finally:
+        on_scratch("docker unpause launchplane-folder-reader")
+
+    before = {row["id"] for row in ask("/requests")[1]["unfinished"]}
+    press_again(pages.open())
+    started: list[int] = []
+
+    def begun() -> bool:
+        started[:] = [
+            row["id"] for row in ask("/requests")[1]["unfinished"] if row["product"] == site.name and row["id"] not in before
+        ]
+        return bool(started)
+
+    wait_for(begun, seconds=60)
+    ended = request_ended(started[0], seconds=300)
+    assert ended["stands"] == "done", ended
+    assert site.answers == SAYS[NEW]
+    assert in_database(database_of(site), "SELECT word FROM kept") == "today"
