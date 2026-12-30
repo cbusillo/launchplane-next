@@ -252,7 +252,6 @@ class Run:
     size_mark: str | None = None
     bot_settings: str | None = None
     events: bool = False
-    log_layout: str | None = None
     odoo_bundle: str | None = None
     odoo_secret_names: tuple[str, ...] = ()
     private_variables: Mapping[str, str] = field(default_factory=dict[str, str])

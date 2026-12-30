@@ -66,6 +66,12 @@ LOG_LAYOUT: Final = json.dumps(
         "loggers": {"odoo.http.server": {"handlers": ["request"], "propagate": False}},
     }
 )
+# Odoo refuses to start when the layout it is told to read is missing. So each start writes it, and starts without it when
+# that fails.
+START: Final = (
+    f"if printf %s {shlex.quote(LOG_LAYOUT)} > /tmp/launchplane-log.json; "
+    'then export ODOO_LOG_CONFIG=/tmp/launchplane-log.json; fi; exec "$0" "$@"'
+)
 # How long an update may take. Its lane shows the back soon page for that long.
 UPDATE_DEADLINE_SECONDS: Final = 600
 READ_ADDON_SCOPE: Final = r"""import json
@@ -967,7 +973,7 @@ ODOO
     @property
     def run(self) -> Run:
         environment = SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}
-        return Run((SERVER,), environment, USER, FILES_PATH, log_layout=LOG_LAYOUT)
+        return Run(("sh", "-c", START, SERVER), environment, USER, FILES_PATH)
 
     @property
     def addon_paths(self) -> str:

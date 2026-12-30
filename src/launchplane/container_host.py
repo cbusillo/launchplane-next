@@ -266,14 +266,6 @@ class RunOptions:
     scoped_mounts: tuple[Mount, ...] = ()
 
 
-LOG_LAYOUT_FILE: Final = PurePosixPath("/etc/launchplane-log.json")
-
-
-def put_log_layout(layout: str, container: Container) -> None:
-    if not container.put_archive(str(LOG_LAYOUT_FILE.parent), tar_of(LOG_LAYOUT_FILE.name, layout.encode())):  # pyright: ignore[reportUnknownMemberType]
-        raise ContainerHostRefused("Could not give the site its log layout. Nothing was started.")
-
-
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
     return {network: EndpointConfig(DOCKER_API_VERSION, aliases=aliases or None) for network, aliases in networks.items()}
 
@@ -1262,17 +1254,12 @@ class ContainerHost:
             attempting(f"Starting the instance {container} from build {target.build}", self.address),
         ):
             ready = self.instance_options(target, container, use, generation)
-            prepare = None
             if self.control_roles is not None and (target.product, target.lane) == (CONTROL_PRODUCT, "production"):
                 ready = self.with_control_role(ready, "odoo")
-            elif layout := target.run.log_layout:
-                # Odoo refuses to start when this file is missing, so the setting and the file go in together.
-                ready = replace(ready, environment=ready.environment | {"ODOO_LOG_CONFIG": str(LOG_LAYOUT_FILE)})
-                prepare = partial(put_log_layout, layout)
             if bot:
                 ready = self.bot_options(target, ready)
             ready = with_private_variables(ready, self.read_private_variables(target, target.run.private_variables))
-            self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare, target=target)
+            self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by, target=target)
 
     def with_control_role(self, options: RunOptions, name: ControlRoleName) -> RunOptions:
         if self.control_roles is None:
