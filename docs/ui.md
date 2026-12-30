@@ -100,10 +100,10 @@ The Director set the first four on December 26, 2026.
 5. **Color only where there is news.** A healthy live site is one small green dot, and nothing says Healthy. Red: Down. Amber: Stuck, Update failed, Check problem, Backup problem. Blue: Updating. Gray: waiting on someone, on hold, or not known.
 6. **One fixed set of states, each with one meaning:** Up, Updating, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
 7. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
-8. **Never green without a fresh check.** A stale check shows Unknown with its age.
+8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
 9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. Truncate the title, never the age or the reason.
 
-Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and dots show finished lane moves and public-check changes including gaps long enough to make the last result stale.
+Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and a blue dot marks a site with a finished update on any lane.
 
 For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 

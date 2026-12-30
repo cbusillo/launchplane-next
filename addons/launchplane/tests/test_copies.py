@@ -5,7 +5,6 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
-from odoo import fields
 from odoo.exceptions import UserError
 from odoo.tests import HttpCase
 from odoo.tools.misc import file_open
@@ -57,28 +56,45 @@ class TestCopies(HttpCase):
                 self.assertEqual((refused.status_code, refused.get_json()), (403, {"error": TEST_COPY_ONLY}))
         self.assertFalse(self.requests.search_count([("product_id", "=", self.product.id)]))
 
-    def test_home_on_a_copy_says_when_each_site_was_last_seen_and_never_calls_one_up(self) -> None:
+    def test_a_copy_shows_each_site_as_it_was_when_copied(self) -> None:
+        copied = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(days=3)
         check: dict[str, Any] = {
             "product_id": self.product.id,
             "address": "https://copied.example",
             "health_path": "/",
             "latest": True,
-            "observed": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+            "observed": copied,
+            "checked": copied,
         }
         self.product["public_address"] = check["address"]
         row = self.env["launchplane.public.check"].create([check | {"outcome": Outcome.HEALTHY}])
-        self.assertTrue(records(self.env, home.HomeProduct).home_dashboard()["hosts"])
-        self._on("testing")
-        labels = {Outcome.HEALTHY: "Up when copied", Outcome.DOWN: "Down when copied", Outcome.STUCK: "Not checked"}
-        for outcome, word in labels.items():
-            row["outcome"] = outcome
+
+        def shown() -> tuple[dict[str, Any], str, str]:
             answer = records(self.env, home.HomeProduct).home_dashboard()
-            shown = next(each for each in answer["rows"] if each["id"] == self.product.id)
-            self.assertTrue(shown["production"]["label"].startswith(word), shown["production"])
-            self.assertIsNone(shown["production"]["observed"])
+            site = next(each for each in answer["rows"] if each["id"] == self.product.id)
+            return answer, site["production"]["label"], cast(Any, self.product)._last_check()
+
+        answer, label, said = shown()
+        self.assertEqual((label, answer["copied"]), (home.UNKNOWN, ""), "The live site must not call an old check fresh.")
+        self.assertTrue(answer["hosts"])
+        self.assertIn("Checks stopped", said)
+        self._on("testing")
+        for outcome, label, word in (
+            (Outcome.HEALTHY, Outcome.HEALTHY, "Up · "),
+            (Outcome.DOWN, Outcome.DOWN, "Down · "),
+            (Outcome.STUCK, home.UNKNOWN, "Can't tell · "),
+        ):
+            row["outcome"] = outcome
+            answer, seen, said = shown()
+            self.assertEqual((seen, answer["at"]), (label, copied.replace(tzinfo=UTC).isoformat()))
+            self.assertTrue(said.startswith(word), said)
             self.assertFalse(answer["hosts"])
-            self.assertIn(answer["copied"], shown["production"]["label"] if word != "Not checked" else answer["copied"])
             self.assertTrue(answer["copied"])
+        other = self.env["launchplane.product"].create([self.product.copy_data()[0] | {"name": "seen-later"}])
+        self.env["launchplane.public.check"].create(
+            [check | {"product_id": other.id, "outcome": Outcome.HEALTHY, "observed": copied + timedelta(hours=1)}]
+        )
+        self.assertEqual(shown()[1], home.UNKNOWN, "A site nobody had checked for an hour was not up when copied.")
 
     def test_a_copy_shows_what_its_requests_recorded(self) -> None:
         recorded: dict[str, Any] = {"error": "The candidate did not answer.", "product": "copied-site"}
