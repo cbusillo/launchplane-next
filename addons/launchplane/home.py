@@ -74,6 +74,7 @@ PUBLIC_CHECK_INTERVAL = 30
 CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
+NEEDS_YOU = "Needs you. Open the site."
 PAUSED_CHECK = "Production is intentionally paused."
 WORK_UNDER_WAY = "Update or maintenance."
 SHOWS_BACK_SOON = "Back soon page."
@@ -665,11 +666,11 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
     )
     for move in waiting:
         if release_can_retry(move):
-            reason = "Needs you. Open the site."
+            reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
             reason = "Needs an agent."
         else:
-            reason = "Needs you. Open the site."
+            reason = NEEDS_YOU
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
