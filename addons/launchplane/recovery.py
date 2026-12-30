@@ -276,7 +276,7 @@ def work_line(row: MoveRequest, *, serving: bool = False) -> str:
 
 
 RELEASE_STEPS = ("release_pause_observed_at", "release_backup_task", "release_switch_sent", "release_verdict")
-WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "error", "ended_at")
+WORK_STEPS = ("stands", "waiting_for", "needs_operator", "retry_at", "release_at", "error", "ended_at")
 PROGRESS_FIELDS = (*RELEASE_STEPS, *WORK_STEPS, "answer", "cancel_asked_at", "cancel_refused")
 
 

@@ -287,22 +287,17 @@ class TestHome(TransactionCase):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
         self.assertEqual(surface, home.Surface("Waiting", reason, move.ids[0], HOST_OPERATOR, internal=True))
 
-    def test_home_shows_a_release_waiting_for_hours_after_a_preclose_attempt(self) -> None:
-        product = self._product("after-hours-release")
-        move = self._move(product, stands="working")
-        store = RequestStore(self.env.registry, Gate(process_secrets))
-        after_hours = datetime.now(UTC) + timedelta(hours=2)
-        with (
-            patch.object(store, "transaction", return_value=nullcontext(self.env)),
-            patch.object(store, "next_release_at", return_value=after_hours),
-        ):
-            store.leave_open(move["attempt_ids"].ids[0], "Waiting for the scheduled release.", waiting_for="Release window")
+    def test_home_shows_when_a_waiting_release_goes_live(self) -> None:
+        product = self._product("planned-release")
+        planned = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=2)
+        move = self._move(product, stands="waiting", release_at=planned)
+        self.assertTrue(RequestStore.wait_for_release_time(move, planned - timedelta(hours=1)))
         with (
             patch.object(requests, "executor_running", return_value=True),
             patch.object(home, "executor_running", return_value=True),
         ):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
-            self.assertIn(requests.client_time(product["client_id"], after_hours), surface.reason)
+            self.assertIn(requests.client_time(product["client_id"], planned), surface.reason)
             self.assertEqual((surface.label, surface.request_id, surface.next_actor), ("Scheduled", move.ids[0], ""))
             unavailable = home.lane_surface(None, True, move, home.DataHealth(False, "", ""), move.browse())
             self.assertEqual(unavailable.label, home.UNKNOWN)

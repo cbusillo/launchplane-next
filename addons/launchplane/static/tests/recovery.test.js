@@ -28,6 +28,7 @@ class Site extends models.Model {
     site_release_changes = fields.Text();
     site_release_request = fields.Integer();
     site_release_cancel = fields.Boolean();
+    site_release_time = fields.Boolean();
     site_release_state = fields.Char();
     site_live = fields.Char();
     site_state = fields.Char();
@@ -195,7 +196,7 @@ test("a release under way shows each step as soon as it is recorded", async () =
     await mountView({
         type: "form", resModel: "launchplane.product", resId: 1,
         arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/>
-            <field name="site_release_request"/><field name="site_release_cancel"/><field name="site_release_state"/><field name="site_live"/><field name="site_release_busy"/>${steps}</form>`),
+            <field name="site_release_request"/><field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_live"/><field name="site_release_busy"/>${steps}</form>`),
     });
     await advanceTime(1_000);
     expect(".o_field_widget[name=site_release_line]").toHaveText(line);
@@ -206,7 +207,7 @@ test("a release under way shows each step as soon as it is recorded", async () =
 
 test("the box and the list change together, and hold still while a window is open", async () => {
     let step = { site_release: "going", site_release_line: "Going back now.", site_release_state: "Working", site_release_busy: true };
-    const box = () => ({ id: 1, site_release_kept: false, site_release_changes: "", site_release_request: 2, site_release_cancel: false, ...noSteps, ...step });
+    const box = () => ({ id: 1, site_release_kept: false, site_release_changes: "", site_release_request: 2, site_release_cancel: false, site_release_time: false, ...noSteps, ...step });
     onRpc("launchplane.product", "read", ({ args }) => [args[1].includes("site_release_line")
         ? box()
         : args[1].includes("site_check")
@@ -223,7 +224,7 @@ test("the box and the list change together, and hold still while a window is ope
         arch: `<form js_class="launchplane_work" edit="0"><field name="site_running"/><field name="site_live"/><field name="site_work"/><field name="site_now"/>
             <field name="site_check"/><field name="site_unread"/><field name="site_update"/><field name="site_update_seen"/><field name="site_update_again"/><field name="site_update_left"/><field name="site_update_request"/>
             <field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/><field name="site_release_request"/>
-            <field name="site_release_cancel"/><field name="site_release_state"/><field name="site_release_busy"/>${steps}
+            <field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_release_busy"/>${steps}
             <field name="site_updates"><list><field name="site_state"/></list></field></form>`,
     });
     await advanceTime(1_000);
@@ -256,7 +257,7 @@ test("a new step clears Running now in the same moment, before the servers answe
     const answered = Promise.withResolvers();
     let step = { site_release: "going", site_release_line: "Going live now.", site_release_state: "Working", site_release_busy: true };
     onRpc("launchplane.product", "read", ({ args }) => [args[1].includes("site_release_line")
-        ? { id: 1, site_release_kept: false, site_release_changes: "", site_release_request: 2, site_release_cancel: false, ...noSteps, ...step }
+        ? { id: 1, site_release_kept: false, site_release_changes: "", site_release_request: 2, site_release_cancel: false, site_release_time: false, ...noSteps, ...step }
         : args[1].includes("site_check") ? { id: 1, site_check: "Up" } : { id: 1, site_update: "", site_update_seen: false, site_update_again: false, site_update_left: false, site_update_request: 0 }]);
     let slow = false;
     onRpc("launchplane.product", "web_read", () => (slow ? answered.promise : undefined));
@@ -270,14 +271,14 @@ test("a new step clears Running now in the same moment, before the servers answe
         type: "form", resModel: "launchplane.product", resId: 1,
         arch: `<form js_class="launchplane_work" edit="0"><field name="site_running"/><field name="site_live"/><field name="site_check"/><field name="site_unread"/><field name="site_progress"/>
             <field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/><field name="site_release_request"/>
-            <field name="site_release_cancel"/><field name="site_release_state"/><field name="site_release_busy"/>${steps}
+            <field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_release_busy"/>${steps}
             <field name="site_updates"><list><field name="site_state"/></list></field></form>`,
     });
     await advanceTime(1_000);
     slow = true;
-    step = { ...step, site_release_line: "Waiting for after hours.", site_release_state: "Waiting", site_release_request: 4 };
+    step = { ...step, site_release_line: "Goes live Dec 30 at 2:00 AM ET.", site_release_state: "Waiting", site_release_request: 4 };
     MockServer.env["bus.bus"]._sendone("broadcast", "launchplane.progress", [2]);
-    await waitFor(".o_field_widget[name=site_release_line]:contains(after hours)");
+    await waitFor(".o_field_widget[name=site_release_line]:contains(2:00 AM)");
     await animationFrame();
     expect(queryAllTexts(".o_data_row .o_data_cell[name=site_state]")).toEqual(["Working", "Running now"]);
     step = { ...step, site_release_line: "Going live now.", site_release_state: "Working", site_release_request: 2 };

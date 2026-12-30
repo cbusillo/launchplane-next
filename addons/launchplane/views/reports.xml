@@ -15,6 +15,7 @@
                     <field name="site_release_busy" invisible="1"/>
                     <field name="site_release_kept" groups="base.group_system" invisible="1"/>
                     <field name="site_release_cancel" groups="base.group_system" invisible="1"/>
+                    <field name="site_release_time" groups="base.group_system" invisible="1"/>
                     <field name="site_release_state" groups="base.group_system" invisible="1"/>
                     <field name="site_release_request" invisible="1"/>
                     <field name="site_step_request" groups="base.group_system" invisible="1"/>
@@ -79,6 +80,8 @@
                                 <field name="site_release_changes" class="mb-2" invisible="not site_release_changes or (site_update_seen and not site_release_busy)"/>
                                 <div class="mb-2" invisible="not site_release_request"><button name="action_release_details" type="object" string="Details" class="btn-link p-0"
                                             context="{'release': site_release_request}"/>
+                                    <button name="action_change_time" type="object" string="Change time" class="btn-secondary ms-3"
+                                            context="{'release': site_release_request}" invisible="not site_release_time"/>
                                     <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
                                             context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>

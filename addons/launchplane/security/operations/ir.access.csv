@@ -30,6 +30,8 @@ access_admin_site_power,Administrator gives a site more power,launchplane.site.p
 access_admin_site_slow,Administrator reads why a site is slow,launchplane.site.slow,base.group_system,cr,
 access_admin_uptime,Administrator reads when a site went down and came back,launchplane.public.check,base.group_system,r,
 access_admin_release_start,Administrator releases an update,launchplane.release.start,base.group_system,cru,
+access_admin_release_schedule,Administrator changes when a release goes live,launchplane.release.schedule,base.group_system,cru,"[('create_uid', '=', user.id)]"
+access_client_release_schedule,Client changes when their release goes live,launchplane.release.schedule,launchplane.group_client,cru,"[('create_uid', '=', user.id)]"
 access_staff_hosts,Staff reads hosts,launchplane.host,launchplane.group_staff,r,
 access_agent_hosts,Seat reads hosts,launchplane.host,launchplane.group_agent,r,
 access_client_hosts,Client reads hosts with visible products,launchplane.host,launchplane.group_client,r,

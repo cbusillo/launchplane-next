@@ -196,6 +196,16 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
+# Accepted but not started, so nothing on the site has changed for it. A hotfix and going back start right away.
+def is_planned(row: MoveRequest) -> bool:
+    review = row["release_review_id"]
+    if not review or row.lane != "production" or row.stands != Stands.WAITING:
+        return False
+    if row["attempt_ids"] or row.release_switch_sent:
+        return False
+    return not (review.temporary_hotfix or row["rollback_of_id"] or row["settings_source_id"])
+
+
 def was_review_testing_replaced(review: ReleaseReview) -> bool:
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
@@ -1387,6 +1397,7 @@ class RequestStore:
         actor: int,
         *,
         asked: MoveRequest | None = None,
+        release_at: datetime | None = None,
         hold_revision: str = "",
     ) -> MoveRequest:
         env = review.env
@@ -1405,8 +1416,8 @@ class RequestStore:
             row.write(accepted | CLEAR_RELEASE_WINDOW | {"retry_at": False, "answer": False})
         else:
             place = {"product": proof.product, "product_id": product.id, "lane": "production", "host_id": self.host_id}
-            row = records(env, MoveRequest).create(accepted | place | {"work": Work.MOVE.value})
-        self.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
+            row = records(env, MoveRequest).create(accepted | place | {"work": Work.MOVE.value, "release_at": release_at})
+        self.wait_for_release_time(row, datetime.now(UTC).replace(tzinfo=None))
         return row
 
     def ask_for_release(self, product: ProductRecord, asked: Asked, by: int, build: str | None, testing: MoveRequest) -> MoveRequest:
@@ -1440,6 +1451,7 @@ class RequestStore:
                 "asked_by_id": by,
                 "release_client_id": product["client_id"].id,
                 "run": str(asked.run) if asked.run is not None else False,
+                "release_at": asked.release_at and asked.release_at.replace(tzinfo=None),
                 "asked_by": self.gate.clean(actor_label(env, by)),
                 "release_production_use": product.production_use,
                 "product_id": product.id,
@@ -1472,7 +1484,7 @@ class RequestStore:
             raise Refused("This key belongs to an earlier release request. Use a new key.")
         kept = as_request(row)
         # A release is asked for on Testing, and its request can be on Production.
-        wanted = asked.model_copy(update={"lane": kept.lane}) if asked.release_changes else asked
+        wanted = asked.model_copy(update={"lane": kept.lane, "release_at": kept.release_at}) if asked.release_changes else asked
         if kept.asked().named() != wanted.named():
             raise key_reused(kept)
         return kept
@@ -1941,6 +1953,7 @@ class RequestStore:
             | {
                 "build": build,
                 "run": str(asked.run) if asked.run is not None else False,
+                "release_at": asked.release_at and asked.release_at.replace(tzinfo=None),
                 "asked_by_id": by if not event else False,
                 "agent_move": agent_move,
                 "asked_by": self.gate.clean(actor_label(env, by)) if not event else EVENT_ACTOR,
@@ -2111,7 +2124,7 @@ class RequestStore:
             again = row.stands == "working"
             if not again:
                 try:
-                    if self.wait_for_release_hold(row, now) or self.wait_for_release_hours(row, now):
+                    if self.wait_for_release_hold(row, now) or self.wait_for_release_time(row, now):
                         return None
                 except Refused as error:
                     self.wait_for_administrator(row, str(error))
@@ -2181,33 +2194,19 @@ class RequestStore:
         return True
 
     @staticmethod
-    def wait_for_release_hours(row: MoveRequest, now: datetime) -> bool:
-        if row["attempt_ids"]:
-            return False
-        release = RequestStore.next_release_at(row, now.replace(tzinfo=UTC))
-        if release <= now.replace(tzinfo=UTC):
+    def wait_for_release_time(row: MoveRequest, now: datetime) -> bool:
+        at = row.release_at
+        if row.lane != "production" or not at or at <= now:
             return False
         row.write(
             {
-                "error": f"After hours release waits until {release.strftime('%Y-%m-%d %H:%M UTC')}.",
+                "error": f"The release goes live at {at:%Y-%m-%d %H:%M} UTC.",
                 "waiting_for": "Release window",
                 "waiting_since": row.waiting_since or now,
-                "retry_at": release.replace(tzinfo=None),
+                "retry_at": at,
             }
         )
         return True
-
-    @staticmethod
-    def next_release_at(row: MoveRequest, now: datetime) -> datetime:
-        if row["rollback_of_id"] or not (review := row["release_review_id"]):
-            return now
-        # noinspection PyProtectedMember
-        return review._release_at(now)  # pyright: ignore[reportPrivateUsage]
-
-    def release_window(self, generation: str, now: datetime) -> datetime:
-        with self.transaction() as env:
-            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
-            return self.next_release_at(row, now)
 
     @staticmethod
     def wait_on_routine_move(row: MoveRequest, now: datetime, reason: str, actor: str) -> None:
@@ -2263,11 +2262,6 @@ class RequestStore:
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
                 after_start = isinstance(request.cancel_asked_at, datetime) and request.cancel_asked_at > row["create_date"]
                 retry, waiting_for = False, None if after_start else "Director"
-            elif waiting_for == "Release window":
-                try:
-                    retry = self.next_release_at(request, now.replace(tzinfo=UTC)).replace(tzinfo=None)
-                except Refused as refused:
-                    error, waiting_for = str(refused), "Control administrator"
             request.write(
                 {
                     "error": error,
@@ -2608,7 +2602,7 @@ class RequestStore:
             if not row or (is_seat(actor) and not can_work_on(actor, row["product_id"].id)):
                 return None
             lock_requests(row)
-            waits = row.stands == Stands.WAITING and (row.lane == "testing" or waits_for_release_window(row))
+            waits = row.stands == Stands.WAITING and (row.lane == "testing" or is_planned(row))
             if not unless_started or waits or is_unopened_release(row):
                 self.cancel_locked(row, by)
             return as_request(row)

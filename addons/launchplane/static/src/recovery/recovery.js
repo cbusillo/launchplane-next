@@ -127,7 +127,7 @@ const REFRESH_EVERY = 30_000;
 const LOOK_AGAIN_AFTER = 30 * 60_000;
 // Just under four refreshes, so the fourth one reads again.
 const READ_CHANGES_EVERY = 3.5 * REFRESH_EVERY;
-const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_state", "site_release_busy", "site_step", "site_step_times", "site_step_now", "site_step_request", "site_offline_since"];
+const RELEASE_FIELDS = ["site_release", "site_release_line", "site_release_kept", "site_release_changes", "site_release_request", "site_release_cancel", "site_release_time", "site_release_state", "site_release_busy", "site_step", "site_step_times", "site_step_now", "site_step_request", "site_offline_since"];
 
 function siteState({ site_running, site_review, site_work }) {
     return [site_running, site_review, site_work].join();

@@ -1,6 +1,7 @@
 import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from http import HTTPStatus
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -46,6 +47,7 @@ from .description import product_description
 from .hosts import Host, default_host, host_connection, lane_host
 from .operations import forward_operation
 from .people import can_hold_testing, can_operate, can_work_on, is_director
+from .release_time import suggested_time
 from .reports import Product as ProductRecord
 from .reports import product_named
 from .requests import (
@@ -164,6 +166,13 @@ def can_leave_lane(lanes: Lanes, kept: Kept) -> bool:
 
 def names_build(build: str | None, run: int | None) -> bool:
     return (isinstance(build, str) and bool(build) and run is None) or (build is None and type(run) is int and run > 0)
+
+
+# Nobody picked a time through the API, so a busy site's release waits for the night.
+def unpicked_time(env: api.Environment, name: str) -> datetime | None:
+    product = product_named(env(su=True), name)
+    at = suggested_time(product, datetime.now(UTC)) if product else None
+    return at.replace(tzinfo=UTC) if at else None
 
 
 def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Response | None:
@@ -302,7 +311,7 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
 
 def can_park_held_release(row: MoveRequest) -> bool:
     attempt = row["attempt_ids"][-1:]
-    parked_attempt = attempt["saved_ended"] == "unfinished" and (row.error == RELEASE_HELD or waits_for_release_window(row))
+    parked_attempt = attempt["saved_ended"] == "unfinished" and row.error == RELEASE_HELD
     return bool(
         row.lane == "production"
         and row["release_review_id"]
@@ -328,6 +337,7 @@ def admit_accepted(
     actor: int,
     *,
     asked: MoveRequest | None = None,
+    release_at: datetime | None = None,
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
@@ -341,10 +351,10 @@ def admit_accepted(
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
     if release_blocker(blockers - parked, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
-    parked.record_end(Stands.REPLACED)
-    parked.flush_recordset(["stands"])
-    replacement = store.keep_accepted(review, proof, actor, asked=asked)
-    pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
+    pending.record_end(Stands.REPLACED)
+    pending.flush_recordset(["stands"])
+    replacement = store.keep_accepted(review, proof, actor, asked=asked, release_at=release_at)
+    pending.replaced_by_id = replacement
     return replacement
 
 
@@ -753,6 +763,7 @@ class Moves(http.Controller):
                 run=run,
                 release_changes=release_changes,
                 release_source=release_source,
+                release_at=unpicked_time(current.env, product) if release_changes else None,
             ),
         )
 

@@ -83,7 +83,7 @@ def tell_outcome(row: MoveRequest) -> str:
     if not is_release(row):
         return work_line(row)
     thing = site_or_bot(row["product_id"])
-    state = followed_state(row["product_id"], row["release_review_id"].sudo(), row)
+    state = followed_state(row["release_review_id"].sudo(), row)
     offline = tell_offline(state, thing)
     lines = {
         Stage.LIVE: "",
