@@ -364,6 +364,8 @@ class Move:
     original: Product | None = None
     testing_settings_change: bool = False
     rollback_verified: bool = False
+    # Launchplane's own release opened its new database, so the earlier build cannot come back.
+    open_to_new_writes: bool = False
     original_instance: RunningInstance | None = None
     public_address: str | None = None
     previous_public_host: str | Literal[False] | None = False
