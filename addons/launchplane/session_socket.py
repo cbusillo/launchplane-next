@@ -3,8 +3,9 @@ import logging
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
+from uuid import uuid4
 
 from odoo import api, http
 from odoo.addons.bus.bus_dispatcher import dispatch
@@ -32,8 +33,9 @@ class SessionSocket(Websocket):
         super().__init__(sock, session, dict[str, str](), prelude=prelude)  # pyright: ignore[reportUnknownMemberType]
         self.seat = seat
         self.key = key
-        self.speaks_for: tuple[str, str] | None = None
+        self.name = uuid4().hex
         self.on_its_way: object = None
+        self.one_at_a_time = Lock()
 
     # Odoo's bus calls this when the Director has written something. The same thread serves every open page.
     def send(self, payload: object, opcode: object = None) -> None:
@@ -61,20 +63,19 @@ class SessionSocket(Websocket):
             return None
         return act(line)
 
+    # A hand-over that fails is tried again at the next heartbeat.
     def hand_over(self) -> None:
-        message = self.with_line(lambda line: line._next_message())
-        if not message or (message["session_id"], message["session_epoch"]) != self.speaks_for:
-            return
-        if message["command_id"] != self.on_its_way:
-            self.on_its_way = message["command_id"]
-            self.say(message)
+        with self.one_at_a_time:
+            message = self.with_line(lambda line: line._next_message(self.name))
+            if message and message["command_id"] != self.on_its_way:
+                self.on_its_way = message["command_id"]
+                self.say(message)
 
     def begin(self, hello: Event) -> None:
-        chat = self.with_line(lambda line: line._begin(hello) and line.chat_id.id)
+        chat = self.with_line(lambda line: line._begin(hello, self.name) and line.chat_id.id)
         if not chat:
             self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
             return
-        self.speaks_for = hello.session_id, hello.session_epoch
         self.say({"type": "hello_ack", "thread_id": chat, "features": []})
         self.with_line(self.listen)
         self.hand_over()
@@ -89,8 +90,12 @@ class SessionSocket(Websocket):
         if event.type == "hello":
             self.begin(event)
             return
-        self.with_line(lambda line: line._hear(event))
-        if event.type == "command_ack":
+        if event.type in ("command_ack", "command_reject"):
+            if event.command_id == self.on_its_way:
+                self.with_line(lambda line: line._settle(event, self.name))
+        else:
+            self.with_line(lambda line: line._hear(event, self.name))
+        if event.type in ("command_ack", "command_reject", "heartbeat"):
             self.hand_over()
 
 
