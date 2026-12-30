@@ -164,7 +164,7 @@ test("Home records another look when a tab is visible again for ten seconds", as
     expect(looks).toBe(1);
     await tick(66_000);
     expect(looks).toBe(2);
-    expect("[aria-label=Overview]").toHaveText(/3 updates · 1 failed/);
+    expect("[aria-label=Overview]").toHaveText(/\b3 updates · 1 failed$/);
 });
 
 function twoServers(at) {

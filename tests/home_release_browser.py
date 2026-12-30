@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, expect, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, ConsoleMessage, Page, ViewportSize, expect, sync_playwright
 
 from tests.screenshot_view import HOME, ODOO, compose, context_for, wait_for_odoo
 
@@ -176,14 +176,19 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         browser.close()
 
 
-def start_screen_tests(browser: Browser, origin: str, password: str, preset: str) -> tuple[Page, list[str]]:
+def start_screen_tests(browser: Browser, origin: str, password: str, preset: str) -> tuple[Page, list[ConsoleMessage]]:
     # Odoo's test clock stands still in time zones west of UTC.
     context = browser.new_context(viewport=ODOO_TEST_SIZES[preset], has_touch=preset == "mobile", timezone_id="UTC")
     page = sign_in(context, origin, password)
-    said: list[str] = []
-    page.on("console", lambda message: said.append(message.text.replace("%c", "")))
+    said: list[ConsoleMessage] = []
+    page.on("console", lambda message: said.append(message))
     page.goto(f'{origin}/web/tests?headless&loglevel=2&preset={preset}&timeout=15000&filter="@launchplane/"')
     return page, said
+
+
+def ends_the_run(message: ConsoleMessage) -> bool:
+    # A test file that can't load never reaches a result. Odoo's own runner also stops at an error without [HOOT].
+    return bool(re.match(r"\[HOOT\] (Passed|Failed) \d", message.text)) or (message.type == "error" and "[HOOT]" not in message.text)
 
 
 def check_screen_tests(origin: str, password: str) -> None:
@@ -193,13 +198,13 @@ def check_screen_tests(origin: str, password: str) -> None:
         deadline = time.monotonic() + 180
         problems: list[str] = []
         for preset, (page, said) in runs.items():
-            while not (ended := [line for line in said if re.match(r"\[HOOT\] (Passed|Failed) \d", line)]):
+            while not (ended := next(filter(ends_the_run, said), None)):
                 if time.monotonic() > deadline:
-                    raise RuntimeError(f"The {preset} browser tests did not finish:\n" + "\n".join(said[-20:]))
+                    raise RuntimeError(f"The {preset} browser tests did not finish:\n" + "\n".join(line.text for line in said[-20:]))
                 page.wait_for_timeout(250)
-            print(f"{preset}: {ended[0]}")  # noqa: T201
-            if not re.match(r"\[HOOT\] Passed [1-9]", ended[0]):
-                problems += [f"{preset}: {ended[0]}", *(line for line in said if '" failed:' in line)]
+            print(f"{preset}: {ended.text}")  # noqa: T201
+            if not re.match(r"\[HOOT\] Passed [1-9]", ended.text):
+                problems += [f"{preset}: {ended.text}", *(line.text for line in said if '" failed:' in line.text)]
         browser.close()
     if problems:
         raise RuntimeError("The screens' browser tests need a look:\n" + "\n".join(problems))
