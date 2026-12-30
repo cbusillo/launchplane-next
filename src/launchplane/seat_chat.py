@@ -1,5 +1,3 @@
-"""One waiting command between a running Claude Code session and its Launchplane chat."""
-
 import argparse
 import json
 import os
@@ -11,6 +9,7 @@ from http import HTTPStatus
 from itertools import takewhile
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast
+from urllib.parse import urlsplit
 
 import requests
 
@@ -28,15 +27,16 @@ class RefusedError(Exception):
 
 class Settings(NamedTuple):
     url: str
-    seat: str
-    seat_key: str
-    capture_key: str
+    key: str
 
     @classmethod
     def read(cls, path: Path) -> Settings:
-        data = json.loads(path.read_text())
-        keys = [Path(data[name]).read_text().strip() for name in ("seat_key_file", "capture_key_file")]
-        return cls(data["url"].rstrip("/"), data["seat"], *keys)
+        data: dict[str, str] = json.loads(path.read_text())
+        address = urlsplit(data["url"])
+        if address.scheme != "https" and address.hostname not in {"127.0.0.1", "localhost"}:
+            message = "Use HTTPS for Launchplane, or HTTP on this Mac."
+            raise RefusedError(message)
+        return cls(data["url"].rstrip("/"), Path(data["key_file"]).read_text().strip())
 
 
 def own_transcript() -> tuple[str, Path]:
@@ -56,7 +56,6 @@ def rows_of(transcript: str) -> Iterator[dict[str, Any]]:
 
 
 def results_in(row: dict[str, Any]) -> str:
-    """Read what commands and file reads returned to the session."""
     content = object_value(row.get("message")).get("content")
     if row.get("type") != "user" or row.get("isSidechain") or not isinstance(content, list):
         return ""
@@ -75,11 +74,10 @@ def said_in(row: dict[str, Any]) -> tuple[str, str, str] | None:
         entry, text = incoming(row)
     except CaptureError:
         return None
-    return (entry, "chris", text) if isinstance(entry, str) and text.strip() else None
+    return (entry, "director", text) if isinstance(entry, str) and text.strip() else None
 
 
 def entries_after(transcript: str, last: str | None) -> list[dict[str, Any]]:
-    """List what Chris typed and how each turn ended, with the questions filed during that turn."""
     entries: list[dict[str, Any]] = []
     asked: list[int] = []
     for row in rows_of(transcript):
@@ -104,34 +102,35 @@ class Line:
         self.last: str | None = None
         self.asked_last = False
 
-    def post(self, name: str, body: dict[str, Any], *, key: str | None = None) -> dict[str, Any]:
-        headers = {"Authorization": f"Bearer {key or self.settings.seat_key}"}
-        answer = requests.post(f"{self.settings.url}/launchplane/seat-chat/{name}", json=body, headers=headers, timeout=20)
-        if HTTPStatus.BAD_REQUEST <= answer.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
-            message = f"Launchplane refused this ({answer.status_code}): {answer.text[:2000]}"
+    def post(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {self.settings.key}"}
+        address = f"{self.settings.url}/launchplane/seat-chat/{name}"
+        answer = requests.post(address, json=body, headers=headers, timeout=20, allow_redirects=False)
+        said = object_value(answer.json())
+        if answer.status_code == HTTPStatus.OK:
+            return said
+        if answer.status_code < HTTPStatus.INTERNAL_SERVER_ERROR and "error" in said:
+            message = f"Launchplane refused this ({answer.status_code}): {said['error']}"
             raise RefusedError(message)
-        answer.raise_for_status()
-        return answer.json()
+        message = f"Launchplane did not answer ({answer.status_code})."
+        raise requests.HTTPError(message)
 
     def copy(self) -> str:
-        """Send what the chat does not hold yet. Safe to repeat: Launchplane keeps each entry once."""
         transcript = self.transcript.read_text(encoding="utf-8")
-        entries = entries_after(transcript, self.last) if self.asked_last else []
-        if entries or not self.asked_last:
-            body = {"seat": self.settings.seat, "session": self.session, "entries": entries}
-            self.last = self.post("copy", body, key=self.settings.capture_key)["last"]
-            if not self.asked_last:
-                self.asked_last = True
-                return self.copy()
+        if not self.asked_last:
+            self.last = self.post("copy", {"session": self.session, "entries": []})["last"]
+            self.asked_last = True
+        if entries := entries_after(transcript, self.last):
+            self.last = self.post("copy", {"session": self.session, "entries": entries})["last"]
         return transcript
 
     def look(self) -> dict[str, Any]:
-        """Find what Chris wrote in Launchplane that the session has not read."""
         transcript = self.copy()
         told = self.post("waiting", {})
         read = "\n".join(results_in(row) for row in rows_of(transcript))
-        unread = [message for message in told["messages"] if mark_of(message) not in read]
-        reached = list(takewhile(lambda message: message not in unread, told["messages"]))
+        messages: list[dict[str, Any]] = told["messages"]
+        unread = [message for message in messages if mark_of(message) not in read]
+        reached = list(takewhile(lambda message: message not in unread, messages))
         if reached:
             self.post("reached", {"message": reached[-1]["id"]})
         return told | {"messages": unread}

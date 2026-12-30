@@ -1,0 +1,232 @@
+from datetime import UTC
+from hashlib import sha256
+from typing import Any, NamedTuple, Self, cast
+
+from lxml import html
+from markupsafe import Markup
+from odoo import api, fields, models
+from odoo.exceptions import AccessError, UserError
+
+from launchplane.secret_scan import transcript_matches
+
+from .brief import choices_of, tidy
+from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
+from .people import production_id
+from .requests import records
+from .seat_answers import answers_if_nothing_else
+
+LEFT_OUT = "[Not copied: this message looked like it had a secret in it.]"
+
+
+def words_typed_in(body: object) -> str:
+    if not isinstance(body, Markup):
+        return body if isinstance(body, str) else ""
+    page: Any = html.fragment_fromstring(str(body), create_parent="div")
+    for line_break in page.iter("br"):
+        line_break.tail = "\n" + (line_break.tail or "")
+    return str(page.text_content()).replace("\N{NO-BREAK SPACE}", " ")
+
+
+class Entry(NamedTuple):
+    entry: str
+    speaker: str
+    text: str
+    said_at: str
+    questions: list[int]
+
+
+class ChatTurn(models.Model):
+    _inherit = "launchplane.turn"
+
+    chat_id = fields.Many2one("discuss.channel", ondelete="restrict", index="btree_not_null")
+    chat_message_id = fields.Many2one("mail.message", ondelete="restrict")
+
+
+class ChatQuestion(models.Model):
+    _inherit = "launchplane.question"
+
+    chat_id = fields.Many2one("discuss.channel", ondelete="restrict", index="btree_not_null")
+    chat_number = fields.Integer()
+    chat_message_id = fields.Many2one("mail.message", "Asked in", ondelete="restrict")
+
+    _chat_number = models.UniqueIndex("(chat_id, chat_number) WHERE chat_id IS NOT NULL")
+
+
+class SeatChat(models.Model):
+    _name = "discuss.channel"
+    _inherit = "discuss.channel"
+
+    seat_id = fields.Many2one("res.users", ondelete="restrict", index="btree_not_null")
+
+    @api.model
+    def _of_seat(self, seat: models.BaseModel) -> Self:
+        if chat := self.sudo().search([("seat_id", "=", seat.id)], limit=1):
+            return chat
+        director: Any = self.with_user(self._director()).sudo()
+        chat = cast(Self, director._get_or_create_chat([seat["partner_id"].id]))
+        chat["seat_id"] = seat
+        return chat
+
+    def _director(self) -> models.BaseModel:
+        return self.env["res.users"].sudo().browse(production_id(self.env, "admin"))
+
+    def _make_overlapping_calls_retry(self) -> None:
+        cursor: Any = self.env.cr
+        cursor.execute("UPDATE discuss_channel SET write_date = write_date WHERE id = %s", (self.ids[0],))
+        cursor.execute("UPDATE launchplane_question SET write_date = write_date WHERE chat_id = %s", (self.ids[0],))
+
+    def message_post(self, **kwargs: object) -> models.BaseModel:
+        parent: Any = super()
+        if not self.sudo()["seat_id"]:
+            return parent.message_post(**kwargs)
+        self.ensure_one()
+        env = self.sudo(False).env
+        if not is_director_session(env):
+            # noinspection PyProtectedMember
+            raise AccessError(env._("Only the Director, signed in, can write to a session."))  # pyright: ignore[reportUnknownMemberType]
+        if kwargs.get("attachment_ids") or kwargs.get("attachments"):
+            # noinspection PyProtectedMember
+            raise UserError(env._("A file can't reach the session. Send it as words."))  # pyright: ignore[reportUnknownMemberType]
+        text = words_typed_in(kwargs.get("body"))
+        if not text.strip():
+            # noinspection PyProtectedMember
+            raise UserError(env._("Write something first."))  # pyright: ignore[reportUnknownMemberType]
+        refuse_secrets(env, text)
+        self._make_overlapping_calls_retry()
+        message: Any = parent.message_post(**kwargs)
+        said = message.date.replace(tzinfo=UTC).isoformat()
+        turn = self._keep(message, "launchplane", f"chat-{self.ids[0]}", Entry(str(message.id), "director", text, said, []))
+        self._settle(turn, message.parent_id)
+        return message
+
+    def _check_can_update_message_content(self, message: models.BaseModel) -> None:
+        if self.sudo()["seat_id"]:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Messages to a session are kept as written. Send a new message instead."))  # pyright: ignore[reportUnknownMemberType]
+        parent: Any = super()
+        parent._check_can_update_message_content(message)
+
+    def _keep(self, message: models.BaseModel, harness: str, session: str, entry: Entry) -> Turn:
+        author = self._director() if entry.speaker == "director" else self.sudo()["seat_id"]
+        values: dict[str, Any] = {
+            "harness": harness,
+            "session": session,
+            "entry": entry.entry,
+            "text": entry.text,
+            "text_sha256": sha256(entry.text.encode()).hexdigest(),
+            "said_at": entry.said_at,
+            "author_id": author.id,
+            "chat_id": self.id,
+            "chat_message_id": message.id,
+        }
+        return records(self.env, Turn).sudo().create([values])
+
+    def _copy_from_terminal(self, session: str, entries: list[Entry]) -> str | None:
+        self._make_overlapping_calls_retry()
+        turns = records(self.env, Turn).sudo()
+        held = fields.Domain([("harness", "=", "claude_code"), ("session", "=", session), ("chat_id", "=", self.id)])
+        for entry in entries:
+            if not turns.search_count(held & fields.Domain("entry", "=", entry.entry), limit=1):
+                self._copy_one(session, entry)
+        last = turns.search(held, order="id desc", limit=1)
+        return str(last.entry) if last else None
+
+    def _copy_one(self, session: str, entry: Entry) -> None:
+        if transcript_matches(entry.text, ""):
+            entry = entry._replace(text=LEFT_OUT)
+        by_director = entry.speaker == "director"
+        author = self._director() if by_director else self["seat_id"]
+        nothing_waits = not self._waiting()
+        # Odoo marks a chat as read for whoever posts, so neither of them posts the copy.
+        parent: Any = super(SeatChat, self.with_user(api.SUPERUSER_ID))
+        message = cast(
+            models.BaseModel,
+            parent.message_post(
+                body=Markup('<span style="white-space: pre-wrap">%s</span>') % entry.text,
+                author_id=author["partner_id"].id,
+                message_type="comment",
+                subtype_xmlid="mail.mt_comment",
+            ),
+        )
+        turn = self._keep(message, "claude_code", session, entry)
+        asked = self._questions(("chat_number", "in", entry.questions), ("chat_message_id", "=", False))
+        asked.write({"chat_message_id": message.id})
+        if by_director:
+            self._settle(turn, message.browse())
+            if nothing_waits:
+                self._reached(message)
+
+    def _questions(self, *more: tuple[str, str, object]) -> Question:
+        return records(self.env, Question).sudo().search([("chat_id", "=", self.id), *more], order="chat_number")
+
+    def _open_questions(self) -> Question:
+        return self._questions().filtered(lambda row: not row["current_id"] and not row["withdrawn"])
+
+    def _settle(self, turn: Turn, replied_to: models.BaseModel) -> None:
+        asked = self._open_questions().filtered(lambda row: bool(row["chat_message_id"]))
+        only_one_there = False
+        if replied_to:
+            asked = asked.filtered(lambda row: row["chat_message_id"] == replied_to)
+            only_one_there = len(self._questions(("chat_message_id", "=", replied_to.id))) == 1
+        labels = {int(row["chat_number"]): [choice.label for choice in choices_of(row["choices"])] for row in asked}
+        text = str(turn.text)
+        answers = answers_if_nothing_else(text, labels)
+        if not answers and only_one_there and asked:
+            answers = answers_if_nothing_else(f"{asked['chat_number']} {text}", labels)
+        settled = asked.filtered(lambda row: row["chat_number"] in answers)
+        if len(settled["chat_message_id"]) != 1:
+            return
+        env = self.env(user=production_id(self.env, "admin"), su=False)
+        for question in settled:
+            reading = answers[question["chat_number"]]
+            # noinspection PyProtectedMember
+            decision = records(env, Decision)._decide(question.with_env(env), reading)  # pyright: ignore[reportPrivateUsage]
+            decision.sudo().write({"turn_id": turn.id})
+
+    def _ask_once(self, values: dict[str, Any]) -> Question:
+        self._make_overlapping_calls_retry()
+        kept = tidy(values)
+        wanted = (kept.get("subject"), kept.get("choices"), kept.get("step") or False, kept.get("product_id") or False)
+        already = self._open_questions().filtered(
+            lambda row: (row["subject"], row["choices"], row["step"] or False, row["product_id"].id or False) == wanted
+        )
+        if already:
+            return already[0]
+        last = max((int(row["chat_number"]) for row in self._questions()), default=0)
+        question = records(self.env(su=False), Question).create([values]).sudo()
+        question.write({"chat_id": self.id, "chat_number": last + 1})
+        return question
+
+    def _waiting(self) -> Turn:
+        written: list[Any] = [("harness", "=", "launchplane"), ("chat_id", "=", self.id)]
+        if seen := self._seat_member()["seen_message_id"].id:
+            written.append(("chat_message_id", ">", seen))
+        return records(self.env, Turn).sudo().search(written, order="id")
+
+    def _seat_member(self) -> models.BaseModel:
+        chat = self.sudo()
+        members = cast(models.BaseModel, chat["channel_member_ids"])
+        return members.filtered(lambda member: member["partner_id"] == chat["seat_id"]["partner_id"])
+
+    def _reached(self, message: models.BaseModel) -> None:
+        member: Any = self._seat_member()
+        member._set_last_seen_message(message)
+
+    def _what_waits(self) -> dict[str, object]:
+        return {
+            "messages": [
+                {
+                    "id": turn["chat_message_id"].id,
+                    "text": turn.text,
+                    "sha256": turn.text_sha256,
+                    "said_at": turn.said_at,
+                    "settled": self._settled_by(turn),
+                }
+                for turn in self._waiting()
+            ],
+            "open": {str(row["chat_number"]): row["subject"] for row in self._open_questions()},
+        }
+
+    def _settled_by(self, turn: Turn) -> dict[str, str]:
+        decided = records(self.env, Decision).sudo().search([("turn_id", "=", turn.id), ("state", "=", "decided")])
+        return {str(row["question_id"]["chat_number"]): str(row.reading) for row in decided}

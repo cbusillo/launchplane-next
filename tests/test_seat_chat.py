@@ -1,9 +1,14 @@
 import json
+from http import HTTPStatus
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from launchplane.seat_chat import Line, Settings, entries_after, mark_of
+import pytest
+import requests
+
+from launchplane.seat_chat import Line, RefusedError, Settings, entries_after, mark_of
 
 
 def transcript(*rows: dict[str, Any], tail: str = "") -> str:
@@ -47,9 +52,26 @@ def test_a_message_already_read_is_not_handed_over_again_when_an_earlier_one_is_
     path = tmp_path / "session.jsonl"
     path.write_text(transcript(returned(f"[{mark_of(second)}]")))
 
-    def answer(_line: Line, name: str, _body: object, **_key: object) -> dict[str, Any]:
+    def answer(_line: Line, name: str, _body: object) -> dict[str, Any]:
         # Marking anything reached would ask for an answer that is not here.
-        return {"copy": {"last": None}, "waiting": {"messages": [first, second], "open": {}}}[name]
+        answers: dict[str, dict[str, Any]] = {"copy": {"last": None}, "waiting": {"messages": [first, second], "open": {}}}
+        return answers[name]
 
     with patch.object(Line, "post", answer):
-        assert Line(Settings("", "", "", ""), "s", path).look()["messages"] == [first]
+        assert Line(Settings("", ""), "s", path).look()["messages"] == [first]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "raised"),
+    [
+        (HTTPStatus.NOT_FOUND, b"404 page not found", requests.RequestException),
+        (HTTPStatus.OK, b"<html>Starting</html>", requests.RequestException),
+        (HTTPStatus.BAD_GATEWAY, b"{}", requests.RequestException),
+        (HTTPStatus.UNAUTHORIZED, b'{"error": "No such key."}', RefusedError),
+    ],
+)
+def test_only_launchplane_itself_can_end_the_wait(tmp_path: Path, status: int, body: bytes, raised: type[Exception]) -> None:
+    answer = requests.Response()
+    answer.status_code, answer.raw = status, BytesIO(body)
+    with patch.object(requests, "post", return_value=answer), pytest.raises(raised):
+        Line(Settings("https://example.invalid", "key"), "s", tmp_path / "none").post("waiting", {})
