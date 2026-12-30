@@ -531,7 +531,7 @@ class TestSeats(HttpCase):
             records(self.env, Decision)._decide(questions[0], "No")  # pyright: ignore[reportPrivateUsage]
             late = ask(held.id)
         self.assertEqual(late.status_code, HTTPStatus.UNPROCESSABLE_ENTITY)
-        self.assertIn("no longer in force", late.text)
+        self.assertIn("not in force", late.text)
 
     def test_only_a_seats_own_key_opens_the_seat_address_or_the_decisions(self) -> None:
         role = self.env.ref("launchplane.group_client")

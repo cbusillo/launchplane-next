@@ -163,7 +163,8 @@ def whose_turn(director: int | None, reply: int | None, reading: int | None, ans
     return Turns("you", max(reply, reading), director)
 
 
-# Message ids order the conversation: a decision and a seat's reading each log a line.
+# Message ids order the conversation: a decision and a seat's reading each log a line. A reading does not count while
+# the answer to another question replaces this one.
 LATEST_MESSAGES = """
 SELECT q.id,
        (SELECT max(m.id) FROM mail_message m
@@ -172,7 +173,12 @@ SELECT q.id,
        (SELECT max(m.id) FROM mail_message m
          WHERE m.model = 'launchplane.question' AND m.res_id = q.id AND m.message_type = 'comment'
            AND m.author_id = u.partner_id),
-       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'proposed'),
+       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'proposed'
+           AND NOT EXISTS (
+               SELECT FROM launchplane_decision older
+                 JOIN launchplane_decision newer ON newer.overturned_id = older.id AND newer.state = 'decided'
+                WHERE older.question_id = q.id AND NOT EXISTS (
+                    SELECT FROM launchplane_decision later WHERE later.predecessor_id = newer.id AND later.state = 'decided'))),
        (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'decided'),
        q.withdrawn_message_id
   FROM launchplane_question q
@@ -306,7 +312,8 @@ class Question(models.Model):
         dates = {message.id: message["date"] for message in self.env["mail.message"].sudo().browse(clocks)}
         for question in self:
             turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None, None)
-            readings = [row for row in question._decisions("proposed") if row["message_id"].id > turn.floor]
+            waiting = [] if question["replaced_by_id"] else question._decisions("proposed")
+            readings = [row for row in waiting if row["message_id"].id > turn.floor]
             question.waiting_on = turn.waiting_on
             question.since = dates[turn.clock] if turn.clock else question["create_date"]
             question["reading_id"] = readings[-1] if readings else False
@@ -331,13 +338,9 @@ class Question(models.Model):
     @api.depends("replaces_id", "decision_ids.state")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_older(self) -> None:
         for question in self:
-            # The older answer may have changed since the seat named it, so this follows it to the one in force.
-            older = newer = records(self.env, Decision).sudo().browse(question.sudo()["replaces_id"].ids)
-            while newer:
-                older = older.browse(newer["question_id"]["current_id"].ids)
-                newer = older._replacement()  # pyright: ignore[reportPrivateUsage]
-                if newer["question_id"] == question:
-                    break
+            older = records(self.env, Decision).sudo().browse(question.sudo()["replaces_id"].ids)
+            if older:
+                older = older._standing(question)  # pyright: ignore[reportPrivateUsage]
             answer = records(self.env, Decision).sudo().browse(question["current_id"].ids)
             question["older_id"] = older.sudo(False)
             question["replaced_by_id"] = answer._replacement().sudo(False)  # pyright: ignore[reportPrivateUsage]
@@ -426,7 +429,7 @@ class Question(models.Model):
             raise AccessError(self.env._("This account cannot access the requested Launchplane record."))  # pyright: ignore[reportUnknownMemberType]
         if older not in decisions._in_force():  # pyright: ignore[reportPrivateUsage]
             # noinspection PyProtectedMember
-            raise UserError(self.env._("That decision is no longer in force. Read the decisions in force again."))  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(self.env._("That decision is not in force. Read the decisions in force again."))  # pyright: ignore[reportUnknownMemberType]
 
     def _with_product(self, values: dict[str, Any]) -> dict[str, Any]:
         product = values.get("product_id")
@@ -684,17 +687,32 @@ class Decision(models.Model):
         values["message_id"] = answered
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
-    # The answer now in force under another question that replaced this decision. Only a question's latest answer counts,
-    # so changing it to one that keeps the older decision puts that one back in force.
+    # The latest answer to another question that replaced this decision. Changing that answer to one that keeps this
+    # decision puts it back in force.
     def _replacement(self) -> Self:
         newer = self.search([("state", "=", "decided"), ("overturned_id", "in", self.ids)])
         return newer.filtered(lambda row: row["question_id"]["current_id"].id == row.id)[:1]
+
+    # An answer that keeps the older decision decides nothing of its own.
+    def _keeps_older(self) -> bool:
+        return bool(self["question_id"]["replaces_id"]) and not self["overturned_id"]
+
+    # What is in force now where this decision was, leaving out what the asking question's own answer replaced.
+    def _standing(self, asking: Question) -> Self:
+        latest = self.browse(self["question_id"]["current_id"].ids)
+        newer = latest._replacement()
+        if newer and newer["question_id"] != asking:
+            return newer._standing(asking)
+        if latest._keeps_older():
+            return self.browse(latest["question_id"]["replaces_id"].ids)._standing(asking)
+        return latest
 
     @api.model
     def _in_force(self) -> Self:
         decided = self.search([("state", "=", "decided")], order="confirmed_at desc, id desc")
         latest = decided - decided["predecessor_id"]
-        return latest - latest["overturned_id"]
+        standing: Self = latest - latest["overturned_id"]
+        return self.browse([row.ids[0] for row in standing if not row._keeps_older()])
 
     def _answer(self) -> dict[str, object]:
         decided_at: datetime = self["confirmed_at"]
@@ -734,7 +752,7 @@ def older_note(question: Question) -> Markup | bool:
     if answer and not question["reading_id"]:
         if answer["overturned_id"]:
             return _note(Markup("<strong>This replaced</strong> %s") % asked, changed)
-        return _note(Markup("<strong>Still in force:</strong> %s") % asked)
+        return _note(Markup("<strong>In force:</strong> %s") % asked)
     lines = [Markup("<strong>This would replace</strong> %s") % asked]
     if words := older["turn_id"]["text"]:
         lines.append(Markup("<strong>Your words then:</strong> %s") % words)

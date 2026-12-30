@@ -353,8 +353,7 @@ class TestDecisions(TransactionCase):
         newer = self._newer(older)
         self.assertEqual(self._in_force(), {older.id})
         self._press_seen(newer, "action_choose", 1)
-        kept = newer["current_id"]
-        self.assertEqual(self._in_force(), {older.id, kept.id})
+        self.assertEqual(self._in_force(), {older.id})
         self._press_seen(newer, "action_choose", 0, changing=True)
         replacing = newer["current_id"]
         self.assertEqual(self._in_force(), {replacing.id})
@@ -367,9 +366,9 @@ class TestDecisions(TransactionCase):
             self._press_seen(self.question, "action_choose", 1, changing=True)
         self.assertIn("replaced this one", str(refused.exception))
         self._press_seen(newer, "action_choose", 1, changing=True)
-        self.assertEqual(self._in_force(), {older.id, newer["current_id"].id})
+        self.assertEqual(self._in_force(), {older.id})
         self._press_seen(self.question, "action_choose", 1, changing=True)
-        self.assertEqual(self._in_force(), {self.question["current_id"].id, newer["current_id"].id})
+        self.assertEqual(self._in_force(), {self.question["current_id"].id})
 
     def test_a_question_follows_the_older_answer_to_the_one_now_in_force(self) -> None:
         self._press(self.question, "action_choose", 0)
@@ -386,6 +385,38 @@ class TestDecisions(TransactionCase):
         self._press_seen(slow, "action_choose", 0)
         self.assertEqual(self._in_force(), {slow["current_id"].id})
         self.assertEqual(quick.with_user(self.director)["replaced_by_id"], slow["current_id"])
+
+    def test_one_decision_stands_when_a_question_in_the_middle_goes_back_to_keeping_the_first(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        first = self.question["current_id"]
+        middle = self._newer(first)
+        self._press_seen(middle, "action_choose", 0)
+        last = self._newer(middle["current_id"])
+        self._press_seen(middle, "action_choose", 1, changing=True)
+        self._press_seen(last, "action_choose", 0)
+        self.assertEqual(last["current_id"].sudo()["overturned_id"], first)
+        self.assertEqual(self._in_force(), {last["current_id"].id})
+        self._press_seen(middle, "action_choose", 0, changing=True)
+        self.assertEqual(self._in_force(), {middle["current_id"].id})
+        self._press_seen(middle, "action_choose", 1, changing=True)
+        self.assertEqual(self._in_force(), {last["current_id"].id})
+        with TestCase.assertRaises(self, UserError):
+            self._newer(middle["current_id"])
+
+    def test_a_reading_waiting_on_a_replaced_question_does_not_need_him(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._write(self.question, "or the long one?")
+        turn = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
+        self.decisions.create({"question_id": self.question.id, "reading": "The long name.", "turn_id": turn.id})
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self._press_seen(newer, "action_choose", 0)
+        self.env.invalidate_all()
+        self.assertNotEqual(self._waiting_on(self.question), "you")
+        self.assertFalse(self.question["reading_id"])
+        self._press_seen(newer, "action_choose", 1, changing=True)
+        self.env.invalidate_all()
+        self.assertEqual(self._waiting_on(self.question), "you")
 
     def test_a_reading_replaces_only_when_it_says_so_and_he_confirms_it(self) -> None:
         self._press(self.question, "action_choose", 0)
