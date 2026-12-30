@@ -1456,8 +1456,6 @@ class Lanes:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
         kept_closed = target.lane == "production" and not requested_rollback
-        if kept_closed and witness.failed_bot_restarts:
-            self.try_previous_again(target, recovery, witness)
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
@@ -1585,13 +1583,16 @@ class Lanes:
         parts = self.host.read_for_move((target.product, target.lane)).instances
         return any(part.container == container and part.generation != generation for part in parts)
 
-    # The new version had its turn. Behind Back soon the release goes on by itself and starts only the previous bot.
+    # The new version had its turn. A release that did switch goes back by itself and starts only the previous bot.
     def try_previous_again(self, target: LaneBuild, product: Product, by: Witness) -> None:
+        if not by.failed_bot_restarts:
+            return
         if by.cancel_asked():
             raise Stopped("Stopped trying to restart the previous version.")
         parts = self.host.read_for_move((target.product, target.lane)).instances
         previous = next((part for part in parts if part.container in by.failed_bot_restarts), None)
-        if previous and not self.proxy.read().route_of(web_address_of(target.product, target.lane)).in_maintenance:
+        address = web_address_of(target.product, target.lane)
+        if previous and self.gate(by).verdict(address, by.generation).verdict is Verdict.NONE:
             self.resume_writer(previous, product, by)
             raise Stopped("The new version failed its check. The previous version is running again.")
 

@@ -539,6 +539,9 @@ class BedLanes(Lanes):
             )
             serving, writes, closed_generation = self.release_source(accepted, lane, verdict, witness)
             original = self.store.released_product(serving, proof.registration) if serving else None
+            # The earlier bot needs no backup to start again, so an unreachable backup server never keeps it off.
+            if original and not accepted.rollback:
+                production.try_previous_again(target, original, witness)
             candidate = target.model_copy(
                 update={
                     "published": True,

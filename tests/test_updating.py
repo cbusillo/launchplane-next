@@ -3973,7 +3973,9 @@ def switched_bot_release(
 
     proxy.while_checking = checked
 
+    # An accepted release asks for the earlier bot first, before it checks its backup.
     def release(attempt: int, witness: Witness) -> steps.MoveResult:
+        lanes.try_previous_again(target, original, witness)
         return lanes.move_with_backup(
             target,
             GENERATION,
