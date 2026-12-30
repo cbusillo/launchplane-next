@@ -32,6 +32,8 @@ user = env["res.users"].with_context(no_reset_password=True).create({
     "login": login, "name": "Director", "password": password, "tz": "America/New_York",
     "group_ids": [(6, 0, [env.ref("base.group_system").id, env.ref("launchplane.group_director").id])],
 })
+# Odoo's welcome tour opens a window, and the site page holds still while one is open.
+user.tour_enabled = False
 env.cr.commit()
 print(json.dumps(env["launchplane.product"].search([("name", "=", site)]).id))
 """
