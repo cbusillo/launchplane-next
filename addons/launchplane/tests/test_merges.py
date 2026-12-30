@@ -1221,6 +1221,29 @@ class TestPreviewReview(HttpCase):
                 self.assertEqual((fallback["headline"], fallback["told"] or ""), (review.title, ""))
                 self.assertTrue(fallback["can_agree"] and fallback["can_refuse"])
 
+    def test_open_preview_lands_on_the_page_the_change_names(self) -> None:
+        login = "preview-look"
+        review = self._review_fixture(login)
+        records(self.env, LaneRegistration).create({"product_id": review["product_id"].id, "name": f"preview-{CHANGE.number}"})
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        address = "pr-42.shop-preview.example.com"
+        host = Mock(spec=MergeHost, identity=FIXTURE)
+        named = "## Client test notes\nOrder totals include shipping.\n\nClient change: [Open an order.](/odoo/orders?view=list)"
+        elsewhere = "## Client test notes\nClient change: [Totals](https://elsewhere.example/orders) and [more](//elsewhere.example)"
+        with (
+            patch.object(merges, "review_host", return_value=nullcontext(host)),
+            patch.object(merges, "read_preview", return_value=PreviewReading(BUILD, address=address)),
+        ):
+            for body, page in ((named, "/odoo/orders?view=list"), (elsewhere, "/"), ("", "/")):
+                host.change.return_value = replace(CHANGE, body=body)
+                self.assertEqual(self._opens(), f"https://{address}{page}")
+            host.change.side_effect = GitHostError("Host unavailable")
+            self.assertEqual(self._opens(), f"https://{address}/")
+
+    def _opens(self) -> str:
+        link = preview_link(PRODUCT, CHANGE.number)
+        return self.url_open(link, allow_redirects=False).headers["Location"]  # pyright: ignore[reportUnknownMemberType]
+
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"
         review = self._review_fixture(login)
