@@ -23,6 +23,7 @@ from docker import DockerClient
 from pydantic import ValidationError
 
 from launchplane import container_host
+from launchplane.act import Lanes
 from launchplane.container_host import DOCKER_API_VERSION, AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateAddressTaken, GateError
@@ -61,7 +62,7 @@ from launchplane.proxy import (
     route_file_of,
     route_text,
 )
-from tests.pretend_host import EARLIER, GENERATION
+from tests.pretend_host import EARLIER, GENERATION, PretendHost
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
 WEB_ADDRESS = "testing.site.test"
@@ -1101,6 +1102,21 @@ def test_a_running_process_does_not_prove_a_fresh_heartbeat() -> None:
         proxy.heartbeat("candidate", "/health", 8787, wait=False)
     discord.update(gateway={"reason": "recent_ack"})
     proxy.heartbeat("candidate", "/health", 8787, wait=False)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        CommandResult(1, ""),
+        CommandResult(0, json.dumps({"status": "ok", "components": {"discord": {"gateway": {"reason": "stale"}}}})),
+    ],
+    ids=["hangs or crashed", "lost Discord"],
+)
+def test_a_live_bot_that_stops_answering_is_down_and_never_only_unread(answer: CommandResult) -> None:
+    host = ProxyHost({})
+    host.run_in = lambda container, command: answer
+    failure = Lanes(PretendHost(), TraefikProxy(host)).check_heartbeat("bot", "/health", 8787, time.monotonic() + 60)
+    assert failure is not None and failure.answers is False
 
 
 def test_a_private_route_round_trips_and_a_public_listener_cannot_satisfy_the_wait() -> None:
