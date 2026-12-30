@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, Unpack
 from unittest.mock import AsyncMock
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 from docker import DockerClient
@@ -767,6 +767,49 @@ wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 20
         with pytest.raises(CheckFailed):
             proxy.check_instance("candidate", health)
     assert len(pages) == 1
+
+
+def sign_in_at(returns_to: str) -> str:
+    return "https://sign-in.example/authorize?" + urlencode({"client_id": "site", "redirect_uri": returns_to})
+
+
+@pytest.mark.parametrize(
+    ("health", "location", "accepted"),
+    [
+        ("/health", sign_in_at("http://candidate:80/auth_oauth/signin"), True),
+        ("/", sign_in_at("http://candidate:80/auth_oauth/signin"), False),
+        ("/health", sign_in_at("https://another-site.example/auth_oauth/signin"), False),
+        ("/health", "https://another-site.example/", False),
+    ],
+)
+def test_a_homepage_may_send_a_visitor_only_to_its_own_sign_in(
+    monkeypatch: pytest.MonkeyPatch, health: str, location: str, *, accepted: bool
+) -> None:
+    host = ProxyHost({})
+    stub = """
+timeout() { shift; "$@"; }
+wget() { printf '  HTTP/1.1 303 SEE OTHER\\n  location: /login\\n  HTTP/1.1 303 SEE OTHER\\n  location: %s\\n' "$TO" >&2; return 1; }
+"""
+
+    def answer(_container: str, command: list[str]) -> CommandResult:
+        if command[0] == "wget":
+            return CommandResult(0, "")
+        response = subprocess.run(  # noqa: S603
+            ["/bin/bash", "-ec", stub + command[2], *command[3:]],
+            env=os.environ | {"TO": location},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return CommandResult(response.returncode, response.stdout)
+
+    monkeypatch.setattr(host, "run_in", answer)
+    proxy = ticking(host)
+    if accepted:
+        proxy.check_instance("candidate", health)
+    else:
+        with pytest.raises(CheckFailed, match="own page"):
+            proxy.check_instance("candidate", health)
 
 
 def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:

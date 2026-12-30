@@ -6,7 +6,6 @@ from docker.errors import DockerException
 from odoo import api, fields
 
 from launchplane.container_host import ContainerHost, Lane
-from launchplane.control_release import is_control
 from launchplane.docker_answers import LANE_LABEL, PRODUCT_LABEL, ContainerHostError, container_summaries
 from launchplane.instance import web_address_of
 from launchplane.product import ProductError
@@ -53,9 +52,6 @@ def placement(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
         return Reply(status=403, body={"error": "This account cannot assign a host for that product."})
     if not product.active:
         return Reply(status=409, body={"error": SITE_ARCHIVED})
-    name = str(product.name)
-    if is_control(name, lane):
-        return Reply(status=422, body={"error": "Launchplane's own lanes use its release path."})
     destination = placement_host(env, host)
     if not destination:
         return Reply(status=422, body={"error": "Choose an attached host."})

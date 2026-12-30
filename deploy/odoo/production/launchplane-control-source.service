@@ -1,0 +1,11 @@
+[Unit]
+Description=Say what the control site runs, for its own Testing
+ConditionPathExists=!/opt/launchplane-odoo/deploy/odoo/private/control-release.json
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/launchplane-odoo/deploy/odoo/production/control-move --publish
+SuccessExitStatus=75
+UMask=0077
