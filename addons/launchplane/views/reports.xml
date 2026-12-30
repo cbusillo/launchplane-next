@@ -203,7 +203,7 @@
                         <t groups="base.group_system">
                             <field name="site_now" invisible="1"/>
                             <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_return">An earlier version is ready.</span>
-                            <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or site_return or site_stop or site_retry or site_release_busy or not (site_now or site_live)">No earlier version to go back to.</span>
+                            <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or site_return or site_stop or site_retry or site_release == 'going' or not (site_now or site_live)">No earlier version to go back to.</span>
                         </t>
                     </div>
                     <button name="action_retry_rollback" type="object" class="lp_home_keep btn-primary" string="Try again" invisible="not site_retry"/>
