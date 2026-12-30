@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
 from ipaddress import IPv4Address
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Event
 from types import SimpleNamespace
 from typing import Literal, NoReturn, cast
@@ -20,7 +20,7 @@ from requests import ReadTimeout, Response
 from launchplane import container_host, job_egress, overlay_copy, storage
 from launchplane.act import INVENTORY_SECONDS
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.container_host import ContainerHost, PartStopped
+from launchplane.container_host import ContainerHost, PartStopped, RunOptions
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
     LANE_LABEL,
@@ -31,6 +31,7 @@ from launchplane.docker_answers import (
     LoginRemovalRefused,
     container_summaries,
     details_by_name,
+    files_in,
     on_host_from,
 )
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
@@ -115,6 +116,20 @@ def test_every_part_of_a_site_says_its_own_lane_and_only_test_sites_learn_where_
     assert host.site_lane_said_by(WEB) == says
     told = {given_to(docker, part).get(LAUNCHPLANE_ORIGIN_VARIABLE) for part in parts}
     assert told == {"https://launchplane.example" if lane in ("testing", "preview-7") else None}
+
+
+@pytest.mark.parametrize("layout", ["{}", None])
+def test_a_site_is_told_to_read_a_log_layout_only_when_it_is_given_one(layout: str | None) -> None:
+    host = database_made(RecordingDocker())
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    given = Mock(return_value=True)
+    with patch.object(host, "create", return_value=Mock(put_archive=given)) as create:
+        host.start_instance(TARGET.model_copy(update={"run": replace(TARGET.run, log_layout=layout)}), WEB, None)
+    options: RunOptions = create.call_args.args[0]
+    told = [options.environment["ODOO_LOG_CONFIG"]] if "ODOO_LOG_CONFIG" in options.environment else []
+    put = [str(PurePosixPath(call.args[0]) / name) for call in given.call_args_list for name in files_in(call.args[1])]
+    assert told == put
+    assert bool(told) == bool(layout)
 
 
 def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
