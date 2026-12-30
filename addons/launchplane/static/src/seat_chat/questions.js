@@ -40,7 +40,8 @@ class ChatQuestions {
     }
 
     remember(thread) {
-        const place = !this.state.back?.from && thread.placeInView?.();
+        const leadsBack = this.state.rows.some((row) => row.id === this.state.back?.from);
+        const place = !leadsBack && thread.placeInView?.();
         if (place) {
             this.state.back = { place, from: null };
         }
@@ -94,9 +95,6 @@ class QuestionsPanel extends Component {
         this.list = useChatQuestions(this.props.channel.id);
         this.markup = markup;
         this.discuss = useService("mail.store").discuss;
-        if (!this.coversChat) {
-            this.list.state.back = null;
-        }
         this.list.remember(this.props.channel.thread);
         this.list.load({ fresh: true });
     }
@@ -210,8 +208,16 @@ patch(DiscussContent.prototype, {
         super.setup(...arguments);
         useOnChange(
             () => [this.thread?.channel?.is_seat_chat && !this.ui.isSmall && this.thread.localId, this.store.discuss.fitsQuestions],
-            (chat, fits) => chat && (fits ? openQuestions(this) : this.threadActions.activeAction?.actionPanelClose())
+            (chat, fits) => chat && this.placeQuestions(fits)
         );
+    },
+    placeQuestions(fits) {
+        const open = this.threadActions.activeAction;
+        if (fits && !open) {
+            openQuestions(this);
+        } else if (!fits && open?.id === ACTION) {
+            open.actionPanelClose();
+        }
     },
     openQuestions() {
         openQuestions(this);
