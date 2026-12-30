@@ -216,7 +216,7 @@ class TestPreviewIdle(TransactionCase):
                 patch.object(lanes, "preview_lane"),
                 patch.object(lanes, "new_preview", return_value=None),
                 patch.object(lanes, "discard_preview_restores", return_value=(set(), [])),
-                patch.object(Lanes, "move", side_effect=ending),
+                patch.object(Lanes, "move_with_backup", side_effect=ending),
                 patch.object(lanes, "start_old_copy", return_value=["It did not start."]) as start,
                 cast(TestCase, self).assertRaisesRegex(answer, "It did not start."),
             ):
