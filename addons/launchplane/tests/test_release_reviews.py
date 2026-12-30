@@ -122,7 +122,14 @@ from launchplane.steps import (
     Switch,
     Switched,
 )
-from launchplane.telling import CHECK_SAVED_FIELDS, NOBODY, PREVIOUS_RESTART_EXHAUSTED, Witness
+from launchplane.telling import (
+    BOT_RESTART_REFUSED,
+    CHECK_SAVED_FIELDS,
+    NOBODY,
+    PREVIOUS_KEEPS_FAILING,
+    PREVIOUS_RESTART_EXHAUSTED,
+    Witness,
+)
 from launchplane.test_settings import CREDENTIAL
 from launchplane.updating import FAILED_TO_REOPEN, NOT_FINISHED
 from launchplane.worker import Worker, of_every_attempt
@@ -132,6 +139,7 @@ from .. import (
     client_questions,
     control_request,
     event_intake,
+    home,
     hotfix,
     late_releases,
     moves,
@@ -7360,6 +7368,41 @@ class TestReleaseReviews(HttpCase):
                     self.assertFalse(asked["first_review_id"])
                     self.assertTrue(client_questions.is_waiting(asked))
                     point.rollback()  # pyright: ignore[reportUnknownMemberType]
+
+    def test_a_bot_that_stays_off_is_tried_at_growing_gaps_and_the_page_and_one_alert_say_so(self) -> None:
+        _, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))
+        review = release_reviews.publish_review(self.env, self.product, reading, "A new command")
+        review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": datetime.now(UTC).replace(tzinfo=None)})
+        row = self.store.keep_accepted(review, reading.proof, self.client.ids[0])
+        gaps: list[int] = []
+        for _ in range(7):
+            row.retry_at = False
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                raise AssertionError("The release was not taken up again.")
+            row["attempt_ids"][-1:]["event_ids"].create(
+                {"attempt_id": taken.attempt, "did": f"{BOT_RESTART_REFUSED}earlier-bot", "error": "No heartbeat."}
+            )
+            self.store.leave_open(taken.attempt, PREVIOUS_KEEPS_FAILING, waiting_for="Launchplane")
+            self.assertNotIn(row.id, [request.id for request in self.store.next_up()])
+            self.assertIsInstance(row.retry_at, datetime)
+            pause = cast(datetime, row.retry_at) - datetime.now(UTC).replace(tzinfo=None)
+            gaps.append(round(pause.total_seconds() / 60))
+        self.assertEqual(gaps, sorted(gaps))
+        self.assertGreater(gaps[1], gaps[0])
+        self.assertEqual(gaps[-1], gaps[-2])
+        self.assertLessEqual(gaps[-1], 15)
+
+        with patch.object(requests, "executor_running", return_value=True):
+            row.invalidate_recordset()
+            shown = recovery.waiting_line(row)
+        self.assertIn(PREVIOUS_KEEPS_FAILING, shown)
+        self.assertIn(recovery.eastern(row["attempt_ids"][-1:].ended_at), shown)
+        self.assertNotIn("Needs", shown)
+
+        found = home.read_managed_checks(self.env, 0, {self.product.ids[0]})[self.product.ids[0]]
+        self.assertEqual((found.outcome, found.reason), (home.Outcome.STUCK, PREVIOUS_KEEPS_FAILING))
+        self.assertTrue(home.check_unread(found.reason))
 
     def test_a_second_hotfix_takes_the_failed_turn_only_after_the_writers_are_stopped(self) -> None:
         original, reading = self._tested_hotfix(records(self.env, ReleaseReview).browse(self.number))

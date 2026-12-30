@@ -68,7 +68,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED, UPDATE_DATA_LINE, named
+from launchplane.telling import BOT_RESTART_REFUSED, PREVIOUS_KEEPS_FAILING, PREVIOUS_RESTART_EXHAUSTED, UPDATE_DATA_LINE, named
 from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -534,6 +534,12 @@ def last_began(row: MoveRequest) -> datetime:
 
 def pause_after_crashes(row: MoveRequest) -> timedelta:
     return CRASH_PAUSE * 2 ** min(crashes_in_a_row(row) - 2, MOST_CRASH_DOUBLINGS)
+
+
+# Every start opens another Discord session, and Discord limits those.
+def restart_pause(row: MoveRequest) -> timedelta:
+    failed = sum(str(event.did).startswith(BOT_RESTART_REFUSED) for event in row["attempt_ids"]["event_ids"])
+    return timedelta(minutes=min(2**failed, 15))
 
 
 def began(row: MoveRequest) -> datetime:
@@ -2320,6 +2326,8 @@ class RequestStore:
             elif needs_operator and isinstance(error, str) and failed_to_reopen(request, reason=error):
                 after_start = isinstance(request.cancel_asked_at, datetime) and request.cancel_asked_at > row["create_date"]
                 retry, waiting_for = False, None if after_start else "Director"
+            if error == PREVIOUS_KEEPS_FAILING:
+                retry = now + restart_pause(request)
             request.write(
                 {
                     "error": error,

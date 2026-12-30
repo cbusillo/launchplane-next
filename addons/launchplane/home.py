@@ -35,7 +35,7 @@ from launchplane.record import ATTEMPTED, COMMAND_HISTORY_PREFIX, RELEASE_HELD, 
 from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
-from launchplane.telling import CHECK_SAVED_FIELDS
+from launchplane.telling import CHECK_SAVED_FIELDS, PREVIOUS_KEEPS_FAILING
 from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
@@ -661,12 +661,16 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             ("product_id", "in", list(lanes)),
             ("lane", "=", "production"),
             ("stands", "=", Stands.WORKING),
+            "|",
             ("waiting_for", "in", ["Director", HOST_OPERATOR]),
+            ("saved_error", "=", PREVIOUS_KEEPS_FAILING),
         ]
     )
     for move in waiting:
         if release_can_retry(move):
             reason = NEEDS_YOU
+        elif move.error == PREVIOUS_KEEPS_FAILING:
+            reason = PREVIOUS_KEEPS_FAILING
         elif move.waiting_for == HOST_OPERATOR:
             reason = "Needs an agent."
         else:

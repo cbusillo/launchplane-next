@@ -15,6 +15,7 @@ WATCH_JOBS_LINE: Final = "watch the background service "
 COPY_DATA_LINE: Final = "copy the data set "
 BOT_RESTART_REFUSED: Final = "check the restarted bot "
 PREVIOUS_RESTART_FAILED: Final = "The previous version couldn't restart. You can try it again."
+PREVIOUS_KEEPS_FAILING: Final = "The previous version couldn't restart. Trying again."
 PREVIOUS_RESTART_EXHAUSTED: Final = "The previous version couldn't restart after a retry."
 
 

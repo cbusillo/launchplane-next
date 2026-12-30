@@ -225,7 +225,7 @@ class Site(models.Model):
         if isinstance(restarted, datetime) and row.observed < restarted:
             return "Checking…"
         known = {PAUSED_CHECK: "Back soon", SHOWS_BACK_SOON: "Back soon", WORK_UNDER_WAY: "Updating", NEEDS_YOU: "Needs you"}
-        state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome)) or known.get(row.reason, "Can't tell")
+        state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome)) or known.get(str(row.reason), "Can't tell")
         return f"{state} · Checked {at}"
 
     def _last_restart(self) -> MoveRequest:

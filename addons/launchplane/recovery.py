@@ -13,7 +13,7 @@ from launchplane.instance import Verdict
 from launchplane.judge import Kind, Work
 from launchplane.record import RELEASE_HELD, Refused, Stands
 from launchplane.steps import Outcome
-from launchplane.telling import PREVIOUS_RESTART_EXHAUSTED
+from launchplane.telling import PREVIOUS_KEEPS_FAILING, PREVIOUS_RESTART_EXHAUSTED
 
 from . import inventory
 from .backup_work import (
@@ -209,7 +209,9 @@ def waiting_line(row: MoveRequest) -> str:
     if active and who_acts(actor) == "agent" and (row.wait_reason or "") == (row.error or ""):
         reason = "Stuck." if row.overdue or row.needs_operator else "Waiting."
     needed = who_is_needed(row.env, actor)
-    return " ".join(filter(None, (str(reason), needed and f"{needed}.")))
+    tried = row["attempt_ids"][-1:].ended_at if active and row.error == PREVIOUS_KEEPS_FAILING else None
+    last = tried and f"Last try {eastern(tried)}."
+    return " ".join(filter(None, (str(reason), last, needed and f"{needed}.")))
 
 
 def restart_line(row: MoveRequest) -> str:

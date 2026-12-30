@@ -93,6 +93,7 @@ from launchplane.telling import (
     EARLIER_PROBLEM,
     NOBODY,
     OF_A_PART,
+    PREVIOUS_KEEPS_FAILING,
     PREVIOUS_RESTART_EXHAUSTED,
     PREVIOUS_RESTART_FAILED,
     TO_PUT_BACK,
@@ -1454,10 +1455,13 @@ class Lanes:
     ) -> MoveResult:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
+        kept_closed = target.lane == "production" and not requested_rollback
+        if kept_closed and witness.failed_bot_restarts:
+            self.try_previous_again(target, recovery, witness)
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
-            if isinstance(action, steps.StartStopped):
+            if isinstance(action, steps.StartStopped) and not kept_closed:
                 self.require_restart(action.container, by, waiting=requested_rollback)
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane, previous=previous_release[0] if previous_release else None)
@@ -1466,6 +1470,10 @@ class Lanes:
             event = take(action, by)
             if isinstance(event, steps.CheckRefused) and self.is_earlier_part(target, event.container, ran[0]):
                 by.tell(f"{BOT_RESTART_REFUSED}{event.container}", event.report)
+                if kept_closed:
+                    by.hold()
+                    self.host.stop_part(event.container, by)
+                    raise RefreshWaiting(PREVIOUS_KEEPS_FAILING, "Launchplane")
             return event
 
         try:
@@ -1577,6 +1585,16 @@ class Lanes:
         parts = self.host.read_for_move((target.product, target.lane)).instances
         return any(part.container == container and part.generation != generation for part in parts)
 
+    # The new version had its turn. Behind Back soon the release goes on by itself and starts only the previous bot.
+    def try_previous_again(self, target: LaneBuild, product: Product, by: Witness) -> None:
+        if by.cancel_asked():
+            raise Stopped("Stopped trying to restart the previous version.")
+        parts = self.host.read_for_move((target.product, target.lane)).instances
+        previous = next((part for part in parts if part.container in by.failed_bot_restarts), None)
+        if previous and not self.proxy.read().route_of(web_address_of(target.product, target.lane)).in_maintenance:
+            self.resume_writer(previous, product, by)
+            raise Stopped("The new version failed its check. The previous version is running again.")
+
     @staticmethod
     def require_restart(container: str, by: Witness, *, waiting: bool = False) -> None:
         if container in by.failed_bot_restarts:
@@ -1588,8 +1606,12 @@ class Lanes:
             )
 
     def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        self.require_restart(previous.container, by)
-        if previous.lane is None or self.writer(previous.product, previous.lane):
+        if previous.lane != "production":
+            self.require_restart(previous.container, by)
+        running = previous.lane and self.writer(previous.product, previous.lane)
+        if running and running.container == previous.container and by.failed_bot_restarts:
+            return self.verify_restarted_writer(previous, product, by)
+        if previous.lane is None or running:
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
         if stopped not in self.host.read_for_move((previous.product, previous.lane)).instances:
@@ -1604,6 +1626,8 @@ class Lanes:
             by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
             self.host.stop_part(previous.container, by)
+            if previous.lane == "production":
+                raise RefreshWaiting(PREVIOUS_KEEPS_FAILING, "Launchplane")
             raise Stopped(f"The previous version couldn't restart on today's data. {result.report}")
         by.tell(f"Verified the earlier build on {previous.lane} after the failed handoff", None)
 

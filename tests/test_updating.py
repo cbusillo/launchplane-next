@@ -68,7 +68,15 @@ from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, 
 from launchplane.sizing import MIB, Limit, WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.storage import snapshot_record
-from launchplane.telling import BOT_RESTART_REFUSED, CHECK_SAVED_FIELDS, EARLIER_CHECK, EARLIER_PROBLEM, NOBODY, Witness
+from launchplane.telling import (
+    BOT_RESTART_REFUSED,
+    CHECK_SAVED_FIELDS,
+    EARLIER_CHECK,
+    EARLIER_PROBLEM,
+    NOBODY,
+    PREVIOUS_KEEPS_FAILING,
+    Witness,
+)
 from launchplane.test_settings import TestingPolicy as Policy
 from launchplane.worker import Worker, failed_bot_restarts
 from tests.odoo_product import BUILD_A, BUILD_B, TK
@@ -4061,49 +4069,77 @@ def test_a_late_hold_cannot_block_the_old_bot_returning_in_the_same_attempt(hold
     assert proxy.host.instances[old].state == InstanceState.RUNNING
 
 
-def test_a_switched_bot_release_ends_after_one_failed_restart() -> None:
+@pytest.mark.parametrize("fails", ["before the switch", "after the switch"])
+@pytest.mark.parametrize("ends", ["the trouble ends", "someone cancels"])
+def test_a_bots_release_tries_only_the_previous_version_until_it_is_back_or_someone_cancels(fails: str, ends: str) -> None:
     proxy, old, release = switched_bot_release(earlier_fails=True)
     told: list[tuple[str, str | None]] = []
-    with pytest.raises(Waiting):
-        release(1, Witness(generation=GENERATION, attempt=1, tell=lambda did, error: told.append((did, error))))
-    assert proxy.host.actions.count(f"start {old}") == 1
-    lanes = lanes_on(proxy)
-    target = BUILD_A.model_copy(update={"lane": "production", "build": "bot:two"})
-    retry = next_attempt(told, stopped_part=old, started_part=old)
+    copies: list[int] = []
+    after_switch = proxy.while_checking
 
-    def recover(*_args: object) -> steps.MoveResult:
-        return release(2, retry)
-
-    with patch.object(lanes, "move", side_effect=recover):
-        assert_failed_switch(lanes, target, retry)
-    assert proxy.host.actions.count(f"start {old}") == 1
-    assert proxy.host.instances[old].state is STOPPED
-
-
-def test_an_earlier_bot_left_running_before_its_check_is_still_restarted_only_once() -> None:
-    proxy, old, release = switched_bot_release(earlier_fails=True)
-    interrupted = proxy.while_checking
-
-    def killed_at_the_earlier_bot(container: str) -> None:
-        if container == old:
-            raise LaunchplaneKilled
-        interrupted(container)
-
-    proxy.while_checking = killed_at_the_earlier_bot
-    with pytest.raises(LaunchplaneKilled):
-        release(1, Witness(generation=GENERATION, attempt=1))
-    assert proxy.host.instances[old].state is InstanceState.RUNNING
-    proxy.while_checking = interrupted
-    told: list[tuple[str, str | None]] = []
+    def checked(container: str) -> None:
+        copies.append(sum(part.state is not STOPPED for part in proxy.host.instances.values()))
+        if fails == "after the switch":
+            after_switch(container)
+        else:
+            proxy.failing.add(container)
 
     def keep(did: str, error: str | None) -> None:
         told.append((did, error))
 
-    with pytest.raises(Waiting):
-        release(2, replace(next_attempt([], stopped_part=old, started_part=old), tell=keep))
-    with pytest.raises(Stopped):
-        release(3, next_attempt(told, stopped_part=old, started_part=old))
-    assert proxy.host.actions.count(f"start {old}") == 1
+    def again(attempt: int) -> Witness:
+        return replace(next_attempt(told, stopped_part=old, started_part=old), attempt=attempt, tell=keep)
+
+    proxy.while_checking = checked
+    with pytest.raises(RefreshWaiting, match=PREVIOUS_KEEPS_FAILING):
+        release(1, Witness(generation=GENERATION, attempt=1, tell=keep))
+    for attempt in (2, 3):
+        proxy.host.actions.clear()
+        with pytest.raises(RefreshWaiting, match=PREVIOUS_KEEPS_FAILING):
+            release(attempt, again(attempt))
+        assert [action for action in proxy.host.actions if action.startswith("start")] == [f"start {old}"]
+        assert proxy.host.instances[old].state is STOPPED
+
+    proxy.host.actions.clear()
+    if ends == "someone cancels":
+        with pytest.raises(Stopped, match="Stopped trying"):
+            release(4, replace(again(4), cancel_asked=lambda: True))
+        assert not proxy.host.actions
+    else:
+        proxy.while_checking = lambda container: copies.append(1)
+        proxy.failing.clear()
+        proxy.not_answering.clear()
+        if fails == "after the switch":
+            assert release(4, again(4)).outcome is Outcome.PUBLIC_CHECK_FAILED
+        else:
+            with pytest.raises(Stopped, match="previous version is running again"):
+                release(4, again(4))
+        assert proxy.loaded_to(web_address_of(BUILD_A.product, "production")) == old
+        assert proxy.host.instances[old].state is InstanceState.RUNNING
+    assert set(copies) == {1}
+
+
+def test_an_interrupted_try_checks_the_bot_it_had_started_and_starts_no_other() -> None:
+    proxy, old, release = switched_bot_release(earlier_fails=True)
+    told: list[tuple[str, str | None]] = []
+    proxy.while_checking = proxy.failing.add
+    with pytest.raises(RefreshWaiting):
+        release(1, Witness(generation=GENERATION, attempt=1, tell=lambda did, error: told.append((did, error))))
+    again = next_attempt(told, stopped_part=old, started_part=old)
+
+    def killed(_container: str) -> None:
+        raise LaunchplaneKilled
+
+    proxy.while_checking = killed
+    with pytest.raises(LaunchplaneKilled):
+        release(2, again)
+    assert proxy.host.instances[old].state is InstanceState.RUNNING
+    proxy.host.actions.clear()
+    proxy.failing.clear()
+    proxy.while_checking = lambda _container: None
+    with pytest.raises(Stopped, match="previous version is running again"):
+        release(3, again)
+    assert not [action for action in proxy.host.actions if action.startswith("start")]
 
 
 def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_later_failed_switch() -> None:
