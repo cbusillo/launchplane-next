@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from unittest import TestCase
 from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
@@ -223,6 +223,10 @@ class RollbackFixture:
     target: MoveRequest
     reading: ReleaseReading
     active: RunningInstance
+
+
+class SignsIn(Protocol):
+    def _check_credentials(self, credential: dict[str, str], env: dict[str, bool]) -> object: ...
 
 
 class TestReleaseReviews(HttpCase):
@@ -5296,6 +5300,30 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(admin["oauth_access_token"] or admin["authentik_session_key"] or attachment["access_token"])
         self.assertEqual(bytes(attachment["raw"]), b"Keep this file")
 
+    def test_people_keep_their_password_and_second_factor_on_a_copy_and_nothing_else_passes_as_one(self) -> None:
+        person = self.env["res.users"].create({"name": "Pat Example", "login": "pat@example.invalid", "password": "live-password"})
+        second_factor = "JBSWY3DPEHPK3PXP"
+        run = self.env.cr.execute  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        run("UPDATE res_users SET totp_secret = %s WHERE id = %s", [second_factor, person.id])
+        run("UPDATE res_users SET password = '', totp_secret = '' WHERE id = %s", [self.env.ref("base.public_user").id])
+        run("SELECT password FROM res_users WHERE id = %s", [person.id])
+        stored = self.env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
+        self._apply_testing_update()
+        run("SELECT password, totp_secret FROM res_users WHERE id = %s", [person.id])
+        self.assertEqual(self.env.cr.fetchone(), (*(stored or ()), second_factor))  # pyright: ignore[reportUnknownMemberType]
+        signed_in = cast(SignsIn, cast(object, person.with_user(person)))
+        # noinspection PyProtectedMember
+        signed_in._check_credentials({"type": "password", "password": "live-password"}, {"interactive": True})  # pyright: ignore[reportPrivateUsage]
+        for plant in (
+            "UPDATE res_users SET password = '$pbkdf2-sha512$sk_live_fixture0123456789' WHERE id = %s",
+            "UPDATE res_users SET totp_secret = 'sk_live_fixture0123456789' WHERE id = %s",
+        ):
+            with self.subTest(plant), self.env.cr.savepoint() as planted:
+                run(plant, [person.id])
+                with TestCase.assertRaisesRegex(self, SystemExit, "res.users"):
+                    self._apply_testing_update()
+                planted.rollback()
+
     def test_a_testing_update_forgets_delivery_keys_but_preserves_the_guest_message_and_read_state(self) -> None:
         guest = self.env["mail.guest"].create([{"name": "Fixture guest"}])
         message = self.env["mail.message"].create({"body": "Keep this message", "author_guest_id": guest.id, "author_id": False})
@@ -5540,6 +5568,29 @@ class TestReleaseReviews(HttpCase):
             lanes.preview_source(self.proof.product)
         self.assertNotIsInstance(stopped.exception, act.Waiting)
 
+    def test_a_preview_waits_while_testing_has_work_in_hand_and_nothing_to_copy(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        product = self.proof.product
+        switching = LaneReading(product, "testing", LaneRoute(LoadedRoute("gone", RouteStatus.ENABLED), None))
+        asked = Asked(product=product, lane="testing", build=BUILD, work=Work.MOVE)
+        row = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "busy").id)
+
+        def ends_meanwhile(_scope: act.Scope) -> Mock:
+            row.write({"stands": Stands.DONE})
+            self.env.flush_all()
+            return Mock(lane=Mock(return_value=switching))
+
+        with (
+            patch("odoo.addons.launchplane.hosts.lane_host", return_value=None),
+            patch.object(lanes, "read", side_effect=ends_meanwhile),
+        ):
+            # Odoo's own version would undo the end of the request.
+            with TestCase.assertRaises(self, RefreshWaiting):
+                lanes.preview_source(product)
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.preview_source(product)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
+
     def test_preview_holds_testing_only_while_copying_its_files(self) -> None:
         host = Mock()
         lanes = BedLanes(host, Mock(), self.store)
@@ -5578,14 +5629,18 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
             patch.object(lanes, "preview_source", return_value=source) as read_source,
             patch.object(lanes, "check_deployment_room"),
+            patch.object(self.store, "take_testing_sign_in", side_effect=[False, True]) as sign_in,
             patch.object(lanes, "take", side_effect=taking),
             patch.object(self_move, "settle", exercise),
         ):
             lanes.new_preview(target, "generation", 1, NOBODY)
             self.assertEqual(outside, [False, False])
-            read_source.side_effect = [source, replace(source, guid="new")]
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 lanes.new_preview(target, "generation", 2, NOBODY)
+            self.assertEqual(sign_in.call_count, 2)
+            read_source.side_effect = [source, replace(source, guid="new")]
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.new_preview(target, "generation", 3, NOBODY)
         self.assertEqual(copied, [True])
 
     def test_cancelled_registered_preview_keeps_only_data_that_was_not_discarded(self) -> None:
@@ -5609,7 +5664,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
-            patch.object(Lanes, "move", side_effect=cancelled),
+            patch.object(Lanes, "move_with_backup", side_effect=cancelled),
             cast(TestCase, self).assertRaises(Cancelled) as answer,
         ):
             lanes.move(target, "generation", 1, witness)
@@ -5648,7 +5703,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host") as check,
-            patch.object(Lanes, "move", side_effect=act.Waiting("Route reload pending")),
+            patch.object(Lanes, "move_with_backup", side_effect=act.Waiting("Route reload pending")),
             cast(TestCase, self).assertRaises(act.Waiting),
         ):
             lanes.move(target, "generation", 1, witness)
@@ -5668,7 +5723,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
-            patch.object(Lanes, "move", side_effect=CouldNotPutBack("Another part is still present.")),
+            patch.object(Lanes, "move_with_backup", side_effect=CouldNotPutBack("Another part is still present.")),
             cast(TestCase, self).assertRaises(CouldNotPutBack),
         ):
             lanes.move(target, "generation", 1, witness)

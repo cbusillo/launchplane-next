@@ -85,7 +85,8 @@ class TestPublishing(TransactionCase):
         odoo = ODOO_DESCRIPTION["odoo"] | {"testing": testing}
         self.site["description"] = ODOO_DESCRIPTION | {"odoo": odoo}
         sign_in = {"sign_in_provider": "fixture.staff"}
-        self.assertEqual(self._preview_settings(self._preview_request("preview-6")), {})
+        early = self._preview_request("preview-6")
+        self.assertEqual(self._preview_settings(early), {})
 
         refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "refresh")
         records(self.env, store.MoveRequest).browse(refresh.id).record_end(
@@ -96,6 +97,17 @@ class TestPublishing(TransactionCase):
         self.assertEqual(self._preview_settings(opened), sign_in)
         opened.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
         opened.flush_recordset(["stands"])
+        early.record_end(Stands.DONE, {"release_verdict": Verdict.COMMITTED})
+        early.flush_recordset(["stands"])
+        waited, repaired, repeated = (self._preview_request(lane) for lane in ("preview-8", "preview-6", "preview-7"))
+        waited["applied_settings"] = {}
+        self.assertEqual([self.store.take_testing_sign_in(str(waited.generation)) for _ in range(2)], [True, False])
+        self.assertEqual(self._preview_settings(waited), sign_in, "The preview opened without the sign-in of its copy.")
+        before = [self.store.product_before_new_sign_in(str(row.generation)) for row in (waited, repaired, repeated)]
+        self.assertEqual([product and product.testing_settings for product in before], [None, {}, None])
+        for row in (waited, repaired, repeated):
+            row.record_end(Stands.CANCELLED, {})
+            row.flush_recordset(["stands"])
         waking = self._preview_request("preview-7", Work.END_MAINTENANCE)
         self.assertEqual(self._preview_settings(waking), sign_in)
         self.site["description"] = ODOO_DESCRIPTION

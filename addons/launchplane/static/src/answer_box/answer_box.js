@@ -123,6 +123,7 @@ export class AnswerBox extends Component {
         const context = {
             current_id: this.data.current_id?.id || false,
             reading_id: this.data.reading_id?.id || false,
+            older_id: this.data.older_id?.id || false,
             changing: this.changing,
         };
         return this.run(method, { ...kwargs, context });
