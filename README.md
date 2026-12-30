@@ -517,7 +517,8 @@ Everything else is closed there, whatever the key may do at the control API addr
 
 | Answer | Meaning |
 | --- | --- |
-| 401 | No key, a wrong key, a person's key or session, or a caller outside the private network. |
+| 401 | No key, a wrong or expired key, or a person's session. |
+| 403 | Not allowed here: a person's key, or a caller outside the private network. |
 | 404 | The address doesn't open that call. |
 | 429 | More than about five calls a second from one caller. Wait a few seconds. |
 | 503 | Back soon. Launchplane is being updated. |

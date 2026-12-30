@@ -152,10 +152,12 @@ def test_the_seat_address_opens_its_listed_calls_and_nothing_else_the_key_can_do
 
 
 def test_the_seat_address_refuses_everyone_without_a_seat_key_on_the_private_network(tmp_path: Path) -> None:
-    refused = [
+    no_key = [
         call_seats("/decisions", method="GET", key=""),
         call_seats("/decisions", method="GET", key="", cookie="session_id=person"),
         call_seats("/decisions", method="GET", key="wrong-key"),
+    ]
+    not_here = [
         call_seats("/decisions", method="GET", key="person-key"),
         call_seats("/decisions", method="GET", caller="203.0.113.9"),
         call_seats("/decisions", method="GET", caller=f"{HOME}, 203.0.113.9"),
@@ -163,9 +165,10 @@ def test_the_seat_address_refuses_everyone_without_a_seat_key_on_the_private_net
         # Past the front proxy, straight to the server.
         call_seats("/decisions", method="GET").replace("//127.0.0.1", "//127.0.0.2").replace("curl", "curl --interface 127.0.0.2"),
     ]
-    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(refused)).stdout.splitlines()
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(no_key + not_here)).stdout.splitlines()
 
-    assert said == ['{"error": "Only a Seat key opens this address."} 401'] * len(refused)
+    assert said[: len(no_key)] == ['{"error": "Only a Seat key opens this address."} 401'] * len(no_key)
+    assert said[len(no_key) :] == ['{"error": "Not allowed here. Use a Seat key, from the private network."} 403'] * len(not_here)
 
 
 @pytest.mark.parametrize(
