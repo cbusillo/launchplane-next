@@ -549,6 +549,22 @@ class TestSeats(HttpCase):
                 with self.subTest(path=path, status=status):
                     self.assertEqual(self.url_open(path, headers=headers).status_code, status)  # pyright: ignore[reportUnknownMemberType]
 
+    def test_a_replaced_or_disabled_key_is_refused_on_the_very_next_call(self) -> None:
+        def status(key: str) -> int:
+            return self.url_open("/launchplane/seat", headers={"Authorization": f"Bearer {key}"}).status_code  # pyright: ignore[reportUnknownMemberType]
+
+        with TemporaryDirectory() as folder:
+            Path(folder).chmod(0o700)
+            keys: list[str] = []
+            for name in ("first", "second"):
+                path = Path(folder) / name
+                manage_seat(self.env, seat_parameters().parse_args(["rotate", "sample-empty", "--key-file", str(path)]))
+                keys.append(path.read_text().strip())
+                self.assertEqual(status(keys[-1]), HTTPStatus.NO_CONTENT)
+        self.assertEqual(status(keys[0]), HTTPStatus.UNAUTHORIZED)
+        manage_seat(self.env, seat_parameters().parse_args(["disable", "sample-empty"]))
+        self.assertEqual(status(keys[1]), HTTPStatus.UNAUTHORIZED)
+
 
 class TestSeatLifecycle(TransactionCase):
     def test_saving_a_seat_role_on_an_administrator_or_director_is_refused(self) -> None:
