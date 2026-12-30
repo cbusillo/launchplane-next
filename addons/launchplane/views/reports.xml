@@ -237,6 +237,7 @@
                         </field>
                     </group>
                     <group string="Health" groups="base.group_system">
+                        <widget name="launchplane_home_facts" part="week" colspan="2"/>
                         <field name="site_backup" nolabel="1" colspan="2" invisible="not site_backup"/>
                         <field name="site_check" nolabel="1" colspan="2" invisible="not site_check"/>
                     </group>

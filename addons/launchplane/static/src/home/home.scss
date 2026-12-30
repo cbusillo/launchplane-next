@@ -163,7 +163,7 @@
 
         --fieldWidget-display: block;
 
-        .o_cell:has(.o_kanban_record) { padding: 0 !important; border: 0 !important; }
+        .o_cell:has(.o_kanban_record, .o_widget:not(:has(p))) { padding: 0 !important; border: 0 !important; }
         .o_x2m_control_panel, .o_kanban_ghost { display: none; }
     }
 

@@ -91,7 +91,10 @@ class HomeFacts extends Component {
     props = useProps({ part: t.string().optional("lead"), record: t.any() });
 
     get facts() {
-        const facts = this.env.homeSite()?.facts || [];
+        const { facts = [], week } = this.env.homeSite() || {};
+        if (this.props.part === "week") {
+            return week ? [{ text: week.label }] : [];
+        }
         return this.props.part === "rest" ? facts.slice(1) : facts.slice(0, 1);
     }
 
