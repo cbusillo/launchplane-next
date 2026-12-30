@@ -1,17 +1,28 @@
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 NUMBER = re.compile(r"[q#]?(\d+)[\s.:)]+")
 BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+)?(?=[q#]?\d|$)")
 ENDS = re.compile(r"$|[\s,;.!]")
 
 
-def answers_if_nothing_else(text: str, choices: Mapping[int, Sequence[str]]) -> dict[int, str]:
+ENOUGH_DIGITS = 3
+
+
+def question_meant(typed: str, waiting: Collection[int], every: Collection[int]) -> int | None:
+    if (number := int(typed)) in every:
+        return number if number in waiting else None
+    endings = [each for each in waiting if str(each).endswith(typed)] if len(typed) >= ENOUGH_DIGITS else []
+    return endings[0] if len(endings) == 1 else None
+
+
+def answers_if_nothing_else(text: str, choices: Mapping[int, Sequence[str]], every: Collection[int] = ()) -> dict[int, str]:
     rest = " ".join(text.casefold().split())
     found: dict[int, str] = {}
     while rest:
         number = NUMBER.match(rest)
-        if not number or (asked := int(number[1])) not in choices or asked in found:
+        asked = question_meant(number[1], choices, every or choices) if number else None
+        if not number or asked is None or asked in found:
             return {}
         rest = rest[number.end() :]
         names = {" ".join(label.casefold().split()): label for label in choices[asked]}

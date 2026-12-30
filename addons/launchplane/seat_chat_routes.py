@@ -70,7 +70,7 @@ class SeatChatController(http.Controller):
         except UserError as error:
             return refused(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
         labels = [choice.label for choice in choices_of(question["choices"])]
-        return json_response({"number": question["chat_number"], "subject": question["subject"], "choices": labels})
+        return json_response({"number": f"Q{question.ids[0]}", "subject": question["subject"], "choices": labels})
 
     @bearer_post("/launchplane/seat-chat/waiting")
     def waiting(self) -> http.Response:

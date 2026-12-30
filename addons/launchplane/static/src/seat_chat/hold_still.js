@@ -11,6 +11,29 @@ function isSeatChat(thread) {
 // Odoo brings every new message into view, which pushes away what is being read. A session's chat follows
 // only what was just sent and the first reply to it, and never while something is being typed.
 patch(Thread.prototype, {
+    placeInView() {
+        const top = this.scrollableRef().getBoundingClientRect().top;
+        for (const message of this.props.thread.messages) {
+            const shown = this.messageRefs.get(message.id)?.()?.getBoundingClientRect();
+            if (shown && shown.bottom > top) {
+                return { id: message.id, top: shown.top };
+            }
+        }
+    },
+
+    async returnTo(place) {
+        const { thread } = this.props;
+        this.messageHighlight?.clear();
+        if (place && !this.messageRefs.get(place.id)?.()) {
+            await thread.loadAround({ messageId: place.id, routeParams: this.messageFetchRouteParams });
+            await new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)));
+        }
+        const message = place && this.messageRefs.get(place.id)?.();
+        if (message) {
+            this.scrollableRef().scrollTop += message.getBoundingClientRect().top - place.top;
+        }
+    },
+
     async jumpToPresent({ immediate = false } = {}) {
         if (immediate && isSeatChat(this.props.thread)) {
             this.following = MY_LINE;
@@ -37,6 +60,8 @@ patch(Thread.prototype, {
     applyScroll() {
         const { thread } = this.props;
         if (isSeatChat(thread)) {
+            thread.placeInView = () => this.placeInView();
+            thread.returnTo = (place) => this.returnTo(place);
             const top = this.scrollableRef()?.getBoundingClientRect().top;
             const pushed = top - (this.lastTop ?? top);
             this.lastTop = top;
@@ -73,8 +98,14 @@ patch(Thread.prototype, {
 
     onScroll() {
         super.onScroll(...arguments);
-        if (this.isAtBottom && this.following !== MY_LINE) {
-            this.firstUnread = undefined;
+        const { thread } = this.props;
+        if (!isSeatChat(thread) || !this.isAtBottom || this.following === MY_LINE) {
+            return;
+        }
+        this.firstUnread = undefined;
+        // Odoo counts it as read only with the cursor in the chat, and it may be on a question's button.
+        if (document.hasFocus() && thread.isUnread && !thread.channel.markedAsUnread && !thread.markingAsRead) {
+            thread.markAsRead();
         }
     },
 });

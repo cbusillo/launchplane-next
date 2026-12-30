@@ -7,9 +7,11 @@
     line-height: 1.4;
 }
 
-.lp_chat_question_number {
-    min-width: 1.25rem;
-    font-variant-numeric: tabular-nums;
+.lp_chat_question_why {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
 }
 
 .lp_chat_question + .lp_chat_question {

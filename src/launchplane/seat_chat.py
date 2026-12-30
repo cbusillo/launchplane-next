@@ -133,13 +133,13 @@ class Line:
 def shown(told: dict[str, Any]) -> str:
     parts: list[str] = []
     for message in told["messages"]:
-        settled = ", ".join(f"question {number} is {answer}" for number, answer in message["settled"].items())
+        settled = ", ".join(f"{number} is {answer}" for number, answer in message["settled"].items())
         parts += [
             f"Chris wrote this in Launchplane, signed in, at {message['said_at']}:",
             message["text"],
             f"-- End of message [{mark_of(message)}]. Launchplane settled: {settled or 'nothing from it'}.",
         ]
-    still = "; ".join(f"{number}. {subject}" for number, subject in told["open"].items())
+    still = "; ".join(f"{number}: {subject}" for number, subject in told["open"].items())
     return "\n".join([*parts, f"-- Still open: {still or 'nothing'}."])
 
 
@@ -161,7 +161,7 @@ def ask(line: Line, question: Path) -> str:
     choices = " / ".join(asked["choices"])
     return (
         "Filed. Copy this line into your reply exactly, so Chris sees it and can answer it:\n"
-        f"{asked['number']}. {asked['subject']} ({choices})"
+        f"{asked['number']}: {asked['subject']} ({choices})"
     )
 
 

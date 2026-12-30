@@ -45,6 +45,7 @@ class TestSeatAnswers(TransactionCase):
             "1. Yes, and 2: ship it.": {1: "Yes", 2: "Ship it"},
             "3 yes, both": {3: "Yes, both"},
             "3 yes": {},
+            "Q1 yes q3 no": {1: "Yes", 3: "No"},
             "yes": {},
             "Not yet, right? haha": {},
             "1 yes?": {},
@@ -59,6 +60,20 @@ class TestSeatAnswers(TransactionCase):
             with self.subTest(text=text):
                 self.assertEqual(answers_if_nothing_else(text, choices), expected)
 
+    def test_the_last_three_digits_are_enough_when_they_name_one_open_question(self) -> None:
+        waiting = {1789: ["Yes", "No"], 2789: ["Yes", "No"], 1790: ["Yes", "No"], 1178: ["Yes", "No"]}
+        cases: dict[str, dict[int, str]] = {
+            "790 yes": {1790: "Yes"},
+            "q790 yes Q1789 no": {1790: "Yes", 1789: "No"},
+            "789 yes": {},
+            "90 yes": {},
+            "1 yes": {},
+            "178 yes": {},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(answers_if_nothing_else(text, waiting, [*waiting, 178]), expected)
+
 
 class TestSeatChat(TransactionCase):
     def setUp(self) -> None:
@@ -69,15 +84,15 @@ class TestSeatChat(TransactionCase):
         self.chat: Any = cast(Any, records(self.env, SeatChat))._of_seat(self.seat)
 
     def _ask(self, values: dict[str, object]) -> int:
-        return self.chat.with_user(self.seat).sudo()._ask_once(values)["chat_number"]
+        return self.chat.with_user(self.seat).sudo()._ask_once(values).id
 
     def _says(self, entry: str, speaker: str, text: str) -> None:
         self.chat._copy_from_terminal("session", [Entry(entry, speaker, text, SAID_AT)])
 
-    def _asks(self, text: str, *subjects: str) -> None:
-        for subject in subjects:
-            self._ask(question(subject))
+    def _asks(self, text: str, *subjects: str) -> list[int]:
+        numbers = [self._ask(question(subject)) for subject in subjects]
         self._says(f"turn with {text}", "seat", text)
+        return numbers
 
     def _signed_in(self) -> AbstractContextManager[object]:
         return TestDecisions._session(self.director.ids[0])  # pyright: ignore[reportPrivateUsage]
@@ -87,35 +102,36 @@ class TestSeatChat(TransactionCase):
             return self.chat.with_user(self.director).message_post(body=body, message_type="comment", **more)
 
     def _question(self, number: int) -> decisions.Question:
-        return self.chat._questions(("chat_number", "=", number))
+        return self.chat._questions(("id", "=", number))
 
     def _answers(self) -> dict[int, str]:
-        return {row["chat_number"]: row["answer"] for row in self.chat._questions() if row["answer"]}
+        return {row.ids[0]: row["answer"] for row in self.chat._questions() if row["answer"]}
 
     def _unread(self) -> list[str]:
         return [turn["text"] for turn in self.chat._waiting()]
 
     def test_a_question_that_arrived_while_he_typed_stays_open(self) -> None:
-        self._asks("News. 1. Paint it? 2. Sell it?", "Paint it?", "Sell it?")
-        self._asks("3. Move it?", "Move it?")
-        self._says("typed-1", "director", "1 yes 2 no")
-        self.assertEqual(self._answers(), {1: "Yes", 2: "No"})
-        words = self._question(1)["current_id"]["turn_id"]
-        self.assertEqual((words["text"], words["author_id"]), ("1 yes 2 no", self.director))
+        paint, sell = self._asks("News. Paint it? Sell it?", "Paint it?", "Sell it?")
+        self._asks("Move it?", "Move it?")
+        words = f"q{paint} yes Q{sell} no"
+        self._says("typed-1", "director", words)
+        self.assertEqual(self._answers(), {paint: "Yes", sell: "No"})
+        turn = self._question(paint)["current_id"]["turn_id"]
+        self.assertEqual((turn["text"], turn["author_id"]), (words, self.director))
 
     def test_a_reply_without_a_number_counts_only_for_the_message_it_replies_to(self) -> None:
-        self._asks("1. Paint it?", "Paint it?")
-        self._asks("2. Sell it?", "Sell it?")
+        [paint] = self._asks("Paint it?", "Paint it?")
+        self._asks("Sell it?", "Sell it?")
         self._writes("Yes")
         self.assertEqual(self._answers(), {})
-        self._writes("Yes", parent_id=self._question(1)["chat_message_id"].id)
-        self.assertEqual(self._answers(), {1: "Yes"})
+        self._writes("Yes", parent_id=self._question(paint)["chat_message_id"].id)
+        self.assertEqual(self._answers(), {paint: "Yes"})
 
     def test_a_bare_reply_to_two_questions_never_falls_to_the_one_left(self) -> None:
-        self._asks("1. Paint it? 2. Sell it?", "Paint it?", "Sell it?")
-        self._writes("1 no")
-        self._writes("Yes", parent_id=self._question(1)["chat_message_id"].id)
-        self.assertEqual(self._answers(), {1: "No"})
+        paint, _ = self._asks("Paint it? Sell it?", "Paint it?", "Sell it?")
+        self._writes(f"{paint} no")
+        self._writes("Yes", parent_id=self._question(paint)["chat_message_id"].id)
+        self.assertEqual(self._answers(), {paint: "No"})
 
     def test_only_the_very_same_question_is_taken_as_already_asked(self) -> None:
         first = self._ask(question("Paint it?"))
@@ -125,19 +141,19 @@ class TestSeatChat(TransactionCase):
                 self.assertNotEqual(self._ask(other), first)
 
     def test_a_question_is_answered_only_where_its_words_were_shown(self) -> None:
-        self._asks("Unrelated news.", "Paint it?")
+        [paint] = self._asks("Unrelated news.", "Paint it?")
         news = self.chat.message_ids[:1]
         self._writes("Yes", parent_id=news.id)
         self.assertEqual(self._answers(), {})
-        self._says("later", "seat", "1. Paint it?")
-        self._writes("1 yes")
-        self.assertEqual(self._answers(), {1: "Yes"})
+        self._says("later", "seat", "Paint it?")
+        self._writes(f"{paint} yes")
+        self.assertEqual(self._answers(), {paint: "Yes"})
 
     def test_a_later_message_does_not_replace_an_answer(self) -> None:
-        self._asks("1. Paint it?", "Paint it?")
-        self._writes("1 yes")
-        self._writes("1 no")
-        self.assertEqual(self._answers(), {1: "Yes"})
+        [paint] = self._asks("Paint it?", "Paint it?")
+        self._writes(f"{paint} yes")
+        self._writes(f"{paint} no")
+        self.assertEqual(self._answers(), {paint: "Yes"})
 
     def test_sending_the_same_entries_again_adds_nothing(self) -> None:
         entries = [Entry(f"turn-{n}", "seat", f"Turn {n}", SAID_AT) for n in range(3)]
@@ -166,34 +182,52 @@ class TestSeatChat(TransactionCase):
             getattr(question, action)(*args)
 
     def test_the_session_hears_every_button_he_presses(self) -> None:
-        self._asks("1. Paint it?", "Paint it?")
-        self._presses(1, "action_choose", 0)
-        self._presses(1, "action_choose", 1, current_id=self._question(1)["current_id"].id, changing=True)
-        self._presses(1, "action_not_quite", current_id=self._question(1)["current_id"].id)
-        self.assertEqual(self._unread(), ["1. Yes", "1. No (changed)", "1. Not quite."])
-        self.assertEqual([row["settled"] for row in self.chat._what_waits()["messages"]], [{"1": "Yes"}, {"1": "No"}, {}])
+        [paint] = self._asks("Paint it?", "Paint it?")
+        self._presses(paint, "action_choose", 0)
+        self._presses(paint, "action_choose", 1, current_id=self._question(paint)["current_id"].id, changing=True)
+        self._presses(paint, "action_not_quite", current_id=self._question(paint)["current_id"].id)
+        name = f"Q{paint}"
+        self.assertEqual(self._unread(), [f"{name}: Yes", f"{name}: No (changed)", f"{name}: Not quite."])
+        self.assertEqual([row["settled"] for row in self.chat._what_waits()["messages"]], [{name: "Yes"}, {name: "No"}, {}])
+
+    def test_short_digits_never_pass_over_another_open_question_that_ends_the_same(self) -> None:
+        cursor: Any = self.env.cr
+        cursor.execute(
+            "SELECT setval('launchplane_question_id_seq', 1000788 + last_value / 1000 * 1000) FROM launchplane_question_id_seq"
+        )
+        [read_already] = self._asks("Paint it?", "Paint it?")
+        self._writes("sure, go on then")
+        read = self.env["launchplane.decision"].with_user(self.seat)
+        read.create([{"question_id": read_already, "reading": "Yes", "turn_id": self.chat._waiting().id}])
+        cursor.execute("SELECT setval('launchplane_question_id_seq', %s)", (read_already + 999,))
+        [other] = self._asks("Sell it?", "Sell it?")
+        self.assertEqual(str(other)[-3:], str(read_already)[-3:])
+        self._writes(f"{str(other)[-3:]} yes")
+        self.assertEqual(self._answers(), {})
+        self._writes(f"Q{other} yes")
+        self.assertEqual(self._answers(), {other: "Yes"})
 
     def test_a_confirmed_reading_reaches_the_session_as_settled(self) -> None:
-        self._asks("1. Paint it?", "Paint it?")
+        [paint] = self._asks("Paint it?", "Paint it?")
         self._writes("sure, go on then")
         turn = self.chat._waiting()
         read = self.env["launchplane.decision"].with_user(self.seat)
-        read.create([{"question_id": self._question(1).id, "reading": "Yes", "turn_id": turn.id}])
-        self._writes("1 no")
+        read.create([{"question_id": paint, "reading": "Yes", "turn_id": turn.id}])
+        self._writes(f"{paint} no")
         self.assertEqual(self._answers(), {})
-        self._presses(1, "action_confirm_reading", reading_id=self._question(1)["reading_id"].id)
-        self.assertEqual(self.chat._what_waits()["messages"][-1]["settled"], {"1": "Yes"})
-        self.assertEqual(self._question(1)["current_id"]["turn_id"], turn)
+        self._presses(paint, "action_confirm_reading", reading_id=self._question(paint)["reading_id"].id)
+        self.assertEqual(self.chat._what_waits()["messages"][-1]["settled"], {f"Q{paint}": "Yes"})
+        self.assertEqual(self._question(paint)["current_id"]["turn_id"], turn)
 
     def test_an_answer_that_would_replace_an_older_decision_needs_its_button(self) -> None:
-        self._asks("1. Paint it?", "Paint it?")
-        self._writes("1 yes")
-        older = self._question(1)["current_id"]
+        [paint] = self._asks("Paint it?", "Paint it?")
+        self._writes(f"{paint} yes")
+        older = self._question(paint)["current_id"]
         choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
-        self._ask(question("Paint it blue?", choices=choices, replaces_id=older.id, replaces_why="The green ran out."))
-        self._says("later", "seat", "2. Paint it blue?")
-        self._writes("2 yes")
-        self.assertEqual(self._answers(), {1: "Yes"})
+        blue = self._ask(question("Paint it blue?", choices=choices, replaces_id=older.id, replaces_why="The green ran out."))
+        self._says("later", "seat", "Paint it blue?")
+        self._writes(f"{blue} yes")
+        self.assertEqual(self._answers(), {paint: "Yes"})
 
     def test_the_exact_words_are_kept_from_what_the_page_sends(self) -> None:
         link = Markup('<a href="{0}">{0}</a>').format("https://example.com/a?b=1&c=2")
@@ -226,7 +260,8 @@ class TestSeatChatKey(HttpCase):
             keys: Any = self.env["res.users.apikeys"].with_user(person(self.env, role, "launchplane.group_agent"))
             headers = {"Authorization": f"Bearer {keys._generate('launchplane', 'seat', expires)}"}
             asked = self.url_open("/launchplane/seat-chat/ask", headers=headers, json=question(role))  # pyright: ignore[reportUnknownMemberType]
-            self.assertEqual((asked.status_code, asked.json().get("number")), (200, 1), asked.text)
+            self.assertEqual(asked.status_code, 200, asked.text)
+            self.assertRegex(asked.json()["number"], r"^Q\d+$")
             for wrong, why in (({"step": ""}, "step"), ({"why": ""}, "why is required")):
                 body = question("Anything?") | wrong
                 asked = self.url_open("/launchplane/seat-chat/ask", headers=headers, json=body)  # pyright: ignore[reportUnknownMemberType]

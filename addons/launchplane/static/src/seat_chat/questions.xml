@@ -4,7 +4,10 @@
         <ActionPanel close="this.props.close" title.translate="Questions" icon="'help'" minWidth="280" initialWidth="420">
             <p t-if="!this.list.state.rows.length" class="text-muted text-center my-4">No open questions</p>
             <section t-foreach="this.list.state.rows" t-as="row" t-key="row.id" class="lp_chat_question px-2 py-3">
-                <h3 class="lp_chat_question_title"><span class="lp_chat_question_number text-muted" t-out="row.chat_number + '.'"/><span t-out="row.subject"/></h3>
+                <h3 class="lp_chat_question_title"><span class="text-muted" t-out="'Q' + row.id"/><span t-out="row.subject"/></h3>
+                <p class="lp_chat_question_why mt-2 mb-1" t-out="row.why"/>
+                <button t-if="this.list.state.back?.from === row.id" type="button" class="btn btn-link p-0" t-on-click="() => this.list.goBack(this.props.channel.thread)">Back</button>
+                <button t-elif="row.chat_message_id" type="button" class="btn btn-link p-0" t-on-click="() => this.showInChat(row)">Show in chat</button>
                 <div t-if="row.older_note" class="mt-2" t-out="this.markup(row.older_note)"/>
                 <p t-if="row.reading_id" class="mt-2 mb-0">I took that as: <strong t-out="row.reading_id.display_name"/></p>
                 <ChatAnswerBox record="this.list.recordOf(row)" part="'answer'"/>
@@ -16,9 +19,17 @@
         </ActionPanel>
     </t>
     <t t-name="launchplane.QuestionsBar">
-        <button t-if="this.list.waiting" type="button" class="lp_chat_questions_bar btn btn-primary rounded-0 d-flex align-items-center justify-content-between flex-shrink-0 w-100 px-3" t-on-click="() => this.props.open()">
-            <span t-out="this.label"/><i class="oi" data-icon="chevron_right"/>
+        <button t-if="this.list.state.back?.from" type="button" class="lp_chat_questions_bar btn btn-secondary rounded-0 d-flex align-items-center gap-2 flex-shrink-0 w-100 px-3" t-on-click="() => this.list.goBack(this.props.channel.thread)">
+            <i class="oi" data-icon="west" aria-hidden="true"/>Back
         </button>
+        <button t-if="this.list.waiting" type="button" class="lp_chat_questions_bar btn btn-primary rounded-0 d-flex align-items-center justify-content-between flex-shrink-0 w-100 px-3" t-on-click="() => this.props.open()">
+            <span t-out="this.label"/><i class="oi" data-icon="chevron_right" aria-hidden="true"/>
+        </button>
+    </t>
+    <t t-inherit="mail.Discuss" t-inherit-mode="extension">
+        <xpath expr="//ResizablePanel" position="attributes">
+            <attribute name="t-if" add="!(this.store.discuss.hides_chat_list and this.store.discuss.thread?.channel?.is_seat_chat)" separator=" and "/>
+        </xpath>
     </t>
     <t t-inherit="mail.ChatWindow" t-inherit-mode="extension">
         <xpath expr="//Thread" position="before">

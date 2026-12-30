@@ -47,10 +47,7 @@ class ChatQuestion(models.Model):
     _inherit = "launchplane.question"
 
     chat_id = fields.Many2one("discuss.channel", ondelete="restrict", index="btree_not_null")
-    chat_number = fields.Integer()
     chat_message_id = fields.Many2one("mail.message", "Asked in", ondelete="restrict")
-
-    _chat_number = models.UniqueIndex("(chat_id, chat_number) WHERE chat_id IS NOT NULL")
 
     def _show_change_in_chat(self) -> None:
         for chat in self.sudo()["chat_id"]:
@@ -208,7 +205,7 @@ class SeatChat(models.Model):
         return message
 
     def _say_what_was_pressed(self, question: models.BaseModel, pressed: str, decision: models.BaseModel) -> None:
-        text = f"{question['chat_number']}. {pressed}"
+        text = f"Q{question.ids[0]}: {pressed}"
         message = self._post_for(self._director(), text)
         said = message["date"].replace(tzinfo=UTC).isoformat()
         entry = Entry(str(message.id), "director", text, said)
@@ -223,7 +220,7 @@ class SeatChat(models.Model):
         res.attr("is_seat_chat", is_seat_chat)
 
     def _questions(self, *more: tuple[str, str, object]) -> Question:
-        return records(self.env, Question).sudo().search([("chat_id", "=", self.id), *more], order="chat_number")
+        return records(self.env, Question).sudo().search([("chat_id", "=", self.id), *more], order="id")
 
     def _open_questions(self) -> Question:
         return self._questions().filtered(lambda row: not row["current_id"] and not row["withdrawn"])
@@ -237,17 +234,17 @@ class SeatChat(models.Model):
         if replied_to:
             asked = asked.filtered(lambda row: row["chat_message_id"] == replied_to)
             only_one_there = len(self._questions(("chat_message_id", "=", replied_to.id))) == 1
-        labels = {int(row["chat_number"]): [choice.label for choice in choices_of(row["choices"])] for row in asked}
+        labels = {row.ids[0]: [choice.label for choice in choices_of(row["choices"])] for row in self._open_questions()}
         text = str(turn.text)
-        answers = answers_if_nothing_else(text, labels)
+        answers = answers_if_nothing_else(text, labels, self._questions().ids)
         if not answers and only_one_there and asked:
-            answers = answers_if_nothing_else(f"{asked['chat_number']} {text}", labels)
-        settled = asked.filtered(lambda row: row["chat_number"] in answers)
-        if len(settled["chat_message_id"]) != 1:
+            answers = answers_if_nothing_else(f"{asked.ids[0]} {text}", labels)
+        settled = asked.filtered(lambda row: row.ids[0] in answers)
+        if len(settled) != len(answers) or len(settled["chat_message_id"]) != 1:
             return
         env = self.env(user=production_id(self.env, "admin"), su=False)
         for question in settled:
-            reading = answers[question["chat_number"]]
+            reading = answers[question.ids[0]]
             # noinspection PyProtectedMember
             decision = records(env, Decision)._decide(question.with_env(env), reading)  # pyright: ignore[reportPrivateUsage]
             decision.sudo().write({"turn_id": turn.id})
@@ -261,9 +258,8 @@ class SeatChat(models.Model):
         )
         if already:
             return already[0]
-        last = max((int(row["chat_number"]) for row in self._questions()), default=0)
         question = records(self.env(su=False), Question).create([values]).sudo()
-        question.write({"chat_id": self.id, "chat_number": last + 1})
+        question.write({"chat_id": self.id})
         return question
 
     def _waiting(self) -> Turn:
@@ -292,10 +288,10 @@ class SeatChat(models.Model):
                 }
                 for turn in self._waiting()
             ],
-            "open": {str(row["chat_number"]): row["subject"] for row in self._open_questions()},
+            "open": {f"Q{row.ids[0]}": row["subject"] for row in self._open_questions()},
         }
 
     def _settled_by(self, turn: Turn) -> dict[str, str]:
         decisions = records(self.env, Decision).sudo()
         decided = decisions.search([("turn_id", "=", turn.id), ("state", "=", "decided")]) | decisions.browse(turn["pressed_id"].ids)
-        return {str(row["question_id"]["chat_number"]): str(row.reading) for row in decided}
+        return {f"Q{row['question_id'].id}": str(row.reading) for row in decided}

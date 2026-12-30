@@ -2,6 +2,7 @@ import { AnswerBox } from "@launchplane/answer_box/answer_box";
 import { BusPlugin } from "@bus/services/bus_plugin";
 import { ChatWindow } from "@mail/core/common/chat_window";
 import { registerThreadAction } from "@mail/core/common/thread_actions";
+import { DiscussApp } from "@mail/core/public_web/discuss_app/discuss_app_model";
 import { DiscussContent } from "@mail/core/public_web/discuss_content";
 import { ActionPanel } from "@mail/discuss/core/common/action_panel";
 import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
@@ -13,14 +14,15 @@ import { patch } from "@web/core/utils/patch";
 const ACTION = "launchplane-questions";
 const LINK = { fields: {} };
 const SHOWN = {
-    chat_number: {}, subject: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
+    subject: {}, why: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
     older_note: {}, current_id: LINK, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
+    chat_message_id: LINK,
 };
 const lists = new Map();
 
 class ChatQuestions {
     constructor(chat) {
-        Object.assign(this, { chat, state: proxy({ rows: [] }) });
+        Object.assign(this, { chat, state: proxy({ rows: [], back: null }) });
     }
 
     get waiting() {
@@ -31,8 +33,28 @@ class ChatQuestions {
     async load({ fresh = false } = {}) {
         const kept = fresh ? [] : this.state.rows.map((row) => row.id);
         const domain = [["chat_id", "=", this.chat], "|", ["waiting_on", "=", "you"], ["id", "in", kept]];
-        const found = await this.orm.webSearchRead("launchplane.question", domain, { specification: SHOWN, order: "chat_number" });
+        const found = await this.orm.webSearchRead("launchplane.question", domain, { specification: SHOWN, order: "id" });
         this.state.rows = found.records;
+    }
+
+    remember(thread) {
+        if (!this.state.back?.from) {
+            this.state.back = { place: thread.placeInView?.(), from: null };
+        }
+    }
+
+    showInChat(thread, row) {
+        if (!this.state.back) {
+            this.remember(thread);
+        }
+        this.state.back.from = row.id;
+        thread.highlightMessage = thread.store["mail.message"].insert({ id: row.chat_message_id.id });
+    }
+
+    goBack(thread) {
+        const { place } = this.state.back;
+        this.state.back = null;
+        thread.returnTo?.(place);
     }
 
     recordOf(row) {
@@ -71,6 +93,14 @@ class QuestionsPanel extends Component {
         this.list = useChatQuestions(this.props.channel.id);
         this.list.load({ fresh: true });
         this.markup = markup;
+        this.ui = useService("ui");
+    }
+
+    showInChat(row) {
+        this.list.showInChat(this.props.channel.thread, row);
+        if (this.ui.isSmall) {
+            this.props.close?.();
+        }
     }
 }
 
@@ -101,6 +131,22 @@ registerThreadAction(ACTION, {
     sequenceGroup: 10,
 });
 
+registerThreadAction("launchplane-chat-list", {
+    condition: ({ channel, owner }) => channel?.is_seat_chat && owner.isDiscussContent && !owner.ui.isSmall,
+    icon: ({ store }) => (store.discuss.hides_chat_list ? "left_panel_open" : "left_panel_close"),
+    name: ({ store }) => (store.discuss.hides_chat_list ? _t("Show chats") : _t("Hide chats")),
+    onSelected: ({ store }) => (store.discuss.hides_chat_list = !store.discuss.hides_chat_list),
+    sequence: 1,
+    sequenceGroup: 10,
+});
+
+patch(DiscussApp.prototype, {
+    setup() {
+        super.setup(...arguments);
+        this.hides_chat_list = this.localStorage(false);
+    },
+});
+
 function openQuestions(owner) {
     owner.threadActions.actions.find((action) => action.id === ACTION)?.actionPanelOpen();
 }
@@ -109,6 +155,9 @@ patch(DiscussChannel.prototype, {
     setup() {
         super.setup(...arguments);
         this.is_seat_chat = false;
+    },
+    get allowCalls() {
+        return super.allowCalls && !this.is_seat_chat;
     },
 });
 
@@ -125,6 +174,7 @@ patch(DiscussContent.prototype, {
 Object.assign(ChatWindow.components, { QuestionsBar });
 patch(ChatWindow.prototype, {
     openQuestions() {
+        lists.get(this.channel.id).remember(this.channel.thread);
         openQuestions(this);
     },
 });
