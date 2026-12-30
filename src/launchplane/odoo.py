@@ -978,6 +978,10 @@ ODOO
     def without_anonymization(self) -> Self:
         return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}})})
 
+    # What a product declares is about the columns of its newest build, which an earlier build may not have or may still use.
+    def without_declarations(self) -> Self:
+        return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}, "retired_columns": {}})})
+
     @property
     def scrub(self) -> tuple[str, ...]:
         neutralize = shlex.join((SERVER, "neutralize", f"--addons-path={self.addon_paths}", "-d", DATABASE_NAME))
