@@ -1,3 +1,4 @@
+import os
 import re
 import secrets
 import uuid
@@ -26,8 +27,19 @@ SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
 LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 
+def is_routine_lane(lane: str) -> bool:
+    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
+
+
 def site_lane(lane: str) -> str:
     return {"production": "prod", "testing": "testing"}.get(lane, "preview")
+
+
+def is_test_copy() -> bool:
+    return os.environ.get(SITE_LANE_VARIABLE) in ("testing", "preview")
+
+
+TEST_COPY_ONLY: Final = "This is a test copy. It can't look at or change a site."
 
 
 def events_port_for(http_port: int) -> int:

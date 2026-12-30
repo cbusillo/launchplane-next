@@ -20,7 +20,6 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 
 import launchplane.git_host as git_host
-from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
 from launchplane.git_host import EventSource, GitHostError, PreviewChange, PreviewChanges, Publication
@@ -71,7 +70,7 @@ class SourceWake(models.Model):
 
 def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publisher] | None:
     matches: list[tuple[Product, Publisher]] = []
-    for product in records(env, Product).search([("name", "!=", CONTROL_PRODUCT)]):
+    for product in records(env, Product).search([]):
         source = RequestStore.description(product).publishing_source
         if source and source.repository == repository:
             matches.append((product, source))
@@ -432,7 +431,7 @@ def was_just_edited(product: Product) -> bool:
 
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
     with registry.cursor() as cr:
-        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
+        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([]).ids
     for number in products:
         if stopped.is_set():
             return

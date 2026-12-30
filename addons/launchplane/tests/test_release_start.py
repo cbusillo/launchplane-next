@@ -543,6 +543,7 @@ class TestReleaseStart(HttpCase):
             store.set_testing_hold(self.env, self.site, True)
             shown["on hold"] = self._not_ready(self.site)
             store.set_testing_hold(self.env, self.site, False)
+            self.assertEqual(self._not_ready(self.site), shown["not there yet"], "The page repeats a refusal from the hold.")
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)
             with patch.object(requests, "executor_running", return_value=True):

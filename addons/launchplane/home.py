@@ -25,9 +25,9 @@ from psycopg2.errors import QueryCanceled
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
-from launchplane.down_alert import confirm_outcome, post_notice, production_notice
+from launchplane.down_alert import confirm_outcome, eastern_time, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
-from launchplane.instance import InstanceState, background_service_container_of, web_address_of
+from launchplane.instance import InstanceState, background_service_container_of, is_test_copy, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
@@ -896,6 +896,34 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     }
 
 
+def copied_state(check: PublicCheck | None) -> str:
+    if not check or not check.observed or check.outcome == Outcome.STUCK:
+        return "Not checked when copied"
+    seen = "Up" if check.outcome == Outcome.HEALTHY else "Down"
+    return f"{seen} when copied, {eastern_time(check.observed.replace(tzinfo=UTC), datetime.now(UTC), show_date=True)}"
+
+
+# A copy asks no server, so nothing on it may look checked.
+def copied_row(row: dict[str, Any], check: PublicCheck | None) -> dict[str, Any]:
+    unread = {"label": "", "reason": "", "checked": None, "observed": None}
+    live = unread | ({"label": copied_state(check)} if row["production"]["label"] else {})
+    return row | {
+        "testing": row["testing"] | unread,
+        "production": row["production"] | live,
+        "previews": [card | unread for card in row["previews"]],
+        "preview": row["preview"] | unread,
+        "backup_status": "",
+    }
+
+
+# The live site looks at its sites every minute, so its last look is when this copy was taken.
+def copied_home(products: Product, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    checks = latest_public_checks(products.env, products.ids)
+    looks = [check.observed for check in checks.values() if check.observed]
+    copied = eastern_time(max(looks).replace(tzinfo=UTC), datetime.now(UTC), show_date=True) if looks else ""
+    return {"rows": [copied_row(row, checks.get(row["id"])) for row in rows], "copied": copied, "hosts": []}
+
+
 def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
     at = datetime.now(UTC)
     status = read_status(binding, at)
@@ -1242,7 +1270,14 @@ class HomeProduct(models.Model):
         incidents = open_incidents(self.env, products.ids)
         holds = product_holds(products)
         waits = product_waits(products) if is_director_session(self.env) else {}
-        return {
+        rows = home_rows(products, None, Observed(pending=True))
+        shown: dict[str, Any]
+        if is_test_copy():
+            shown = copied_home(products, rows)
+        else:
+            hosts = inventory.inventory_hosts(self.env, visible_products(self.env))
+            shown = {"rows": rows, "copied": "", "hosts": [host.ids[0] for host in hosts]}
+        return shown | {
             "rows": [
                 row
                 | {
@@ -1251,9 +1286,8 @@ class HomeProduct(models.Model):
                     "holds": holds[row["id"]],
                     "waits": waits.get(row["id"], {}),
                 }
-                for row in home_rows(products, None, Observed(pending=True))
+                for row in shown["rows"]
             ],
-            "hosts": [host.ids[0] for host in inventory.inventory_hosts(self.env, visible_products(self.env))],
             "canEndHolds": is_director_session(self.env),
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,

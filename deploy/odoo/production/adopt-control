@@ -93,9 +93,10 @@ driver open "$build"
     refuse "The private route does not answer for $revision. The site stays on Back soon."
 render_control_door "$PWD" > "$before/adopted-door.conf"
 use_door "$before/adopted-door.conf"
-install -m 0644 production/launchplane-control-move.service /etc/systemd/system/
+install -m 0644 production/launchplane-control-{move.service,source.service,source.timer} /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable launchplane-control-move.service
+systemctl enable --now launchplane-control-source.timer
 rm -f private/release-status/bed-pass-refused
 rm "$closed"
 if ! door_answers_for "$revision"; then

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from threading import Event
 from typing import cast
+from urllib.parse import urljoin
 
 from docker.errors import DockerException
 from githubkit.exception import GitHubException
@@ -20,7 +21,7 @@ from pydantic import HttpUrl, ValidationError
 from launchplane.act import Proxy, Stopped
 from launchplane.container_host import ContainerHost, PreviewRoom
 from launchplane.docker_answers import ContainerHostError
-from launchplane.git_host import GitHostError, publish_preview_comment, published_build
+from launchplane.git_host import CannotComment, GitHostError, publish_preview_comment, published_build
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
 from launchplane.judge import Work
 from launchplane.power import UNLIMITED_START_MIB
@@ -302,6 +303,8 @@ def send_preview_comments(stopped: Event, published: CommentReceipts, comments: 
                 continue
             if publish_preview_comment(*key, body, create=bool(observed.build)):
                 published[key] = body, None
+        except CannotComment:
+            published[key] = body, None
         except GitHostError, GitHubException, ValueError, OSError:
             _logger.warning("Could not update the preview comment for %s#%s. The lane worker will retry.", *key)
     for key in published.keys() - comments.keys():
@@ -469,11 +472,12 @@ class PreviewEntry(http.Controller):
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
-        from .merges import client_review, note_title, read_preview, review_note
+        from .merges import client_review, note_title, page_to_look_at, read_preview, review_note
 
         preview = read_preview(current.env, row, number)
         if preview.build:
-            return http.request.redirect(public_lane_url(preview.address), local=False)  # pyright: ignore[reportUnknownMemberType]
+            page = urljoin(public_lane_url(preview.address), page_to_look_at(row, number))
+            return http.request.redirect(page, local=False)  # pyright: ignore[reportUnknownMemberType]
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
         pending = pending_preview_move(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]

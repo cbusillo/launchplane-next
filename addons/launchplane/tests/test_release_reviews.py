@@ -56,7 +56,8 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlRelease, ControlResult, move_control_release
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import RELEASES_ITSELF
+from launchplane.control_release import RELEASES_ITSELF, TESTING_COPIES
+from launchplane.control_source import ControlSource
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, ReplicaDamaged, data_sets_from
 from launchplane.guest_backup import (
     OTHER_BACKUP,
@@ -4924,6 +4925,54 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.store.eligible_replica(registration, [self.snapshot, healthy]), healthy)
         self.assertIsNone(self.store.replica_to_recheck(registration, [self.snapshot], datetime.now(UTC) + timedelta(minutes=1)))
 
+    def test_testing_copies_launchplanes_own_data_only_while_no_release_of_it_runs(self) -> None:
+        original = self._serving_control()
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        lanes.scratch.system_information.return_value = {"ID": "test-server"}  # pyright: ignore[reportAttributeAccessIssue]
+        guest = Mock()
+        now = datetime.now(UTC)
+        source = ControlSource(
+            checked_at=now,
+            valid_until=now + timedelta(minutes=5),
+            docker="own-server",
+            hostname="launchplane",
+            filesystem="/dev/data",
+            serving=original,
+        )
+        with (
+            patch.object(self_move, "read_control_source", return_value=source) as read,
+            patch.object(self_move, "control_backup", return_value=guest),
+        ):
+            self.assertEqual(lanes.production_for_testing(CONTROL_PRODUCT), original)
+            with lanes.production_pbs(CONTROL_PRODUCT) as opened:
+                self.assertEqual(opened, guest)
+            guest.bind_data_volume.assert_called_once_with(source.filesystem)
+            read.return_value = source.model_copy(update={"docker": "test-server"})
+            with cast(TestCase, self).assertRaises(RefreshWaiting), lanes.production_pbs(CONTROL_PRODUCT):
+                pass
+            read.return_value = None
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.production_for_testing(CONTROL_PRODUCT)
+
+            read.return_value = source
+            with (
+                patch.object(control_request, "try_lane_turn", return_value=False),
+                cast(TestCase, self).assertRaisesRegex(RefreshWaiting, escape(TESTING_COPIES)),
+            ):
+                control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+            control_request.begin_control_request(self.store, self.env, original, BUILD, 22)
+            with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "updating itself"):
+                lanes.production_for_testing(CONTROL_PRODUCT)
+
+    def test_launchplanes_testing_and_previews_are_asked_for_like_any_other(self) -> None:
+        self._serving_control()
+        release = Asked(product=CONTROL_PRODUCT, lane="testing", work=Work.MOVE, build=BUILD, release_changes="New")
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(RELEASES_ITSELF)):
+            self.store.admit(release, self.env.uid, "own release")
+        for lane in ("testing", "preview-5"):
+            asked = Asked(product=CONTROL_PRODUCT, lane=lane, work=Work.RETIRE)
+            self.assertEqual(self.store.admit(asked, self.env.uid, lane).lane, lane)
+
     def test_refresh_ends_after_its_own_archive_fails_but_can_use_another_checked_copy(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "damaged")
         failed = replace(
@@ -5485,6 +5534,29 @@ class TestReleaseReviews(HttpCase):
         ):
             reading.return_value.lane.return_value = LaneReading(self.proof.product, "testing", route)
             lanes.preview_source(self.proof.product)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
+
+    def test_a_preview_waits_while_testing_has_work_in_hand_and_nothing_to_copy(self) -> None:
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        product = self.proof.product
+        switching = LaneReading(product, "testing", LaneRoute(LoadedRoute("gone", RouteStatus.ENABLED), None))
+        asked = Asked(product=product, lane="testing", build=BUILD, work=Work.MOVE)
+        row = records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, "busy").id)
+
+        def ends_meanwhile(_scope: act.Scope) -> Mock:
+            row.write({"stands": Stands.DONE})
+            self.env.flush_all()
+            return Mock(lane=Mock(return_value=switching))
+
+        with (
+            patch("odoo.addons.launchplane.hosts.lane_host", return_value=None),
+            patch.object(lanes, "read", side_effect=ends_meanwhile),
+        ):
+            # Odoo's own version would undo the end of the request.
+            with TestCase.assertRaises(self, RefreshWaiting):
+                lanes.preview_source(product)
+            with cast(TestCase, self).assertRaises(Stopped) as stopped:
+                lanes.preview_source(product)
         self.assertNotIsInstance(stopped.exception, act.Waiting)
 
     def test_preview_holds_testing_only_while_copying_its_files(self) -> None:

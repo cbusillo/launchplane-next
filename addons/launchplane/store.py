@@ -21,7 +21,7 @@ from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, Proxy, ReleaseRecov
 from launchplane.adoption import Adoption
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, position_at_switch
-from launchplane.control_release import CONTROL_ACTOR, RELEASES_ITSELF, is_control, is_own_production
+from launchplane.control_release import CONTROL_ACTOR, is_own_production
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
@@ -114,6 +114,7 @@ from .requests import (
     is_routine_lane,
     is_unopened_release,
     keeps_crashing,
+    last_settings_request,
     readable_links,
     records,
     release_bound,
@@ -176,6 +177,8 @@ def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -
     lanes = records(env, LaneRegistration)
     if not keep:
         lanes = lanes.sudo()
+        # It may be about this hold. The next look at main saves a new one if something else is in the way.
+        product.sudo()["testing_refused"] = False
     # noinspection PyProtectedMember
     return lanes._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
 
@@ -420,8 +423,7 @@ class EventAdmission:
 def event_lane_allowed(asked: Asked) -> bool:
     preview = bool(PREVIEW.fullmatch(asked.lane))
     return (
-        asked.product != CONTROL_PRODUCT
-        and is_routine_lane(asked.lane)
+        is_routine_lane(asked.lane)
         and len(asked.lane) <= 31
         and (asked.work == Work.MOVE or (preview and asked.work == Work.RETIRE))
         and all(
@@ -471,7 +473,7 @@ def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *
 
 
 def check_publisher(asked: Asked, description: Product, source: Publisher | None) -> None:
-    if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
+    if asked.work is Work.MOVE:
         build_request = description.named_build(asked.product, asked.build, asked.run)
         if isinstance(build_request, Stop):
             raise NotABuild(build_request.reason)
@@ -685,7 +687,7 @@ def check_event(
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
-    if product == CONTROL_PRODUCT or not PREVIEW.fullmatch(lane):
+    if not PREVIEW.fullmatch(lane):
         raise Refused("Only numbered previews can reopen from source events.")
     registration = RequestStore.registration(env, product, product_id)
     lock_lane(env, product, lane)
@@ -1532,7 +1534,7 @@ class RequestStore:
             try:
                 settings = self.move_settings(request)
                 sizing = settings if works_on_a_copy(str(request.work)) else request["applied_settings"] or {}
-                return description.with_testing_settings(settings).with_lane_size(sizing)
+                return description.with_lane_settings(str(request.lane), settings).with_lane_size(sizing)
             except ValueError as error:
                 raise ProductError(str(error)) from error
 
@@ -1742,8 +1744,6 @@ class RequestStore:
         agent: bool = False,
         shown_build: str | None = None,
     ) -> Request:
-        if is_control(asked.product, asked.lane):
-            raise Refused(RELEASES_ITSELF)
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
@@ -1986,6 +1986,8 @@ class RequestStore:
             registration.placement_only = False
         settings: dict[str, object] = registration["settings"] or {}
         sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
+        if PREVIEW.fullmatch(asked.lane) and asked.work == Work.MOVE:
+            sizing |= self.preview_sign_in(product, description)
         return records(env, MoveRequest).create(
             asked.model_dump(mode="json")
             | {
@@ -2008,6 +2010,15 @@ class RequestStore:
                 else {},
             }
         )
+
+    # Whoever may sign in to Testing as it runs now may sign in to a preview made now.
+    @staticmethod
+    def preview_sign_in(product: ProductRecord, description: Product) -> dict[str, object]:
+        lanes = records(product.env, LaneRegistration)
+        testing = lanes.search([("product_id", "=", product.id), ("name", "=", "testing")], limit=1)
+        if not testing or description.odoo is None:
+            return {}
+        return description.odoo.testing.preview_sign_in(last_settings_request(testing)["applied_settings"] or {})
 
     def matches_host(self, assigned: int | bool) -> bool:
         return assigned == (self.host_id or False) or (self.default and assigned is False)

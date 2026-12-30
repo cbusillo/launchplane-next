@@ -13,6 +13,7 @@ from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
+from launchplane.instance import is_test_copy
 
 from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
@@ -108,7 +109,8 @@ class Users(models.Model):
         return super().auth_oauth(provider, params)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
     def _authentik_published_keys(self, url: str) -> object:
-        if production_id(self.env, "provider"):
+        # A copy signs in through its own application, and the token must already name that one.
+        if production_id(self.env, "provider") and not is_test_copy():
             parameters = cast(Configuration, cast(object, self.env["ir.config_parameter"].sudo()))
             issuer = parameters.get_str("launchplane.production_issuer")
             if not issuer or url != f"{issuer}jwks/":

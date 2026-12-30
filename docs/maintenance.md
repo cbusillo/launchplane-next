@@ -48,7 +48,7 @@ Docker sends each container its image's stop signal and kills it after 30 s, or 
 2. Start the database server and wait up to 60 s until it accepts connections. A missing part of the data set is made again as a [move](data-sets.md#a-move-with-data) makes it.
 3. Start the web part.
 4. Check the web part as a move checks a new instance, while the web address still shows the back soon page.
-5. Start the background service and watch it stay up 3 s. One read as running for less is watched too, whoever started it.
+5. Start the background service and watch it stay up 3 s. A missing one is made again when the product still has the settings the web part was made with. One read as running for less is watched too, whoever started it.
 6. Remove every [login](data-sets.md#logins) no container holds.
 7. Ask the gate to put the route to the web part in place of the route to the back soon page exactly as it was just read, and wait until the proxy has loaded it.
 8. Answer.
@@ -71,7 +71,8 @@ It stops with `503`, leaving the back soon page, when:
 - the lane has no instance or more than one, so there is no telling which received visitors. Retire the lane and move it to a build again; its data set is kept;
 - the data set has a fault a move would also stop for;
 - the web part passed its check and is attached or mounted where it must not be;
-- the background service is missing, doubled, of another build, or attached or mounted where it must not be;
+- the background service is missing and the product's settings have changed since the web part was made;
+- the background service is doubled, of another build, or attached or mounted where it must not be;
 - anything else is found about the instance or its data set once everything runs.
 
 Logins that could not be read do not keep the back soon page: the lane comes back, and the answer lists the server in `logins_not_read`.
