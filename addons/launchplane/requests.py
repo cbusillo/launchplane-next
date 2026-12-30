@@ -16,7 +16,7 @@ from launchplane.control_release import RELEASES_ITSELF
 from launchplane.down_alert import EASTERN
 from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
-from launchplane.instance import Verdict, new_generation
+from launchplane.instance import TEST_COPY_ONLY, Verdict, is_test_copy, new_generation
 from launchplane.judge import Work
 from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
@@ -297,6 +297,8 @@ class MoveRequest(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        if is_test_copy():
+            raise UserError(TEST_COPY_ONLY)
         releasing = self.env.context.get("self_release") is SELF_RELEASE  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         own = any((vals.get("product"), vals.get("lane")) == (CONTROL_PRODUCT, "production") for vals in vals_list)
         if own and not releasing:
