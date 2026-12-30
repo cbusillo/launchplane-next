@@ -24,9 +24,7 @@ from .description import product_description
 from .holds import product_holds
 from .home import (
     NEEDS_YOU,
-    PAUSED_CHECK,
     SHOWS_BACK_SOON,
-    WORK_UNDER_WAY,
     HomeProduct,
     copied_at,
     describe_backup,
@@ -234,7 +232,7 @@ class Site(models.Model):
         restarted = self._last_restart().ended_at
         if isinstance(restarted, datetime) and row.observed < restarted:
             return "Checking…"
-        known = {PAUSED_CHECK: "Back soon", SHOWS_BACK_SOON: "Back soon", WORK_UNDER_WAY: "Updating", NEEDS_YOU: "Needs you"}
+        known = {SHOWS_BACK_SOON: "Back soon", NEEDS_YOU: "Needs you"}
         state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome)) or known.get(str(row.reason), "Can't tell")
         return f"{state} · Checked {at}"
 

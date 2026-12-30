@@ -15,6 +15,7 @@ from launchplane.guest_backup import Archive, Verification
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
+from ..home import PAUSED_CHECK, WORK_UNDER_WAY
 from ..reports import LIVE, PRELAUNCH
 from ..requests import LaneRegistration, records
 from . import test_home
@@ -77,9 +78,13 @@ class TestSites(TransactionCase):
             up = row["site_check"].split()[0]
             check.write({"outcome": Outcome.STUCK, "reason": "Server didn't answer."})
             unread = site._last_check()
-            for reason in (self.sites.PAUSED_CHECK, self.sites.SHOWS_BACK_SOON, self.sites.WORK_UNDER_WAY, self.sites.NEEDS_YOU):
+            for reason in (self.sites.SHOWS_BACK_SOON, self.sites.NEEDS_YOU):
                 check.reason = reason
-                self.assertNotEqual(site._last_check(), unread, reason)
+                self.assertIn(site._last_check().partition(" ·")[0], reason)
+            # A paused site shows visitors nothing, and a restart is no update.
+            for reason in (PAUSED_CHECK, WORK_UNDER_WAY):
+                check.reason = reason
+                self.assertEqual(site._last_check(), unread)
             check.outcome = Outcome.HEALTHY
             check.observed = self.now - timedelta(days=1)
             self.assertNotIn(up, site._last_check())
