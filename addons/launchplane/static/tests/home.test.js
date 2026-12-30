@@ -185,7 +185,7 @@ test("Home records another look when a tab is visible again for ten seconds", as
     setHidden(true);
     await tick(55_000);
     setHidden(false);
-    await tick(63_000);
+    await tick(64_000);
     expect(looks).toBe(1);
     await tick(66_000);
     expect(looks).toBe(2);

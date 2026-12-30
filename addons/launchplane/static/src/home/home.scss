@@ -18,6 +18,7 @@
     .lp_home_tiles { display: grid !important; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 12px; }
 
     .lp_home_tile {
+        container-type: inline-size;
         padding: 16px;
         border: 1px solid var(--lp-border);
         border-radius: $lp-card-radius;
@@ -25,7 +26,7 @@
 
         &[aria-pressed="true"] { border-color: var(--lp-link); background: var(--lp-nav-on); }
         .small { display: block; margin-bottom: 4px; color: var(--lp-muted); font-size: 12px; line-height: 14px; }
-        .h2 { color: var(--lp-strong); font: 600 28px / 36px $lp-heading-font; }
+        .h2 { display: block; color: var(--lp-strong); font: 600 clamp(13px, 11cqi, 28px) / 36px $lp-heading-font; white-space: nowrap; }
     }
 
     .lp_home_grid {
@@ -57,7 +58,8 @@
         > summary { list-style: none; cursor: pointer; }
         > summary::-webkit-details-marker { display: none; }
         // The open form shows the same hold with the same button.
-        &:has(.o_form_view) .lp_home_hold { display: none; }
+        &:has(.o_form_view [name="site_hold"]) .lp_home_hold[data-lane="production"],
+        &:has(.o_form_view [name="site_testing_hold"]) .lp_home_hold[data-lane="testing"] { display: none; }
     }
 
     .o_kanban_record:nth-last-child(1 of :not(.o_kanban_ghost)) .lp_home_product {
@@ -87,7 +89,7 @@
     summary .rounded-pill { min-width: 40px; }
     .lp_home_reading { display: flex; align-items: baseline; gap: 6px; max-width: 100%; }
     .lp_home_what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .badge + .lp_home_reading .lp_home_what { white-space: normal; }
+    .badge + .lp_home_reading .lp_home_what, .lp_home_what:has(+ .lp_home_age:empty) { white-space: normal; }
     .lp_home_what:empty, .lp_home_age:empty { display: none; }
     .lp_home_age { flex: none; white-space: nowrap; }
 
@@ -149,6 +151,10 @@
 
             &[data-place="0"] { border-color: var(--lp-red-line); background: var(--lp-card); }
         }
+
+        [data-column="Live site"] { order: 1; }
+        [data-column="Testing"] { order: 2; }
+        [data-column="Preview"] { order: 3; }
 
         .lp_home_cell {
             grid-template-columns: 80px 1fr auto;
