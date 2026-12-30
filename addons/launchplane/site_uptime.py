@@ -130,8 +130,7 @@ class SiteUptime(models.Model):
         if request and current.session.uid != self.env.uid:
             return shown
         now = (copied_at(self.env) or datetime.now(UTC)).replace(tzinfo=None)
-        # Whoever may open Home sees these, also the watch viewer, who can't read the records.
-        live = records(self.env(su=True), Product).search([("production_use", "=", LIVE)])
+        live = records(self.env, Product).search([("production_use", "=", LIVE)])
         spans = week_spans(self.env, live.ids, now - WEEK)
         for row in shown["rows"]:
             if share := percent(seen := spans.get(row["id"], []), now):

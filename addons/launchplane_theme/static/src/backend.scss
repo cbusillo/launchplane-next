@@ -42,3 +42,8 @@
         @include lp-primary-action;
     }
 }
+
+// Ours says a page is a copy. Odoo's bar stays where ours isn't, as on the sign-in page.
+.o_web_client:has(.environment-banner) #oe_neutralize_banner {
+    display: none !important;
+}

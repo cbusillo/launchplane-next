@@ -88,6 +88,8 @@
     summary .badge { padding: 0 8px; font-size: 12px; font-weight: 600; line-height: 22px; }
     summary .rounded-pill { min-width: 40px; }
     .lp_home_reading { display: flex; align-items: baseline; gap: 6px; width: 100%; }
+    // On an iPad the time goes under the words rather than over them.
+    @include media-breakpoint-between(md, xl) { .lp_home_reading { flex-wrap: wrap; row-gap: 0; } }
     .lp_home_what, .lp_home_reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     // The name gives way before the reason does.
     .lp_home_reason { flex: none; max-width: calc(100% - 84px); }
@@ -97,8 +99,12 @@
     .lp_home_what:empty, .lp_home_reason:empty, .lp_home_age:empty { display: none; }
     .lp_home_age { flex: none; white-space: nowrap; }
 
-    @include media-breakpoint-up(md) { .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; } }
-    .lp_home_week { position: absolute; inset: calc(50% - 13px) 0 auto auto; color: var(--lp-idle) !important; }
+    .lp_home_week { color: var(--lp-idle) !important; }
+    // Below this there is no room beside the words, so the line goes under them.
+    @media (min-width: 1100px) {
+        .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; }
+        .lp_home_week { position: absolute; inset: calc(50% - 13px) 0 auto auto; }
+    }
     .lp_home_week.text-success { color: var(--lp-green) !important; }
     .lp_home_week.text-danger { color: var(--lp-red) !important; }
 

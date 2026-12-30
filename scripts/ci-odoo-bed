@@ -16,7 +16,7 @@ control=lp-tb300
 scratch=lp-tb300-host
 # A live site with a database keeps Testing on another server.
 second=
-if grep -q test_bed_stuck_site "$out/reports.args"; then second=lp-tb302-host; fi
+if grep -qE "test_bed_(stuck_site|home)" "$out/reports.args"; then second=lp-tb302-host; fi
 mirror=launchplane-hosted-image-mirror
 started=$SECONDS
 cleanup() {
