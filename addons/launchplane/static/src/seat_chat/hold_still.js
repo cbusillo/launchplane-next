@@ -12,7 +12,7 @@ function isSeatChat(thread) {
 // only what was just sent and the first reply to it, and never while something is being typed.
 patch(Thread.prototype, {
     placeInView() {
-        const top = this.scrollableRef().getBoundingClientRect().top;
+        const top = this.scrollableRef()?.getBoundingClientRect().top;
         for (const message of this.props.thread.messages) {
             const shown = this.messageRefs.get(message.id)?.()?.getBoundingClientRect();
             if (shown && shown.bottom > top) {
@@ -99,7 +99,7 @@ patch(Thread.prototype, {
     onScroll() {
         super.onScroll(...arguments);
         const { thread } = this.props;
-        if (!isSeatChat(thread) || !this.isAtBottom || this.following === MY_LINE) {
+        if (!isSeatChat(thread) || !this.isAtBottom || thread.loadNewer || this.following === MY_LINE) {
             return;
         }
         this.firstUnread = undefined;

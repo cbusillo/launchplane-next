@@ -74,6 +74,12 @@ class TestSeatAnswers(TransactionCase):
             with self.subTest(text=text):
                 self.assertEqual(answers_if_nothing_else(text, waiting, [*waiting, 178]), expected)
 
+    def test_short_digits_that_are_also_a_whole_number_settle_only_with_the_q(self) -> None:
+        waiting = {7: ["Yes"], 789: ["Yes"], 1789: ["Yes"], 1007: ["Yes"]}
+        for text, expected in {"789 yes": {}, "Q789 yes": {789: "Yes"}, "1789 yes": {1789: "Yes"}, "007 yes": {1007: "Yes"}}.items():
+            with self.subTest(text=text):
+                self.assertEqual(answers_if_nothing_else(text, waiting), expected)
+
 
 class TestSeatChat(TransactionCase):
     def setUp(self) -> None:
@@ -91,7 +97,7 @@ class TestSeatChat(TransactionCase):
 
     def _asks(self, text: str, *subjects: str) -> list[int]:
         numbers = [self._ask(question(subject)) for subject in subjects]
-        self._says(f"turn with {text}", "seat", text)
+        self._says(f"turn with {text}", "seat", " ".join([text, *(f"Q{number}" for number in numbers)]))
         return numbers
 
     def _signed_in(self) -> AbstractContextManager[object]:
@@ -145,7 +151,10 @@ class TestSeatChat(TransactionCase):
         news = self.chat.message_ids[:1]
         self._writes("Yes", parent_id=news.id)
         self.assertEqual(self._answers(), {})
-        self._says("later", "seat", "Paint it?")
+        self._says("mentioned", "seat", "I might ask: Paint it?")
+        self._writes(f"{paint} yes")
+        self.assertEqual(self._answers(), {})
+        self._says("later", "seat", f"Q{paint}: Paint it?")
         self._writes(f"{paint} yes")
         self.assertEqual(self._answers(), {paint: "Yes"})
 
@@ -225,7 +234,7 @@ class TestSeatChat(TransactionCase):
         older = self._question(paint)["current_id"]
         choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
         blue = self._ask(question("Paint it blue?", choices=choices, replaces_id=older.id, replaces_why="The green ran out."))
-        self._says("later", "seat", "Paint it blue?")
+        self._says("later", "seat", f"Q{blue}: Paint it blue?")
         self._writes(f"{blue} yes")
         self.assertEqual(self._answers(), {paint: "Yes"})
 

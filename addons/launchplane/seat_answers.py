@@ -1,19 +1,18 @@
 import re
 from collections.abc import Collection, Mapping, Sequence
 
-NUMBER = re.compile(r"[q#]?(\d+)[\s.:)]+")
+NUMBER = re.compile(r"([q#]?)(\d+)[\s.:)]+")
 BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+)?(?=[q#]?\d|$)")
 ENDS = re.compile(r"$|[\s,;.!]")
-
 
 ENOUGH_DIGITS = 3
 
 
-def question_meant(typed: str, waiting: Collection[int], every: Collection[int]) -> int | None:
-    if (number := int(typed)) in every:
-        return number if number in waiting else None
-    endings = [each for each in waiting if str(each).endswith(typed)] if len(typed) >= ENOUGH_DIGITS else []
-    return endings[0] if len(endings) == 1 else None
+def question_meant(typed: str, waiting: Collection[int], every: Collection[int], *, in_full: bool) -> int | None:
+    named = {each for each in every if str(each) == typed}
+    if not (in_full and named) and len(typed) >= ENOUGH_DIGITS:
+        named |= {each for each in waiting if str(each).endswith(typed)}
+    return next(iter(named)) if len(named) == 1 and named <= set(waiting) else None
 
 
 def answers_if_nothing_else(text: str, choices: Mapping[int, Sequence[str]], every: Collection[int] = ()) -> dict[int, str]:
@@ -21,7 +20,7 @@ def answers_if_nothing_else(text: str, choices: Mapping[int, Sequence[str]], eve
     found: dict[int, str] = {}
     while rest:
         number = NUMBER.match(rest)
-        asked = question_meant(number[1], choices, every or choices) if number else None
+        asked = question_meant(number[2], choices, every or choices, in_full=bool(number[1])) if number else None
         if not number or asked is None or asked in found:
             return {}
         rest = rest[number.end() :]

@@ -38,16 +38,15 @@ class ChatQuestions {
     }
 
     remember(thread) {
-        if (!this.state.back?.from) {
-            this.state.back = { place: thread.placeInView?.(), from: null };
+        const place = !this.state.back?.from && thread.placeInView?.();
+        if (place) {
+            this.state.back = { place, from: null };
         }
     }
 
     showInChat(thread, row) {
-        if (!this.state.back) {
-            this.remember(thread);
-        }
-        this.state.back.from = row.id;
+        this.remember(thread);
+        this.state.back = { place: this.state.back?.place, from: row.id };
         thread.highlightMessage = thread.store["mail.message"].insert({ id: row.chat_message_id.id });
     }
 
@@ -91,9 +90,13 @@ class QuestionsPanel extends Component {
     setup() {
         this.props = useProps({ channel: t.object(), close: t.function().optional() });
         this.list = useChatQuestions(this.props.channel.id);
-        this.list.load({ fresh: true });
         this.markup = markup;
         this.ui = useService("ui");
+        if (!this.ui.isSmall) {
+            this.list.state.back = null;
+        }
+        this.list.remember(this.props.channel.thread);
+        this.list.load({ fresh: true });
     }
 
     showInChat(row) {
@@ -174,7 +177,6 @@ patch(DiscussContent.prototype, {
 Object.assign(ChatWindow.components, { QuestionsBar });
 patch(ChatWindow.prototype, {
     openQuestions() {
-        lists.get(this.channel.id).remember(this.channel.thread);
         openQuestions(this);
     },
 });

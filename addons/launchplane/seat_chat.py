@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable
 from datetime import UTC
 from hashlib import sha256
@@ -181,7 +182,9 @@ class SeatChat(models.Model):
         message = self._post_for(author, entry.text)
         turn = self._keep(message, "claude_code", session, entry)
         if not by_director:
-            shown = self._questions(("chat_message_id", "=", False)).filtered(lambda row: row["subject"] in entry.text)
+            shown = self._questions(("chat_message_id", "=", False)).filtered(
+                lambda row: row["subject"] in entry.text and bool(re.search(rf"\bQ{row.ids[0]}\b", entry.text))
+            )
             shown.write({"chat_message_id": message.id})
             cast(Any, shown)._show_change_in_chat()
             return
