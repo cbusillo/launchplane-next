@@ -351,7 +351,7 @@ def remove_data_set(folder: Path, owner: str) -> None:
         if mount_info(path):
             raise CopyError("The data set still has a mounted filesystem.")
     receipt = folder / "merge.json"
-    if kind_of(receipt) == "file" and not json.loads(receipt.read_text())["finished"]:
+    if kind_of(receipt) is not None and not json.loads(receipt.read_text())["finished"]:
         raise CopyError("The data set still has a merge to finish.")
     remove(folder)
 
@@ -407,7 +407,7 @@ def copy_state(overlay: Overlay) -> str:
 
 def discard_native(overlay: Overlay) -> None:
     with overlay.locked():
-        if kind_of(overlay.attempt / "sealed") == "file":
+        if kind_of(overlay.attempt / "sealed") is not None:
             raise CopyError("The merge has started and must finish before using the base.")
         for part in parts_of(overlay):
             if kind_of(part.receipt) is not None and json.loads(part.receipt.read_text())["finished"]:
@@ -718,7 +718,7 @@ def operate_folder(command: str, directory: Path, source: str, destination: str,
             require_owner(folder, owner)
             (folder / "keep").touch()
         case "kept", []:
-            print("yes" if kind_of(directory / source / "keep") == "file" else "no")  # noqa: T201 guest state
+            print("no" if kind_of(directory / source / "keep") is None else "yes")  # noqa: T201 guest state
         case _:
             raise CopyError("The data set command or its arguments are invalid.")
 
