@@ -107,7 +107,7 @@ The Director set the first four on December 26, 2026.
 
 Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and a blue dot marks a site with a finished update on any lane.
 
-For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
+For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
