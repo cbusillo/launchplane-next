@@ -39,6 +39,8 @@ def is_test_copy() -> bool:
     return os.environ.get(SITE_LANE_VARIABLE) in ("testing", "preview")
 
 
+# The kind of key a seat uses on a copy. A live site asks for another kind, so it never takes one of these.
+TEST_KEY: Final = "launchplane-copy"
 TEST_COPY_ONLY: Final = "This is a test copy. It can't look at or change a site."
 
 

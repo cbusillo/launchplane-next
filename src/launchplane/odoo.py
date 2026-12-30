@@ -5,7 +5,7 @@ from typing import Final, Self
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import DataSetUse, LaneBuild, Run
+from launchplane.instance import TEST_KEY, DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
 from launchplane.test_settings import (
     CREDENTIAL,
@@ -328,7 +328,7 @@ peoples_sign_in = {
 def check_model_credentials(credential, declarations=None, *, restored=True, parameter_problem=False):
     blocked = {"ir.config_parameter"} if parameter_problem else set()
     approved = approved_fields(declarations or {})
-    if env["res.users.apikeys"].sudo().search_count([], limit=1):
+    if env["res.users.apikeys"].sudo().search_count([("scope", "!=", TEST_KEY)], limit=1):
         blocked.add("res.users.apikeys")
     mapped = stored_model_columns()
     model_names = {}
@@ -378,7 +378,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
     if blocked:
         models = ", ".join(sorted(blocked))
         raise SystemExit(f"A credential field or unclassified column is still populated in {models} on the testing copy.")
-"""
+""".replace("TEST_KEY", repr(TEST_KEY))
 
 DATABASE_SCAN: Final = r"""
 import sys
@@ -530,7 +530,7 @@ if "website.visitor" in env:
 
 # Only credentials and transient delivery data are disposable on an existing testing copy.
 CLEAR_TEST_ACCESS: Final = """\
-env["res.users.apikeys"].sudo().search([])._remove()
+env["res.users.apikeys"].sudo().search([("scope", "!=", TEST_KEY)])._remove()
 if "auth.passkey.key" in env:
     env["auth.passkey.key"].sudo().search([]).unlink()
 if "mail.push.device" in env:
@@ -556,7 +556,7 @@ if ("bus_bus", "message") in columns:
 if ("mail_guest", "access_token") in columns:
     env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
 env.cr.commit()
-"""
+""".replace("TEST_KEY", repr(TEST_KEY))
 
 APPLY_TEST_SETTINGS: Final = """\
 parameters = env["ir.config_parameter"].sudo()
