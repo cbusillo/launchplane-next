@@ -223,6 +223,26 @@ class TestSessionAddress(HttpCase):
             line.unlink()
             self.assertEqual(answer("on"), 403)
 
+    def test_a_seat_copies_lines_only_into_its_own_conversation(self) -> None:
+        director(self.env)
+        expires = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1)
+        chats: dict[str, Any] = {}
+        replies: dict[str, int] = {}
+        for role in ("first", "second", "off"):
+            seat = person(self.env, role, "launchplane.group_agent")
+            if role != "off":
+                line: Any = records(self.env, SessionLine)._open_for(seat)  # pyright: ignore[reportPrivateUsage]
+                line._begin(Event(type="hello", session_id="same", session_epoch="one", session_kind="director"), "now")
+                chats[role] = line.chat_id
+            if role != "second":
+                keys: Any = self.env["res.users.apikeys"].with_user(seat)
+                headers = {"Authorization": f"Bearer {keys._generate('launchplane', 'seat', expires)}"}
+                event = {"type": "turn_complete", "session_id": "same", "session_epoch": "one", "assistant_message": role}
+                body = {"connection": "now", "event": event}
+                replies[role] = self.url_open("/agent-session/line", headers=headers, json=body).status_code  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(replies, {"first": 200, "off": 403})
+        self.assertEqual((len(chats["first"].message_ids), len(chats["second"].message_ids)), (1, 0))
+
     def test_a_client_that_is_not_a_browser_names_no_origin(self) -> None:
         headers = {
             "host": "example",

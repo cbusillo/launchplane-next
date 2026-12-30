@@ -139,10 +139,10 @@ class SessionLine(models.Model):
         typed = event.type == "user_message"
         text = event.assistant_message if event.type == "turn_complete" else event.message
         if text:
-            self._show(self._director() if typed else self["seat_id"], text, typed_in_the_terminal=typed)
+            self._show(self._director() if typed else self["seat_id"], without_secrets(text), typed_in_the_terminal=typed)
 
     def _show(self, author: models.BaseModel, text: str, *, typed_in_the_terminal: bool = False) -> None:
-        body = Markup('<span style="white-space: pre-wrap">%s</span>') % without_secrets(text)
+        body = Markup('<span style="white-space: pre-wrap">%s</span>') % text
         if typed_in_the_terminal:
             # noinspection PyProtectedMember
             body += Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal")  # pyright: ignore[reportUnknownMemberType]

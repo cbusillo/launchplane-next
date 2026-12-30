@@ -3,10 +3,12 @@ import logging
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
+from http import HTTPStatus
 from threading import Lock, Thread
 from typing import Any
 from uuid import uuid4
 
+import requests
 from odoo import api, http
 from odoo.addons.bus.bus_dispatcher import dispatch
 from odoo.addons.bus.models.bus import channel_with_db  # pyright: ignore[reportUnknownVariableType]
@@ -14,14 +16,17 @@ from odoo.addons.bus.tools.misc import acquire_cursor  # pyright: ignore[reportU
 from odoo.addons.bus.websocket import Websocket, WebsocketConnectionHandler
 from odoo.addons.bus.websocket_protocol import CloseCode, InvalidStateException
 from odoo.http.retrying import retrying
+from odoo.tools import config
 from pydantic import ValidationError
 
-from .controllers import bearer_get, current
+from .controllers import bearer_get, bearer_post, current, json_response
 from .people import is_seat, seat_scope
 from .requests import records
-from .session_line import Event, SessionLine
+from .session_line import TRANSCRIPT, UNCHECKED, Event, SessionLine
 
 _logger = logging.getLogger(__name__)
+COPY = "/agent-session/line"
+NO_CONVERSATION = "This Seat has no conversation here."
 
 
 class SessionSocket(Websocket):
@@ -85,6 +90,18 @@ class SessionSocket(Websocket):
         self.with_line(self.listen)
         self.hand_over()
 
+    # Checking a line for secrets starts a program, which this process can't do without disturbing the others it serves.
+    def copy(self, event: Event) -> None:
+        port = str(config["http_port"])  # pyright: ignore[reportUnknownArgumentType]
+        body = {"connection": self.name, "event": event.model_dump()}
+        try:
+            requests.post(
+                f"http://127.0.0.1:{port}{COPY}", json=body, headers={"Authorization": f"Bearer {self.key}"}, timeout=60
+            ).raise_for_status()
+        except requests.RequestException:
+            _logger.exception("A session's line could not be copied into its chat")
+            self.with_line(lambda line: line._show(line["seat_id"], UNCHECKED))
+
     def listen(self, line: SessionLine) -> None:
         bus: Any = line.env["bus.bus"].sudo()
         # noinspection PyProtectedMember
@@ -98,11 +115,19 @@ class SessionSocket(Websocket):
         if event.type in ("command_ack", "command_reject"):
             if event.command_id == self.on_its_way:
                 self.with_line(lambda line: line._settle(event, self.name))
+        elif event.type in TRANSCRIPT:
+            self.copy(event)
         else:
             self.with_line(lambda line: line._hear(event, self.name))
             self.on_its_way = None if event.type == "heartbeat" else self.on_its_way
         if event.type in ("command_ack", "command_reject", "heartbeat"):
             self.hand_over()
+
+
+def line_of_the_key() -> SessionLine | None:
+    env = current.env
+    # noinspection PyProtectedMember
+    return records(env, SessionLine)._of_seat(env.uid) if is_seat(env) else None  # pyright: ignore[reportPrivateUsage]
 
 
 class SessionHandler(WebsocketConnectionHandler):
@@ -134,8 +159,14 @@ class SessionHandler(WebsocketConnectionHandler):
 class SessionController(http.Controller):
     @bearer_get("/agent-session/connect", websocket=True)  # pyright: ignore[reportCallIssue, reportUntypedFunctionDecorator]
     def connect(self) -> http.Response:
-        env = current.env
-        # noinspection PyProtectedMember
-        if not is_seat(env) or not records(env, SessionLine)._of_seat(env.uid):  # pyright: ignore[reportPrivateUsage]
-            return http.Response("This Seat has no conversation here.", status=403)
+        if not line_of_the_key():
+            return http.Response(NO_CONVERSATION, status=HTTPStatus.FORBIDDEN)
         return SessionHandler.open(http.request, current.httprequest.headers["Authorization"].split(None, 1)[1])
+
+    @bearer_post(COPY)
+    def copy(self, connection: str, event: dict[str, object]) -> http.Response:
+        if not (line := line_of_the_key()):
+            return json_response({"error": NO_CONVERSATION}, HTTPStatus.FORBIDDEN)
+        # noinspection PyProtectedMember
+        line._hear(Event.model_validate(event), connection)  # pyright: ignore[reportPrivateUsage]
+        return json_response({"copied": True})
