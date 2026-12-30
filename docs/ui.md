@@ -128,20 +128,6 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
 
-## Watch Home
-
-After pinning a pull request on the dedicated watch guest, run the pinned
-slot's `addons/launchplane/cli/watch-home good` or
-`addons/launchplane/cli/watch-home bad` as root. The watch status header
-shows the slot under `/opt/launchplane-watch`. Reload Home to see the ten
-invented products for that day. Switching builds starts with a fresh slot.
-
-The ages, ticket totals, release summaries, seven-day uptime,
-and illustrated action buttons in the watch fixture come from revision 4.
-The illustrated buttons and links have no effect. The ordinary dashboard shows
-recorded questions, recent release results, backups and current lane health.
-The week lines need their own observations before they can be shown. The watch viewer follows the operating system's light or dark appearance.
-
 ## Capture a screen
 
 With Docker Compose running, install the headless browser once with `uv run playwright install chromium`. Then run:
@@ -150,7 +136,7 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
 The watch instance uses the beds Authentik application. Set `watch_viewer_login` in the trusted guest's `/etc/launchplane-watch/settings.json` to the existing viewer's verified Authentik address. On an already installed slot, run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` once from the trusted driver. Subsequent fresh slots prepare the same viewer before taking traffic. A setup refusal keeps the old slot serving. Correct the address in the guest settings and retry the installation. Omitting the field leaves viewer setup manual.
 
