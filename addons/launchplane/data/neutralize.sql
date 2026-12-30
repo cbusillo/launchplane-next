@@ -7,11 +7,14 @@ UPDATE launchplane_request
        release_pause_observed_at = NULL
  WHERE stands IN ('waiting', 'working');
 UPDATE launchplane_request SET retry_at = NULL WHERE retry_at IS NOT NULL;
-UPDATE launchplane_client_ask SET stopped = true;
+UPDATE launchplane_client_ask SET stopped = true WHERE stopped IS NOT TRUE;
+-- noinspection SqlWithoutWhere
 DELETE FROM launchplane_source_wake;
+-- noinspection SqlWithoutWhere
 DELETE FROM launchplane_release_start;
 
 -- Someone who wrote to a House Assistant is waiting for the live site's answer
+-- noinspection SqlWithoutWhere
 DELETE FROM launchplane_assistant_ring;
 
 -- Links would open the live site
