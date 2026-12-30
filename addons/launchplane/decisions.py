@@ -17,8 +17,9 @@ from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
 from .brief import brief_html, brief_problems, choices_of, tidy, words_of
-from .controllers import RoutedRequest, json_response
+from .controllers import RoutedRequest, bearer_get, json_response
 from .people import can_work_on, has_group, is_seat
+from .reports import product_named
 from .requests import records
 
 DIRECTOR = "launchplane.group_director"
@@ -226,7 +227,7 @@ class Question(models.Model):
     you_do = fields.Text("You do", help="Only when there is more for him to do than answer.")
     due = fields.Date("By when", help="Only when there is a real date.")
     checked = fields.Char("What I checked", help="One line on what the seat checked. Links are allowed.")
-    product_id = fields.Many2one("launchplane.product", ondelete="restrict")
+    product_id = fields.Many2one("launchplane.product", ondelete="restrict", help="A seat can send the product's name.")
     step = fields.Char()
     decision_ids = fields.One2many("launchplane.decision", "question_id")
     current_id = fields.Many2one("launchplane.decision", compute="_compute_current", ondelete="restrict")
@@ -358,17 +359,21 @@ class Question(models.Model):
             raise AccessError(self.env._("A question carries only its brief and its product or step."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
             product = values.get("product_id")
-            if is_seat(self.env) and product and (type(product) is not int or not can_work_on(self.env, product)):
+            if is_seat(self.env) and product and (type(product) not in (int, str) or not can_work_on(self.env, product)):
                 # noinspection PyProtectedMember
                 raise AccessError(self.env._("This account cannot access the requested Launchplane record."))  # pyright: ignore[reportUnknownMemberType]
             if problems := brief_problems(values):
                 # noinspection PyProtectedMember
                 raise ValidationError(self.env._("Fix this question before asking:\n- %s", "\n- ".join(problems)))  # pyright: ignore[reportUnknownMemberType]
             refuse_secrets(self.env, *words_of(values), str(values.get("step") or ""))
-        vals_list = [tidy(values) for values in vals_list]
+        vals_list = [self._with_product(tidy(values)) for values in vals_list]
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+
+    def _with_product(self, values: dict[str, Any]) -> dict[str, Any]:
+        product = values.get("product_id")
+        return values | {"product_id": product_named(self.env, product).id} if isinstance(product, str) else values
 
     # noinspection PyMethodOverriding
     def message_post(self, **kwargs: object) -> models.BaseModel:
@@ -588,6 +593,39 @@ class Decision(models.Model):
             return proposal
         values["message_id"] = answered
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
+
+    @api.model
+    def _in_force(self) -> Self:
+        decided = self.search([("state", "=", "decided")], order="confirmed_at desc, id desc")
+        return decided - decided["predecessor_id"]
+
+    def _answer(self) -> dict[str, str]:
+        decided_at: datetime = self["confirmed_at"]
+        return {"answer": str(self.reading), "decided_at": decided_at.replace(tzinfo=UTC).isoformat()}
+
+    def _describe(self) -> dict[str, object]:
+        question, replaced = self["question_id"], self["predecessor_id"]
+        return {
+            "question": question["subject"],
+            **self._answer(),
+            "product": question["product_id"]["name"] or None,
+            "step": question["step"] or None,
+            "replaced": replaced._answer() if replaced else None,
+        }
+
+
+class DecisionsController(http.Controller):
+    # The Seat role is only for the Director's own agents, so it reads every product's decisions. A Client's agents
+    # get a role of their own, and it is refused here until it is given its own products' decisions.
+    @bearer_get("/decisions")
+    def decisions_in_force(self) -> http.Response:
+        env = cast(RoutedRequest, cast(object, http.request)).env
+        if not is_seat(env):
+            return json_response({"error": "Only the Director's own seats can read decisions."}, HTTPStatus.FORBIDDEN)
+        # noinspection PyProtectedMember
+        decisions = records(env, Decision).sudo()._in_force()  # pyright: ignore[reportPrivateUsage]
+        # noinspection PyProtectedMember
+        return json_response({"decisions": [decision._describe() for decision in decisions]})  # pyright: ignore[reportPrivateUsage]
 
 
 capture_route = partial(http.route, auth="bearer", bearer_scope="launchplane.capture")  # pyright: ignore[reportArgumentType]
