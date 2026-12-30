@@ -5625,14 +5625,18 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
             patch.object(lanes, "preview_source", return_value=source) as read_source,
             patch.object(lanes, "check_deployment_room"),
+            patch.object(self.store, "take_testing_sign_in", side_effect=[False, True]) as sign_in,
             patch.object(lanes, "take", side_effect=taking),
             patch.object(self_move, "settle", exercise),
         ):
             lanes.new_preview(target, "generation", 1, NOBODY)
             self.assertEqual(outside, [False, False])
-            read_source.side_effect = [source, replace(source, guid="new")]
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 lanes.new_preview(target, "generation", 2, NOBODY)
+            self.assertEqual(sign_in.call_count, 2)
+            read_source.side_effect = [source, replace(source, guid="new")]
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.new_preview(target, "generation", 3, NOBODY)
         self.assertEqual(copied, [True])
 
     def test_cancelled_registered_preview_keeps_only_data_that_was_not_discarded(self) -> None:
@@ -5656,7 +5660,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
-            patch.object(Lanes, "move", side_effect=cancelled),
+            patch.object(Lanes, "move_with_backup", side_effect=cancelled),
             cast(TestCase, self).assertRaises(Cancelled) as answer,
         ):
             lanes.move(target, "generation", 1, witness)
@@ -5695,7 +5699,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host") as check,
-            patch.object(Lanes, "move", side_effect=act.Waiting("Route reload pending")),
+            patch.object(Lanes, "move_with_backup", side_effect=act.Waiting("Route reload pending")),
             cast(TestCase, self).assertRaises(act.Waiting),
         ):
             lanes.move(target, "generation", 1, witness)
@@ -5715,7 +5719,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=ProductDescription()),
             patch.object(self.store, "check_writer_host"),
             patch.object(lanes, "gate", return_value=gate),
-            patch.object(Lanes, "move", side_effect=CouldNotPutBack("Another part is still present.")),
+            patch.object(Lanes, "move_with_backup", side_effect=CouldNotPutBack("Another part is still present.")),
             cast(TestCase, self).assertRaises(CouldNotPutBack),
         ):
             lanes.move(target, "generation", 1, witness)
