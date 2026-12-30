@@ -59,8 +59,9 @@ def ask_door(tmp_path: Path, site: str, ask: str, *, closed: bool = False) -> su
         check=True,
     ).stdout
     config = tmp_path / "default.conf"
-    # The limit gives calls back so slowly here that a slow machine can't earn one during a test.
-    door, limits = re.subn(r"rate=\d+r/s", "rate=1r/m", door)
+    # The limit gives calls back so slowly here that a slow machine can't earn one during a test. Above ten a second, the
+    # real one would no longer slow a guesser.
+    door, limits = re.subn(r"rate=(?:[1-9]|10)r/s", "rate=1r/m", door)
     assert limits == 1
     config.write_text(door.replace("https://127.0.0.1:19443", "http://127.0.0.1:9000") + site)
     return subprocess.run(  # noqa: S603
