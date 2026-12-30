@@ -121,6 +121,14 @@ test("a message shows an unread GitHub change at once, and Home never asks for i
     answers.resolve();
     await settle(1);
     expect(".lp_home_wake").toHaveCount(0);
+
+    // Without a live connection no message comes, and the next refresh shows the change.
+    slow = undefined;
+    wake = at.toISOString();
+    clock = 103_000;
+    await settle(1);
+    await expect.waitForSteps(["refresh"]);
+    await waitFor(".lp_home_wake");
 });
 
 test("Home keeps reading fresh checks after removing the Refresh button", async () => {

@@ -592,6 +592,7 @@ class TestHome(TransactionCase):
             return since
 
         first = wakes.create({"repository": "fixture/one", "repository_number": "1", "version": "one"})
+        self.assertTrue(told(), "A new change is told at once.")
         second = wakes.create({"repository": "fixture/two", "repository_number": "2", "version": "two"})
         first.write({"create_date": second["create_date"] - timedelta(minutes=2)})
         self.assertEqual(told(), first["create_date"].replace(tzinfo=UTC).isoformat())
