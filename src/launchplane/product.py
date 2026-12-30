@@ -101,6 +101,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
             raise ProductError("The product already has a background service.")
         return self.model_copy(update={"testing_settings": settings})
 
+    # A preview keeps only the sign-in the product still declares, so a changed description never strands one.
+    def with_lane_settings(self, lane: str, settings: dict[str, object]) -> Product:
+        if PREVIEW.fullmatch(lane):
+            settings = self.odoo.testing.preview_sign_in(settings) if self.odoo else {}
+        return self.with_testing_settings(settings)
+
     @property
     def cleans_copies(self) -> bool:
         return self.database is not None and (self.odoo is not None or self.database.testing is not None)

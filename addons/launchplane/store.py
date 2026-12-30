@@ -1533,7 +1533,7 @@ class RequestStore:
             try:
                 settings = self.move_settings(request)
                 sizing = settings if works_on_a_copy(str(request.work)) else request["applied_settings"] or {}
-                return description.with_testing_settings(settings).with_lane_size(sizing)
+                return description.with_lane_settings(str(request.lane), settings).with_lane_size(sizing)
             except ValueError as error:
                 raise ProductError(str(error)) from error
 
@@ -1987,7 +1987,8 @@ class RequestStore:
             registration.placement_only = False
         settings: dict[str, object] = registration["settings"] or {}
         sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
-        own = sizing | (self.preview_sign_in(product, description) if PREVIEW.fullmatch(asked.lane) else {})
+        if PREVIEW.fullmatch(asked.lane) and asked.work == Work.MOVE:
+            sizing |= self.preview_sign_in(product, description)
         return records(env, MoveRequest).create(
             asked.model_dump(mode="json")
             | {
@@ -2005,7 +2006,7 @@ class RequestStore:
                 "testing_settings_move": testing_selection is not None,
                 "applied_settings": testing_selection
                 if testing_selection is not None
-                else own
+                else sizing
                 if asked.lane != "production" and asked.work == Work.MOVE
                 else {},
             }

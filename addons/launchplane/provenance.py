@@ -106,7 +106,7 @@ def testing_description(description: Product | ProductError | None, row: MoveReq
     if not row or not isinstance(description, Product):
         return description
     try:
-        return description.with_testing_settings(applied_to_lane(row))
+        return description.with_lane_settings(str(row.lane), applied_to_lane(row))
     except ValueError as error:
         return ProductError(str(error))
 

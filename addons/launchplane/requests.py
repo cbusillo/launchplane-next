@@ -15,6 +15,7 @@ from launchplane.down_alert import EASTERN
 from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
+from launchplane.instance import is_routine_lane as is_routine_lane
 from launchplane.judge import Work
 from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
@@ -551,10 +552,6 @@ class EventRecord(models.Model):
     def _compute_display_name(self) -> None:
         for event in self:
             event.display_name = event.did or SECRET_REMOVED
-
-
-def is_routine_lane(lane: str) -> bool:
-    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
 
 
 def is_disposable_copy_operation(work: Work | str, lane: str) -> bool:

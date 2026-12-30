@@ -18,6 +18,7 @@ from launchplane.instance import (
     BACK_SOON,
     BOT_STATE,
     LANE_NETWORK,
+    PREVIEW,
     Conflicting,
     DataSet,
     DataSetDatabase,
@@ -361,13 +362,11 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
         networks.update(network for network in control.networks if network in instance.networks)
         mounts += control.mounts
     egress = egress_name(instance.container)
-    if (of.product and of.product.single_instance) or (
-        serves
-        and of.lane.lane != "production"
-        and of.product
-        and of.product.run.testing_web_endpoints
-        and egress in instance.networks
-    ):
+    # A preview may still hold the route to a sign-in the product stopped declaring. Its next version drops it.
+    keeps_route = PREVIEW.fullmatch(of.lane.lane) or (
+        of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints
+    )
+    if (of.product and of.product.single_instance) or (serves and keeps_route and egress in instance.networks):
         networks.add(egress)
     return [
         *([Found(Weight.WRONG, subject, Kind.NO_BUILD, f"{part} does not say which build it is")] if instance.build is None else []),

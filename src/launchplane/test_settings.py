@@ -116,7 +116,7 @@ class TestSignIn(BaseModel, extra="forbid", frozen=True):
         return self
 
     def for_lane(self, lane: str) -> dict[str, str] | None:
-        client = self.client_id if lane == "testing" else self.preview_client_id
+        client = {"testing": self.client_id, "production": ""}.get(lane, self.preview_client_id)
         return self.model_dump(exclude={"preview_client_id"}) | {"client_id": client} if client else None
 
     def backend_addresses(self) -> set[tuple[str, int]]:

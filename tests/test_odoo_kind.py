@@ -34,6 +34,7 @@ from tests.pretend_host import (
     lanes_on,
 )
 from tests.test_act import BUILD_A as WEBSITE_BUILD
+from tests.test_copying import first as first_witness
 
 
 @pytest.mark.parametrize("name", ["accesstoken", "refreshtoken", "clientsecret", "secretkey", "privkey", "session_id"])
@@ -158,6 +159,28 @@ def test_a_site_reaches_its_sign_in_server_and_still_does_after_a_pause(lane: st
     lanes.begin_maintenance(BUILD_A.product, lane)
     assert lanes.end_maintenance(BUILD_A.product, lane).outcome == MaintenanceOutcome.ENDED
     assert proxy.loaded_to(moved.web_address) == web
+
+
+def test_a_preview_still_pauses_wakes_and_updates_when_the_product_drops_its_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    declared = signed_in_testing(preview_client_id="preview-app").with_lane_settings("preview-7", ON_TESTING)
+    dropped = TK.with_lane_settings("preview-7", ON_TESTING)
+    assert not dropped.testing_settings
+    proxy = PretendProxy(PretendHost())
+    target = BUILD_A.model_copy(update={"lane": "preview-7"})
+    lanes = lanes_on(proxy, declared)
+    moved = lanes.move(target, EARLIER, 1)
+    first = moved.container_receiving_visitors
+    assert first is not None
+    assert egress_name(first) in proxy.host.instances[first].networks
+
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=dropped))
+    lanes.begin_maintenance(BUILD_A.product, "preview-7")
+    assert lanes.end_maintenance(BUILD_A.product, "preview-7").outcome == MaintenanceOutcome.ENDED
+    updated = lanes.move(target.model_copy(update={"build": BUILD_B.build}), GENERATION, 1, first_witness())
+    second = updated.container_receiving_visitors
+    assert updated.outcome == Outcome.SWITCHED
+    assert second not in (None, first)
+    assert egress_name(str(second)) not in proxy.host.instances[str(second)].networks
 
 
 def test_production_never_gets_the_testing_sign_in_route() -> None:

@@ -26,6 +26,10 @@ SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
 LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 
+def is_routine_lane(lane: str) -> bool:
+    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
+
+
 def site_lane(lane: str) -> str:
     return {"production": "prod", "testing": "testing"}.get(lane, "preview")
 

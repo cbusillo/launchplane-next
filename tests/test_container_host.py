@@ -359,13 +359,14 @@ def test_only_a_test_site_is_connected_to_an_approved_testing_service(
     host = ContainerHost(docker.as_client(), "test")
     opened = Mock(return_value=egress_name("site"))
     monkeypatch.setattr(host, "ensure_egress", opened)
-    monkeypatch.setattr(host.client.networks, "get", Mock(), raising=False)
+    route = Mock()
+    monkeypatch.setattr(host.client.networks, "get", Mock(return_value=route), raising=False)
     if connected:
         host.connect_testing_website("site", ())
     else:
-        with pytest.raises(ContainerHostRefused, match="only to Testing and previews"):
+        with pytest.raises(ContainerHostRefused):
             host.connect_testing_website("site", ())
-    assert opened.called == connected
+    assert opened.called == route.connect.called == connected
 
 
 def network(
