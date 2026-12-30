@@ -1,4 +1,5 @@
 from . import (
+    app_icon,
     assistant_answers,
     assistant_waits,
     backups,
@@ -45,6 +46,7 @@ from . import (
 from .boundary import install
 
 __all__ = [
+    "app_icon",
     "assistant_answers",
     "assistant_waits",
     "backups",

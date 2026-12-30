@@ -484,7 +484,7 @@ A seat asks the Director a question through the API. It creates a `launchplane.q
 
 The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
-If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
+If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
 
 The question page shows him what his answer would replace: the older answer, its date, his words then, and what changed. Only his answer links the two, and only a choice or reading that replaces. An older question whose answer was replaced points to the newer one and is changed there. An answer that keeps the older decision decides nothing of its own, so `/decisions` lists only the older one. When his words keep part of it and change part, send a reading with the whole result and `replaces` true. If he changes the newer answer to one that keeps the older decision, that one is in force again. A seat can only name a decision in force, on a product it holds or on no product.
 
@@ -558,9 +558,9 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
-| `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`, on the seat's own questions. |
-| `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on the seat's own questions. |
-| `POST /json/2/launchplane.decision/…` | `create` a reading, and `read` or `search_read` the answers to the seat's own questions. |
+| `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
+| `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
+| `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, and `read` or `search_read` every answer. |
 
 Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
 
@@ -577,7 +577,9 @@ Everything else is closed to a call with a key, whatever the key may do at the c
 
 Each caller's address may make 5 calls a second with a key, right or wrong, and 20 more in a burst. One caller's wrong guesses don't slow another. A wrong key gets the same 401 whether or not a call exists. The sign-in pages and the few public paths ignore a key and answer as they always do. During an update everyone gets the Back soon page.
 
-Every Seat reads every product's decisions, because the Seat role is only for the Director's own agents. Nobody reads another seat's open questions or a conversation this way. A Client's agents must get a role of their own. `/decisions` refuses every other role until that role is given its own products' decisions.
+What a seat may read, it may search, and the Director's own seats read each other's questions, answers and conversations ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8234434435)). So a seat can look for an answer before it asks. To find words in a conversation, call `search_read` on `launchplane.question` with the domain `[["message_ids.body", "ilike", "<words>"]]` and read `conversation`. For its own questions only, a seat adds `["mine", "=", true]`. What the Director said in a chat that no question holds stays unread.
+
+The Seat role is only for the Director's own agents. A Client's agents must get a role of their own, with its own rows in `addons/launchplane/security/decisions/ir.access.csv` that name only their products. `/decisions` refuses every other role until then.
 
 The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
 

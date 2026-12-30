@@ -18,7 +18,7 @@ mkdir -p "$source/odoo/addons"
 docker run --rm --entrypoint tar "$image" -cf - --exclude=odoo/addons -C /odoo odoo | tar -xf - -C "$source"
 docker run --rm --entrypoint tar "$image" -cf - \
     -C /opt/launchplane/addons helpdesk_mgmt/controllers \
-    -C /odoo/addons portal/controllers bus \
+    -C /odoo/addons portal/controllers web/controllers bus \
     -C /opt/extra_addons authentik_sso/controllers authentik_sso/tests/fixtures | tar -xf - -C "$source/odoo/addons"
 ln -s "$PWD/addons/helpdesk_mgmt_team_portal_scope" "$source/odoo/addons/"
 uv run --no-sync pyright --pythonplatform Linux "$@"
