@@ -36,7 +36,7 @@ from .merges import note_title
 from .models import data_health
 from .moves import Moves, cancel_request
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import is_director
+from .people import is_director, who_is_needed
 from .production_secrets import worker_settings
 from .release_box import failed_build, is_going
 from .release_reviews import bullets
@@ -122,7 +122,8 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
         "site_running": live.id if confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
-        "site_hotfix": bool(reading.hotfix),
+        "site_hotfix": bool(reading.hotfix) and not reading.again,
+        "site_hotfix_again": bool(reading.again),
         "site_testing": reading.open_testing
         or (recovery.check_failed(job) and not job["rollback_to_id"] and not reading.maintenance),
         "site_stop": reading.can_stop,
@@ -165,6 +166,7 @@ class Site(models.Model):
     site_requests = fields.Boolean(compute="_compute_site")
     site_testing = fields.Boolean(compute="_compute_site")
     site_hotfix = fields.Boolean(compute="_compute_site")
+    site_hotfix_again = fields.Boolean(compute="_compute_site")
     site_stop = fields.Boolean(compute="_compute_site")
     site_retry = fields.Boolean(compute="_compute_site")
     site_backup = fields.Char(compute="_compute_site")
@@ -383,7 +385,11 @@ class SiteUpdate(models.Model):
         for row in self:
             job, site = cast(MoveRequest, row), row["product_id"]
             row.site_state = False if job.stands == Stands.DONE else str(job.stands).capitalize()
-            if is_going(job):
+            # A Client reads this list too, and nobody tells them who does the work.
+            stuck = job.stands in recovery.ACTIVE and job.needs_operator and is_director(self.env)
+            if stuck and (needed := who_is_needed(self.env, job.next_actor)):
+                row.site_state = needed
+            elif is_going(job):
                 row.site_state = "Working"
             if job.work == Work.RESTART and recovery.restart_state(job) == "stuck":
                 row.site_state = "Stuck"

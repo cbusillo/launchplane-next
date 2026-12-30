@@ -454,6 +454,27 @@ class TestSites(TransactionCase):
         self.assertTrue(states[live.id] and states[failed.id])
         self.assertNotEqual(states[live.id], states[failed.id])
 
+    def test_a_release_that_waits_for_a_person_says_so_in_the_list(self) -> None:
+        job: Any = self.env["launchplane.request"].create(
+            {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": "working"}
+        )
+        cast(Any, self.env["ir.config_parameter"].sudo()).set_str("launchplane.production_admin", str(self.admin.id))
+
+        def readable(_row: object, values: dict[str, object], _checks: object) -> dict[str, object]:
+            return values
+
+        director, client = job.with_user(self.admin), job.with_user(self.client)
+        with (
+            patch("odoo.addons.launchplane.requests.executor_running", return_value=True),
+            patch("odoo.addons.launchplane.boundary.mask_history", side_effect=readable),
+        ):
+            running = director.site_state
+            job.write({"needs_operator": True, "waiting_for": "Director", "error": "The previous version couldn't start."})
+            job.invalidate_recordset()
+            self.assertNotEqual(director.site_state, running)
+            self.assertIn(director.site_state, self.recovery.waiting_line(director))
+            self.assertEqual(client.site_state, running)
+
     def test_a_bots_progress_never_talks_about_a_site_or_visitors(self) -> None:
         self.site.description = {"single_instance": True, "health_path": "/health"}
         job: Any = self.env["launchplane.request"].create(

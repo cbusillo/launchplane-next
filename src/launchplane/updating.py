@@ -39,14 +39,14 @@ def update_scope(move: Move, database: str, *, live: bool = False) -> tuple[str,
     read = steps.ReadOdooUpdate(move.target, database, rollback=rollback)
     for event in move.done:
         if isinstance(event, steps.ReadOdooUpdate) and event == read:
-            return updated_modules(move, event.modules or ())
+            return updated_modules(move.target.product, event.modules or ())
     return read
 
 
 # Launchplane's saved access rules name its own fields. This addon loads before Launchplane and Odoo reads those rules
 # while it updates it, so on Launchplane's own site the update would stop there.
-def updated_modules(move: Move, installed: tuple[str, ...]) -> tuple[str, ...]:
-    if move.target.product != CONTROL_PRODUCT:
+def updated_modules(product: str, installed: tuple[str, ...]) -> tuple[str, ...]:
+    if product != CONTROL_PRODUCT:
         return installed
     return tuple(name for name in installed if name != "document_knowledge")
 
@@ -397,9 +397,30 @@ def why_kept(lane: LaneReading, found: DataSet) -> str | None:
 
 def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
     lane = move.lane
+    # What did not answer may be marked to keep, or be what a copy is kept for.
+    if any(found.storage_error for found in lane.data_sets):
+        return None
     refused = Counter(each.container for each in move.done if isinstance(each, steps.DeletionRefused))
     old = next((each for each in lane.data_sets if why_kept(lane, each) is None and refused[each.data_set] < MOST_DELETIONS), None)
     return steps.DeleteDataSet(old, automatic=True) if old is not None else None
+
+
+# The data the site serves from, and what this release made of it. A storage that did not answer looks like a copy with
+# nothing to merge.
+def is_rested_on(lane: LaneReading, found: DataSet, generation: str) -> bool:
+    used = {part.data_set for part in lane.instances} | {each.copy_of for each in lane.data_sets if each.generation == generation}
+    return found.generation == generation or found.data_set in used
+
+
+def storage_problem(found: DataSet) -> str:
+    return f"The storage of {found.data_set} could not be read: {found.storage_error}"
+
+
+# Testing and previews serve from a copy. A live site only ever serves from its own data.
+def unmerged_copy_in_use(move: Move) -> str | None:
+    active = move.lane.active if move.target.lane == "production" else None
+    serving = move.lane.data_set(active.data_set) if active else None
+    return serving.data_set if serving and serving.overlay_state in ("mounted", "sealed") else None
 
 
 # Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
@@ -683,7 +704,7 @@ def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
 
 
 def applying_testing_settings(move: Move) -> bool:
-    return move.target.lane == "testing" and move.testing_settings_change
+    return move.target.lane != "production" and move.testing_settings_change
 
 
 def tests_services_on_copy(product: Product, lane: str) -> bool:

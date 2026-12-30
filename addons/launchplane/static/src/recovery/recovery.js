@@ -84,7 +84,20 @@ function recoveryAction(env, { params }) {
         return true;
     }
 
-    if (params.decision === "hotfix") {
+    if (params.decision === "hotfix" && params.again) {
+        const held = params["hold_revision"] ? _t("Updates are paused. This one goes anyway.") : "";
+        const what = params["approved"]
+            ? _t("Puts the %s live. Today's data stays.", params.target)
+            : _t("Puts the %s live before the Client approves it. Today's data stays.", params.target);
+        dialogs.add(ConfirmationDialog, {
+            title: _t("Try this update again?"),
+            body: [held, what].filter(Boolean).join(" "),
+            confirm: () => submit(params.again),
+            confirmLabel: _t("Try again"),
+            cancel: () => {},
+            cancelLabel: cancel,
+        });
+    } else if (params.decision === "hotfix") {
         const live = params.live ? _t("Replaces the %s.", params.live) : params.maintenance ? "" : _t("Live version unknown.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
