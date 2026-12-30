@@ -1,9 +1,10 @@
 import { expect, test } from "@odoo/hoot";
 import { advanceFrame, advanceTime, click, queryAll, queryAllAttributes, queryOne, waitFor, waitForNone, waitUntil } from "@odoo/hoot-dom";
+import { waitUntilSubscribe } from "@bus/../tests/bus_test_helpers";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, MockServer, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
 import "@launchplane/recovery/recovery";
 
@@ -41,7 +42,6 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     const lane = { label: "Healthy" };
     let clock = 0;
     let reads = 0;
-    onRpc("launchplane.product", "home_wake", () => "");
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_dashboard", () => {
         reads++;
@@ -74,34 +74,61 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     expect(reads).toBe(2);
 });
 
-test("an open Home tab follows new, aging and processed source wakes", async () => {
+test("a message shows an unread GitHub change at once, and Home never asks for it", async () => {
     const at = new Date("2026-12-04T18:00:00Z");
     let clock = 0;
     let wake = "";
+    let slow;
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_dashboard", () => ({
-        at: new Date(at.getTime() + clock).toISOString(),
-        rows: [],
-        questions: null,
-        oldestWake: wake,
-    }));
-    onRpc("launchplane.product", "home_wake", () => wake);
+    onRpc("launchplane.product", "home_dashboard", async () => {
+        const answer = { at: new Date(at.getTime() + clock).toISOString(), rows: [], questions: null, oldestWake: wake };
+        expect.step("refresh");
+        await slow;
+        return answer;
+    });
+    onRpc(({ model, method }) => { if (model === "launchplane.product" && !["home_dashboard", "get_views", "web_search_read"].includes(method)) { expect.step(method); } });
+    const tell = async (since) => {
+        wake = since;
+        MockServer.env["bus.bus"]._sendone("broadcast", "launchplane.wake", since);
+        await settle(1);
+    };
+    const joined = waitUntilSubscribe();
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
-    await advanceFrame();
+    await joined;
+    await settle(1);
     expect(".lp_home_wake").toHaveCount(0);
 
-    wake = at.toISOString();
-    clock = 1000;
-    await settle(1);
+    await tell(at.toISOString());
+    await waitFor(".lp_home_wake");
     expect(".lp_home_wake").toHaveText(/just now/);
+    clock = 10_000;
+    await settle();
+    await expect.waitForSteps(["refresh"]);
 
-    clock = 61000;
+    clock = 61_000;
     await settle();
     expect(".lp_home_wake").toHaveText(/1 min ago/);
+    await expect.waitForSteps(["refresh"]);
 
-    wake = "";
-    await settle();
+    // This refresh was asked for before the change was read, and answers after.
+    const answers = Promise.withResolvers();
+    slow = answers.promise;
+    clock = 82_000;
+    await settle(1);
+    await expect.waitForSteps(["refresh"]);
+    await tell("");
+    await waitForNone(".lp_home_wake");
+    answers.resolve();
+    await settle(1);
     expect(".lp_home_wake").toHaveCount(0);
+
+    // Without a live connection no message comes, and the next refresh shows the change.
+    slow = undefined;
+    wake = at.toISOString();
+    clock = 103_000;
+    await settle(1);
+    await expect.waitForSteps(["refresh"]);
+    await waitFor(".lp_home_wake");
 });
 
 test("Home keeps reading fresh checks after removing the Refresh button", async () => {
@@ -109,7 +136,6 @@ test("Home keeps reading fresh checks after removing the Refresh button", async 
     let elapsed = 0;
     let state = "Healthy";
     patch(performance, { now: () => elapsed });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const observed = new Date(at + elapsed).toISOString();
         return {
@@ -148,7 +174,6 @@ test("Home records another look when a tab is visible again for ten seconds", as
         look: { at: "2026-12-04T08:15:00Z", releases: 3, failed: 1 },
         lookAt: "2026-12-04T18:00:00Z",
     }));
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_seen", ({ args }) => {
         expect(args).toEqual(["2026-12-04T18:00:00Z"]);
         looks++;
@@ -210,7 +235,6 @@ test("Home draws saved checks at once and one slow server holds up nobody else",
     const at = "2026-12-04T18:00:00Z";
     let answer;
     patch(performance, { now: () => 0 });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => twoServers(at));
     onRpc("launchplane.product", "home_host", ({ args: [id] }) =>
         id === 10 ? reading(1, at, { label: "Healthy" }) : new Promise((resolve) => { answer = resolve; })
@@ -231,7 +255,6 @@ test("a silent backup server leaves its sites' checks and every other backup alo
     const at = "2026-12-04T18:00:00Z";
     let answer;
     patch(performance, { now: () => 0 });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(at), canEndHolds: true }));
     onRpc("launchplane.product", "home_host", ({ args: [id] }) => reading(id / 10, at, { label: "Healthy" }));
     onRpc("launchplane.product", "home_backups", ({ args: [id] }) =>
@@ -257,7 +280,6 @@ test("refreshes never ask a server's backups twice at once, and an old backup an
     const asked = [];
     let clock = 0;
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(now()), hosts: [10], canEndHolds: true }));
     onRpc("launchplane.product", "home_host", () => reading(1, now(), { label: "Healthy" }));
     onRpc("launchplane.product", "home_backups", () => new Promise((resolve) => { asked.push(resolve); }));
@@ -286,7 +308,6 @@ test("a server that stops answering leaves its last answer on screen until it is
     let clock = 0;
     let dead = false;
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => twoServers(new Date(start + clock).toISOString()));
     onRpc("launchplane.product", "home_host", ({ args: [id] }) => dead
         ? { read: false, name: `host-${id}`, warning: "", rows: [{ id: id / 10, previews: [], testing: { label: "Unknown" } }] }
@@ -314,7 +335,6 @@ test("newer recorded news wins until its server answers again, and a dead server
     let held = false;
     const waiting = [];
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const data = twoServers(at);
         data.rows[0].testing.label = copy;
@@ -367,7 +387,6 @@ test("a dash, a backup warning and a removed preview do not outlive the answer t
         }],
     };
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const data = twoServers(new Date(at + clock).toISOString());
         data.rows = [{ ...data.rows[0], previews, production: { ...data.rows[0].production, label: live } }];
@@ -416,7 +435,6 @@ test("Home keeps its last answers with their age when Home itself cannot refresh
     let answer = "good";
     let late;
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         if (answer === "error") {
             throw new Error("No answer");
@@ -484,7 +502,6 @@ test("a held site stays Up and is counted once until its hold ends", async () =>
     let clock = 0;
     let holds = { production: "On hold · Pat", testing: "On hold · Sam" };
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const data = twoServers(at);
         data.rows[0].holds = holds;
@@ -524,7 +541,6 @@ test("a copy keeps its sites up as they were, however long it stays open", async
     let clock = 0;
     let answers = true;
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => answers ? { ...twoServers(at), copied: "Dec 4 at 1:00 PM ET", hosts: [] } : new Promise(() => {}));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
@@ -544,7 +560,6 @@ test("a copy keeps its sites up as they were, however long it stays open", async
 
 test("Home says nothing about holds when there are none", async () => {
     patch(performance, { now: () => 0 });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers("2026-12-04T18:00:00Z"), hosts: [] }));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
@@ -554,7 +569,6 @@ test("Home says nothing about holds when there are none", async () => {
 });
 
 function openHome(change = () => {}) {
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => {
         const data = { ...twoServers(new Date().toISOString()), hosts: [] };
         change(data);
@@ -646,7 +660,6 @@ test("a green dot ends a minute after its check while a refresh hangs, also when
     let clock = 0;
     let hangs = false;
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_dashboard", () => hangs ? new Promise(() => {}) : { ...twoServers("2026-12-04T18:00:00Z"), hosts: [] });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await settle();
