@@ -47,6 +47,12 @@ def site() -> Generator[Site]:
                 self.end_headers()
                 self.wfile.write(b"" if moved else body.encode())
 
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"result": {"uid": 7}}')
+
             def log_message(self, format: str, *args: object) -> None:
                 pass
 

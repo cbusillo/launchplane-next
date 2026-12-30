@@ -5,9 +5,10 @@ import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlencode, urlsplit
 
-from playwright.sync_api import Error, Page, TimeoutError, sync_playwright
+from playwright.sync_api import BrowserContext, Error, Page, TimeoutError, sync_playwright
 
 from .screenshot_view import READY, VIEWPORTS, context_for
 
@@ -74,6 +75,20 @@ def sign_in(page: Page, origin: str, path: str) -> None:
         raise RuntimeError(f"{origin} refused the agent.")
 
 
+def ask(context: BrowserContext, address: str, **params: object) -> dict[str, object]:
+    answer = context.request.post(address, data={"jsonrpc": "2.0", "method": "call", "params": params})
+    if not answer.ok or not (said := answer.json()).get("result"):
+        raise RuntimeError(f"{urlsplit(address).path} did not answer the agent.")
+    return said
+
+
+# A new account shows the light screens on every device.
+def follow_device_colors(context: BrowserContext, origin: str) -> None:
+    me = cast(dict[str, object], ask(context, f"{origin}/web/session/get_session_info")["result"])
+    change = [[me["uid"]], {"dark_mode_device_dependent": True}]
+    ask(context, f"{origin}/web/dataset/call_kw/res.users/write", model="res.users", method="write", args=change, kwargs={})
+
+
 def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path]:
     # With either of these set, Playwright would print every step, the password with it.
     for name in ("DEBUG", "DEBUGP"):
@@ -87,6 +102,7 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
             signed_in = browser.new_context()
             sign_in(signed_in.new_page(), origin, path)
             session = next(cookie["value"] for cookie in signed_in.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
+            follow_device_colors(signed_in, origin)
             signed_in.close()
             for variant in VIEWPORTS:
                 context = context_for(browser, origin, variant)
@@ -94,6 +110,9 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
                 page = context.new_page()
                 page.goto(f"{origin}{path}", wait_until="domcontentloaded")
                 page.locator(ready).first.wait_for()
+                # A page can fill itself in after it opens, and some never stop asking.
+                with suppress(TimeoutError):
+                    page.wait_for_load_state("networkidle", timeout=5_000)
                 if variant == "dark" and place.startswith("/odoo"):
                     page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
                 page.evaluate("document.fonts.ready")

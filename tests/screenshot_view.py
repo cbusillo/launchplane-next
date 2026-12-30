@@ -16,7 +16,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, syn
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
 HOME = "launchplane-home"
-READY = {HOME: ".lp_home_cell", "seat": '[name="launchplane_seat_product_ids"]'}
+READY = {HOME: ".lp_home_cell:visible", "seat": '[name="launchplane_seat_product_ids"]'}
 FIXTURE_LOGIN = "screenshot-fixture"
 VIEWPORTS: dict[str, ViewportSize] = {
     "desktop": {"width": 1440, "height": 1000},
