@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import re
 from collections import defaultdict
@@ -89,7 +88,6 @@ RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
-WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
@@ -1114,24 +1112,6 @@ def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[
     return incidents
 
 
-def watch_home() -> dict[str, Any] | None:
-    if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN:
-        return None
-    try:
-        day = WATCH_DAY.read_text().strip()
-    except FileNotFoundError:
-        return None
-    if day not in {"good", "bad"}:
-        return None
-    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("home.json").read_text())
-    overrides: dict[str, dict[str, Any]] = fixture["overrides"] if day == "bad" else {}
-    return {
-        "at": datetime.now(UTC).isoformat(),
-        "watch": fixture[day],
-        "rows": [fixture["defaults"] | row | overrides.get(row["id"], {}) for row in fixture["rows"]],
-    }
-
-
 class HomeUser(models.Model):
     _inherit = "res.users"
 
@@ -1231,8 +1211,6 @@ class HomeProduct(models.Model):
     @api.readonly
     def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
         self._check_home_access()
-        if fixture := watch_home():
-            return fixture
         read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
         can_record_look = self._can_record_look()
@@ -1256,7 +1234,7 @@ class HomeProduct(models.Model):
             "canEndHolds": is_director_session(self.env),
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
-            "at": datetime.now(UTC).isoformat(),
+            "at": read_started.isoformat(),
             "questions": _open_questions(self.env, products.ids),
             "oldestWake": self.home_wake(),
         }

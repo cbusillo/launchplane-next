@@ -517,6 +517,18 @@ test("a site that waits for you comes before the rest, and an open row keeps its
     await settle();
 });
 
+test("work that waits for you on one preview counts beside a worse one", async () => {
+    await openHome((data) => {
+        data.rows[1].previews = [
+            { lane: "preview-1", name: "PR #1", label: "Down" },
+            { lane: "preview-2", name: "PR #2", label: "Waiting", request: { id: 5, reason: "Details", needs: "Needs you" } },
+        ];
+    });
+    await settle();
+    expect(order()).toEqual(["Slow", "Quick"]);
+    expect("[aria-label=Overview] button").toHaveText(/1$/);
+});
+
 test("Needs you opens only the sites that wait for you, and pressing it again brings back the rest closed", async () => {
     await openHome((data) => { data.questions = { total: 1, by_product: { 2: { count: 1, first: 7 } } }; });
     await settle();
