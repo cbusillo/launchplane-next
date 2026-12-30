@@ -268,7 +268,8 @@ class Site(models.Model):
                         values.update(site._visible_version(product, snapshot))
                 if not values["site_progress"] and not values["site_live"]:
                     values["site_progress"] = TEST_COPY_ONLY if is_test_copy() else recovery.LIVE_UNKNOWN
-                if director:
+                # A copy can't ask the backup server, so it doesn't call the backup unknown.
+                if director and not is_test_copy():
                     values["site_backup"] = last_backup(product, snapshot)
                 shown = [number for number in (values["site_running"], values["site_return"]) if number]
                 values["site_updates"] |= records(self.env, MoveRequest).browse(shown)
