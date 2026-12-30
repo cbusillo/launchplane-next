@@ -1,3 +1,4 @@
+import json
 import os
 import secrets
 from collections.abc import Generator
@@ -37,6 +38,29 @@ user.tour_enabled = False
 env.cr.commit()
 print(json.dumps(env["launchplane.product"].search([("name", "=", site)]).id))
 """
+WHY = """
+from odoo.addons.launchplane import inventory
+from odoo.addons.launchplane.home import observe
+from odoo.addons.launchplane.recovery import hotfix_target, observed_move
+from odoo.addons.launchplane.requests import MoveRequest, records
+from odoo.addons.launchplane.store import RequestStore
+[site] = payload
+product = env["launchplane.product"].search([("name", "=", site)])
+model = records(env, MoveRequest)
+checks = observe(inventory.read_snapshot(env)).checks
+told = {"checks": [str(key) for key in checks], "use": product.production_use}
+for lane in ("testing", "production"):
+    check = checks.get((product.id, lane))
+    told[lane] = check and {"serving": check.serving, "active": check.active and [check.active.build, check.active.generation],
+        "address": check.address and [check.address.says, str(check.address.standing), check.address.error],
+        "findings": [each.sentence for each in check.lane.findings], "move": observed_move(model, product, lane, check).id}
+told["target"] = str(hotfix_target(model, product, checks.get((product.id, "testing"))))
+try:
+    told["accepted"] = RequestStore.checked_acceptance(observed_move(model, product, "production", checks.get((product.id, "production")))).id
+except Exception as error:
+    told["accepted"] = repr(error)
+print(json.dumps(told))
+"""
 VIEWPORTS: dict[str, tuple[int, int, Literal["light", "dark"]]] = {
     "computer": (1440, 1000, "light"),
     "phone": (390, 844, "light"),
@@ -66,7 +90,7 @@ def browser() -> Generator[Browser]:
 
 class SitePage:
     def __init__(self, browser: Browser, site: Site) -> None:
-        self.browser = browser
+        self.browser, self.site = browser, site.name
         self.account = {"login": f"director-{uuid4().hex[:6]}", "password": secrets.token_urlsafe()}
         self.url = f"{LAUNCHPLANE_URL}/odoo/launchplane-products/{in_worker(DIRECTOR, *self.account.values(), site.name)}"
 
@@ -92,6 +116,7 @@ class SitePage:
                 (Path(PICTURES) / "unexpected.txt").write_text(page.locator("body").inner_text())
                 log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
                 (Path(PICTURES) / "odoo.log").write_text(log)
+                (Path(PICTURES) / "why.json").write_text(json.dumps(in_worker(WHY, self.site), indent=1))
             raise
         return page
 
