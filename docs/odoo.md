@@ -255,6 +255,16 @@ The data set of an Odoo lane has a files volume beside the database's: `launchpl
 
 **A description without `first_start` uses the manual bed fixture.** Launchplane makes its data set and installs nothing in it. The first move of a new lane therefore answers `check failed` with Odoo's `Database app not initialized`, and leaves the data set. `python -m tests.bed_odoo seed <product> <lane>` then installs the declared modules with Odoo's own `--init`, with invented data only, from a container on the data set's network that holds a login Launchplane removes at the next move.
 
+## Launchplane's own Testing and previews
+
+Launchplane is the product `launchplane`. Its Testing and previews are ordinary lanes on a test server, made from [its own published builds](#a-build-is-a-publishing-run). Three things stay different, on production only: it [updates itself](../README.md#release-the-control-site-through-its-own-gate) from its own server, it doesn't merge its own changes, and nothing else may ask to change its production. **Restart**, a release request and going back all answer "Launchplane updates itself."
+
+**Its data.** Launchplane is not connected to its own server. `launchplane-control-source.timer` there writes `private/host-backups/launchplane-serving.json` every few minutes, saying which build and data serve. It expires after ten minutes. A refresh reads it before it picks a backup, takes one or switches, and waits while it is missing. A self-release takes the file back and then goes ahead. While one runs, a refresh waits, and a self-release asked for while a refresh is taking a backup or switching says to ask again in a minute. The control site has to be [moved to its own gated release](../README.md#move-the-control-site-to-its-own-gated-release) first. The move starts the timer.
+
+**What a copy keeps.** It gets the cleaning every Odoo copy gets, and keeps names, tickets, files, what Clients wrote and conversations. Unfinished requests are cancelled, House Assistant chats waiting on other sites are dropped, and the live web address goes. Launchplane's own tables have columns whose names look like keys and hold none. List those under `odoo.testing.safe_fields` in its description.
+
+**What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home says "Up when copied" with the time, and never that a site is up now. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
+
 ## Known and not fixed
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
