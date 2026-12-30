@@ -288,7 +288,7 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     wait_for(lambda: bool(alerts(notices)), seconds=240)
     found = alerts(notices)
     assert len(found) == 1, found
-    assert "Needs you" in found[0], found
+    assert "Needs you" in found[0] and "Back soon since" in found[0], found
     pages.window("1-window", "before the Client approves it")
     in_worker(APPROVE, number, True)
     pages.window("2-window-approved", "live. Today's data stays.")
@@ -313,9 +313,10 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
     press_again(pages.open())
     ended = request_ended(begun(site, {number}), seconds=300)
     assert ended["stands"] == "done", ended
-    # The first try also reports that it failed. That message isn't about the site's state.
     wait_for(lambda: any("is back" in each for each in alerts(notices)), seconds=180)
+    # Failed releases are reported every 30 seconds. This version replaced the first try, so that one stays silent.
+    time.sleep(90)
     told = alerts(notices)
-    assert [sum(words in each for each in told) for words in ("Needs you", "is back")] == [1, 1], told
+    assert len(told) == 2 and "is back" in told[1], told
     assert site.answers == SAYS[NEW]
     assert in_database(database_of(site), "SELECT word FROM kept") == "today"
