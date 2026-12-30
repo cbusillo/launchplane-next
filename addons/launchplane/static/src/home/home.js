@@ -168,7 +168,7 @@ class HomeRows extends KanbanRenderer {
         if (document.hidden || !this.lookAt || this.home.failed || this.recordingLook || this.lookSaved) {
             return;
         }
-        const now = clock();
+        const now = performance.now();
         this.visibleSince ??= now;
         if (now - this.visibleSince >= LOOK_DELAY) {
             this.recordingLook = true;
@@ -424,6 +424,7 @@ class HomeRows extends KanbanRenderer {
             lanes,
             requests,
             state,
+            tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
             production,
             incidents,
             questions,
@@ -432,7 +433,7 @@ class HomeRows extends KanbanRenderer {
             canEndHolds: this.home.canEndHolds,
             asks: asks || (down ? 1 : 0),
             // Down first, then what waits for the person looking, then other trouble. Order, count and filter all use this.
-            place: down ? 0 : asks ? 1 : rank(state) <= 1 || rank(state) === 3 ? 2 : 3,
+            place: down ? 0 : asks ? 1 : lanes.some((cell) => cell.chip && rank(cell) !== 2) ? 2 : 3,
             open: opened.has(row.id),
         };
     }

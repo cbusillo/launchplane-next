@@ -29,7 +29,7 @@
                                             </span>
                                         </div>
                                         <div class="lp_home_asks col-md-1 text-end">
-                                            <span t-if="site.asks" t-attf-class="badge rounded-pill bg-{{site.state.tone}}-subtle text-{{site.state.tone}}-emphasis" role="img" t-attf-aria-label="Needs you: {{site.asks}}" t-out="site.asks"/>
+                                            <span t-if="site.asks" t-attf-class="badge rounded-pill bg-{{site.tone}}-subtle text-{{site.tone}}-emphasis" role="img" t-attf-aria-label="Needs you: {{site.asks}}" t-out="site.asks"/>
                                         </div>
                                     </t>
                                 </div>
@@ -42,7 +42,7 @@
                                                 confirm-title="Resume updates?" confirm="New versions, going back and key changes can go ahead again." confirm-label="Resume" cancel-label="Cancel"/>
                                     </p>
                                     <p t-foreach="site.requests" t-as="cell" t-key="cell.lane">
-                                        <span class="text-muted" t-out="cell.column"/> <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/> <span class="text-muted" t-out="cell.request.needs"/>
+                                        <span class="text-muted" t-out="cell.column === 'Preview' ? cell.name : cell.column"/> <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/> <span class="text-muted" t-out="cell.request.needs"/>
                                     </p>
                                     <p t-foreach="site.incidents" t-as="incident" t-key="incident">
                                         <a t-attf-href="/odoo/launchplane-requests/{{incident}}">Server didn't answer a rejection</a> <span class="text-muted">Needs you</span>
