@@ -114,14 +114,16 @@ def test_more_previews_than_fit_share_a_server_with_testing_by_room_and_last_use
     # The older preview has a visitor, so the other one makes room once its own visitors would have left.
     asked = time.monotonic()
     with request_loop(lambda: server_answering(web_address_of(product, "preview-1"))) as visitor:
-        assert request_ended(third)["stands"] == "done"
+        ended = request_ended(third)
+        assert ended["stands"] == "done", ended
         record_property("seconds until the unused preview made room", round(time.monotonic() - asked))
         assert awake(product) == {"testing", "preview-1", "preview-3"}
         woken = ask_lane(product, "preview-2", "maintenance/end", {})
         waits_for_room(woken)
         expect_done(retire(product, "preview-3"))
         closed = time.monotonic()
-        assert request_ended(woken)["stands"] == "done"
+        ended = request_ended(woken)
+        assert ended["stands"] == "done", ended
         record_property("seconds from a closed change to an open preview", round(time.monotonic() - closed))
     assert not visitor.failures and len(set(visitor.answers_in_order())) == 1
     assert awake(product) == {"testing", "preview-1", "preview-2"}
