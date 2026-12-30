@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 from odoo import api, fields, models
 from odoo.http import request
@@ -42,13 +42,16 @@ type Spans = list[tuple[bool, datetime, datetime]]
 # When each site was seen up or down this week. Time nobody checked is left out.
 def week_spans(env: api.Environment, products: list[int], since: datetime) -> dict[int, Spans]:
     checks = records(env, PublicCheck).sudo()
-    ours = fields.Domain("product_id", "in", products)
-    earlier = ours & fields.Domain("observed", "<", since) & fields.Domain("latest", "=", False)
+    earlier = [("product_id", "in", products), ("observed", "<", since), ("latest", "=", False)]
     # noinspection PyProtectedMember
-    before = [number for _, number in checks._read_group(earlier, ["product_id"], ["id:max"])]  # pyright: ignore[reportPrivateUsage]
-    week = ours & (fields.Domain("id", "in", before) | fields.Domain("observed", ">=", since))
+    last = cast(list[tuple[Product, int]], cast(Any, checks)._read_group(earlier, ["product_id"], ["id:max"]))
+    before = [number for _, number in last]
+    timeline = checks.search(
+        [("product_id", "in", products), "|", ("id", "in", before), ("observed", ">=", since)],
+        order="product_id, observed, latest, id",
+    )
     spans: dict[int, Spans] = defaultdict(list)
-    for row, following in pairwise(checks.search(week, order="product_id, observed, latest, id")):
+    for row, following in pairwise(timeline):
         end = last_seen_before(following)
         if row["product_id"] == following["product_id"] and row["state"] != "unchecked" and end and end > since:
             spans[row["product_id"].id].append((row["state"] == "up", max(row["observed"], since), end))
@@ -117,7 +120,7 @@ class SiteUptime(models.Model):
     @api.model
     @api.readonly
     def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
-        shown: dict[str, Any] = super().home_dashboard(last_look)
+        shown: dict[str, Any] = cast(Any, super()).home_dashboard(last_look)
         if request and current.session.uid != self.env.uid:
             return shown
         now = datetime.now(UTC).replace(tzinfo=None)
