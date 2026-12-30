@@ -77,7 +77,7 @@ def week_line(spans: Spans, since: datetime) -> str:
     outages = [(up, start, end) for up, start, end in spans if not up and (end - start >= OUTAGE or end == spans[-1][2])]
     line, drawing = "", False
     for part in range(HALF_DAYS):
-        up, checked = time_up(spans, since + step * part, since + step * (part + 1))
+        _, checked = time_up(spans, since + step * part, since + step * (part + 1))
         if checked:
             _, down = time_up(outages, since + step * part, since + step * (part + 1))
             drop = max(6, 11 * (down / checked)) if down else 0
