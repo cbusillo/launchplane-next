@@ -511,6 +511,29 @@ test("a held site stays Up and is counted once until its hold ends", async () =>
     expect(row("Quick")).not.toHaveText(/On hold/);
 });
 
+test("a copy keeps its sites up as they were, however long it stays open", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    let clock = 0;
+    let answers = true;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => answers ? { ...twoServers(at), copied: "Dec 4 at 1:00 PM ET", hosts: [] } : new Promise(() => {}));
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    const up = '.lp_home_product [data-column="Live site"] .lp_home_status[data-tone="healthy"]';
+    const shown = queryAll(up).length;
+    expect(shown).toBeGreaterThan(0);
+    expect(".lp_home_held").toHaveText("Copied from the live site Dec 4 at 1:00 PM ET");
+    expect(".lp_home_tiles").toHaveText(/Live sites/);
+
+    // A slow refresh must not make the copy look old.
+    answers = false;
+    clock = 61_000;
+    await advanceTime(1000);
+    await advanceFrame(3);
+    expect(up).toHaveCount(shown);
+});
+
 test("Home says nothing about holds when there are none", async () => {
     patch(performance, { now: () => 0 });
     onRpc("launchplane.product", "home_wake", () => "");
