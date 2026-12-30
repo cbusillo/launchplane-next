@@ -122,8 +122,8 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
         "site_running": live.id if confirmed else False,
         "site_return": reading.rollback.id,
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
-        "site_hotfix": bool(reading.hotfix) and not reading.same_build,
-        "site_hotfix_again": reading.same_build,
+        "site_hotfix": bool(reading.hotfix) and not reading.again,
+        "site_hotfix_again": bool(reading.again),
         "site_data_there": reading.data_there,
         "site_testing": reading.open_testing
         or (recovery.check_failed(job) and not job["rollback_to_id"] and not reading.maintenance),

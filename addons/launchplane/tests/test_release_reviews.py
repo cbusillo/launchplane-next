@@ -7990,7 +7990,9 @@ class TestReleaseReviews(HttpCase):
         for tested, buttons in ((same, (False, True)), (other, (True, False)), (None, (False, False))):
             for data_read in ((), ("source",)):
                 with self.subTest(tested=tested, data_read=data_read):
-                    shown = sites.recovery_values(self._production_recovery(lane, address, tested=tested, data_read=data_read))
+                    reading = self._production_recovery(lane, address, tested=tested, data_read=data_read)
+                    shown = sites.recovery_values(reading)
+                    self.assertEqual(reading.again, failed["release_review_id"].changes if tested == same else "")
                     self.assertEqual((shown["site_hotfix"], shown["site_hotfix_again"]), buttons)
                     self.assertEqual(shown["site_data_there"], bool(data_read))
 

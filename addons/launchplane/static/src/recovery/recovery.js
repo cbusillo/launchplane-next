@@ -85,10 +85,12 @@ function recoveryAction(env, { params }) {
     }
 
     if (params.decision === "hotfix" && params.again) {
+        const held = params["hold_revision"] ? _t("Updates are paused. This one goes anyway.") : "";
+        const what = _t("Puts the %s live before the Client approves it. Today's data stays.", params.target);
         dialogs.add(ConfirmationDialog, {
             title: _t("Try this update again?"),
-            body: _t("Backs up the site and tries the %s again. Today's data stays.", params.target),
-            confirm: () => submit(_t("Trying this update again.")),
+            body: [held, what].filter(Boolean).join(" "),
+            confirm: () => submit(params.again),
             confirmLabel: _t("Try again"),
             cancel: () => {},
             cancelLabel: cancel,

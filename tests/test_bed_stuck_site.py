@@ -244,7 +244,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     # The site's own database came up again, as after a restart of the server.
     on_scratch(f"docker start {database}")
     page = pages.open()
-    expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
+    expect(page.get_by_text(THERE)).to_be_visible()
     pages.picture("2-database-runs")
 
     on_scratch("docker pause launchplane-folder-reader")
@@ -253,6 +253,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
         expect(unread.get_by_text(THERE)).to_have_count(0)
         press_again(unread)
         expect(unread.get_by_text("Couldn't read the site's storage. Try again.")).to_be_visible(timeout=60_000)
+        assert not [row for row in ask("/requests")[1]["unfinished"] if row["product"] == site.name and row["id"] != number]
         if PICTURES:
             unread.screenshot(path=Path(PICTURES) / "3-storage-unread-computer.png")
     finally:

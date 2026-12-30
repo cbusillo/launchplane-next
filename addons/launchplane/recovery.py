@@ -358,6 +358,7 @@ def maintenance_request(owner: MoveRequest, latest: MoveRequest) -> MoveRequest:
     return owner
 
 
+CLOSED_UPDATE = "The update that closed the site."
 REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
 
 
@@ -405,8 +406,8 @@ class Recovery:
     maintenance_next_step: str
     open_testing: bool
     retry_label: str
-    # The tested build is the one whose release closed the site without switching.
-    same_build: bool
+    # What changed in the update that closed the site without switching, when Testing still has that build.
+    again: str
     # This very reading found the closed site's data whole.
     data_there: bool
 
@@ -501,7 +502,9 @@ class LaneRecovery(models.Model):
             guidance,
             open_testing,
             retry_label,
-            bool(handover and hotfix and hotfix.build == closed.build),
+            str(closed["release_review_id"].changes or CLOSED_UPDATE)
+            if handover and hotfix and hotfix.build == closed.build
+            else "",
             bool(handover and fresh and closed.release_original in fresh.lane.data_read),
         )
 
@@ -578,7 +581,7 @@ class SiteActions(models.Model):
                 url=f"/lanes/{name}/production/hotfix",
                 build=target.build,
                 target=target.title,
-                again=reading.same_build,
+                again=reading.again,
                 hold_revision=release_hold_revision(cast(Product, self)),
                 offline="" if reading.maintenance else offline_line(self),
             )
