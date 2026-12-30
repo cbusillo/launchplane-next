@@ -64,7 +64,10 @@ def production_notice(
     reason: str = "",
     title: str = "",
     down_for: timedelta | None = None,
+    back_soon_since: datetime | None = None,
 ) -> str:
+    if back_soon_since:
+        return f"{subject} has been on Back soon since {eastern_time(back_soon_since, now)}. {reason}"
     at = eastern_time(since, now)
     parts = [
         {

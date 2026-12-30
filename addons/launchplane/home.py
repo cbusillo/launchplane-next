@@ -142,6 +142,8 @@ class ManagedTarget(Target):
 @dataclass(frozen=True)
 class ManagedCheck(Result):
     generation: str | None = None
+    # Set only while a release behind Back soon waits for a person.
+    back_soon_since: datetime | None = None
 
 
 def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
@@ -431,7 +433,14 @@ def deliver_production_notice(
         reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
     message = production_notice(
-        product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
+        product.display_name,
+        result.outcome,
+        since,
+        datetime.now(UTC),
+        reason=reason,
+        title=title,
+        down_for=down_for,
+        back_soon_since=result.back_soon_since if isinstance(result, ManagedCheck) else None,
     )
     if managed and result.reason == JOBS_OFF:
         message = f"{product.display_name} is up, but scheduled jobs are off."
@@ -630,7 +639,7 @@ def managed_check(
     if not lane.a_move_is_at_work and (check.paused or (lane.in_maintenance and not stuck)):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
     if stuck:
-        return ManagedCheck(Outcome.STUCK, waiting, check.at)
+        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:

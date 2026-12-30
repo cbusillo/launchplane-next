@@ -107,7 +107,8 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
             if stopped.is_set():
                 return
             product, check = row["product_id"], checks.get(row["product_id"].id)
-            if told_down(row, check):
+            # The site's history keeps a failed try that another version replaced. Nobody has to act on it anymore.
+            if told_down(row, check) or (row.stands == Stands.FAILED and went_live_since(row)):
                 row.failure_notified = True
                 continue
             if (runs := what_runs(row, check, now)) is None:
