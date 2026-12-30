@@ -220,16 +220,20 @@ class TestClientSignin(TransactionCase):
         director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups=roles))  # pyright: ignore[reportUnknownArgumentType]
         parameters: Any = self.env["ir.config_parameter"]
         parameters.set_int("launchplane.production_admin", director.ids[0])
-        agent: dict[str, object] = {"sub": "agent", "preferred_username": "test-agent", "groups": [signin.TEST_AGENTS]}
-        verified: dict[str, object] = {"email": "agent@example.test", "email_verified": True}
+        # Its address is also somebody's on the live site.
+        someone = cast(models.BaseModel, new_test_user(self.env, login="agent@example.test", groups="launchplane.group_staff"))  # pyright: ignore[reportUnknownArgumentType]
+        address: dict[str, object] = {"email": "agent@example.test", "email_verified": True}
+        named: dict[str, object] = {"sub": "agent", "preferred_username": "test-agent", "groups": [signin.TEST_AGENTS]}
+        agent = named | address
         before = users.search_count([])
-        for claims in (agent, agent | verified):
-            with TestCase.assertRaises(self, AccessDenied):
+        for claims in (agent, named, agent | {"groups": [signin.TEST_AGENTS, "Launchplane Clients"]}):
+            with self.subTest(claims=claims), TestCase.assertRaises(self, AccessDenied):
                 self._signin(**claims)
+        self.assertFalse(someone["oauth_uid"])
         with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
             for groups in ([], ["Launchplane Staff"], ["Somebody else"]):
                 with self.subTest(groups=groups), TestCase.assertRaises(self, AccessDenied):
-                    self._signin(**(agent | {"groups": groups}))
+                    self._signin(**(named | {"groups": groups}))
             self.assertEqual(users.search_count([]), before)
             self.assertEqual([self._signin(**agent), self._signin(**agent)], ["test-agent", "test-agent"])
             account = users.search([("login", "=", "test-agent")])
