@@ -3,12 +3,20 @@ from urllib.parse import urlsplit
 
 from odoo import api, fields, models
 
+from launchplane.instance import TEST_KEY, is_test_copy
+
 from .reports import ARCHIVED_TOO
 from .reports import Product as ProductRecord
 from .requests import records
 
 SEAT = "launchplane.group_agent"
 SEAT_SCOPE = "launchplane"
+
+
+def seat_scope() -> str:
+    return TEST_KEY if is_test_copy() else SEAT_SCOPE
+
+
 # These act by themselves, so nobody is needed.
 AUTOMATIC = {"Lane worker", "Preview worker", "Launchplane", "Git host", "Release window"}
 
@@ -56,8 +64,11 @@ def is_watch_issuer(issuer: str) -> bool:
     return address.scheme == "https" and address.path == "/application/o/launchplane-beds/"
 
 
+# On a copy, an agent signs in with the Director's roles and can do what the Director can there.
 def is_director(env: api.Environment) -> bool:
-    return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
+    if not has_group(env, "base.group_system") or not env.user["active"]:
+        return False
+    return env.uid == production_id(env, "admin") or (is_test_copy() and has_group(env, "launchplane.group_director"))
 
 
 def who_acts(actor: str | Literal[False] | None) -> str:

@@ -178,7 +178,9 @@ def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_o
     (tmp_path / "again").mkdir()
     keyless = ask_door(tmp_path / "again", SEAT_ROUTE, "\n".join(from_everywhere(posts, ""))).stdout
 
-    assert set(said[: len(every)]) == {'{"error": "Use a Seat key."} 401'}
+    (refusal,) = set(said[: len(every)])
+    assert refusal.endswith(" 401")
+    assert "test key" in json.loads(refusal.removesuffix(" 401"))["error"]
     assert set(said[len(every) :]) == {'{"error": "Only a Seat key can call this."} 403'}
     refusals = keyless.split(" 401\n")
     assert len(refusals) == len(posts) + 1
