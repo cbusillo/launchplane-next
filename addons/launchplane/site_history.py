@@ -17,9 +17,10 @@ from .release_actions import RecordedRelease
 from .release_box import followed_state, records_steps, what_waits
 from .release_reviews import bullets
 from .release_state import Stage, minutes_and_seconds, recorded_time, tell_offline, tell_release
-from .requests import EventRecord, MoveRequest, waits_for_other_backup
+from .requests import LATE, EventRecord, MoveRequest, waits_for_other_backup, why_not_started
 
 CLOSED_AND_OPENED = 2
+CONTINUES_LATE = f"{LATE} Continues in the next update."
 
 
 def is_release(row: MoveRequest) -> bool:
@@ -78,6 +79,12 @@ def tell_who(row: MoveRequest) -> str:
     return f"{verb} by {who}{when}.{also}" if who else ""
 
 
+# It stopped after its first try, and the same version waits for a new time in its own update.
+def ended_late(row: MoveRequest) -> bool:
+    same = row["replaced_by_id"]["release_review_id"] == row["release_review_id"]
+    return row.stands == Stands.REPLACED and same and why_not_started(row).startswith(LATE)
+
+
 # Only a fresh check can say what is live now, so a past release tells what it did.
 def tell_outcome(row: MoveRequest) -> str:
     if not is_release(row):
@@ -89,7 +96,7 @@ def tell_outcome(row: MoveRequest) -> str:
         Stage.LIVE: "",
         Stage.ENDED: "",
         Stage.JOBS_OFF: "Scheduled jobs didn't start.",
-        Stage.REPLACED: str(row.client_progress or ""),
+        Stage.REPLACED: CONTINUES_LATE if ended_late(row) else str(row.client_progress or ""),
     }
     line = lines.get(state.stage, tell_release(state, thing, what_waits(row, state)))
     parts = [line, "" if offline in line else offline]

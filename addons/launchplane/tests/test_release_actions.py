@@ -16,6 +16,7 @@ from .. import requests
 from ..recovery import eastern
 from ..release_actions import RecordedRelease
 from ..release_box import release_steps
+from ..requests import LATE
 from ..site_history import tell_outcome, tell_steps
 
 # The order one ordinary release of an Odoo site recorded, and the second of each.
@@ -193,6 +194,42 @@ class TestReleaseActions(TransactionCase):
         self.assertEqual(release_steps(job)[1], OTHER_BACKUP)
         self.assertEqual(tell_steps(job)["backup"][0], "Waiting")
         self.assertEqual(tell_outcome(job), OTHER_BACKUP)
+
+    @patch.object(requests, "executor_running", return_value=True)
+    def test_a_planned_or_late_release_has_no_steps_and_its_page_says_what_it_waits_for(self, _running: object) -> None:
+        at = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=5)
+        client = self.site["client_id"].id
+        waits: dict[str, Any] = {"stands": "waiting", "waiting_for": "Release window", "attempt_ids": [], "release_original": False}
+        review = self.env["launchplane.release.review"].create(
+            [
+                {
+                    "product_id": self.site.id,
+                    "client_id": client,
+                    "testing_id": self.release(lane="testing", stands="done").id,
+                    "build": "example",
+                    "changes": "Faster search",
+                    "invited_at": self.began,
+                    "decision": "accept",
+                }
+            ]
+        )
+        job = self.release(release_review_id=review.id, release_client_id=client, release_at=at, retry_at=at, **waits)
+        self.assertEqual(tell_steps(job), {})
+        self.assertIn(f"Goes live {eastern(at, show_date=True)}.", tell_outcome(job))
+        passed = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=20)
+        job.write({"release_at": passed, "retry_at": passed})
+        self.assertIn("Waiting its turn.", tell_outcome(job), "Other work is still ahead of it.")
+        why = f"{LATE} Updates were paused."
+        job.write({"release_at": at - timedelta(hours=9), "retry_at": False, "error": why})
+        self.assertEqual(tell_steps(job), {})
+        self.assertIn(why, tell_outcome(job))
+        self.assertIn("pick a new time.", tell_outcome(job).lower())
+        self.assertFalse(self.site.site_step_now)
+        job.stands = "replaced"
+        job.replaced_by_id = following = self.release(release_review_id=review.id, **waits)
+        self.assertEqual(tell_outcome(job), f"{LATE} Continues in the next update.")
+        following.release_review_id = review.copy()
+        self.assertEqual(tell_outcome(job), "Replaced by a newer one.")
 
     def test_a_product_named_after_a_destination_is_still_tested(self) -> None:
         job = self.release()

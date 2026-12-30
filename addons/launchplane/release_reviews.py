@@ -84,6 +84,8 @@ from .requests import (
     release_check,
     wait_fingerprint,
     waits_for_other_backup,
+    was_set_aside,
+    why_not_started,
 )
 from .reviews import (
     COUNTED,
@@ -109,6 +111,7 @@ from .store import (
     CLEAR_RELEASE_WINDOW,
     KEEPS_HOTFIX,
     RequestStore,
+    is_late,
     is_planned,
     lock_lane,
     lock_requests,
@@ -720,7 +723,12 @@ def reconcile_opening(store: RequestStore) -> None:
 
 def is_ready_to_open(row: MoveRequest, now: datetime) -> bool:
     due = not row.retry_at or row.retry_at <= now
-    return is_unopened_release(row) and due and release_check(row).stands not in (Stands.WAITING, Stands.WORKING)
+    return (
+        is_unopened_release(row)
+        and due
+        and not is_late(row, now)
+        and release_check(row).stands not in (Stands.WAITING, Stands.WORKING)
+    )
 
 
 def retry_due_opening(store: RequestStore) -> None:
@@ -1763,6 +1771,8 @@ def waits_for_us(move: MoveRequest) -> bool:
 def under_way_line(review: ReleaseReview, move: MoveRequest) -> str:
     from .release_state import waits_for_resume
 
+    if was_set_aside(move):
+        return f"{why_not_started(move)} The old version is still running. Pick a new time."
     if waits_for_resume(move):
         return "Waiting for us."
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
