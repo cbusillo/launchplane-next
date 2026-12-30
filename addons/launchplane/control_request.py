@@ -4,10 +4,10 @@ from odoo import api
 from odoo.orm.utils import SUPERUSER_ID
 from pydantic import JsonValue, TypeAdapter
 
-from launchplane.act import Lanes
+from launchplane.act import Lanes, RefreshWaiting
 from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
-from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT
+from launchplane.control_release import CONTROL_ACTOR, DIGEST, PRODUCT, TESTING_COPIES
 from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.plan import too_late_to_cancel
@@ -21,7 +21,7 @@ from .description import product_description
 from .reports import Product as ProductRecord
 from .requests import SELF_RELEASE, MoveRequest, records
 from .reviews import review_lock
-from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests
+from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests, try_lane_turn
 
 
 class ControlRequest(NamedTuple):
@@ -82,6 +82,8 @@ def begin_control_request(
     Lanes.require_release_close(store.control_standing_refusal(product) or store.hold_refusal(product))
     description = store.with_production_release_settings(env, registration, store.description(product))
     asked = Asked(product=PRODUCT, lane=lane, work=Work.MOVE, build=build, run=run)
+    if not try_lane_turn(env, PRODUCT, lane):
+        raise RefreshWaiting(TESTING_COPIES, "Lane worker")
     releasing = env(context={"self_release": SELF_RELEASE})
     row = store.new_request(releasing, asked, product, description, SUPERUSER_ID, build, event=False, agent_move=False)
     row.write(

@@ -20,6 +20,7 @@ type Facts = dict[str, Any]
 
 CLOSED: Final = Path("private/release-status/closed")
 SAVED: Final = Path("private/control-release.json")
+SERVING: Final = Path("private/host-backups/launchplane-serving.json")
 RECEIPTS: Final = Path("private/control-release-source.git")
 DATA: Final = Path("/srv/launchplane/data")
 DRIVER: Final = "launchplane-control-move"
@@ -256,6 +257,7 @@ def back_up(revision: str, image: str, image_id: str, serving: str) -> None:
 def close_door() -> None:
     close_site()
     SAVED.unlink(missing_ok=True)
+    SERVING.unlink(missing_ok=True)
     docker("compose", "up", "-d", "--no-deps", "--wait", "door")
 
 

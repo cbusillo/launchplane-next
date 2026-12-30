@@ -1156,6 +1156,22 @@ def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
     assert not proxy.host.actions
 
 
+@pytest.mark.parametrize(("lane", "stays_closed"), [("production", True), ("testing", False)])
+def test_only_launchplanes_own_production_stays_closed_when_the_earlier_build_cannot_return(
+    monkeypatch: pytest.MonkeyPatch, lane: str, *, stays_closed: bool
+) -> None:
+    waits = steps.Wait("The earlier build failed its check.")
+    monkeypatch.setattr(updating.copying, "bring_back", Mock(return_value=waits))
+    refused = steps.CheckRefused("candidate", "It did not answer.")
+    target = BUILD_A.model_copy(update={"product": CONTROL_PRODUCT, "lane": lane})
+    move = Mock(target=target, replacing_unhealthy=False)
+    move.gate.verdict = Verdict.COMMITTED
+
+    step = updating.bring_back_for_release(move, Mock(done=[refused], copy=None))
+
+    assert isinstance(step, steps.OperatorWait) is stays_closed
+
+
 def test_a_control_release_without_odoo_checks_cannot_return_to_the_earlier_build(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, TK)
