@@ -1771,6 +1771,12 @@ class TestHome(TransactionCase):
                 ("Down", since.replace(tzinfo=UTC).isoformat()),
                 "Only an outage still going on tells when it began.",
             )
+        unsure = replace(down, address=address.model_copy(update={"answers": None}), serving=False)
+        state = home.Observed(checks={(product.ids[0], "production"): unsure})
+        for seen, label in ((naive, "Down"), (naive - timedelta(hours=8), home.UNKNOWN)):
+            check["observed"] = seen
+            live = home.product_row(product, state, {}, {}, {}, {}, data, cast(home.PublicCheck, check))["production"]
+            self.assertEqual(live["label"], label, "A server that can't tell doesn't outweigh a check that just saw the site down.")
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)
