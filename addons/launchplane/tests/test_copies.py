@@ -70,9 +70,9 @@ class TestCopies(HttpCase):
         row = self.env["launchplane.public.check"].create([check | {"outcome": Outcome.HEALTHY}])
 
         def shown() -> tuple[dict[str, Any], str, str]:
-            answer = records(self.env, home.HomeProduct).home_dashboard()
-            site = next(each for each in answer["rows"] if each["id"] == self.product.id)
-            return answer, site["production"]["label"], cast(Any, self.product)._last_check()
+            whole = records(self.env, home.HomeProduct).home_dashboard()
+            mine = next(each for each in whole["rows"] if each["id"] == self.product.id)
+            return whole, mine["production"]["label"], cast(Any, self.product)._last_check()
 
         answer, label, said = shown()
         self.assertEqual((label, answer["copied"]), (home.UNKNOWN, ""), "The live site must not call an old check fresh.")
