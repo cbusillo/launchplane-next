@@ -1,5 +1,6 @@
 import { expect, test } from "@odoo/hoot";
 import { advanceFrame, advanceTime, click, queryAll, queryAllAttributes, queryOne, waitFor, waitForNone, waitUntil } from "@odoo/hoot-dom";
+import { waitUntilSubscribe } from "@bus/../tests/bus_test_helpers";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
@@ -91,29 +92,32 @@ test("a message shows an unread GitHub change at once, and Home never asks for i
         MockServer.env["bus.bus"]._sendone("broadcast", "launchplane.wake", since);
         await settle(1);
     };
+    const joined = waitUntilSubscribe();
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await joined;
     await settle(1);
     expect(".lp_home_wake").toHaveCount(0);
 
     await tell(at.toISOString());
+    await waitFor(".lp_home_wake");
     expect(".lp_home_wake").toHaveText(/just now/);
     clock = 10_000;
     await settle();
-    expect.verifySteps(["refresh"]);
+    await expect.waitForSteps(["refresh"]);
 
     clock = 61_000;
     await settle();
     expect(".lp_home_wake").toHaveText(/1 min ago/);
-    expect.verifySteps(["refresh"]);
+    await expect.waitForSteps(["refresh"]);
 
     // This refresh was asked for before the change was read, and answers after.
     const answers = Promise.withResolvers();
     slow = answers.promise;
     clock = 82_000;
     await settle(1);
-    expect.verifySteps(["refresh"]);
+    await expect.waitForSteps(["refresh"]);
     await tell("");
-    expect(".lp_home_wake").toHaveCount(0);
+    await waitForNone(".lp_home_wake");
     answers.resolve();
     await settle(1);
     expect(".lp_home_wake").toHaveCount(0);
