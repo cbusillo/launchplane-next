@@ -6,6 +6,7 @@ from typing import Final
 from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import is_own_production
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
 from launchplane.judge import Judgement, Kind, Work, bot_mount_of, is_loaded_as_written, judge
@@ -141,17 +142,16 @@ def bring_back_for_release(move: Move, of: Copying, *, unchanged_data: str | Non
     ):
         return restore
     merged = (copy := of.copy) is not None and copy.overlay_state == "merged"
+    own = is_own_production(move.target.product, move.target.lane)
     if (
         merged
         and move.backup_registration
         and move.gate.verdict is Verdict.NONE
-        and not (move.requested_rollback or move.settings_only or move.target.product == CONTROL_PRODUCT)
+        and not (move.requested_rollback or move.settings_only or own)
     ):
         return closed_answer(move)
     if move.gate.verdict is Verdict.COMMITTED:
-        return (
-            steps.OperatorWait(FAILED_TO_REOPEN) if move.replacing_unhealthy or move.target.product == CONTROL_PRODUCT else restore
-        )
+        return steps.OperatorWait(FAILED_TO_REOPEN) if move.replacing_unhealthy or own else restore
     return steps.OperatorWait(FAILED_TO_REOPEN) if move.target.lane == "production" or merged else restore
 
 

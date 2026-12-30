@@ -4,6 +4,7 @@ import re
 import shlex
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from os import EX_TEMPFAIL
 from pathlib import Path
 from socket import gethostname
@@ -17,10 +18,11 @@ from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSIO
 from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_port, loopback_proxy
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlBackupState, ControlResult
-from launchplane.control_release import PRODUCT, save_control_file
+from launchplane.control_release import PRODUCT, TESTING_COPIES, save_control_file
 from launchplane.control_roles import ControlRoles
+from launchplane.control_source import SERVING_FILE, ControlSource, control_backup
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused
-from launchplane.guest_backup import GuestBackup, GuestBinding
+from launchplane.guest_backup import GuestBackup
 from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.odoo import SERVER
@@ -37,6 +39,8 @@ DEPLOYMENT: Final = Path("/control")
 LANE: Final = (PRODUCT, "production")
 ADDRESS: Final = web_address_of(*LANE)
 STATE: Final = DEPLOYMENT / "private/control-release.json"
+SOURCE: Final = DEPLOYMENT / "private/host-backups" / SERVING_FILE
+SOURCE_LIFETIME: Final = timedelta(minutes=10)
 REPLY: Final = "CONTROL-REQUEST "
 HOST_RETRY: Final = (Waiting, ContainerHostError, ProxyError, *NO_REPLY)
 REQUEST_UNANSWERED: Final = (
@@ -179,6 +183,7 @@ def prepare(control: InstalledControl, publication: Publication | None, serving_
         }
     )
     save_control_file(STATE, handoff.model_dump_json())
+    SOURCE.unlink(missing_ok=True)
     if publication is None:
         sys.stdout.write(
             f"Recovered control request {received['request']} for {handoff.build}. Ask again for another build when it ends.\n"
@@ -187,17 +192,28 @@ def prepare(control: InstalledControl, publication: Publication | None, serving_
 
 
 def backup_binding() -> GuestBackup:
-    executor = DEPLOYMENT / "executor-tls"
-    details = executor / "control"
-    binding = GuestBinding.model_validate_json((details / "guest.json").read_bytes())
-    if binding.hostname != gethostname():
-        reason = "The outside backup binding names a different control guest."
-        raise Stopped(reason)
-    guest = GuestBackup.connect(
-        binding.origin, binding.node, binding.storage, binding.vmid, executor / "proxmox.token", details / "proxmox-ca.pem"
+    return control_backup(DEPLOYMENT / "executor-tls", gethostname())
+
+
+def publish_source(control: InstalledControl) -> None:
+    if STATE.exists():
+        return
+    try:
+        serving = control.serving()
+    except Waiting, Stopped:
+        SOURCE.unlink(missing_ok=True)
+        raise
+    at = datetime.now(UTC)
+    docker_facts = TypeAdapter(dict[str, object]).validate_python(control.host.system_information())
+    source = ControlSource(
+        checked_at=at,
+        valid_until=at + SOURCE_LIFETIME,
+        docker=str(docker_facts.get("ID") or ""),
+        hostname=str(docker_facts.get("Name") or ""),
+        filesystem=control.host.lane_storage().filesystem(),
+        serving=serving,
     )
-    guest.check_guest(binding.hostname)
-    return guest
+    save_control_file(SOURCE, source.model_dump_json(), mode=0o644)
 
 
 def terminal_stop(control: InstalledControl, pending: PendingControlMove, error: Stopped | Cancelled | ContainerHostRefused) -> None:
@@ -231,6 +247,7 @@ def terminal_stop(control: InstalledControl, pending: PendingControlMove, error:
 
 
 def resume(control: InstalledControl) -> int:
+    SOURCE.unlink(missing_ok=True)
     pending = PendingControlMove(STATE, control.clean)
     handoff = pending.handoff
     control.host.connect_guest_backup = backup_binding
@@ -315,8 +332,8 @@ def journal_reason(error: Exception, action: str) -> str:
             reason = "The cancelled control release could not be fully removed."
         case RefreshWaiting(actor="Storage operator"):
             reason = "The outside release backup could not be confirmed."
-        case RefreshWaiting() if str(error) == RELEASE_HELD:
-            reason = RELEASE_HELD
+        case RefreshWaiting() if str(error) in (RELEASE_HELD, TESTING_COPIES):
+            reason = str(error)
         case RefreshWaiting(actor="Control administrator"):
             reason = "The control service could not confirm its return from maintenance."
         case RefreshWaiting():
@@ -361,6 +378,7 @@ def main() -> None:
     stage.add_argument("build")
     commands.add_parser("recover").add_argument("serving")
     commands.add_parser("resume")
+    commands.add_parser("publish")
     args = parser.parse_args()
     if args.action == "resume" and not STATE.exists():
         return
@@ -384,6 +402,9 @@ def run_entry(host: ContainerHost, args: argparse.Namespace) -> None:
     control = installed_control(host, resuming=args.action == "resume")
     if args.action == "resume":
         raise SystemExit(resume(control))
+    if args.action == "publish":
+        publish_source(control)
+        return
     if args.action == "recover":
         prepare(control, None, args.serving)
         return
