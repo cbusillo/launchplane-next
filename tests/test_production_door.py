@@ -39,6 +39,8 @@ def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None
     for method, path in routes:
         if method == "GET" and path in ("/authentik/login", "/auth_oauth/signin"):
             continue
+        if method == "GET" and (path == "/web/manifest.webmanifest" or path.startswith("/launchplane/app/")):
+            continue
         if (path == "/client-bar" and method in ("GET", "OPTIONS")) or (method, path) == ("POST", "/house-assistant"):
             continue
         for headers in ({}, NAVIGATION) if method == "GET" else ({},):

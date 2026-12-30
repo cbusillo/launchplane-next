@@ -211,6 +211,38 @@ def test_seats_hear_back_soon_during_a_release_and_an_error_when_the_site_is_bro
     assert ("Back soon" in said) == bool(words)
 
 
+def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tmp_path: Path) -> None:
+    files = {
+        "/web/manifest.webmanifest": "/web/manifest.webmanifest",
+        "/apple-touch-icon.png": "/launchplane/app/icon-180.png",
+        "/favicon.ico": "/launchplane/app/icon-192.png",
+        # Another spelling still gets the listed file, never what was typed.
+        "/x/../Favicon%2eico": "/launchplane/app/icon-192.png",
+        **{path: path for path in (f"/launchplane/app/icon-{name}.png" for name in ("180", "192", "512", "mask"))},
+    }
+    beside = [
+        *(
+            "/web/manifest.scoped_app_manifest",
+            "/web/manifest.webmanifest/",
+            "/web/service-worker.js",
+            "/web/static/img/favicon.ico",
+        ),
+        *("/launchplane/app/icon-999.png", "/launchplane/app/", "/launchplane/app/icon-180.png/x", "/_launchplane_app"),
+        *("/launchplane/static/app/icon.svg", "/scoped_app_icon_png?app_id=web"),
+    ]
+    calls = [
+        *(call_door("GET", f"{path}?debug=1", cookie="session_id=person") for path in files),
+        *(call_door("GET", path) for path in beside),
+        call_door("POST", "/favicon.ico"),
+    ]
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls)).stdout.splitlines()
+    answers = [line for line in said if re.search(r" \d{3}$", line)]
+
+    assert answers[: len(files)] == [f"GET {path} host={SITE} cookie=[] key=[] 200" for path in files.values()]
+    assert {line.rpartition(" ")[2] for line in answers[len(files) : -1]} <= {"401", "404"}
+    assert answers[-1].endswith("405")
+
+
 def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:
     # The front proxy adds the real address last.
     guess = call_door("GET", "/decisions", key="wrong-key", caller="198.51.100.$n, 203.0.113.9").replace(
