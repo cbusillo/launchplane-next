@@ -116,22 +116,28 @@ class TestSiteUptime(TransactionCase):
             shown = self.site.with_user(self.admin).home_dashboard()
         return shown["week"], next(row.get("week", {}) for row in shown["rows"] if row["id"] == self.site.id)
 
-    def test_the_week_dips_where_the_site_was_down_and_never_rounds_up_to_whole(self) -> None:
+    def test_the_week_drops_for_an_outage_and_not_for_an_ordinary_update(self) -> None:
         self.site.production_use = LIVE
-        day, step = 86400, home.PUBLIC_CHECK_INTERVAL
-        steps = {0: Outcome.HEALTHY, day: Outcome.DOWN, day + step: Outcome.HEALTHY, 2 * day: Outcome.HEALTHY}
-        with (
-            patch.object(home, "CHECK_FRESHNESS", timedelta(days=2)),
-            patch.object(site_uptime, "CHECK_FRESHNESS", timedelta(days=2)),
-        ):
-            for at, outcome in steps.items():
-                self._check(at, outcome)
-            every, week = self._week(2 * day)
-        self.assertEqual(every, "99.98%")
-        self.assertIn(every, week["label"])
-        heights = [float(height) for height in re.findall(r",([\d.]+)", week["line"])]
-        self.assertEqual((len(heights), sum(height > min(heights) for height in heights)), (4, 1))
-        self.assertEqual(week["line"].count("M"), 1)
+        day, up, down = 86400, Outcome.HEALTHY, Outcome.DOWN
+        for minutes, lasts, dropped, share in ((2, True, 0, "99.93%"), (10, True, 1, "99.65%"), (2, False, 1, "99.93%")):
+            with (
+                self.subTest(minutes=minutes, over=lasts),
+                patch.object(home, "CHECK_FRESHNESS", timedelta(days=2)),
+                patch.object(site_uptime, "CHECK_FRESHNESS", timedelta(days=2)),
+            ):
+                self.env["launchplane.public.check"].search([("product_id", "=", self.site.id)]).unlink()
+                began = day if lasts else 2 * day - minutes * 60
+                self._check(0, up)
+                self._check(began, down, "No answer")
+                self._check(began + minutes * 60, up if lasts else down, "" if lasts else "No answer")
+                if lasts:
+                    self._check(2 * day, up)
+                every, week = self._week(2 * day)
+                self.assertEqual(every, share)
+                self.assertIn(every, week["label"])
+                heights = [float(height) for height in re.findall(r",([\d.]+)", week["line"])]
+                self.assertEqual((len(heights), sum(height > min(heights) for height in heights)), (4, dropped))
+                self.assertEqual(week["line"].count("M"), 1)
 
     def test_time_nobody_checked_is_left_out_of_the_week_and_a_site_that_is_not_live_has_none(self) -> None:
         self.site.production_use = LIVE

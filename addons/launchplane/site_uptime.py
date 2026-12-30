@@ -9,12 +9,13 @@ from odoo.http import request
 from launchplane.down_alert import Outcome
 
 from .controllers import current
-from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck
+from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck, copied_at
 from .reports import LIVE, Product
 from .requests import records
 
 WEEK = timedelta(days=7)
 HALF_DAYS = 14
+OUTAGE = timedelta(minutes=5)
 STATES = [("up", "Up"), ("down", "Down"), ("unchecked", "Not checked")]
 
 
@@ -69,14 +70,17 @@ def percent(spans: Spans, now: datetime) -> str:
     return f"{up * 10000 // checked / 100:g}%" if checked else ""
 
 
-# Half a day at a time, with a break where nobody checked. To scale, a few minutes down would not show, so any time down dips.
+# Half a day at a time, with a break where nobody checked. Only an outage of five minutes, or one going on now, makes it drop.
+# An ordinary update or one missed check takes less. The percentage counts those too.
 def week_line(spans: Spans, since: datetime) -> str:
     step = WEEK / HALF_DAYS
+    outages = [(up, start, end) for up, start, end in spans if not up and (end - start >= OUTAGE or end == spans[-1][2])]
     line, drawing = "", False
     for part in range(HALF_DAYS):
         up, checked = time_up(spans, since + step * part, since + step * (part + 1))
         if checked:
-            drop = max(2, 11 * (1 - up / checked)) if up < checked else 0
+            _, down = time_up(outages, since + step * part, since + step * (part + 1))
+            drop = max(6, 11 * (down / checked)) if down else 0
             line += f"{'L' if drawing else 'M'}{part * 72 / (HALF_DAYS - 1):.1f},{13 + drop:.1f}h0"
         drawing = bool(checked)
     return line
@@ -123,7 +127,7 @@ class SiteUptime(models.Model):
         shown: dict[str, Any] = cast(Any, super()).home_dashboard(last_look)
         if request and current.session.uid != self.env.uid:
             return shown
-        now = datetime.now(UTC).replace(tzinfo=None)
+        now = (copied_at(self.env) or datetime.now(UTC)).replace(tzinfo=None)
         # Whoever may open Home sees these, also the watch viewer, who can't read the records.
         live = records(self.env(su=True), Product).search([("production_use", "=", LIVE)])
         spans = week_spans(self.env, live.ids, now - WEEK)

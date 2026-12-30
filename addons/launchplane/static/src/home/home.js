@@ -415,7 +415,8 @@ class HomeRows extends KanbanRenderer {
     }
 
     age(value) {
-        return this.home.at - Date.parse(value) + (this.home.now - this.home.received);
+        // A copy stands still at the moment it was taken.
+        return this.home.at - Date.parse(value) + (this.home.copied ? 0 : this.home.now - this.home.received);
     }
 
     cell(value, column) {
@@ -550,7 +551,7 @@ class HomeRows extends KanbanRenderer {
         const value = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ") || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
         const { look } = this.home;
-        const tiles = [this.home.copied ? { title: "Copied from the live site", value: this.home.copied } : { title: "Live sites", value, tone: state?.tone }];
+        const tiles = [{ title: "Live sites", value, tone: state?.tone }];
         if (this.home.week) {
             tiles.push({ title: "Last 7 days", value: this.home.week });
         }

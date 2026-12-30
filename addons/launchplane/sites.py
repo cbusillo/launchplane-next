@@ -24,7 +24,7 @@ from .description import product_description
 from .holds import product_holds
 from .home import (
     HomeProduct,
-    copied_state,
+    copied_at,
     describe_backup,
     fresh_observation,
     latest_public_checks,
@@ -220,12 +220,10 @@ class Site(models.Model):
         number = self.ids[0]
         target = production_targets(self.env).get(number)
         row = latest_public_checks(self.env, [number]).get(number)
-        if is_test_copy():
-            return copied_state(row)
         if not target or not row or not same_target(row, target) or not row.observed:
             return "Not checked"
         at = recovery.eastern(row.observed).removesuffix(" ET")
-        if not fresh_observation(row.observed, datetime.now(UTC)):
+        if not fresh_observation(row.observed, copied_at(self.env) or datetime.now(UTC)):
             return f"Checks stopped at {at}"
         restarted = self._last_restart().ended_at
         if isinstance(restarted, datetime) and row.observed < restarted:
@@ -270,7 +268,8 @@ class Site(models.Model):
                         values.update(site._visible_version(product, snapshot))
                 if not values["site_progress"] and not values["site_live"]:
                     values["site_progress"] = TEST_COPY_ONLY if is_test_copy() else recovery.LIVE_UNKNOWN
-                if director:
+                # A copy can't ask the backup server, so it doesn't call the backup unknown.
+                if director and not is_test_copy():
                     values["site_backup"] = last_backup(product, snapshot)
                 shown = [number for number in (values["site_running"], values["site_return"]) if number]
                 values["site_updates"] |= records(self.env, MoveRequest).browse(shown)

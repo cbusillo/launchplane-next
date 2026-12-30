@@ -198,7 +198,7 @@
                 <div class="lp_home_box alert" role="status">
                     <div class="lp_home_says">
                         <widget name="launchplane_home_facts"/>
-                        <field name="site_progress" class="mb-0" invisible="not site_progress or (site_now and site_progress == 'Live version unknown.') or (not site_stop and (site_progress == site_release_line or (site_release_busy and site_details == site_release_request)))"/>
+                        <field name="site_progress" class="mb-0" invisible="not site_progress or 'test copy' in site_progress or (site_now and site_progress == 'Live version unknown.') or (not site_stop and (site_progress == site_release_line or (site_release_busy and site_details == site_release_request)))"/>
                         <t groups="base.group_system">
                             <field name="site_now" invisible="1"/>
                             <span invisible="not (site_now == 'Not answering' or (site_check and 'Down ·' in site_check)) or not site_return">An earlier version is ready.</span>

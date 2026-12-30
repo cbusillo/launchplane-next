@@ -306,6 +306,9 @@ class TestHome(TransactionCase):
         self._move(product, ended_at=previous + timedelta(minutes=20))
         self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
         self._move(untouched, ended_at=previous - timedelta(minutes=1))
+        # One failed check is no news.
+        check = {"product_id": untouched.id, "address": "https://unchanged.example", "health_path": "/", "outcome": "Down"}
+        self.env["launchplane.public.check"].create([check | {"observed": previous + timedelta(minutes=5)}])
         dashboard.home_seen(previous.replace(tzinfo=UTC).isoformat())
         seen = dashboard.home_dashboard()
         self.assertEqual(seen["look"]["releases"], 1)
