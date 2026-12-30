@@ -91,10 +91,14 @@ class HomeFacts extends Component {
     props = useProps({ part: t.string().optional("lead"), record: t.any() });
 
     get facts() {
+        const site = this.env.homeSite();
+        if (this.props.part === "week") {
+            return site?.week ? [{ text: site.week.label }] : [];
+        }
         // The form's own release box and hold lines already tell about these.
         const { data } = this.props.record;
         const told = (fact) => (data["site_release"] && fact.request === data["site_release_request"]) || (fact.hold && "site_hold" in data);
-        const facts = (this.env.homeSite()?.facts || []).filter((fact) => !told(fact));
+        const facts = (site?.facts || []).filter((fact) => !told(fact));
         // While an update can still be stopped, that leads the box.
         const lead = data["site_stop"] ? 0 : 1;
         return this.props.part === "rest" ? facts.slice(lead) : facts.slice(0, lead);
@@ -136,7 +140,7 @@ class HomeRows extends KanbanRenderer {
         this.orm = useService("orm");
         this.home = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
-            questions: null, oldestWake: "", copied: "", look: null, hosts: {}, backups: {}, canEndHolds: false,
+            questions: null, oldestWake: "", copied: "", look: null, week: "", hosts: {}, backups: {}, canEndHolds: false,
         });
         this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
         this.sites = computed(() => this.shownSites());
@@ -251,6 +255,7 @@ class HomeRows extends KanbanRenderer {
             this.lookBaseline ??= data.look?.at || false;
             this.lookAt = data.lookAt;
             this.home.look = data.look || null;
+            this.home.week = data.week;
             this.noteChanges(data.rows);
             this.home.rows = data.rows;
             this.home.questions = data.questions;
@@ -483,6 +488,7 @@ class HomeRows extends KanbanRenderer {
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
             production,
+            week: production.label !== "Not live" && row.week,
             held: Boolean(holds.testing || holds.production),
             facts: this.facts(all, holds, incidents, waits, questions),
             waiting: asks > 0,
@@ -556,6 +562,9 @@ class HomeRows extends KanbanRenderer {
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
         const { look } = this.home;
         const tiles = [{ title: "Live sites", value, tone: state?.tone }];
+        if (this.home.week) {
+            tiles.push({ title: "Last 7 days", value: this.home.week });
+        }
         if (look) {
             const updates = `${look.releases} ${look.releases === 1 ? "update" : "updates"}`;
             tiles.push({ title: this.sinceTitle, value: look.failed ? `${updates} · ${look.failed} failed` : updates });

@@ -1,6 +1,8 @@
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import MagicMock, patch
 
 from lxml import etree
 from odoo import fields, models
@@ -9,7 +11,8 @@ from odoo.tests import TransactionCase
 
 from launchplane.down_alert import Outcome
 
-from .. import home
+from .. import home, site_uptime
+from ..reports import LIVE, PRELAUNCH
 from ..requests import LaneRegistration, records
 
 UP, DOWN, UNCHECKED = "up", "down", "unchecked"
@@ -106,6 +109,39 @@ class TestSiteUptime(TransactionCase):
                         self.site.public_address = "https://moved.example.com"
                     self._checks(120, 2, outcome, reason)
                     self.assertEqual(self._lasted(), [(state, "2 min"), (state, "1 min")])
+
+    def _week(self, seconds: int) -> tuple[str, dict[str, str]]:
+        now = self.start + timedelta(seconds=seconds)
+        with patch.object(site_uptime, "datetime", MagicMock(now=MagicMock(return_value=now))):
+            shown = self.site.with_user(self.admin).home_dashboard()
+        return shown["week"], next(row.get("week", {}) for row in shown["rows"] if row["id"] == self.site.id)
+
+    def test_the_week_drops_for_an_outage_and_not_for_an_ordinary_update(self) -> None:
+        self.site.production_use = LIVE
+        up, unread = (Outcome.HEALTHY, ""), (Outcome.STUCK, home.HOST_UNREAD)
+        for minutes, after, drops in ((2, up, False), (10, up, True), (2, unread, False), (2, None, True)):
+            with self.subTest(minutes=minutes, after=after):
+                self.env["launchplane.public.check"].search([("product_id", "=", self.site.id)]).unlink()
+                self._checks(0, 10, Outcome.HEALTHY)
+                self._checks(10, minutes, Outcome.DOWN, "No answer")
+                if after:
+                    self._checks(10 + minutes, 5, *after)
+                every, week = self._week((10 + minutes + (5 if after else 0)) * 60)
+                self.assertNotIn(every, ("", "100%"), "The percentage counts every time down.")
+                self.assertIn(every, week["label"])
+                self.assertEqual(max(map(float, re.findall(r",([\d.]+)", week["line"]))) > 13, drops)
+
+    def test_time_nobody_checked_is_left_out_of_the_week_and_a_site_that_is_not_live_has_none(self) -> None:
+        self.site.production_use = LIVE
+        self._check(0, Outcome.HEALTHY)
+        self._check(home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
+        self._check(86400, Outcome.STUCK, home.HOST_UNREAD)
+        self._check(86400 + home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
+        self._check(86400 + 2 * home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
+        every, week = self._week(2 * 86400)
+        self.assertEqual((every, week["line"].count("M")), ("100%", 2), "Unchecked days must leave a break in the line.")
+        self.site.production_use = PRELAUNCH
+        self.assertEqual(self._week(2 * 86400), ("", {}))
 
     def test_an_administrator_reads_the_history_and_nobody_changes_it(self) -> None:
         self._check(0, Outcome.HEALTHY)

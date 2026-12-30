@@ -97,6 +97,11 @@
     .lp_home_what:empty, .lp_home_reason:empty, .lp_home_age:empty { display: none; }
     .lp_home_age { flex: none; white-space: nowrap; }
 
+    @include media-breakpoint-up(md) { .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; } }
+    .lp_home_week { position: absolute; inset: calc(50% - 13px) 0 auto auto; color: var(--lp-idle) !important; }
+    .lp_home_week.text-success { color: var(--lp-green) !important; }
+    .lp_home_week.text-danger { color: var(--lp-red) !important; }
+
     .o_widget_launchplane_home_site {
         // A kanban card makes its fields blocks. In a form they stand in a sentence.
         --fieldWidget-display: inline-block;
@@ -167,7 +172,7 @@
 
         --fieldWidget-display: block;
 
-        .o_cell:has(.o_kanban_record) { padding: 0 !important; border: 0 !important; }
+        .o_cell:has(.o_kanban_record), .o_cell:has(> .o_widget):not(:has(p)) { padding: 0 !important; border: 0 !important; }
         .o_cell > .o_field_widget { margin: 0; }
         .o_x2m_control_panel, .o_kanban_ghost { display: none; }
     }

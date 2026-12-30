@@ -509,6 +509,16 @@ test("a held site stays Up and is counted once until its hold ends", async () =>
     expect(row("Quick")).not.toHaveText(/On hold/);
 });
 
+test("the week's number shows once Home has one", async () => {
+    let week = "";
+    await openHome((data) => { data.week = week; });
+    await settle();
+    expect("[aria-label=Overview]").not.toHaveText(/Last 7 days/);
+    week = "99.98%";
+    await settle(21);
+    expect("[aria-label=Overview]").toHaveText(/Last 7 days\s*99.98%/);
+});
+
 test("a copy keeps its sites up as they were, however long it stays open", async () => {
     const at = "2026-12-04T18:00:00Z";
     let clock = 0;
