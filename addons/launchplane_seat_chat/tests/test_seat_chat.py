@@ -21,7 +21,8 @@ class TestPlainAnswers(TransactionCase):
         for text, expected in {
             "1 yes 2 wait 2 weeks": {1: "Yes", 2: "Wait 2 weeks"},
             "1. Yes, and 2: ship it.": {1: "Yes", 2: "Ship it"},
-            "Q3 yes": {3: "Yes, both"},
+            "3 yes, both": {3: "Yes, both"},
+            "3 yes": {},
             "yes": {},
             "Not yet, right? haha": {},
             "1 yes?": {},
@@ -77,6 +78,18 @@ class TestSeatChat(TransactionCase):
         self.assertEqual(self._answers(), {})
         self._writes("Yes", parent_id=self.chat._questions([("chat_number", "=", 1)])["chat_message_id"].id)
         self.assertEqual(self._answers(), {1: "Yes"})
+
+    def test_a_bare_reply_to_two_questions_never_falls_to_the_one_left(self) -> None:
+        self._says("turn-1", "seat", "1. Paint it? 2. Sell it?", self._ask("Paint it?"), self._ask("Sell it?"))
+        self._writes("1 no")
+        self._writes("Yes", parent_id=self.chat._questions([("chat_number", "=", 1)])["chat_message_id"].id)
+        self.assertEqual(self._answers(), {1: "No"})
+
+    def test_a_question_asked_again_with_other_choices_is_a_new_one(self) -> None:
+        first = self._ask("Paint it?")
+        self.assertEqual(self._ask("Paint it?"), first)
+        values = Asking._question_values(subject="Paint it?")
+        self.assertNotEqual(self.chat.with_user(self.seat).sudo()._ask(values)["chat_number"], first)
 
     def test_a_later_message_does_not_replace_an_answer(self) -> None:
         self._says("turn-1", "seat", "1. Paint it?", self._ask("Paint it?"))

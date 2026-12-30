@@ -5,7 +5,7 @@ from typing import Any, NamedTuple, Self, cast
 from lxml import html
 from markupsafe import Markup
 from odoo import api, fields, models
-from odoo.addons.launchplane.brief import choices_of
+from odoo.addons.launchplane.brief import choices_of, tidy
 from odoo.addons.launchplane.decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from odoo.addons.launchplane.people import production_id
 from odoo.addons.launchplane.requests import records
@@ -158,13 +158,17 @@ class SeatChat(models.Model):
         return self._questions([]).filtered(lambda row: not row["current_id"] and not row["withdrawn"])
 
     def _settle(self, turn: Turn, replied_to: models.BaseModel) -> None:
+        # A withdrawal or an answer on the question's own page that started earlier is retried and sees this one.
+        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE chat_id = %s", (self.id,))
         asked = self._open().filtered("chat_message_id")
+        alone = False
         if replied_to:
             asked = asked.filtered(lambda row: row["chat_message_id"] == replied_to)
+            alone = len(self._questions([("chat_message_id", "=", replied_to.id)])) == 1
         labels = {row["chat_number"]: [choice.label for choice in choices_of(row["choices"])] for row in asked}
         text = str(turn.text)
         answers = plain_answers(text, labels)
-        if not answers and replied_to and len(asked) == 1:
+        if not answers and alone and asked:
             answers = plain_answers(f"{asked['chat_number']} {text}", labels)
         settled = asked.filtered(lambda row: row["chat_number"] in answers)
         # An answer belongs to one message; anything wider is for the session to ask about.
@@ -176,9 +180,10 @@ class SeatChat(models.Model):
             decision.sudo().write({"turn_id": turn.id})
 
     def _ask(self, values: dict[str, Any]) -> Question:
-        """File a question, or return the open one already filed with the same words."""
+        """File a question, or return the same one when an earlier try's answer was lost."""
         self._lock()
-        if same := self._open().filtered(lambda row: row["subject"] == str(values.get("subject")).strip()):
+        kept = tidy(values)
+        if same := self._open().filtered(lambda row: (row["subject"], row["choices"]) == (kept.get("subject"), kept.get("choices"))):
             return same[0]
         last = self._questions([])[-1:]["chat_number"] or 0
         question = records(self.env(su=False), Question).create([values]).sudo()
@@ -208,7 +213,8 @@ class SeatChat(models.Model):
                     "sha256": turn.text_sha256,
                     "said_at": datetime.fromisoformat(str(turn.said_at)).isoformat(),
                     "settled": {
-                        str(row["question_id"]["chat_number"]): row.reading for row in decisions.search([("turn_id", "=", turn.id)])
+                        str(row["question_id"]["chat_number"]): row.reading
+                        for row in decisions.search([("turn_id", "=", turn.id), ("state", "=", "decided")])
                     },
                 }
                 for turn in self._waiting()

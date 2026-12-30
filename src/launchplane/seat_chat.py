@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Iterator
 from http import HTTPStatus
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, Final, NamedTuple, cast
 
@@ -129,7 +130,7 @@ class Line:
         transcript = self.copy()
         told = self.post("waiting", {})
         read = "\n".join(results_in(row) for row in rows_of(transcript))
-        reached = [message for message in told["messages"] if mark_of(message) in read]
+        reached = list(takewhile(lambda message: mark_of(message) in read, told["messages"]))
         if reached:
             self.post("reached", {"message": reached[-1]["id"]})
         return told | {"messages": [message for message in told["messages"] if message not in reached]}
