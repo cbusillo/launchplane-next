@@ -104,99 +104,121 @@ SEAT_ROUTE = """
 server {
     listen 127.0.0.1:9000;
     access_log off;
+    location = /launchplane/session {
+        if ($http_cookie = "session_id=person") { return 204; }
+        return 401;
+    }
     location = /launchplane/seat {
         if ($http_authorization = "Bearer seat-key") { return 204; }
         if ($http_authorization = "Bearer person-key") { return 403; }
         return 401;
     }
-    location / { return 200 "site=$host cookie=[$http_cookie]"; }
+    location / { return 200 "$request_method $request_uri host=$host cookie=[$http_cookie] key=[$http_authorization]"; }
 }
 """
-HOME = "192.168.7.9"
+QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
+OPEN_CALLS = [
+    ("GET", "/decisions"),
+    ("POST", "/people"),
+    *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
+    *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
+    *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
+]
+CLOSED_CALLS = [
+    *(
+        ("GET", path)
+        for path in ("/odoo", "/running", "/requests", "/launchplane/seat", "/people", "/web/dataset/call_kw", "/made-up")
+    ),
+    *(("GET", path) for path in ("/decisions?all=1", "/decisions/", "/people/../decisions", "//decisions")),
+    *(("POST", f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
+    *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
+    *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
+    ("POST", "/json/2/launchplane.request/search_read"),
+    ("POST", "/json/2/launchplane%2Equestion/create"),
+    ("POST", "/decisions"),
+    ("PUT", "/decisions"),
+    ("DELETE", "/people"),
+]
 
 
-def call_seats(path: str, *, method: str = "POST", key: str = "seat-key", caller: str = HOME, cookie: str = "") -> str:
-    headers = {"X-Forwarded-For": caller, "Authorization": key and f"Bearer {key}", "Cookie": cookie}
+def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "") -> str:
+    headers = {"Host": SITE, "X-Forwarded-For": caller, "Authorization": key and f"Bearer {key}", "Cookie": cookie}
     named = " ".join(f"-H '{name}: {value}'" for name, value in headers.items() if value)
-    return f"curl -s --path-as-is -X {method} {named} -w ' %{{http_code}}\\n' 'http://127.0.0.1:8781{path}'"
+    return f"curl -s --path-as-is -X {method} {named} -w ' %{{http_code}}\\n' 'http://127.0.0.1:8780{path}'"
 
 
-def test_the_seat_address_opens_its_listed_calls_and_nothing_else_the_key_can_do(tmp_path: Path) -> None:
-    question, turn, decision = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
-    opened = [
-        call_seats("/decisions", method="GET", cookie="session_id=person"),
-        call_seats("/people"),
-        *(call_seats(f"{question}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
-        *(call_seats(f"{turn}/{call}") for call in ("read", "search_read")),
-        *(call_seats(f"{decision}/{call}") for call in ("create", "read", "search_read")),
+# Quicker than the door allows one caller, so each call comes from its own address.
+def from_everywhere(calls: list[tuple[str, str]], key: str, cookie: str = "") -> list[str]:
+    return [
+        call_door(method, path, key=key, caller=f"203.0.113.{number}", cookie=cookie)
+        for number, (method, path) in enumerate(calls, start=1)
     ]
-    shut = [
-        *(call_seats(path, method="GET") for path in ("/", "/running", "/requests", "/web/login", "/launchplane/seat", "/people")),
-        *(
-            call_seats(path, method="GET")
-            for path in ("/decisions?all=1", "/decisions/", "/people/../decisions", "/_launchplane_seat")
-        ),
-        *(call_seats(f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
-        *(call_seats(f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
-        *(call_seats(f"{question}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
-        call_seats("/json/2/launchplane.request/search_read"),
-        call_seats("/json/2/launchplane%2Equestion/create"),
-        call_seats("/decisions"),
-    ]
-    # Quicker than the address allows one caller, so each asks from its own.
-    calls = [call.replace(HOME, f"192.168.7.{number}") for number, call in enumerate(opened + shut, start=1)]
+
+
+def test_a_seat_key_opens_the_listed_calls_from_anywhere_and_nothing_else(tmp_path: Path) -> None:
+    calls = from_everywhere(OPEN_CALLS + CLOSED_CALLS, "seat-key", "session_id=person")
     said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls)).stdout.splitlines()
 
-    assert said[: len(opened)] == [f"site={SITE} cookie=[] 200"] * len(opened)
-    assert [answer.rpartition(" ")[2] for answer in said[len(opened) :]] == ["404"] * len(shut)
-
-
-def test_the_seat_address_refuses_everyone_without_a_seat_key_on_the_private_network(tmp_path: Path) -> None:
-    no_key = [
-        call_seats("/decisions", method="GET", key=""),
-        call_seats("/decisions", method="GET", key="", cookie="session_id=person"),
-        call_seats("/decisions", method="GET", key="wrong-key"),
+    assert said[: len(OPEN_CALLS)] == [
+        f"{method} {path} host={SITE} cookie=[] key=[Bearer seat-key] 200" for method, path in OPEN_CALLS
     ]
-    not_here = [
-        call_seats("/decisions", method="GET", key="person-key"),
-        call_seats("/decisions", method="GET", caller="203.0.113.9"),
-        call_seats("/decisions", method="GET", caller=f"{HOME}, 203.0.113.9"),
-        call_seats("/decisions", method="GET", caller=f"{HOME}' -H 'X-Forwarded-For: 203.0.113.9"),
-        call_seats("/decisions", method="GET", caller=""),
-        # Past the front proxy, straight to the server.
-        call_seats("/decisions", method="GET").replace("//127.0.0.1", "//127.0.0.2").replace("curl", "curl --interface 127.0.0.2"),
-    ]
-    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(no_key + not_here)).stdout.splitlines()
+    assert said[len(OPEN_CALLS) :] == ['{"error": "Seats cannot do that here."} 404'] * len(CLOSED_CALLS)
 
-    assert said[: len(no_key)] == ['{"error": "Only a Seat key opens this address."} 401'] * len(no_key)
-    assert said[len(no_key) :] == ['{"error": "Not allowed here. Use a Seat key, from the private network."} 403'] * len(not_here)
+
+def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_or_not(tmp_path: Path) -> None:
+    every = OPEN_CALLS + CLOSED_CALLS
+    calls = [call for key in ("wrong-key", "person-key") for call in from_everywhere(every, key)]
+    posts = [call for call in every if call[0] == "POST"]
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls)).stdout.splitlines()
+    (tmp_path / "again").mkdir()
+    keyless = ask_door(tmp_path / "again", SEAT_ROUTE, "\n".join(from_everywhere(posts, ""))).stdout
+
+    assert set(said[: len(every)]) == {'{"error": "Use a Seat key."} 401'}
+    assert set(said[len(every) :]) == {'{"error": "Only a Seat key can call this."} 403'}
+    refusals = keyless.split(" 401\n")
+    assert len(refusals) == len(posts) + 1
+    assert len(set(refusals[:-1])) == 1
+
+
+def test_a_seat_call_is_no_larger_than_it_needs_to_be(tmp_path: Path) -> None:
+    call = call_door("POST", "/people", key="seat-key").replace("curl -s", "head -c 1100000 /dev/zero | curl -s --data-binary @-")
+    assert ask_door(tmp_path, SEAT_ROUTE, call).stdout.strip().endswith("413")
+
+
+def test_a_signed_in_person_uses_the_same_paths_without_a_key_as_before(tmp_path: Path) -> None:
+    paths = [("GET", "/decisions"), ("POST", "/people"), ("POST", f"{QUESTION}/create"), ("GET", "/odoo?a=1"), ("POST", "/running")]
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(from_everywhere(paths, "", "session_id=person"))).stdout.splitlines()
+
+    assert said == [f"{method} {path} host={SITE} cookie=[session_id=person] key=[] 200" for method, path in paths]
 
 
 @pytest.mark.parametrize(
     ("site", "answer"),
-    [
-        ("releasing", "503 Back soon"),
-        ("door closed", "503 Back soon"),
-        ("out of order", "500 did not answer"),
-        ("sign-in check fails", "500 did not answer"),
-    ],
+    [("releasing", "503 Back soon"), ("door closed", "503 Back soon"), ("out of order", "500"), ("sign-in check fails", "500")],
 )
 def test_seats_hear_back_soon_during_a_release_and_an_error_when_the_site_is_broken(tmp_path: Path, site: str, answer: str) -> None:
     route = (ROUTE % SITES[site]).replace("/launchplane/session", "/launchplane/seat")
-    said = ask_door(tmp_path, route, call_seats("/decisions", method="GET"), closed=site == "door closed").stdout
+    said = ask_door(tmp_path, route, call_door("GET", "/decisions", key="seat-key"), closed=site == "door closed").stdout
     code, _, words = answer.partition(" ")
-    assert words in json.loads(said.rpartition(" ")[0])["error"]
     assert said.strip().endswith(code)
+    assert ("Back soon" in said) == bool(words)
 
 
-def test_wrong_keys_are_slowed_for_their_caller_only_and_no_key_is_logged(tmp_path: Path) -> None:
-    guess = call_seats("/decisions", method="GET", key="wrong-key")
-    in_the_address = call_seats("/decisions?key=seat-key", method="GET", caller="192.168.7.10")
-    other = call_seats("/decisions", method="GET", caller="192.168.7.11")
-    ran = ask_door(tmp_path, SEAT_ROUTE, f"for _ in $(seq 60); do {guess}; done\n{in_the_address}\n{other}")
-    *guesses, misplaced, answered = [line.rpartition(" ")[2] for line in ran.stdout.splitlines()]
+def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:
+    # The front proxy adds the real address last.
+    guess = call_door("GET", "/decisions", key="wrong-key", caller="198.51.100.$n, 203.0.113.9").replace(
+        "'X-Forwarded-For: 198.51.100.$n, 203.0.113.9'", '"X-Forwarded-For: 198.51.100.$n, 203.0.113.9"'
+    )
+    twice = call_door("GET", "/decisions", key="seat-key", caller="198.51.100.77' -H 'X-Forwarded-For: 203.0.113.9")
+    seat = call_door("GET", "/decisions", key="seat-key", caller="203.0.113.9, 192.0.2.7")
+    in_the_address = call_door("GET", "/decisions?key=seat-key", caller="192.0.2.8")
+    ran = ask_door(tmp_path, SEAT_ROUTE, f"for n in $(seq 60); do {guess}; done\n{twice}\n{seat}\n{in_the_address}")
+    *guesses, same_caller, other_caller = [
+        line.rpartition(" ")[2] for line in ran.stdout.splitlines() if line.startswith(("{", "GET"))
+    ]
 
     assert set(guesses) == {"401", "429"}
     assert guesses.count("401") < len(guesses) / 2
-    assert (misplaced, answered) == ("404", "200")
+    assert (same_caller, other_caller) == ("429", "200")
     assert "-key" not in ran.stderr
+    assert "203.0.113" not in ran.stderr
