@@ -492,6 +492,24 @@ A seat takes back its own unanswered question with `withdraw`, sending `ids` and
 
 A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
 
+### A live conversation with one seat
+
+A seat's Claude Code session can talk with the Director in Launchplane's own chat, through [Discord Blue's Claude client](https://github.com/cbusillo/discord-blue). It is off until the seat is switched on:
+
+```sh
+odoo launchplane_seat chat example-seat -c /etc/odoo.conf
+odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
+```
+
+This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. The live site's front door doesn't pass that address on yet, so from outside it works only on a copy without that door.
+
+- What is typed in the terminal, and each finished answer, shows in the chat. A line from the terminal says so, because it rests on the seat's key. It decides nothing.
+- Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed.
+- One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
+- Permission prompts stay in the terminal, and the chat says that the session waits there.
+
+Known limits of the client: it cuts a line at 32,000 characters. It counts a line as delivered once it is sent, so lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
+
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
 ```sh

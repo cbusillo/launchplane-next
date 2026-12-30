@@ -1,0 +1,130 @@
+import json
+import logging
+from collections.abc import Callable
+from contextlib import suppress
+from functools import partial
+from threading import Thread
+from typing import Any
+
+from odoo import api, http
+from odoo.addons.bus.bus_dispatcher import dispatch
+from odoo.addons.bus.models.bus import channel_with_db  # pyright: ignore[reportUnknownVariableType]
+from odoo.addons.bus.tools.misc import acquire_cursor  # pyright: ignore[reportUnknownVariableType]
+from odoo.addons.bus.websocket import Websocket, WebsocketConnectionHandler
+from odoo.addons.bus.websocket_protocol import CloseCode, InvalidStateException
+from odoo.http.retrying import retrying
+from pydantic import ValidationError
+
+from .controllers import bearer_get, current
+from .people import is_seat, seat_scope
+from .requests import records
+from .session_line import Event, SessionLine
+
+_logger = logging.getLogger(__name__)
+
+
+class SessionSocket(Websocket):
+    # A client that was cut off sends up to 256 waiting messages at once, and counts each as delivered.
+    RL_BURST = 1000
+    _db: str
+
+    def __init__(self, sock: object, session: object, prelude: bytes, seat: int, key: str) -> None:
+        super().__init__(sock, session, dict[str, str](), prelude=prelude)  # pyright: ignore[reportUnknownMemberType]
+        self.seat = seat
+        self.key = key
+        self.speaks_for: tuple[str, str] | None = None
+        self.on_its_way: object = None
+
+    # Odoo's bus calls this when the Director has written something. The same thread serves every open page.
+    def send(self, payload: object, opcode: object = None) -> None:
+        Thread(target=self.hand_over, daemon=True).start()
+
+    def say(self, message: dict[str, object]) -> None:
+        with suppress(InvalidStateException):
+            super().send(json.dumps(message))  # pyright: ignore[reportUnknownMemberType]
+
+    def hang_up(self, code: CloseCode, why: str) -> None:
+        self.close(code, why)  # pyright: ignore[reportUnknownMemberType]
+
+    def with_line(self, act: Callable[[Any], Any]) -> Any:  # noqa: ANN401
+        with acquire_cursor(self._db) as cursor:
+            env = api.Environment(cursor, self.seat, {})
+            return retrying(partial(self._act_on_line, env, act), env)
+
+    def _act_on_line(self, env: api.Environment, act: Callable[[Any], Any]) -> Any:  # noqa: ANN401
+        keys: Any = env["res.users.apikeys"].sudo()
+        # noinspection PyProtectedMember
+        line = records(env, SessionLine)._of_seat(self.seat)  # pyright: ignore[reportPrivateUsage]
+        # noinspection PyProtectedMember
+        if not line or not is_seat(env) or keys._check_credentials(scope=seat_scope(), key=self.key) != self.seat:
+            self.hang_up(CloseCode.MESSAGE_VIOLATING_POLICY, "This key no longer opens a conversation.")
+            return None
+        return act(line)
+
+    def hand_over(self) -> None:
+        message = self.with_line(lambda line: line._next_message())
+        if not message or (message["session_id"], message["session_epoch"]) != self.speaks_for:
+            return
+        if message["command_id"] != self.on_its_way:
+            self.on_its_way = message["command_id"]
+            self.say(message)
+
+    def begin(self, hello: Event) -> None:
+        chat = self.with_line(lambda line: line._begin(hello) and line.chat_id.id)
+        if not chat:
+            self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
+            return
+        self.speaks_for = hello.session_id, hello.session_epoch
+        self.say({"type": "hello_ack", "thread_id": chat, "features": []})
+        self.with_line(self.listen)
+        self.hand_over()
+
+    def listen(self, line: SessionLine) -> None:
+        bus: Any = line.env["bus.bus"].sudo()
+        # noinspection PyProtectedMember
+        dispatch.subscribe({channel_with_db(self._db, (line, "waiting"))}, bus._bus_last_id(), self)  # pyright: ignore[reportUnknownMemberType]
+
+    def hear(self, text: str | bytes) -> None:
+        event = Event.model_validate_json(text)
+        if event.type == "hello":
+            self.begin(event)
+            return
+        self.with_line(lambda line: line._hear(event))
+        if event.type == "command_ack":
+            self.hand_over()
+
+
+class SessionHandler(WebsocketConnectionHandler):
+    # The call carries its own key, so no other page can borrow a browser's sign-in.
+    _REQUIRED_HANDSHAKE_HEADERS = WebsocketConnectionHandler._REQUIRED_HANDSHAKE_HEADERS - {"origin"}
+
+    @classmethod
+    def open(cls, request: Any, key: str) -> http.Response:  # noqa: ANN401
+        incoming = request.httprequest
+        response: Any = cls._get_handshake_response(incoming.headers)  # pyright: ignore[reportUnknownMemberType]
+        environ = incoming._HTTPRequest__environ
+        prelude = environ.get("odoo.trailing_data", lambda: (b"", False))
+        sock, session, seat = environ["socket"], request.session, request.env.uid
+        response.call_on_close(lambda: cls.serve(SessionSocket(sock, session, prelude()[0], seat, key)))
+        return response
+
+    @classmethod
+    def serve(cls, line: SessionSocket) -> None:
+        for text in line.get_messages():
+            try:
+                line.hear(text)
+            except ValidationError:
+                line.hang_up(CloseCode.INCONSISTENT_DATA, "That message is malformed.")
+            except Exception:
+                _logger.exception("A session's message could not be handled")
+                line.hang_up(CloseCode.SERVER_ERROR, "That message could not be handled.")
+
+
+class SessionController(http.Controller):
+    @bearer_get("/agent-session/connect", websocket=True)  # pyright: ignore[reportCallIssue, reportUntypedFunctionDecorator]
+    def connect(self) -> http.Response:
+        env = current.env
+        # noinspection PyProtectedMember
+        if not is_seat(env) or not records(env, SessionLine)._of_seat(env.uid):  # pyright: ignore[reportPrivateUsage]
+            return http.Response("This Seat has no conversation here.", status=403)
+        return SessionHandler.open(http.request, current.httprequest.headers["Authorization"].split(None, 1)[1])
