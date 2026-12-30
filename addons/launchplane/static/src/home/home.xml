@@ -23,7 +23,7 @@
     </t>
 
     <t t-name="launchplane.HomeRow">
-        <article class="lp_home_product" t-att-class="{'lp_home_down': row.production.tone === 'danger'}"
+        <article class="lp_home_product" t-att-class="{lp_home_down: row.production.tone === 'danger', lp_home_calm: group === 'calm'}"
                  t-att-id="'lp_home_product_' + row.id" t-att-data-product="row.name" t-att-data-state="row.state.label">
             <div class="lp_home_grid lp_home_toggle" t-on-click="() => this.toggle(row.id)">
                 <span class="lp_home_changed" t-att-title="row.changed ? this.sinceTitle.replace('Since ', 'Changed since ') : undefined">
@@ -144,16 +144,13 @@
                             <t t-foreach="dashboard.desktop" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
                         </section>
                         <section t-else="" class="lp_home_phone" aria-label="Products">
-                            <t t-if="dashboard.attention.length">
-                                <h2>Needs a look · <t t-out="dashboard.attention.length"/></h2>
-                                <t t-set="group" t-value="'attention'"/>
-                                <t t-foreach="dashboard.attention" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
+                            <t t-foreach="[...dashboard.attention, ...dashboard.calm]" t-as="row" t-key="row.id">
+                                <t t-set="group" t-value="dashboard.attention.includes(row) ? 'attention' : 'calm'"/>
+                                <h2 t-if="row === dashboard[group][0]">
+                                    <t t-out="group === 'calm' ? 'Calm' : 'Needs a look'"/> · <t t-out="dashboard[group].length"/>
+                                </h2>
+                                <t t-call="launchplane.HomeRow"/>
                             </t>
-                            <h2 t-if="dashboard.calm.length">Calm · <t t-out="dashboard.calm.length"/></h2>
-                            <div t-if="dashboard.calm.length" class="lp_home_products lp_home_calm">
-                                <t t-set="group" t-value="'calm'"/>
-                                <t t-foreach="dashboard.calm" t-as="row" t-key="row.id" t-call="launchplane.HomeRow"/>
-                            </div>
                         </section>
                     </t>
                 </t>

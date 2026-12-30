@@ -1,5 +1,5 @@
 import { expect, test } from "@odoo/hoot";
-import { advanceFrame, advanceTime, click, waitForNone } from "@odoo/hoot-dom";
+import { advanceFrame, advanceTime, click, queryOne, resize, waitForNone } from "@odoo/hoot-dom";
 import { Component, proxy, xml } from "@odoo/owl";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
@@ -583,4 +583,21 @@ test("coming back to Home finds the same rows open", async () => {
     await settle();
     expect(`${siteRow("Slow")} .lp_home_look`).toHaveCount(1);
     expect(".lp_home_look").toHaveCount(1);
+});
+
+test("an open row on a phone keeps its form when it moves to Calm", async () => {
+    let label = "Stuck";
+    onRpc("launchplane.product", "action_resume", () => false);
+    await resize({ width: 390, height: 844 });
+    await openHome((data) => { data.rows[0].testing = { label }; });
+    await settle();
+    const row = `${siteRow("Quick")}:not(.lp_home_calm)`;
+    await click(`${row} .lp_home_open`);
+    await settle();
+    const form = queryOne(`${row} .o_form_view`);
+    label = "Healthy";
+    await click(`${row} button[name=action_resume]`);
+    await settle();
+    expect(row).toHaveCount(0);
+    expect(queryOne(`${siteRow("Quick")} .o_form_view`)).toBe(form);
 });
