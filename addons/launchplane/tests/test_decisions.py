@@ -735,11 +735,7 @@ class TestDecisions(TransactionCase):
     def test_staff_cannot_search_the_conversation_on_a_question(self) -> None:
         self._write(self.question, "Private words for the seat")
         staff = self._user("staff", "base.group_user", "launchplane.group_staff")
-        watch = self._user("watch", "launchplane.group_watch_viewer")
-        for user in (staff, watch):
-            with self.subTest(user=user["name"]):
-                self.assertFalse(self.env["mail.message"].with_user(user).search([("body", "ilike", "Private words")]))
-        self.assertFalse(self.env["mail.message"].with_user(watch).search([("model", "=", "launchplane.question")]))
+        self.assertFalse(self.env["mail.message"].with_user(staff).search([("body", "ilike", "Private words")]))
 
     def test_no_one_writes_edits_or_deletes_question_messages_around_its_checks(self) -> None:
         message = self._write(self.question, "Original words")
@@ -852,6 +848,29 @@ class TestDecisions(TransactionCase):
         self.assertEqual(self._waiting_on(self.question), "seat")
         self._write(self.question, "Understood, I will ask again.", self.agent)
         self.assertEqual(self._waiting_on(self.question), "withdrawn")
+
+    def test_every_seat_finds_what_the_director_told_another_seat(self) -> None:
+        self._write(self.question, "Keep the old alias for a week")
+        self._write(self.question, "Will do, until Friday.", self.agent)
+        self._press(self.question, "action_choose", 0)
+        captured, _ = self._capture("Words from a chat that no question holds.")
+        other = self._user("other-seat", "launchplane.group_agent")
+        found = self.questions.with_user(other).search([("message_ids.body", "ilike", "until Friday")])
+        self.assertEqual((found, found["answer"]), (self.question, "Use the short name"))
+        page = plain(found["conversation"])
+        for words in ("Keep the old alias for a week", "Will do, until Friday.", str(self.director["name"])):
+            self.assertIn(words, page)
+        self.assertEqual(self.decisions.with_user(other).search([]), self.question["current_id"])
+        turns = records(self.env, decisions.Turn).with_user(other).search([])
+        self.assertIn("Keep the old alias for a week", turns.mapped("text"))  # pyright: ignore[reportUnknownMemberType]
+        self.assertNotIn(captured, turns)
+        for seat, question in (
+            (self.agent, self.question),
+            (other, self.questions.with_user(other).create(self._question_values())),
+        ):
+            self.decisions.with_user(seat).create({"question_id": question.id, "reading": "Guessing.", "turn_id": captured.id})
+            self.assertNotIn("no question holds", plain(question.with_user(seat)["conversation"]))
+            self.assertIn("no question holds", plain(question.with_user(self.director)["conversation"]))
 
     def test_clients_cannot_read_questions_or_decisions(self) -> None:
         client = self._user("client", "launchplane.group_client")

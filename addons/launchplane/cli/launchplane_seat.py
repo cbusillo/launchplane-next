@@ -1,7 +1,7 @@
 import argparse
 import os
 import stat
-from datetime import UTC, datetime, timedelta
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -13,23 +13,32 @@ from odoo.service.server import load_server_wide_modules
 from odoo.tools import config
 from psycopg2 import Error as DatabaseError
 
+from launchplane.instance import TEST_KEY
+
+COPIES_LATER = (
+    "Testing takes this test key after its next refresh. Ask for one now with POST /lanes/launchplane/testing/refresh. "
+    "A preview that is already open takes it once it is deleted with its data and opens again.\n"
+)
+
 
 class SeatKeys(Protocol):
-    def _generate(self, scope: str, name: str, expiration_date: datetime) -> str: ...
+    def _generate(self, scope: str, name: str, expiration_date: None) -> str: ...
     def _remove(self) -> object: ...
 
 
 def seat_parameters() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="odoo launchplane_seat", description="Manage one Launchplane Seat.")
     operations = parser.add_subparsers(dest="operation", required=True)
-    create = operations.add_parser("create", help="Create a Seat with an initial key.")
+    create = operations.add_parser("create", help="Create a Seat with its own key and a test key.")
     create.add_argument("login")
     create.add_argument("name")
     create.add_argument("--product", action="append", default=[])
-    replace = operations.add_parser("rotate", help="Replace all keys for a Seat.")
+    replace = operations.add_parser("rotate", help="Replace a Seat's own key. Its test key keeps working.")
     replace.add_argument("login")
-    for operation in (create, replace):
-        operation.add_argument("--key-file", type=Path, required=True)
+    test = operations.add_parser("test-key", help="Make or replace a Seat's test key, which only Testing and previews take.")
+    test.add_argument("login")
+    for operation in (create, replace, test):
+        operation.add_argument("--key-file", type=Path, required=True, help="The test key goes beside it, ending in .test.")
     disable = operations.add_parser("disable", help="Deactivate a Seat and revoke its keys.")
     disable.add_argument("login")
     return parser
@@ -49,6 +58,19 @@ def write_key(path: Path, key: str) -> None:
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+# A file left behind after a failure would hold a key that never worked.
+def write_keys(keys: list[tuple[Path, str]]) -> None:
+    written: list[Path] = []
+    try:
+        for path, key in keys:
+            write_key(path, key)
+            written.append(path)
+    except OSError, ValueError:
+        for path in written:
+            path.unlink()
+        raise
 
 
 def managed_seat(env: api.Environment, options: argparse.Namespace) -> models.BaseModel:
@@ -82,7 +104,7 @@ def managed_seat(env: api.Environment, options: argparse.Namespace) -> models.Ba
     groups = seat["all_group_ids"]
     if group not in groups:
         raise ValueError("Choose a Seat account.")
-    if options.operation == "rotate" and (not seat["active"] or groups != group["all_implied_ids"]):
+    if options.operation != "disable" and (not seat["active"] or groups != group["all_implied_ids"]):
         raise ValueError("Replace keys for an active account with only the Seat role.")
     return seat
 
@@ -97,13 +119,22 @@ def manage_seat(env: api.Environment, options: argparse.Namespace) -> None:
     keys = env["res.users.apikeys"].search([("user_id", "=", seat.id)])
     if options.operation == "disable":
         seat.write({"active": False})
-    else:
-        issuer = cast(SeatKeys, cast(object, keys.with_user(seat).sudo()))
         # noinspection PyProtectedMember
-        key = issuer._generate(SEAT_SCOPE, "Launchplane Seat", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=90))  # pyright: ignore[reportPrivateUsage]
-        write_key(options.key_file, key)
+        cast(SeatKeys, cast(object, keys))._remove()  # pyright: ignore[reportPrivateUsage]
+        return
+    live = (SEAT_SCOPE, "Launchplane Seat", options.key_file)
+    test = (TEST_KEY, "Launchplane Seat on a copy", options.key_file.with_name(f"{options.key_file.name}.test"))
+    made = {"create": (live, test), "rotate": (live,), "test-key": (test,)}[options.operation]
+    issuer = cast(SeatKeys, cast(object, keys.with_user(seat).sudo()))
     # noinspection PyProtectedMember
-    cast(SeatKeys, cast(object, keys))._remove()  # pyright: ignore[reportPrivateUsage]
+    new = [(path, issuer._generate(scope, name, None)) for scope, name, path in made]  # pyright: ignore[reportPrivateUsage]
+    write_keys(new)
+    if test in made:
+        sys.stdout.write(COPIES_LATER)
+    kinds = {scope == TEST_KEY for scope, _, _ in made}
+    replaced = keys.filtered(lambda key: (key["scope"] == TEST_KEY) in kinds)
+    # noinspection PyProtectedMember
+    cast(SeatKeys, cast(object, replaced))._remove()  # pyright: ignore[reportPrivateUsage]
 
 
 class LaunchplaneSeat(Command):

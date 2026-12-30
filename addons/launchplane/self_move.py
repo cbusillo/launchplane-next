@@ -1423,7 +1423,16 @@ class BedLanes(Lanes):
                 lane = self.preview_lane(target, generation, witness)
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
                     return result
-            return super().move(target, generation, attempt, witness, recover_first=target.published)
+            before = self.before_new_sign_in(target, generation)
+            return self.move_with_backup(
+                target,
+                generation,
+                attempt,
+                witness,
+                recover_first=target.published,
+                original=before,
+                testing_settings_change=before is not None,
+            )
         except LoginRemovalRefused as error:
             problems = self.start_old_copy(target.product, target.lane, witness)
             raise LoginRemovalRefused(" ".join((str(error), *problems))) from error
@@ -1513,7 +1522,13 @@ class BedLanes(Lanes):
             if not isinstance(action, RestoreDataSet):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
-                if held is None or self.preview_source(target.product, witness) != source or not held():
+                # A refresh may have given Testing another copy or another sign-in since this preview was asked for.
+                if (
+                    held is None
+                    or self.preview_source(target.product, witness) != source
+                    or not held()
+                    or self.store.take_testing_sign_in(generation)
+                ):
                     raise RefreshWaiting(TESTING_IS_CHANGING, "Launchplane")
                 self.scratch.restore_data_set(action)
                 if not held():
@@ -1543,6 +1558,14 @@ class BedLanes(Lanes):
             return decide_refresh(move, cancel, source, private=private)
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
+
+    # A preview that began as a new site has no copied sign-in to change.
+    def before_new_sign_in(self, target: LaneBuild, generation: str) -> Product | None:
+        if (before := self.store.product_before_new_sign_in(generation)) is None:
+            return None
+        lane = self.read(Scope(lane=(target.product, target.lane))).lane(target.product, target.lane)
+        found = lane.data_set(lane.active.data_set) if lane.active else None
+        return before if found is not None and self.scratch.inspect_data(found).testing_copy else None
 
     def testing_is_changing(self, product: str) -> bool:
         with self.store.transaction() as env:
@@ -1752,6 +1775,9 @@ class BedLanes(Lanes):
             archives = guest.restorable_archives(registration)
             since = self.store.live_since(registration)
             found = [copy for copy in archives if copy.is_from_production(production) and (since is None or copy.created >= since)]
+            # A seat's test key reaches a copy only through its data, so an earlier backup would lock out a new key.
+            if request.product == CONTROL_PRODUCT and request.work is Work.REFRESH:
+                found = [copy for copy in found if copy.created >= request.asked_at or copy.facts.generation == request.generation]
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)

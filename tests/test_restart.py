@@ -9,6 +9,7 @@ from launchplane.act import NeedsOperator, Stopped
 from launchplane.container_host import RunOptions
 from launchplane.docker_answers import GENERATION_LABEL, ODOO_PRIVATE_VOLUME, CommandResult, ContainerHostRefused
 from launchplane.instance import BACK_SOON, LaneReading, web_address_of
+from launchplane.odoo import SERVER
 from launchplane.proxy import CheckFailed, kind_check_failure
 from launchplane.record import Interrupted
 from launchplane.restart import Restart, WebRestart
@@ -113,6 +114,19 @@ def test_resize_keeps_the_image_login_mounts_and_networks_but_uses_the_chosen_wo
     assert site.proxy.loaded_to(ADDRESS) == NAME
     assert site.original not in site.parts
     site.host.deployment_room.assert_called_once_with(Limit(1500, 3072 * MIB), site.by, first=False, replacing=site.original.id)
+
+
+def test_a_resized_site_still_starts_through_its_own_start_command() -> None:
+    site = Website()
+    serving = [*site.product.model_copy(update={"sizing": None}).run.command]
+    start = serving[: serving.index(SERVER) + 1]
+    site.original.attrs["Config"]["Cmd"] = serving
+    assert site.restart().outcome == MaintenanceOutcome.ENDED
+    options: RunOptions = site.host.create.call_args.args[0]
+    assert options.command
+    assert len(start) > 1
+    assert options.command[: len(start)] == start
+    assert "--workers=4" in options.command[len(start) :]
 
 
 @pytest.mark.parametrize("interruption", ["parked", "created", "late start", "opened"])

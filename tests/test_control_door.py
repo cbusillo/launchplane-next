@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,10 @@ def ask_door(tmp_path: Path, site: str, ask: str, *, closed: bool = False) -> su
         check=True,
     ).stdout
     config = tmp_path / "default.conf"
+    # The limit gives calls back so slowly here that a slow machine can't earn one during a test. Above ten a second, the
+    # real one would no longer slow a guesser.
+    door, limits = re.subn(r"rate=(?:[1-9]|10)r/s", "rate=1r/m", door)
+    assert limits == 1
     config.write_text(door.replace("https://127.0.0.1:19443", "http://127.0.0.1:9000") + site)
     return subprocess.run(  # noqa: S603
         [
@@ -113,7 +118,10 @@ server {
         if ($http_authorization = "Bearer person-key") { return 403; }
         return 401;
     }
-    location / { return 200 "$request_method $request_uri host=$host cookie=[$http_cookie] key=[$http_authorization]"; }
+    location / {
+        add_header Set-Cookie "session_id=nobody";
+        return 200 "$request_method $request_uri host=$host cookie=[$http_cookie] key=[$http_authorization]";
+    }
 }
 """
 QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
@@ -173,7 +181,9 @@ def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_o
     (tmp_path / "again").mkdir()
     keyless = ask_door(tmp_path / "again", SEAT_ROUTE, "\n".join(from_everywhere(posts, ""))).stdout
 
-    assert set(said[: len(every)]) == {'{"error": "Use a Seat key."} 401'}
+    (refusal,) = set(said[: len(every)])
+    assert refusal.endswith(" 401")
+    assert "test key" in json.loads(refusal.removesuffix(" 401"))["error"]
     assert set(said[len(every) :]) == {'{"error": "Only a Seat key can call this."} 403'}
     refusals = keyless.split(" 401\n")
     assert len(refusals) == len(posts) + 1
@@ -202,6 +212,41 @@ def test_seats_hear_back_soon_during_a_release_and_an_error_when_the_site_is_bro
     code, _, words = answer.partition(" ")
     assert said.strip().endswith(code)
     assert ("Back soon" in said) == bool(words)
+
+
+def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tmp_path: Path) -> None:
+    files = {
+        "/web/manifest.webmanifest": "/web/manifest.webmanifest",
+        "/apple-touch-icon.png": "/launchplane/app/icon-180.png",
+        "/favicon.ico": "/launchplane/app/icon-192.png",
+        # Another spelling still gets the listed file, never what was typed.
+        "/x/../Favicon%2eico": "/launchplane/app/icon-192.png",
+        **{path: path for path in (f"/launchplane/app/icon-{name}.png" for name in ("180", "192", "512", "mask"))},
+    }
+    beside = [
+        *(
+            "/web/manifest.scoped_app_manifest",
+            "/web/manifest.webmanifest/",
+            "/web/service-worker.js",
+            "/web/static/img/favicon.ico",
+        ),
+        *("/launchplane/app/icon-999.png", "/launchplane/app/", "/launchplane/app/icon-180.png/x", "/_launchplane_app"),
+        *("/launchplane/static/app/icon.svg", "/scoped_app_icon_png?app_id=web"),
+    ]
+    calls = [
+        *(call_door("GET", f"{path}?debug=1", cookie="session_id=person").replace("-s", "-s -D /dev/stderr", 1) for path in files),
+        *(call_door("GET", path) for path in beside),
+        call_door("POST", "/favicon.ico"),
+    ]
+    door = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls))
+    answers = [line for line in door.stdout.splitlines() if re.search(r" \d{3}$", line)]
+
+    assert answers[: len(files)] == [f"GET {path} host={SITE} cookie=[] key=[] 200" for path in files.values()]
+    assert {line.rpartition(" ")[2] for line in answers[len(files) : -1]} <= {"401", "404"}
+    assert answers[-1].endswith("405")
+    # A new sign-in cookie here would sign the person out.
+    assert door.stderr.count("HTTP/1.1 200") == len(files)
+    assert "set-cookie" not in door.stderr.lower()
 
 
 def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:

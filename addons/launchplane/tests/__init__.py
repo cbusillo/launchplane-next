@@ -1,4 +1,5 @@
 from . import (
+    test_app_icon,
     test_approved_merges,
     test_assistant_answers,
     test_assistant_waits,
@@ -13,6 +14,7 @@ from . import (
     test_home,
     test_late_client,
     test_merges,
+    test_pages,
     test_people,
     test_people_lookup,
     test_placement,
@@ -36,6 +38,7 @@ from . import (
 )
 
 __all__ = [
+    "test_app_icon",
     "test_approved_merges",
     "test_assistant_answers",
     "test_assistant_waits",
@@ -50,6 +53,7 @@ __all__ = [
     "test_home",
     "test_late_client",
     "test_merges",
+    "test_pages",
     "test_people",
     "test_people_lookup",
     "test_placement",
