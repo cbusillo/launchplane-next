@@ -142,6 +142,7 @@ from .. import (
     release_reviews,
     release_schedule,
     release_start,
+    release_state,
     requests,
     reviews,
     rollback,
@@ -7300,8 +7301,16 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(kept["first_review_id"], first)
         for name in ("decision", "decided_by_id", "decided_at", "reason"):
             self.assertEqual(kept[name], first[name], name)
-        self.assertEqual(client_questions.sort_releases(first | kept), ([], [2 * first.ids[0] + 1]))
-        self.assertEqual(release_reviews.decision_request(first), third)
+        self.assertEqual(client_questions.sort_releases(first | kept), ([], [2 * kept.ids[0] + 1]))
+        question = self.env["launchplane.client.question"].browse(2 * kept.ids[0] + 1)
+        self.assertEqual(question.kind, "release")
+        label = client_questions.release_label(kept, third)
+        kept.temporary_hotfix = False
+        self.assertEqual(client_questions.release_label(kept, third), label)
+        kept.temporary_hotfix = True
+        back = self._testing_request(BASELINE, requested=False)
+        back.write({"rollback_of_id": third.id, "release_verdict": Verdict.COMMITTED, "stands": Stands.DONE})
+        self.assertEqual(client_questions.release_label(kept, third), client_questions.STATES[release_state.Stage.UNDONE])
         told = site_history.tell_who(third)
         self.assertIn(f"{self.client.name} accepted it on the first try, ", told)
         self.assertIn(site_history.eastern(first["decided_at"], show_date=True), told)
@@ -7310,6 +7319,10 @@ class TestReleaseReviews(HttpCase):
         def undo(first: ReleaseReview) -> None:
             back = self._testing_request(BASELINE, requested=False)
             back.write({"rollback_of_id": first._request().id, "release_verdict": Verdict.COMMITTED, "stands": Stands.DONE})  # pyright: ignore[reportPrivateUsage]
+
+        def reject_and_undo(first: ReleaseReview) -> None:
+            rejected = release_reviews.copy_review(first, {"decision": "reject"})
+            rejected["reopened_review_id"] = release_reviews.copy_review(first, {"decision": False})
 
         def try_another_build(first: ReleaseReview) -> None:
             for row in (first, first._request()):  # pyright: ignore[reportPrivateUsage]
@@ -7321,6 +7334,7 @@ class TestReleaseReviews(HttpCase):
             "accepted before it was live": lambda first: first.write({"production_use": PRELAUNCH}),
             "taken back": lambda first: first.write({"decision": "reject"}),
             "rejected when asked again": lambda first: release_reviews.copy_review(first, {"decision": "reject"}),
+            "a later rejection undone": reject_and_undo,
             "undone": undo,
             "another Client": lambda first: first.write({"client_id": earlier.id}),
             "another build": try_another_build,

@@ -65,6 +65,12 @@ class ReleaseReview(models.Model):
             limit=1,
         )
 
+    # An undone rejection counts too: it ends the older answers, and the Client is asked anew.
+    def _rejected_since(self) -> bool:
+        same = [(name, "=", self[name].id) for name in ("product_id", "client_id")]
+        later = [*same, ("build", "=", self.build), ("decision", "=", "reject"), ("id", ">", self.id)]
+        return bool(self.search_count(later, limit=1))
+
     def _superseded(self) -> bool:
         switched = records(self.env, MoveRequest).search(
             [("product_id", "=", self["product_id"].id), ("rollback_of_id", "!=", False), ("release_verdict", "=", "committed")]
@@ -154,7 +160,7 @@ def standing_yes(row: MoveRequest) -> ReleaseReview:
         and review["client_id"] == row["product_id"]["client_id"]
         and review._matches_production_use()  # pyright: ignore[reportPrivateUsage]
         and not review._superseded()  # pyright: ignore[reportPrivateUsage]
-        and not review._was_rejected()  # pyright: ignore[reportPrivateUsage]
+        and not review._rejected_since()  # pyright: ignore[reportPrivateUsage]
     )
     return review if holds else review.browse()
 

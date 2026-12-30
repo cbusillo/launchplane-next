@@ -85,7 +85,7 @@ def release_label(review: ReleaseReview, move: MoveRequest) -> str:
         return "Taken back"
     if not review.decision:
         return "Expired" if review_expired(review) and not review.temporary_hotfix else "Replaced"
-    if review.decision == "accept" and review.temporary_hotfix:
+    if review.decision == "accept" and review.temporary_hotfix and not review["first_review_id"]:
         return "Kept"
     if review.decision == "reject" and not move["rollback_to_id"]:
         return "Rejected"
@@ -109,6 +109,7 @@ class ClientQuestion(models.Model):
         "launchplane.release.review": [
             "client_id",
             "decision",
+            "first_review_id",
             "product_id",
             "production_use",
             "reopened_review_id",
@@ -124,8 +125,8 @@ class ClientQuestion(models.Model):
                    create_date AS asked_at
               FROM launchplane_merge_receipt WHERE tree IS NULL
             UNION ALL
-            SELECT 2 * id + 1, CASE WHEN temporary_hotfix THEN 'urgent' ELSE 'release' END, NULL::integer, id, product_id, client_id,
-                   create_date
+            SELECT 2 * id + 1, CASE WHEN temporary_hotfix AND first_review_id IS NULL THEN 'urgent' ELSE 'release' END,
+                   NULL::integer, id, product_id, client_id, create_date
               FROM launchplane_release_review
              WHERE production_use <> 'prelaunch' AND (reopened_review_id IS NULL OR decision = 'reject')
         ) asked JOIN launchplane_product site ON (site.id, site.client_id) = (asked.product_id, asked.client_id)
@@ -335,8 +336,9 @@ def is_waiting(release: ReleaseReview) -> bool:
 
 def sort_releases(releases: ReleaseReview) -> tuple[list[int], list[int]]:
     waiting = releases.filtered(is_waiting)
-    # A second try that kept the first answer was never a question of its own.
-    decided = releases.filtered(lambda row: bool(row.decision) and not (row["reopened_review_id"] or row["first_review_id"]))
+    decided = releases.filtered(lambda row: bool(row.decision) and not row["reopened_review_id"])
+    # One answer, shown with the try it went live with.
+    decided -= decided["first_review_id"]
     return [2 * number + 1 for number in waiting.ids], [2 * number + 1 for number in decided.ids]
 
 

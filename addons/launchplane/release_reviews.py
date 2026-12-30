@@ -1074,8 +1074,7 @@ def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
 
 
 def decision_request(review: ReleaseReview) -> MoveRequest:
-    second = review.search([("first_review_id", "=", review.id), ("decision", "=", "accept")], limit=1)
-    row = (second or review)._request()  # pyright: ignore[reportPrivateUsage]
+    row = review._request()  # pyright: ignore[reportPrivateUsage]
     if review.temporary_hotfix and review.decision == "reject":
         return row.search([("rollback_of_id", "=", row.id)], order="id desc", limit=1)
     return row
@@ -1902,7 +1901,7 @@ def release_details(review: ReleaseReview) -> str:
         ("Answered by", str(review["decided_by_id"]["name"] or "")),
         ("Asked for by", human_name(review["asked_by_id"])),
         ("Sent by", human_name(review["relayed_by_id"])),
-        ("Sent", at(review["create_date"])),
+        ("Sent", at((review["first_review_id"] or review)["create_date"])),
         ("Answered", at(review["decided_at"])),
         ("Tested on a copy of your data", at(checked_at(review)) if refreshes else ""),
         ("Release", str(review.ids[0])),
