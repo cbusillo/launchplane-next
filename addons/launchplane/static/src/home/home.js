@@ -322,7 +322,8 @@ class HomeRows extends KanbanRenderer {
 
     // Asked after its server has answered, so a silent backup server holds up nothing else.
     async readBackups(host) {
-        if (!this.readingBackups.has(host)) {
+        // Only the Director sees a site's backups.
+        if (this.home.canEndHolds && !this.readingBackups.has(host)) {
             this.readingBackups.add(host);
             const at = clock();
             const sites = await this.orm.silent.call("launchplane.product", "home_backups", [host]).catch(() => null);

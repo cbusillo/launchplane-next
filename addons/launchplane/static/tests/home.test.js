@@ -233,7 +233,7 @@ test("a silent backup server leaves its sites' checks and every other backup alo
     let answer;
     patch(performance, { now: () => 0 });
     onRpc("launchplane.product", "home_wake", () => "");
-    onRpc("launchplane.product", "home_dashboard", () => twoServers(at));
+    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(at), canEndHolds: true }));
     onRpc("launchplane.product", "home_host", ({ args: [id] }) => reading(id / 10, at, { label: "Healthy" }));
     onRpc("launchplane.product", "home_backups", ({ args: [id] }) =>
         id === 20 ? new Promise(() => {}) : new Promise((resolve) => { answer = resolve; })
@@ -259,7 +259,7 @@ test("refreshes never ask a server's backups twice at once, and an old backup an
     let clock = 0;
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_wake", () => "");
-    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(now()), hosts: [10] }));
+    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(now()), hosts: [10], canEndHolds: true }));
     onRpc("launchplane.product", "home_host", () => reading(1, now(), { label: "Healthy" }));
     onRpc("launchplane.product", "home_backups", () => new Promise((resolve) => { asked.push(resolve); }));
     const refresh = async () => {
