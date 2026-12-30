@@ -704,7 +704,7 @@ def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
 
 
 def applying_testing_settings(move: Move) -> bool:
-    return move.target.lane == "testing" and move.testing_settings_change
+    return move.target.lane != "production" and move.testing_settings_change
 
 
 def tests_services_on_copy(product: Product, lane: str) -> bool:

@@ -1,6 +1,6 @@
 """Loses one answer at a time through a whole production release, so a new call can't leave a live site closed."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 from typing import Any
 from unittest.mock import DEFAULT, Mock
@@ -8,14 +8,24 @@ from unittest.mock import DEFAULT, Mock
 import pytest
 
 from launchplane import act
-from launchplane.act import MOST_STORAGE_READS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
+from launchplane.act import MOST_STORAGE_READS, PUBLIC_REREADS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import BACK_SOON, DataSet, InstanceState, LaneBuild, OnHost, web_address_of
+from launchplane.instance import (
+    BACK_SOON,
+    DataSet,
+    InstanceState,
+    LaneBuild,
+    OnHost,
+    PageFailure,
+    PageState,
+    web_address_of,
+)
 from launchplane.product import BackgroundService, Database, Product
+from launchplane.proxy import CheckFailed
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK
-from tests.pretend_host import GENERATION, PretendHost, PretendProxy, lanes_on
+from tests.pretend_host import EARLIER, GENERATION, PretendHost, PretendProxy, lanes_on
 from tests.test_updating import (
     CONTROL_PRODUCT,
     ControlRelease,
@@ -303,3 +313,117 @@ def test_a_control_release_whose_public_check_fails_once_its_database_is_open_ca
 
     control.failed = False
     assert control.release(attempt=2).outcome is Outcome.SWITCHED
+
+
+def bot_release(_monkeypatch: pytest.MonkeyPatch, *, worker: bool) -> Release:
+    assert not worker
+    proxy = PretendProxy(PretendHost())
+    product = Product(health_path="/health", single_instance=True)
+    lanes = lanes_on(proxy, product)
+    settings = {"lane": "production", "published": False, "settings_revision": product.settings_revision}
+    earlier = BUILD_A.model_copy(update={**settings, "run": product.run})
+    old = str(lanes.move(earlier, EARLIER, 1).container_receiving_visitors)
+    target, original = earlier.model_copy(update={"build": "bot:two"}), proxy.host.instances[old]
+
+    def go(number: int) -> MoveResult:
+        return lanes.move_with_backup(
+            target, GENERATION, number, by(number), backup=(11, Mock()), original=product, original_instance=original
+        )
+
+    return proxy, web_address_of(target.product, target.lane), old, go
+
+
+# Counts only the checks of the new site once visitors reach it.
+def fail_new_site(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, old: str, number: int, times: int) -> list[str]:
+    page, heartbeat, calls = proxy.why_web_address_fails, proxy.heartbeat, list[str]()
+
+    def is_wrong(container: str) -> bool:
+        if container in (old, BACK_SOON):
+            return False
+        calls.append(container)
+        return number <= len(calls) < number + times
+
+    def why_web_address_fails(web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        failure = page(web_address, container, port, health_path)
+        return PageFailure(PageState.DOWN, "HTTP 502") if is_wrong(container) else failure
+
+    def beat(container: str, path: str, port: int, *, wait: bool) -> None:
+        heartbeat(container, path, port, wait=wait)
+        if not wait and is_wrong(container):
+            why = "No recent heartbeat."
+            raise CheckFailed(why)
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", why_web_address_fails)
+    monkeypatch.setattr(proxy, "heartbeat", beat)
+    monkeypatch.setattr("launchplane.act.time.sleep", Mock())
+    return calls
+
+
+@pytest.mark.parametrize("times", [1, 2])
+@pytest.mark.parametrize(
+    ("start", "worker"), [(product_release, False), (product_release, True), (control_release, True), (bot_release, False)]
+)
+def test_one_wrong_answer_from_the_new_site_never_sends_a_release_back(start: Start, *, worker: bool, times: int) -> None:
+    number, total, outcomes = 0, 1, set[Outcome]()
+    while number <= total:
+        with pytest.MonkeyPatch.context() as patch:
+            proxy, address, old, go = start(patch, worker=worker)
+            calls = fail_new_site(patch, proxy, old, number, times if number else 0)
+            where = f"answer {number} of {total}"
+            try:
+                outcome = ends(go)
+            except NeedsOperator:
+                assert start is control_release and times > 1, where
+                outcome = ends(go)
+        total = total if number else len(calls)
+        assert outcome is Outcome.SWITCHED or times > 1, where
+        serves = str(proxy.loaded_to(address))
+        assert (serves == old) == (outcome is not Outcome.SWITCHED), where
+        workers = [each.instance for each in proxy.host.background_services.values() if each.state is InstanceState.RUNNING]
+        assert not worker or start is control_release or workers == [serves], where
+        outcomes.add(outcome)
+        number += 1
+    assert (Outcome.PUBLIC_CHECK_FAILED in outcomes) == (times > 1)
+
+
+# A page that could not be read for a while says nothing about the outage after it.
+@pytest.mark.parametrize("unread", [0, PUBLIC_REREADS])
+def test_a_new_site_that_stays_broken_goes_back_while_the_earlier_one_is_there(unread: int) -> None:
+    returned = 0
+    for good in range(20):
+        with pytest.MonkeyPatch.context() as patch:
+            proxy, address, old, go = product_release(patch, worker=True)
+            page, answers = proxy.why_web_address_fails, iter([PageState.UNREAD] * unread + [None] * good)
+            broken: list[str] = []
+
+            def answered(
+                web_address: str,
+                container: str,
+                port: int = 80,
+                health_path: str = "/",
+                page: Callable[..., PageFailure | None] = page,
+                answers: Iterator[PageState | None] = answers,
+                old: str = old,
+                broken: list[str] = broken,
+            ) -> PageFailure | None:
+                failure = page(web_address, container, port, health_path)
+                if container in (old, BACK_SOON) or failure:
+                    return failure
+                state = next(answers, PageState.DOWN)
+                if state is PageState.DOWN:
+                    broken.append(container)
+                return PageFailure(state, "HTTP 502") if state else None
+
+            patch.setattr(proxy, "why_web_address_fails", answered)
+            patch.setattr("launchplane.act.time.sleep", Mock())
+            try:
+                outcome = ends(go)
+            except NeedsOperator:
+                assert old not in proxy.host.instances, f"stayed open on a broken site after {good} good answers"
+                continue
+        assert (outcome is Outcome.PUBLIC_CHECK_FAILED) == bool(broken), f"after {good} good answers"
+        if broken:
+            [worker] = proxy.host.background_services.values()
+            assert (proxy.loaded_to(address), worker.instance, worker.state) == (old, old, InstanceState.RUNNING)
+            returned += 1
+    assert returned

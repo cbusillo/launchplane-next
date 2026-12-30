@@ -1555,6 +1555,29 @@ class RequestStore:
             return request["applied_settings"] or {}
         return applied_to_lane(request)
 
+    # Whether Testing's sign-in changed since the preview last took it.
+    def take_testing_sign_in(self, generation: str) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            settings: dict[str, object] = row["applied_settings"] or {}
+            sizing = {key: value for key, value in settings.items() if key == SIZE_SETTING}
+            taken = sizing | self.preview_sign_in(row["product_id"], self.description(row["product_id"]))
+            row.write({"applied_settings": taken})
+            return taken != settings
+
+    # What an open preview was made with, if this move gives it another sign-in.
+    def product_before_new_sign_in(self, generation: str) -> Product | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            served = last_settings_request(row["lane_id"], is_preview=True)
+            if not served:
+                return None
+            settings: dict[str, object] = served["applied_settings"] or {}
+            product, lane = self.description(row["product_id"]), str(row.lane)
+            before = product.with_lane_settings(lane, settings).with_lane_size(settings)
+            after = product.with_lane_settings(lane, self.move_settings(row))
+            return before if before.testing_settings != after.testing_settings else None
+
     def settings_before_testing_move(self, generation: str) -> Product | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
