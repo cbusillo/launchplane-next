@@ -101,7 +101,7 @@ class TestPublishing(TransactionCase):
         early.flush_recordset(["stands"])
         waited, repaired, repeated = (self._preview_request(lane) for lane in ("preview-8", "preview-6", "preview-7"))
         waited["applied_settings"] = {}
-        self.store.take_testing_sign_in(str(waited.generation))
+        self.assertEqual([self.store.take_testing_sign_in(str(waited.generation)) for _ in range(2)], [True, False])
         self.assertEqual(self._preview_settings(waited), sign_in, "The preview opened without the sign-in of its copy.")
         before = [self.store.product_before_new_sign_in(str(row.generation)) for row in (waited, repaired, repeated)]
         self.assertEqual([product and product.testing_settings for product in before], [None, {}, None])

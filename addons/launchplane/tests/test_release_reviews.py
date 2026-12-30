@@ -5597,14 +5597,18 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
             patch.object(lanes, "preview_source", return_value=source) as read_source,
             patch.object(lanes, "check_deployment_room"),
+            patch.object(self.store, "take_testing_sign_in", side_effect=[False, True]) as sign_in,
             patch.object(lanes, "take", side_effect=taking),
             patch.object(self_move, "settle", exercise),
         ):
             lanes.new_preview(target, "generation", 1, NOBODY)
             self.assertEqual(outside, [False, False])
-            read_source.side_effect = [source, replace(source, guid="new")]
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 lanes.new_preview(target, "generation", 2, NOBODY)
+            self.assertEqual(sign_in.call_count, 2)
+            read_source.side_effect = [source, replace(source, guid="new")]
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.new_preview(target, "generation", 3, NOBODY)
         self.assertEqual(copied, [True])
 
     def test_cancelled_registered_preview_keeps_only_data_that_was_not_discarded(self) -> None:

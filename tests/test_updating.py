@@ -2702,12 +2702,8 @@ def test_a_same_build_settings_deploy_leaves_the_lane_open_when_its_original_att
     assert not proxy.host.actions
 
 
-@pytest.mark.parametrize("copied", [True, False])
-def test_asking_for_the_same_build_gives_a_preview_the_sign_in_it_lacks_unless_it_began_empty(
-    monkeypatch: pytest.MonkeyPatch, copied: bool
-) -> None:
+def test_asking_for_the_same_build_gives_a_preview_the_sign_in_it_lacks(monkeypatch: pytest.MonkeyPatch) -> None:
     lanes, proxy, old, source = settings_deploy_lane(monkeypatch, "preview-1")
-    proxy.host.data_sets[source] = proxy.host.data_sets[source].model_copy(update={"testing_copy": copied})
     assert TK.odoo is not None
     urls = {"auth_endpoint": "https://id.example.test/authorize/", "validation_endpoint": "https://id.example.test/userinfo/"}
     policy = Policy.model_validate(
@@ -2732,10 +2728,10 @@ def test_asking_for_the_same_build_gives_a_preview_the_sign_in_it_lacks_unless_i
     answer = lanes.move_with_backup(target, GENERATION, 1, first(), original=original, testing_settings_change=True)
 
     assert answer.error is None
-    assert ("preview-app" in "".join(part for update in ran for part in update.command)) == copied
+    assert "preview-app" in "".join(part for update in ran for part in update.command)
     assert all(update.on_data.data_set != source for update in ran)
-    assert (answer.outcome == Outcome.SWITCHED) == copied
-    assert (proxy.loaded_to(web_address_of(target.product, target.lane)) != old) == copied
+    assert answer.outcome == Outcome.SWITCHED
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) != old
 
 
 def test_a_repeated_deploy_with_testing_services_does_not_check_the_source_for_a_copy(monkeypatch: pytest.MonkeyPatch) -> None:

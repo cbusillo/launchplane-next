@@ -1555,13 +1555,15 @@ class RequestStore:
             return request["applied_settings"] or {}
         return applied_to_lane(request)
 
-    # Testing may have been refreshed since the preview was asked for, and it opens from Testing as it is now.
-    def take_testing_sign_in(self, generation: str) -> None:
+    # Whether Testing's sign-in changed since the preview last took it.
+    def take_testing_sign_in(self, generation: str) -> bool:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             settings: dict[str, object] = row["applied_settings"] or {}
             sizing = {key: value for key, value in settings.items() if key == SIZE_SETTING}
-            row.write({"applied_settings": sizing | self.preview_sign_in(row["product_id"], self.description(row["product_id"]))})
+            taken = sizing | self.preview_sign_in(row["product_id"], self.description(row["product_id"]))
+            row.write({"applied_settings": taken})
+            return taken != settings
 
     # What an open preview was made with, if this move gives it another sign-in.
     def product_before_new_sign_in(self, generation: str) -> Product | None:

@@ -877,10 +877,7 @@ def begin_update(move: Move, of: Copying, protected: bool, settings_move: bool, 
     if settings_move:
         source = move.lane.data_set(receiving.data_set) if receiving else None
         if source is None or not of.inspect(source).testing_copy:
-            if move.target.lane == "testing":
-                return Stop("Import or refresh testing from a checked copy before applying its settings.")
-            # A preview that began as a new site has no sign-in to set.
-            settings_move = False
+            return Stop("Import or refresh testing from a checked copy before applying its settings.")
     if receiving is None or (
         receiving.build == move.target.build
         and not settings_move
