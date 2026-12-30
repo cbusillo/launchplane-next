@@ -1,6 +1,7 @@
 from http import HTTPStatus
 
 from odoo import http
+from odoo.exceptions import UserError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.secret_scan import SecretScanUnavailable
@@ -62,7 +63,12 @@ class SeatChatController(http.Controller):
     def ask(self, **values: object) -> http.Response:
         if not (chat := chat_of_the_key()):
             return refused(NOT_A_SEAT)
-        question = chat._ask_once(dict(values))  # pyright: ignore[reportPrivateUsage]
+        if bool(values.get("product_id")) == bool(values.get("step")):
+            return refused('Name one "step" or one "product_id".', HTTPStatus.UNPROCESSABLE_CONTENT)
+        try:
+            question = chat._ask_once(dict(values))  # pyright: ignore[reportPrivateUsage]
+        except UserError as error:
+            return refused(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
         labels = [choice.label for choice in choices_of(question["choices"])]
         return json_response({"number": question["chat_number"], "subject": question["subject"], "choices": labels})
 

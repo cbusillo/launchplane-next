@@ -192,8 +192,13 @@ class TestSeatChatKey(HttpCase):
             headers = {"Authorization": f"Bearer {keys._generate('launchplane', 'seat', expires)}"}
             asked = self.url_open("/launchplane/seat-chat/ask", headers=headers, json=question(role))  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual((asked.status_code, asked.json().get("number")), (200, 1), asked.text)
+            for wrong, why in (({"step": ""}, "step"), ({"why": ""}, "why is required")):
+                body = question("Anything?") | wrong
+                asked = self.url_open("/launchplane/seat-chat/ask", headers=headers, json=body)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(asked.status_code, 422)
+                self.assertIn(why, asked.json()["error"])
             entry: dict[str, object] = {"entry": "same", "speaker": "seat", "text": role, "said_at": SAID_AT}
-            body: dict[str, object] = {"session": role, "entries": [entry]}
+            body = {"session": role, "entries": [entry]}
             replies.append(self.url_open("/launchplane/seat-chat/copy", headers=headers, json=body))  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual([reply.status_code for reply in replies], [200, 200])
         turns = records(self.env, decisions.Turn).search([("session", "in", ["first", "second"])], order="id")
