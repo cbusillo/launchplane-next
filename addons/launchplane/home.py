@@ -40,7 +40,7 @@ from launchplane.updating import FAILED_TO_REOPEN
 
 from . import inventory
 from .assistant_waits import product_waits
-from .backup_work import REOPEN_FAILURES, RESTART_FAILURES, release_can_retry
+from .backup_work import REOPEN_FAILURES, RESTART_FAILURES, production_backup_host, release_can_retry
 from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
@@ -1085,10 +1085,6 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
 
 
 def sites_backed_up_from(host: HostRecord, products: Product) -> list[int]:
-    from .backup_work import production_backup_host  # noqa: PLC0415, RUF100 - it reaches Home through the request store
-
-    if host == default_host_record(products.env):
-        return []
     return [row.ids[0] for row in products if row.production_use == LIVE and production_backup_host(row) == host]
 
 

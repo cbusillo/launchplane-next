@@ -243,24 +243,23 @@ class TestHome(TransactionCase):
         self.assertTrue(text)
         self.assertNotIn("False", text)
 
-    def test_home_asks_only_live_sites_with_their_own_server_for_backups_and_only_for_the_director(self) -> None:
+    def test_home_asks_a_server_only_about_its_live_sites_and_only_for_the_director(self) -> None:
         own, main = self._external_host(), self._external_host("main-host")
-        live, prelaunch, shared = self._product("own-live"), self._product("own-prelaunch"), self._product("shared-live")
+        live, prelaunch, other = self._product("own-live"), self._product("own-prelaunch"), self._product("other-live")
         prelaunch.production_use = reports.PRELAUNCH
         lanes = records(self.env, LaneRegistration)
-        for site, host in ((live, own), (prelaunch, own), (shared, main)):
+        for site, host in ((live, own), (prelaunch, own), (other, main)):
             lanes.create({"product_id": site.id, "name": "production", "host_id": host.id})
         asked: list[list[int]] = []
         for director, host in ((True, own), (True, main), (False, own)):
             with (
-                patch.dict(os.environ, {"LAUNCHPLANE_DEFAULT_HOST": "main-host"}),
                 patch.object(home, "is_director_session", return_value=director),
                 patch.object(home, "host_connection"),
                 patch.object(inventory, "certificate_warning", return_value=""),
                 patch.object(inventory, "read_from_host", side_effect=InventoryUnavailable),
             ):
                 asked.append(self._host(host)["backups"])
-        self.assertEqual(asked, [[live.id], [], []])
+        self.assertEqual(asked, [[live.id], [other.id], []])
 
     def test_a_dead_server_leaves_another_servers_sites_alone(self) -> None:
         dead, answering = self._external_host("dead-host"), self._external_host("answering-host")

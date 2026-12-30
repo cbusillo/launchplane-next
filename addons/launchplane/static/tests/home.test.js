@@ -233,6 +233,47 @@ test("a silent backup server leaves its sites' checks and every other backup alo
     expect(`${cell("Slow", "Live site")} .lp_home_status`).toHaveText("Backup unknown");
 });
 
+test("refreshes never ask a server's backups twice at once, and an old backup answer stops counting", async () => {
+    const start = Date.parse("2026-12-04T18:00:00Z");
+    const now = () => new Date(start + clock).toISOString();
+    const asked = [];
+    let clock = 0;
+    let lost = false;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(now()), hosts: [10] }));
+    onRpc("launchplane.product", "home_host", () => {
+        if (lost) {
+            throw new Error("lost");
+        }
+        return { ...reading(1, now(), { label: "Healthy" }), backups: [1, 2] };
+    });
+    onRpc("launchplane.product", "home_backup", ({ args: [id] }) => new Promise((resolve) => { asked.push({ id, resolve }); }));
+    const refresh = async () => {
+        clock += 31_000;
+        await advanceTime(1000);
+        await advanceFrame(3);
+    };
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    await refresh();
+    expect(asked.map(({ id }) => id)).toEqual([1]);
+
+    const good = { "backup_status": "", "backup_reason": "Backed up today at 1:00 PM." };
+    asked[0].resolve(good);
+    await advanceFrame(3);
+    asked[1].resolve(good);
+    await advanceFrame(3);
+    expect(asked.map(({ id }) => id)).toEqual([1, 2]);
+    const site = '.lp_home_product[data-product="Slow"] [data-column="Live site"] .lp_home_status';
+    expect(site).toHaveText("Up");
+    lost = true;
+    await refresh();
+    expect(site).toHaveText("Up");
+    await refresh();
+    expect(site).toHaveText("Backup unknown");
+});
+
 test("a server that stops answering leaves its last answer on screen until it is too old to trust", async () => {
     const start = Date.parse("2026-12-04T18:00:00Z");
     let clock = 0;

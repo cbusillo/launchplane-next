@@ -8,6 +8,7 @@ const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
 const LOOK_DELAY = 10_000;
 const LIVE = "Live site";
+const UNREAD_BACKUP = { "backup_status": "Backup unread", "backup_reason": "Backup unknown." };
 const statuses = {
     Down: { rank: 0, tone: "danger" },
     "Release failed": { rank: 1, tone: "warning", text: "Update failed" },
@@ -239,7 +240,7 @@ class Home extends Component {
             if (this.attached.includes(id)) {
                 const good = read ? [] : (this.state.hosts[id]?.answers || []).filter((answer) => answer.read);
                 this.state.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }], backups };
-                void this.readBackups(backups);
+                void this.readBackups(id, backups);
             }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
@@ -253,17 +254,26 @@ class Home extends Component {
     }
 
     // Asked after its server has answered, so a silent backup server holds up nothing else.
-    async readBackups(sites) {
-        for (const id of sites.filter((site) => !this.readingBackups.has(site))) {
-            this.readingBackups.add(id);
-            try {
-                this.state.backups[id] = await this.orm.silent.call("launchplane.product", "home_backup", [id]);
-            } catch {
-                this.state.backups[id] = { "backup_status": "Backup unread", "backup_reason": "Backup unknown." };
-            } finally {
-                this.readingBackups.delete(id);
-            }
+    async readBackups(host, sites) {
+        if (this.readingBackups.has(host)) {
+            return;
         }
+        this.readingBackups.add(host);
+        for (const id of sites) {
+            const at = performance.now();
+            const answer = await this.orm.silent.call("launchplane.product", "home_backup", [id]).catch(() => UNREAD_BACKUP);
+            this.state.backups[id] = { ...answer, at };
+        }
+        this.readingBackups.delete(host);
+    }
+
+    ownBackup(id) {
+        const listed = Object.values(this.state.hosts).some(({ backups }) => backups.includes(id));
+        const answer = this.state.backups[id];
+        if (!listed || !answer?.["backup_reason"]) {
+            return null;
+        }
+        return this.state.received - answer.at < MINUTE ? answer : UNREAD_BACKUP;
     }
 
     get warnings() {
@@ -359,8 +369,8 @@ class Home extends Component {
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
-            const own = Object.values(this.state.hosts).some(({ backups }) => backups.includes(row.id)) ? this.state.backups[row.id] : {};
-            const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production, ...own }) } : row.production;
+            const backup = this.backup(this.ownBackup(row.id) || { ...row, ...row.production });
+            const live = row.production.label === "Healthy" ? { ...row.production, ...backup } : row.production;
             const production = this.cell(live, LIVE);
             const lanes = [preview, testing, production];
             const state = worst(lanes);
