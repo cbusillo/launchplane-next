@@ -38,8 +38,10 @@ print("LAST", json.dumps([row.id, row.stands, (row.saved_answer or {}).get("outc
 # The service stays "activating" while it works and while it waits to start again. Stopping for a person fails at once.
 def ends_by_itself() -> None:
     wait_for(lambda: on_control(f"systemctl show -P ActiveState {SERVICE}").strip() in ("inactive", "failed"), 900)
-    left = on_control(f"ls {DEPLOY}/private | grep ^control-release || true")
-    assert not left, f"{left}{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
+    left = on_control(f"cd {DEPLOY}/private && ls -d control-release.json control-release-files 2>/dev/null || true").split()
+    # The scripts of a build that doesn't serve stay aside.
+    allowed = ["control-release-files"] if last_request()["stands"] == "failed" else []
+    assert left in ([], allowed), f"{left}\n{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
 
 
 @pytest.mark.isolated_bed(shared_as="self_release")
