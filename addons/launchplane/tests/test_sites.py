@@ -15,6 +15,10 @@ from launchplane.guest_backup import Archive, Verification
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
+from ..reports import LIVE, PRELAUNCH
+from ..requests import LaneRegistration, records
+from . import test_home
+
 
 class TestSites(TransactionCase):
     def setUp(self) -> None:
@@ -38,6 +42,11 @@ class TestSites(TransactionCase):
             ]
         )
         self.now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+
+    def _own_server(self) -> models.BaseModel:
+        host = test_home.TestHome._external_host(cast(test_home.TestHome, self), "own-server")  # pyright: ignore[reportPrivateUsage]
+        records(self.env, LaneRegistration).create([{"product_id": self.site.id, "name": "production", "host_id": host.id}])
+        return host
 
     def test_initial_read_is_local_and_does_not_present_old_success_as_current(self) -> None:
         site = self.site.with_user(self.admin)
@@ -186,13 +195,40 @@ class TestSites(TransactionCase):
                 guest.archives.side_effect = self.sites.GuestBackupError("No answer")
                 unread = self.sites.site_backups(self.env, self.site.id)
                 source.attached.connect.return_value.close.assert_called()
+        self.site.production_use = LIVE
+        host = self._own_server()
         lines: list[str] = []
+        warned: list[bool] = []
         for reply in (found, failed, overdue, empty, unread):
-            with patch.multiple(self.sites, call_operation=MagicMock(return_value=reply)):
+            with patch.multiple(
+                self.sites,
+                call_operation=MagicMock(return_value=reply),
+                is_director_session=MagicMock(return_value=True),
+                default_host_record=MagicMock(return_value=host.browse()),
+            ):
                 lines.append(self.sites.last_backup(self.site, None))
+                [shown] = self.site.home_backups(host.id).values()
+            self.assertEqual(shown["backup_reason"], f"{lines[-1]}.", "Home and the site's page disagree.")
+            warned.append(bool(shown["backup_status"]))
+        self.assertEqual(warned, [False, True, True, True, True])
         at = datetime.fromtimestamp(newest.ctime, UTC)
         self.assertIn(self.recovery.eastern(at).removesuffix(" ET"), lines[0])
         self.assertEqual(len({line.split(" at ")[0].split(" today")[0] for line in lines}), len(lines))
+
+    def test_home_asks_for_backups_only_for_the_director_a_live_site_and_a_server_of_its_own(self) -> None:
+        own, main = self._own_server(), self.env["launchplane.host"]
+        asked = MagicMock(return_value={"backup_status": "", "backup_reason": "Backed up today"})
+        shown: list[bool] = []
+        for director, live, default in ((True, True, main), (False, True, main), (True, False, main), (True, True, own)):
+            self.site.production_use = LIVE if live else PRELAUNCH
+            with patch.multiple(
+                self.sites,
+                read_guest_backup=asked,
+                is_director_session=MagicMock(return_value=director),
+                default_host_record=MagicMock(return_value=default),
+            ):
+                shown.append(self.site.id in self.site.home_backups(own.id))
+        self.assertEqual(shown, [True, False, False, False])
 
     def test_practice_refresh_uses_normal_admission_and_preserves_the_hold(self) -> None:
         job = self.env["launchplane.request"].create(

@@ -136,11 +136,12 @@ class HomeRows extends KanbanRenderer {
         this.orm = useService("orm");
         this.home = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
-            questions: null, oldestWake: "", copied: "", look: null, hosts: {}, canEndHolds: false,
+            questions: null, oldestWake: "", copied: "", look: null, hosts: {}, backups: {}, canEndHolds: false,
         });
         this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
         this.sites = computed(() => this.shownSites());
         this.reading = new Map();
+        this.readingBackups = new Set();
         this.changes = new Map();
         this.refreshes = 0;
         useListener(document, "visibilitychange", () => {
@@ -309,6 +310,7 @@ class HomeRows extends KanbanRenderer {
         for (const id of Object.keys(this.home.hosts)) {
             if (!hosts.includes(Number(id))) {
                 delete this.home.hosts[id];
+                delete this.home.backups[id];
             }
         }
         hosts.forEach((id) => void this.readHost(id));
@@ -326,6 +328,7 @@ class HomeRows extends KanbanRenderer {
             if (this.attached.includes(id)) {
                 const good = read ? [] : (this.home.hosts[id]?.answers || []).filter((answer) => answer.read);
                 this.home.hosts[id] = { name, warning, answers: [...good, { asked, at, read, rows }] };
+                void this.readBackups(id);
             }
         } catch {
             // The last answer stays on screen and ages until this host answers again.
@@ -336,6 +339,26 @@ class HomeRows extends KanbanRenderer {
                 void this.readHost(id);
             }
         }
+    }
+
+    // Asked after its server has answered, so a silent backup server holds up nothing else.
+    async readBackups(host) {
+        // Only the Director sees a site's backups.
+        if (this.home.canEndHolds && !this.readingBackups.has(host)) {
+            this.readingBackups.add(host);
+            const at = clock();
+            const sites = await this.orm.silent.call("launchplane.product", "home_backups", [host]).catch(() => null);
+            if (sites && this.attached.includes(host)) {
+                this.home.backups[host] = { at, sites };
+            }
+            this.readingBackups.delete(host);
+        }
+    }
+
+    ownBackup(id) {
+        const [newest] = Object.values(this.home.backups).filter(({ sites }) => sites[id]).sort((a, b) => b.at - a.at);
+        const old = newest && this.home.received - newest.at >= MINUTE;
+        return old ? { "backup_status": "Backup unread", "backup_reason": "Backup unknown." } : newest?.sites[id];
     }
 
     get warnings() {
@@ -436,7 +459,7 @@ class HomeRows extends KanbanRenderer {
         const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
         const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
         const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-        const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup({ ...row, ...row.production }) } : row.production;
+        const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(this.ownBackup(row.id) || { ...row, ...row.production }) } : row.production;
         const production = this.cell(live, LIVE);
         const testing = this.cell(row.testing, "Testing");
         const lanes = [preview, testing, production];

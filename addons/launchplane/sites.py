@@ -19,6 +19,7 @@ from launchplane.secret_boundary import JsonValue
 from . import inventory, recovery
 from .backup_work import ProductionStorage, production_backup_host
 from .boundary import process_secrets
+from .decisions import is_director_session
 from .description import product_description
 from .holds import product_holds
 from .home import (
@@ -32,6 +33,7 @@ from .home import (
     release_title,
     same_target,
 )
+from .hosts import HostRecord, default_host_record
 from .merges import note_title
 from .models import data_health
 from .moves import Moves, cancel_request
@@ -42,7 +44,7 @@ from .release_box import failed_build, is_going
 from .release_reviews import bullets
 from .release_start import RELEASE_LANES, is_unchanged, read_release
 from .reports import LIVE, Product
-from .requests import MoveRequest, records
+from .requests import LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review
 from .rollback import signed_in_director
 
@@ -77,23 +79,33 @@ def site_backups(env: api.Environment, number: JsonValue) -> Reply:
         return Reply(status=503, body=None)
 
 
-def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
+# The site's page and Home both say this. None means the site has no server of its own to ask.
+def read_guest_backup(site: Product) -> dict[str, str] | None:
+    unknown = {"backup_status": "Backup unread", "backup_reason": "Backup unknown"}
     try:
         answer = call_operation(site.env, "site_backups", {"product": site.ids[0]}, seconds=15)
     except OperationsUnavailable:
-        return "Backup unknown"
+        return unknown
     if answer.status != HTTPStatus.OK:
-        return "Backup unknown"
-    if isinstance(answer.body, dict):
-        at = answer.body.get("at")
-        if not isinstance(at, int):
-            return "No backup"
-        taken = datetime.fromtimestamp(at, UTC)
-        clock = recovery.eastern(taken).removesuffix(" ET")
-        when = clock if " at " in clock else f"today at {clock}"
-        if answer.body.get("failed"):
-            return f"Backup {when} failed its check"
-        return f"{'Last backup' if datetime.now(UTC) - taken > BACKUP_OVERDUE else 'Backed up'} {when}"
+        return unknown
+    if not isinstance(answer.body, dict):
+        return None
+    at = answer.body.get("at")
+    if not isinstance(at, int):
+        return {"backup_status": "Backup overdue", "backup_reason": "No backup"}
+    taken = datetime.fromtimestamp(at, UTC)
+    clock = recovery.eastern(taken).removesuffix(" ET")
+    when = clock if " at " in clock else f"today at {clock}"
+    if answer.body.get("failed"):
+        return {"backup_status": "Backup overdue", "backup_reason": f"Backup {when} failed its check"}
+    if datetime.now(UTC) - taken > BACKUP_OVERDUE:
+        return {"backup_status": "Backup overdue", "backup_reason": f"Last backup {when}"}
+    return {"backup_status": "", "backup_reason": f"Backed up {when}"}
+
+
+def last_backup(site: Product, snapshot: inventory.Snapshot | None) -> str:
+    if guest := read_guest_backup(site):
+        return guest["backup_reason"]
     if not site.backup_binding:
         return ""
     result = describe_backup(str(site.backup_binding), snapshot.production_subjects.get(site.ids[0]) if snapshot else None)
@@ -221,6 +233,20 @@ class Site(models.Model):
         state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome), "Can't tell")
         return f"{state} · Checked {at}"
 
+    # Only for sites with a server of their own. The main server's report comes with the site's other facts.
+    @api.model
+    @api.readonly
+    def home_backups(self, number: int) -> dict[int, dict[str, str]]:
+        host = records(self.env, HostRecord).browse(number)
+        if not is_director_session(self.env) or host == default_host_record(self.env):
+            return {}
+        lanes = records(self.env, LaneRegistration).search([("host_id", "=", host.id), ("name", "=", "production")])
+        live = records(self.env, Product).search(
+            [("production_use", "=", LIVE), "|", ("host_id", "=", host.id), ("id", "in", lanes["product_id"].ids)]
+        )
+        backups = {site.ids[0]: read_guest_backup(site) for site in live if production_backup_host(site) == host}
+        return {site: backup | {"backup_reason": f"{backup['backup_reason']}."} for site, backup in backups.items() if backup}
+
     def _last_restart(self) -> MoveRequest:
         return records(self.env, MoveRequest).search(
             [("product_id", "=", self.id), ("work", "=", Work.RESTART)], order="id desc", limit=1
@@ -244,7 +270,8 @@ class Site(models.Model):
                         values.update(site._visible_version(product, snapshot))
                 if not values["site_progress"] and not values["site_live"]:
                     values["site_progress"] = TEST_COPY_ONLY if is_test_copy() else recovery.LIVE_UNKNOWN
-                if director:
+                # A copy can't ask the backup server, so it doesn't call the backup unknown.
+                if director and not is_test_copy():
                     values["site_backup"] = last_backup(product, snapshot)
                 shown = [number for number in (values["site_running"], values["site_return"]) if number]
                 values["site_updates"] |= records(self.env, MoveRequest).browse(shown)
