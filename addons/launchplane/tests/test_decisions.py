@@ -1,5 +1,6 @@
 import re
 import sys
+from ast import literal_eval
 from contextlib import AbstractContextManager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -17,6 +18,7 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
+from lxml import etree
 from markupsafe import Markup
 from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, UserError, ValidationError
@@ -407,6 +409,45 @@ class TestDecisions(TransactionCase):
         self.assertEqual((words.text, words.entry, words["author_id"]), (typed, str(message.id), self.director))
         self._write(self.question, "No, the old one is retired.", self.agent)
         self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_the_list_sorts_by_since_and_groups_by_status_and_month(self) -> None:
+        asked = self.questions.create(self._question_values())
+        reply = self._write(self.question, "Which testers?")
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE mail_message SET date = '2026-03-02 08:00' WHERE id = %s", (reply.id,))  # pyright: ignore[reportUnknownMemberType]
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "UPDATE launchplane_question SET create_date = '2026-02-01 08:00' WHERE id = ANY(%s)", ([asked.id, self.question.id],)
+        )
+        self.env.invalidate_all()
+        both = fields.Domain("id", "in", [asked.id, self.question.id])
+        listed = self.questions.with_user(self.director)
+        self.assertEqual(listed.search(both, order="since").ids, [asked.id, self.question.id])
+        self.assertEqual(listed.search(both, order="since desc").ids, [self.question.id, asked.id])
+        for groupby in ("waiting_on", "since:month"):
+            groups = cast(list[dict[str, Any]], cast(Any, listed).formatted_read_group(both, [groupby], ["id:array_agg"]))
+            opened = [listed.search(both & fields.Domain(group["__extra_domain"])).ids for group in groups]
+            with self.subTest(groupby=groupby):
+                self.assertCountEqual(opened, [[asked.id], [self.question.id]])
+                self.assertEqual(opened, [group["id:array_agg"] for group in groups])
+
+    def test_each_old_link_opens_the_questions_it_used_to(self) -> None:
+        with_seat, answered, withdrawn = self.questions.create([self._question_values()] * 3)
+        self._write(with_seat, "Which testers?")
+        self._press(answered, "action_choose", 0)
+        withdrawn.withdraw("Settled in chat.")
+        every = self.question | with_seat | answered | withdrawn
+        search = etree.fromstring(str(self.env.ref("launchplane.view_questions_search")["arch"]))
+        filters = {str(each.get("name")): literal_eval(str(each.get("domain"))) for each in search.xpath("//filter[@domain]")}
+        for path, expected in (
+            ("launchplane-needs-you", self.question),
+            ("launchplane-with-a-seat", with_seat),
+            ("launchplane-answered", answered | withdrawn),
+        ):
+            action = self.env["ir.actions.act_window"].search([("path", "=", path)])
+            picked = [filters[key.removeprefix("search_default_")] for key in literal_eval(str(action["context"]))]
+            opened = {number for domain in picked for number in self.questions.search(fields.Domain(domain)).ids}
+            with self.subTest(path=path):
+                self.assertEqual(opened & set(every.ids), set(expected.ids))
 
     def test_writing_back_from_the_page_needs_words_and_the_directors_session(self) -> None:
         question = self.question.with_user(self.director)
