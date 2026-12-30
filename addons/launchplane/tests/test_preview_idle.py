@@ -12,7 +12,7 @@ from odoo.tests import TransactionCase
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, Scope, Stopped
 from launchplane.container_host import PreviewRoom
 from launchplane.docker_answers import ContainerHostError, LoginRemovalRefused
-from launchplane.git_host import Publication
+from launchplane.git_host import CannotComment, Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
     BACK_SOON,
@@ -512,3 +512,11 @@ class TestPreviewIdle(TransactionCase):
             write.assert_not_called()
             preview_idle.send_preview_comments(Event(), {}, comments)
             write.assert_called_once()
+        receipts.clear()
+        with (
+            patch.object(preview_idle, "published_build", return_value=build),
+            patch.object(preview_idle, "publish_preview_comment", side_effect=CannotComment("The App can only read.")),
+        ):
+            preview_idle.send_preview_comments(Event(), receipts, comments)
+        [(_, retry_at)] = receipts.values()
+        self.assertIsNone(retry_at)

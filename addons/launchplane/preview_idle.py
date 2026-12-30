@@ -21,7 +21,7 @@ from pydantic import HttpUrl, ValidationError
 from launchplane.act import Proxy, Stopped
 from launchplane.container_host import ContainerHost, PreviewRoom
 from launchplane.docker_answers import ContainerHostError
-from launchplane.git_host import GitHostError, publish_preview_comment, published_build
+from launchplane.git_host import CannotComment, GitHostError, publish_preview_comment, published_build
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
 from launchplane.judge import Work
 from launchplane.power import UNLIMITED_START_MIB
@@ -303,6 +303,8 @@ def send_preview_comments(stopped: Event, published: CommentReceipts, comments: 
                 continue
             if publish_preview_comment(*key, body, create=bool(observed.build)):
                 published[key] = body, None
+        except CannotComment:
+            published[key] = body, None
         except GitHostError, GitHubException, ValueError, OSError:
             _logger.warning("Could not update the preview comment for %s#%s. The lane worker will retry.", *key)
     for key in published.keys() - comments.keys():

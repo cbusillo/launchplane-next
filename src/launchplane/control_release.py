@@ -7,12 +7,8 @@ from typing import Final
 PRODUCT: Final = "launchplane"
 CONTROL_ACTOR: Final = "Launchplane control host"
 RELEASES_ITSELF: Final = "Launchplane updates itself."
+TESTING_COPIES: Final = "Testing is copying the live data. Ask again in a minute."
 DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
-
-
-# Only the gated release moves Launchplane's own production, and nothing moves its other lanes.
-def is_control(product: str, lane: str) -> bool:
-    return product == PRODUCT and lane != "production"
 
 
 # Its own release changes it, from its own server. Nothing else may ask, and no worker takes the work up.
@@ -20,12 +16,13 @@ def is_own_production(product: object, lane: object) -> bool:
     return (product, lane) == (PRODUCT, "production")
 
 
-def save_control_file(path: Path, contents: str) -> None:
+def save_control_file(path: Path, contents: str, *, mode: int = 0o600) -> None:
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
         try:
             stream.write(contents.encode())
             stream.flush()
+            os.fchmod(stream.fileno(), mode)
             os.fsync(stream.fileno())
             pending.replace(path)
         finally:

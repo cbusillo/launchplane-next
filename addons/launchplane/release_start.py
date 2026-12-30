@@ -7,7 +7,8 @@ from typing import Any, cast
 from odoo import fields, models
 from odoo.exceptions import UserError
 
-from launchplane.control_release import RELEASES_ITSELF, is_control
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import RELEASES_ITSELF
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, MergedChange, Update, newest_update
 from launchplane.instance import Verdict
@@ -303,7 +304,7 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
 
 
 def read_release(product: Product) -> dict[str, Any]:
-    if is_control(str(product.name), "testing"):
+    if product.name == CONTROL_PRODUCT:
         return {"blocked": RELEASES_ITSELF}
     try:
         return waiting_work(product) or newest_release(product, read_live(product))
