@@ -548,7 +548,10 @@ class SiteActions(models.Model):
         self, action: Literal["rollback", "hotfix", "stop", "retry"], previous: int | None = None
     ) -> dict[str, Any]:
         self._check_director()
-        reading = self._production()._recovery()  # pyright: ignore[reportPrivateUsage]
+        try:
+            reading = self._production()._recovery()  # pyright: ignore[reportPrivateUsage]
+        except inventory.InventoryUnavailable as error:
+            raise UserError(str(error)) from error
         live, pending = reading.live, reading.pending
         name = str(self["name"])
         params: dict[str, Any] = {
