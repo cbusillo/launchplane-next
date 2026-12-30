@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC
 from hashlib import sha256
 from typing import Any, NamedTuple, Self, cast
@@ -49,6 +50,46 @@ class ChatQuestion(models.Model):
     chat_message_id = fields.Many2one("mail.message", "Asked in", ondelete="restrict")
 
     _chat_number = models.UniqueIndex("(chat_id, chat_number) WHERE chat_id IS NOT NULL")
+
+    def _show_change_in_chat(self) -> None:
+        for chat in self.sudo()["chat_id"]:
+            chat._bus_send("launchplane.questions", {"chat": chat.id})
+
+    def _log(self, line: str) -> int:
+        parent: Any = super()
+        message = int(parent._log(line))
+        self._show_change_in_chat()
+        return message
+
+    # noinspection PyMethodOverriding
+    def message_post(self, **kwargs: object) -> models.BaseModel:
+        parent: Any = super()
+        message = cast(models.BaseModel, parent.message_post(**kwargs))
+        self._show_change_in_chat()
+        return message
+
+    def action_choose(self, choice: object) -> bool:
+        parent: Any = super()
+        changing = bool(self["current_id"])
+        parent.action_choose(choice)
+        self._tell_session(f"{self['answer']} (changed)" if changing else str(self["answer"]))
+        return True
+
+    def action_confirm_reading(self) -> bool:
+        parent: Any = super()
+        parent.action_confirm_reading()
+        self._tell_session(f"That's right: {self['answer']}")
+        return True
+
+    def action_not_quite(self) -> bool:
+        parent: Any = super()
+        parent.action_not_quite()
+        self._tell_session("Not quite.")
+        return True
+
+    def _tell_session(self, pressed: str) -> None:
+        if chat := self.sudo()["chat_id"]:
+            chat._say_what_was_pressed(self, pressed)
 
 
 class SeatChat(models.Model):
@@ -136,25 +177,46 @@ class SeatChat(models.Model):
         by_director = entry.speaker == "director"
         author = self._director() if by_director else self["seat_id"]
         nothing_waits = not self._waiting()
-        # Odoo marks a chat as read for whoever posts, so neither of them posts the copy.
-        parent: Any = super(SeatChat, self.with_user(api.SUPERUSER_ID))
-        message = cast(
-            models.BaseModel,
-            parent.message_post(
-                body=Markup('<span style="white-space: pre-wrap">%s</span>') % entry.text,
-                author_id=author["partner_id"].id,
-                message_type="comment",
-                subtype_xmlid="mail.mt_comment",
-            ),
-        )
+        message = self._post_for(author, entry.text)
         turn = self._keep(message, "claude_code", session, entry)
         if not by_director:
             shown = self._questions(("chat_message_id", "=", False)).filtered(lambda row: row["subject"] in entry.text)
             shown.write({"chat_message_id": message.id})
+            cast(Any, shown)._show_change_in_chat()
             return
         self._settle(turn, message.browse())
         if nothing_waits:
             self._reached(message)
+
+    # Odoo marks a chat as read for whoever posts, so neither of them posts these lines.
+    def _post_for(self, author: models.BaseModel, text: str) -> models.BaseModel:
+        parent: Any = super(SeatChat, self.with_user(api.SUPERUSER_ID))
+        director: Any = self._member(self._director())
+        nothing_unread = director.seen_message_id.id == self.sudo()["message_ids"][:1].id
+        message = parent.message_post(
+            body=Markup('<span style="white-space: pre-wrap">%s</span>') % text,
+            author_id=author["partner_id"].id,
+            message_type="comment",
+            subtype_xmlid="mail.mt_comment",
+        )
+        if nothing_unread and author == self._director():
+            director._mark_as_read(message.id)
+        return message
+
+    def _say_what_was_pressed(self, question: models.BaseModel, pressed: str) -> None:
+        text = f"{question['chat_number']}. {pressed}"
+        message = self._post_for(self._director(), text)
+        said = message["date"].replace(tzinfo=UTC).isoformat()
+        turn = self._keep(message, "launchplane", f"chat-{self.ids[0]}", Entry(str(message.id), "director", text, said))
+        decision = question.sudo()["current_id"]
+        if decision and not decision["turn_id"]:
+            decision.write({"turn_id": turn.id})
+
+    def _store_channel_fields(self, res: Any) -> None:  # noqa: ANN401
+        parent: Any = super()
+        parent._store_channel_fields(res)
+        is_seat_chat: Callable[[models.BaseModel], bool] = lambda chat: bool(chat.sudo()["seat_id"])  # noqa: E731
+        res.attr("is_seat_chat", is_seat_chat)
 
     def _questions(self, *more: tuple[str, str, object]) -> Question:
         return records(self.env, Question).sudo().search([("chat_id", "=", self.id), *more], order="chat_number")
@@ -163,7 +225,8 @@ class SeatChat(models.Model):
         return self._questions().filtered(lambda row: not row["current_id"] and not row["withdrawn"])
 
     def _settle(self, turn: Turn, replied_to: models.BaseModel) -> None:
-        asked = self._open_questions().filtered(lambda row: bool(row["chat_message_id"]))
+        # Replacing an older decision needs the page that says so.
+        asked = self._open_questions().filtered(lambda row: bool(row["chat_message_id"]) and not row["older_id"])
         only_one_there = False
         if replied_to:
             asked = asked.filtered(lambda row: row["chat_message_id"] == replied_to)
@@ -199,17 +262,16 @@ class SeatChat(models.Model):
 
     def _waiting(self) -> Turn:
         written: list[Any] = [("harness", "=", "launchplane"), ("chat_id", "=", self.id)]
-        if seen := self._seat_member()["seen_message_id"].id:
+        if seen := self._member(self.sudo()["seat_id"])["seen_message_id"].id:
             written.append(("chat_message_id", ">", seen))
         return records(self.env, Turn).sudo().search(written, order="id")
 
-    def _seat_member(self) -> models.BaseModel:
-        chat = self.sudo()
-        members = cast(models.BaseModel, chat["channel_member_ids"])
-        return members.filtered(lambda member: member["partner_id"] == chat["seat_id"]["partner_id"])
+    def _member(self, user: models.BaseModel) -> models.BaseModel:
+        members = cast(models.BaseModel, self.sudo()["channel_member_ids"])
+        return members.filtered(lambda member: member["partner_id"] == user["partner_id"])
 
     def _reached(self, message: models.BaseModel) -> None:
-        member: Any = self._seat_member()
+        member: Any = self._member(self.sudo()["seat_id"])
         member._set_last_seen_message(message)
 
     def _what_waits(self) -> dict[str, object]:

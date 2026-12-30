@@ -160,6 +160,29 @@ class TestSeatChat(TransactionCase):
         self.chat.with_user(self.seat).sudo()._copy_from_terminal("session", [entry])
         self.assertEqual(self._unread(), ["wait for me"])
 
+    def _presses(self, number: int, action: str, *args: object, **page: object) -> None:
+        question = self._question(number).with_user(self.director).sudo(False).with_context(page)  # pyright: ignore[reportUnknownMemberType]
+        with self._signed_in():
+            getattr(question, action)(*args)
+
+    def test_the_session_hears_every_button_he_presses(self) -> None:
+        self._asks("1. Paint it?", "Paint it?")
+        self._presses(1, "action_choose", 0)
+        self._presses(1, "action_choose", 1, current_id=self._question(1)["current_id"].id, changing=True)
+        self._presses(1, "action_not_quite", current_id=self._question(1)["current_id"].id)
+        self.assertEqual(self._unread(), ["1. Yes", "1. No (changed)", "1. Not quite."])
+        self.assertEqual([row["settled"] for row in self.chat._what_waits()["messages"]], [{"1": "Yes"}, {"1": "No"}, {}])
+
+    def test_an_answer_that_would_replace_an_older_decision_needs_its_button(self) -> None:
+        self._asks("1. Paint it?", "Paint it?")
+        self._writes("1 yes")
+        older = self._question(1)["current_id"]
+        choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
+        self._ask(question("Paint it blue?", choices=choices, replaces_id=older.id, replaces_why="The green ran out."))
+        self._says("later", "seat", "2. Paint it blue?")
+        self._writes("2 yes")
+        self.assertEqual(self._answers(), {1: "Yes"})
+
     def test_the_exact_words_are_kept_from_what_the_page_sends(self) -> None:
         link = Markup('<a href="{0}">{0}</a>').format("https://example.com/a?b=1&c=2")
         self._writes(Markup("teh&nbsp; {}, &lt;b&gt;<br><br>&nbsp; end :)").format(link))
