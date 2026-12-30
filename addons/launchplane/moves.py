@@ -65,6 +65,7 @@ from .self_move import BedLanes
 from .store import (
     PreviewMoveNeedsWake,
     RequestStore,
+    agreed_replacement,
     is_host_control_request,
     lock_lane,
     lock_requests,
@@ -338,6 +339,7 @@ def admit_accepted(
     *,
     asked: MoveRequest | None = None,
     release_at: datetime | None = None,
+    replaces: int | None = None,
     hold_revision: str = "",
     closed_handover: bool = False,
 ) -> MoveRequest:
@@ -349,7 +351,7 @@ def admit_accepted(
 
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     parked = pending.filtered(lambda row: closed_handover and row.stands == Stands.WAITING and can_park_held_release(row))
-    if release_blocker(blockers - parked, proof.build):
+    if release_blocker(blockers - parked - agreed_replacement(pending, replaces), proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     pending.record_end(Stands.REPLACED)
     pending.flush_recordset(["stands"])

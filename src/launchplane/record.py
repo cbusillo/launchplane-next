@@ -104,12 +104,14 @@ class Asked(BaseModel, frozen=True):
     release_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # A release without one starts as soon as it can.
     release_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The planned release the person agreed to replace. It ends when this one is admitted, so no request keeps it.
+    release_replaces: int | None = Field(default=None, exclude=True)
     release_asked_by_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     legacy_import: str | None = Field(default=None, pattern=f"^{DIGEST}$", exclude_if=lambda value: value is None)
 
     # What the caller named, which a key is held to: a run names its build.
     def named(self) -> Asked:
-        return self if self.run is None else self.model_copy(update={"build": None})
+        return self.model_copy(update={"release_replaces": None} | ({} if self.run is None else {"build": None}))
 
     def attempted(self) -> str:
         return ATTEMPTED[self.work].format(lane=self.lane, product=self.product, build=self.build)

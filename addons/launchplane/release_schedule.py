@@ -53,7 +53,6 @@ class ReleaseSchedule(models.TransientModel):
     _description = "Change when a release goes live"
 
     request_id = fields.Many2one("launchplane.request", required=True, readonly=True, ondelete="cascade")
-    seen_at = fields.Datetime(readonly=True)
 
     def action_save(self) -> dict[str, Any]:
         self.ensure_one()
@@ -65,7 +64,7 @@ class ReleaseSchedule(models.TransientModel):
         if not can_change_time(row):
             raise UserError(self.env._("Too late to change it. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked = row.sudo()
-        if asked.release_at != self.seen_at:
+        if asked.release_at != self["seen_at"]:
             raise UserError(self.env._("The time changed. Reload the page."))  # pyright: ignore[reportUnknownMemberType]
         asked.release_at = at
         if is_planned(asked):

@@ -57,6 +57,7 @@
                 <div invisible="decision != 'accept' or kind != 'release'">
                     <field name="start" widget="radio" nolabel="1"/>
                     <field name="night_at" invisible="1"/>
+                    <field name="replaces" invisible="1"/>
                     <field name="product_id" invisible="1"/>
                     <div class="mt-2" invisible="start != 'pick'"><field name="pick_at" required="decision == 'accept' and kind == 'release' and start == 'pick'"/></div>
                     <div class="d-flex flex-wrap align-items-center gap-2 mt-2" role="status">

@@ -38,4 +38,5 @@ class ClientAnswer(models.TransientModel):
             raise UserError(self.env._("Give a reason of up to %s characters.", f"{limit:,}"))  # pyright: ignore[reportUnknownMemberType]
         accepts = self.decision == "accept"
         at = cast(ReleaseTime, self)._release_at() if accepts and self.kind == "release" else None  # pyright: ignore[reportPrivateUsage]
-        return self._asked()._answer(str(self.decision), "" if accepts else reason, at)  # pyright: ignore[reportPrivateUsage]
+        replaces = cast(ReleaseTime, self)._replaces() if accepts and self.kind == "release" else None  # pyright: ignore[reportPrivateUsage]
+        return self._asked()._answer(str(self.decision), "" if accepts else reason, at, replaces)  # pyright: ignore[reportPrivateUsage]
