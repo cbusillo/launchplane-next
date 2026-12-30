@@ -235,6 +235,12 @@ def test_a_long_title_keeps_the_outage_reason_readable() -> None:
 def test_notice_uses_the_date_in_eastern_time() -> None:
     at = datetime(2026, 1, 1, 2, tzinfo=UTC)
     assert production_notice("Site", Outcome.DOWN, at, at + timedelta(hours=1)) == "Site is down since 9:00 PM ET."
+    unread = production_notice("Site", Outcome.STUCK, at, at + timedelta(hours=1), reason="Needs you.")
+    closed = production_notice("Site", Outcome.STUCK, at, at + timedelta(hours=1), reason="Needs you.", back_soon_since=at)
+    assert "9:00 PM ET" in closed and closed.endswith("Needs you.") and closed != unread
+    # The public page of a closed site can go down as well, and that is the news then.
+    for outcome in (Outcome.DOWN, Outcome.HEALTHY):
+        assert production_notice("Site", outcome, at, at, back_soon_since=at) == production_notice("Site", outcome, at, at)
     assert production_notice("Site", Outcome.DOWN, at, at + timedelta(hours=7)) == "Site is down since Dec 31, 2025 at 9:00 PM ET."
 
 

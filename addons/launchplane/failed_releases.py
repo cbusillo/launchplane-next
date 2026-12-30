@@ -58,8 +58,15 @@ def goes_on_by_itself(row: MoveRequest) -> bool:
     return bool(row["replaced_by_id"] and not row.release_retry and str(row["saved_error"] or "").startswith(NOT_FINISHED))
 
 
+# A later release that switched and went back, or that only changed keys, put no other version live.
 def went_live_since(row: MoveRequest) -> bool:
-    live = [("release_verdict", "=", Verdict.COMMITTED), ("product_id", "=", row["product_id"].id), ("lane", "=", "production")]
+    live = [
+        ("stands", "=", Stands.DONE),
+        ("release_verdict", "=", Verdict.COMMITTED),
+        ("settings_source_id", "=", False),
+        ("product_id", "=", row["product_id"].id),
+        ("lane", "=", "production"),
+    ]
     return bool(row.search_count([*live, ("id", ">", row.id)], limit=1))
 
 
@@ -107,7 +114,8 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
             if stopped.is_set():
                 return
             product, check = row["product_id"], checks.get(row["product_id"].id)
-            if told_down(row, check):
+            # The site's history keeps a failed try that another version replaced. Nobody has to act on it anymore.
+            if told_down(row, check) or (row.stands == Stands.FAILED and went_live_since(row)):
                 row.failure_notified = True
                 continue
             if (runs := what_runs(row, check, now)) is None:
