@@ -16,8 +16,9 @@ from requests import Session
 from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
 from launchplane.instance import SITE_LANE_VARIABLE
 
-from .. import controllers, home
+from .. import controllers, home, signin
 from ..client import is_client
+from ..people import is_director
 
 
 class TestProductionRoot(HttpCase):
@@ -211,6 +212,31 @@ class TestClientSignin(TransactionCase):
         self.assertEqual(self._signin(**(claims | {"groups": ["authentik Admins"]})), "director@example.test")
         self.assertEqual(self._signin(**claims), "director@example.test")
         self.assertEqual((director["group_ids"].ids, director["active"]), (before, True))
+
+    def test_only_a_copy_lets_a_test_agent_in_and_gives_it_the_directors_roles(self) -> None:
+        self._production()
+        users = self.env["res.users"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
+        roles = "base.group_system,launchplane.group_director"
+        director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups=roles))  # pyright: ignore[reportUnknownArgumentType]
+        parameters: Any = self.env["ir.config_parameter"]
+        parameters.set_int("launchplane.production_admin", director.ids[0])
+        agent: dict[str, object] = {"sub": "agent", "preferred_username": "test-agent", "groups": [signin.TEST_AGENTS]}
+        verified: dict[str, object] = {"email": "agent@example.test", "email_verified": True}
+        before = users.search_count([])
+        for claims in (agent, agent | verified):
+            with TestCase.assertRaises(self, AccessDenied):
+                self._signin(**claims)
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
+            for groups in ([], ["Launchplane Staff"], ["Somebody else"]):
+                with self.subTest(groups=groups), TestCase.assertRaises(self, AccessDenied):
+                    self._signin(**(agent | {"groups": groups}))
+            self.assertEqual(users.search_count([]), before)
+            self.assertEqual([self._signin(**agent), self._signin(**agent)], ["test-agent", "test-agent"])
+            account = users.search([("login", "=", "test-agent")])
+            self.assertEqual((account["group_ids"], users.search_count([])), (director["group_ids"], before + 1))
+            self.assertTrue(is_director(self.env(user=account.ids[0], su=False)))
+        self.assertTrue(is_director(self.env(user=director.ids[0], su=False)))
+        self.assertFalse(is_director(self.env(user=account.ids[0], su=False)))
 
     def test_production_refuses_another_provider_before_lookup(self) -> None:
         alternate = self.env["auth.oauth.provider"].create(

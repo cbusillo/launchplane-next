@@ -64,8 +64,11 @@ def is_watch_issuer(issuer: str) -> bool:
     return address.scheme == "https" and address.path == "/application/o/launchplane-beds/"
 
 
+# On a copy, an agent signs in with the Director's roles and can do what the Director can there.
 def is_director(env: api.Environment) -> bool:
-    return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
+    if not has_group(env, "base.group_system") or not env.user["active"]:
+        return False
+    return env.uid == production_id(env, "admin") or (is_test_copy() and has_group(env, "launchplane.group_director"))
 
 
 def who_acts(actor: str | Literal[False] | None) -> str:
