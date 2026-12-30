@@ -1,3 +1,4 @@
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -84,7 +85,14 @@ class PendingControlMove:
         save_control_file(self.file, handoff.model_dump_json())
         self.handoff = handoff
 
+    # The service's log gives each step its time.
+    def log(self, did: str, error: str | None = None) -> None:
+        said = f"{did}: {error}" if error else did
+        sys.stdout.write(f"{self.clean(said).partition('\n')[0]}\n")
+        sys.stdout.flush()
+
     def note(self, did: str, error: str | None) -> None:
+        self.log(did, error)
         if did.startswith((EARLIER_CHECK, EARLIER_PROBLEM, CAPACITY_CHECK)):
             self.remember(did, error)
 
@@ -107,6 +115,7 @@ class PendingControlMove:
         return index
 
     def writing(self, did: str, sent: Sent | Command) -> Answered:
+        self.log(did)
         if not isinstance(sent, Command) or sent.verb not in ("start", "stop"):
             return lambda _said, _error: None
         index = self.remember(did, None, sent)

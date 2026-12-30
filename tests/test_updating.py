@@ -619,6 +619,27 @@ def test_control_handoff_carries_the_same_request_through_process_replacement(
         restart.move(control.lanes, NOBODY, permission=held)
 
 
+def test_a_self_release_logs_each_step_on_one_line_without_its_secrets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    control, release, held, _guest = host_control_fixture(monkeypatch)
+    file = tmp_path / "control-release.json"
+    keep_control_handoff(file, control, release)
+
+    def clean(text: str) -> str:
+        return text.replace(control.old, "[hidden]")
+
+    pending = PendingControlMove(file, clean)
+    pending.move(control.lanes, NOBODY, permission=held)
+    log = capsys.readouterr().out.splitlines()
+    sent = [event.did for event in pending.handoff.evidence if event.command is not None]
+    assert sent
+    assert [line for line in log if line in sent] == sent
+    assert not any(control.old in line for line in log)
+    pending.note("Checked the site", "It failed\nwith a long log")
+    assert capsys.readouterr().out == "Checked the site: It failed\n"
+
+
 def test_control_handoff_resumes_failed_release_cleanup_without_trying_the_build_again(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
