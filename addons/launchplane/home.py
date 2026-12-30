@@ -44,7 +44,7 @@ from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
-from .event_intake import oldest_wake
+from .event_intake import unread_since
 from .executor import executor_running
 from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
@@ -1209,12 +1209,6 @@ class HomeProduct(models.Model):
 
     @api.model
     @api.readonly
-    def home_wake(self) -> str:
-        self._check_home_access()
-        return wake.replace(tzinfo=UTC).isoformat() if (wake := oldest_wake(self.env)) else ""
-
-    @api.model
-    @api.readonly
     def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
         self._check_home_access()
         read_started = datetime.now(UTC)
@@ -1250,7 +1244,7 @@ class HomeProduct(models.Model):
             "lookAt": read_started.isoformat() if can_record_look else None,
             "at": (copied or read_started).isoformat(),
             "questions": _open_questions(self.env, products.ids),
-            "oldestWake": self.home_wake(),
+            "oldestWake": unread_since(self.env),
         }
 
     @api.model
