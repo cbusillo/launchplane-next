@@ -185,7 +185,7 @@ sudo systemctl disable --now launchplane-production-release.timer
 sudo ./production/adopt-control
 ```
 
-People see Back soon while it runs. The command stops the installed site, copies its database and attachments, checks the copy, and starts the web part, the worker, the host reader and Odoo's scheduled jobs on it. Then it points the sign-in door at the private proxy, opens it and compares the answering revision. The old containers and their data stay stopped and unchanged, and Compose no longer starts them, also after a reboot.
+People see Back soon while it runs. The command stops the installed site, copies its database and attachments, checks the copy, and starts the web part, the worker, the host reader and Odoo's scheduled jobs on it. Then it points the sign-in door at the private proxy, opens it and compares the answering revision. The old containers and their data stay stopped and unchanged, and Compose no longer starts them, also after a reboot. From then on the server says what it runs every few minutes, which [Launchplane's own Testing](docs/odoo.md#launchplanes-own-testing-and-previews) needs.
 
 While it copies, `sudo ./production/adopt-control --undo` puts the installed site back on its own data. Once the copy is checked and the new parts start, they may write, so undo is refused. Run `adopt-control` again to finish.
 
