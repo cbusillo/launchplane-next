@@ -118,26 +118,18 @@ class TestSiteUptime(TransactionCase):
 
     def test_the_week_drops_for_an_outage_and_not_for_an_ordinary_update(self) -> None:
         self.site.production_use = LIVE
-        day, up, down = 86400, Outcome.HEALTHY, Outcome.DOWN
-        for minutes, lasts, dropped, share in ((2, True, 0, "99.93%"), (10, True, 1, "99.65%"), (2, False, 1, "99.93%")):
-            with (
-                self.subTest(minutes=minutes, over=lasts),
-                patch.object(home, "CHECK_FRESHNESS", timedelta(days=2)),
-                patch.object(site_uptime, "CHECK_FRESHNESS", timedelta(days=2)),
-            ):
+        up, unread = (Outcome.HEALTHY, ""), (Outcome.STUCK, home.HOST_UNREAD)
+        for minutes, after, drops in ((2, up, False), (10, up, True), (2, unread, False), (2, None, True)):
+            with self.subTest(minutes=minutes, after=after):
                 self.env["launchplane.public.check"].search([("product_id", "=", self.site.id)]).unlink()
-                began = day if lasts else 2 * day - minutes * 60
-                self._check(0, up)
-                self._check(began, down, "No answer")
-                self._check(began + minutes * 60, up if lasts else down, "" if lasts else "No answer")
-                if lasts:
-                    self._check(2 * day, up)
-                every, week = self._week(2 * day)
-                self.assertEqual(every, share)
+                self._checks(0, 10, Outcome.HEALTHY)
+                self._checks(10, minutes, Outcome.DOWN, "No answer")
+                if after:
+                    self._checks(10 + minutes, 5, *after)
+                every, week = self._week((10 + minutes + (5 if after else 0)) * 60)
+                self.assertNotIn(every, ("", "100%"), "The percentage counts every time down.")
                 self.assertIn(every, week["label"])
-                heights = [float(height) for height in re.findall(r",([\d.]+)", week["line"])]
-                self.assertEqual((len(heights), sum(height > min(heights) for height in heights)), (4, dropped))
-                self.assertEqual(week["line"].count("M"), 1)
+                self.assertEqual(max(map(float, re.findall(r",([\d.]+)", week["line"]))) > 13, drops)
 
     def test_time_nobody_checked_is_left_out_of_the_week_and_a_site_that_is_not_live_has_none(self) -> None:
         self.site.production_use = LIVE

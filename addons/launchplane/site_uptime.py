@@ -74,7 +74,9 @@ def percent(spans: Spans, now: datetime) -> str:
 # An ordinary update or one missed check takes less. The percentage counts those too.
 def week_line(spans: Spans, since: datetime) -> str:
     step = WEEK / HALF_DAYS
-    outages = [(up, start, end) for up, start, end in spans if not up and (end - start >= OUTAGE or end == spans[-1][2])]
+    outages = [
+        (up, start, end) for up, start, end in spans if not up and (end - start >= OUTAGE or since + WEEK - end < CHECK_FRESHNESS)
+    ]
     line, drawing = "", False
     for part in range(HALF_DAYS):
         _, checked = time_up(spans, since + step * part, since + step * (part + 1))
