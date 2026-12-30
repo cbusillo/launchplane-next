@@ -102,8 +102,9 @@
                         </div>
                     </div>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
-                         invisible="not (site_hotfix or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
+                         invisible="not (site_hotfix or site_hotfix_again or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
+                        <button name="action_hotfix" type="object" string="Try this update again" class="btn-primary" invisible="not site_hotfix_again"/>
                         <button name="action_cancel_rollback" type="object" string="Stop update" invisible="not site_stop"/>
                         <button name="action_retry_rollback" type="object" class="btn-primary" string="Try again" invisible="not site_retry"/>
                         <button name="action_testing" type="object" string="Testing" invisible="not site_testing"/>

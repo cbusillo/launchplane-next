@@ -2159,10 +2159,11 @@ def test_an_abandoned_rollback_reopens_the_previous_version_without_starting_the
     assert proxy.loaded_to(address) == previous
 
 
-@pytest.mark.parametrize("unknown_writer", [False, True])
+@pytest.mark.parametrize("found", ["stopped", "database runs", "unknown writer"])
 def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_unknown(
-    monkeypatch: pytest.MonkeyPatch, unknown_writer: bool
+    monkeypatch: pytest.MonkeyPatch, found: str
 ) -> None:
+    unknown_writer = found == "unknown writer"
     target = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(target)
     mount_release_overlays(monkeypatch, proxy)
@@ -2195,9 +2196,11 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
 
     monkeypatch.setattr(proxy, "why_web_address_fails", check)
     fresh = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
+    pair = proxy.host.data_sets[str(original.data_set)]
+    [database] = pair.databases
+    if found == "database runs":
+        proxy.host.change_database(database.container, state=InstanceState.RUNNING)
     if unknown_writer:
-        assert original.data_set is not None
-        pair = proxy.host.data_sets[original.data_set]
         networks = tuple(each.model_copy(update={"is_quiet": False}) for each in pair.networks)
         proxy.host.data_sets[pair.data_set] = pair.model_copy(update={"networks": networks})
         proxy.host.networks.update(dict.fromkeys((each.name for each in networks), False))
@@ -2229,6 +2232,8 @@ def test_a_second_hotfix_can_reopen_after_both_builds_fail_unless_a_writer_is_un
         result = retry()
         assert result.outcome is Outcome.SWITCHED
         assert result.build == fresh.build
+        stopped, copied = (next(n for n, did in enumerate(proxy.host.actions) if did.startswith(verb)) for verb in ("stop", "clone"))
+        assert found == "stopped" or (proxy.host.actions[stopped], stopped < copied) == (f"stop database {database.container}", True)
         assert result.container_receiving_visitors in proxy.host.lane_reads
         assert proxy.loaded_to(public_address) == result.container_receiving_visitors
         archive.assert_called()
