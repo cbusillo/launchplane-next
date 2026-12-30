@@ -19,7 +19,7 @@ from launchplane.secret_boundary import JsonValue, cleaned_value
 from .boundary import HistoryChecks, bearer_key, history_for_request, process_secrets, refused_key
 from .client import is_client
 from .inventory import InventoryUnavailable, read_running
-from .people import is_director, is_seat, is_watch_viewer
+from .people import is_director, is_seat
 from .reports import product_named
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
@@ -165,7 +165,7 @@ class Launchplane(http.Controller):
         if current.session.uid and current.session.uid == env.uid:
             client = is_client(env)
             if not client or signed_in_lately(env.user):
-                welcome = client or is_director(env) or is_watch_viewer(env)
+                welcome = client or is_director(env)
                 status = HTTPStatus.NO_CONTENT if welcome else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
 
