@@ -50,9 +50,8 @@ ADMISSION_READ_SECONDS = 15
 HISTORY_MODELS = {"launchplane.request", "launchplane.attempt", "launchplane.event"}
 ONLY_TEST_KEYS = (
     "This copy doesn't take this key. Testing and previews take only a seat's test key, from the file that ends in .test. "
-    "If you sent that one, this copy was made before the key: refresh Testing, or delete this preview with its data so it "
-    "opens again. If it is still refused after that, the key was replaced or its seat was turned off. Ask the control "
-    "operator for a new test key."
+    "If you sent that one, either this copy was made before the key, or the key was replaced or its seat turned off. "
+    "Ask the control operator to refresh Testing, or to delete this preview with its data so it opens again."
 )
 A_TEST_KEY = "This is a seat's test key. It works only on Testing and previews. Send the seat's own key here."
 UNKNOWN_KEY = "Launchplane doesn't take this key. It was replaced, its seat was turned off, or it was never made here."

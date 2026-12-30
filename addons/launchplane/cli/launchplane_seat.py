@@ -1,6 +1,7 @@
 import argparse
 import os
 import stat
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -13,6 +14,11 @@ from odoo.tools import config
 from psycopg2 import Error as DatabaseError
 
 from launchplane.instance import TEST_KEY
+
+COPIES_LATER = (
+    "Testing takes this test key after its next refresh. Ask for one now with POST /lanes/launchplane/testing/refresh. "
+    "A preview that is already open takes it once it is deleted with its data and opens again.\n"
+)
 
 
 class SeatKeys(Protocol):
@@ -123,6 +129,8 @@ def manage_seat(env: api.Environment, options: argparse.Namespace) -> None:
     # noinspection PyProtectedMember
     new = [(path, issuer._generate(scope, name, None)) for scope, name, path in made]  # pyright: ignore[reportPrivateUsage]
     write_keys(new)
+    if test in made:
+        sys.stdout.write(COPIES_LATER)
     kinds = {scope == TEST_KEY for scope, _, _ in made}
     replaced = keys.filtered(lambda key: (key["scope"] == TEST_KEY) in kinds)
     # noinspection PyProtectedMember

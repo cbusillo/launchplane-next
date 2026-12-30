@@ -169,7 +169,8 @@ def test_the_seat_address_refuses_everyone_without_a_seat_key_on_the_private_net
     said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(no_key + not_here)).stdout.splitlines()
 
     assert all(
-        line.endswith(" 401") and "Seat key" in json.loads(line.removesuffix(" 401"))["error"] for line in said[: len(no_key)]
+        line.endswith(" 401") and "current Seat key" in json.loads(line.removesuffix(" 401"))["error"]
+        for line in said[: len(no_key)]
     )
     assert said[len(no_key) :] == ['{"error": "Not allowed here. Use a Seat key, from the private network."} 403'] * len(not_here)
 
