@@ -268,6 +268,8 @@ For staff sign-in, declare test OAuth providers under `odoo.testing.sign_in_prov
 
 Each preview has its own web address, and a sign-in application accepts only the addresses it lists. To let people sign in to previews, add `preview_client_id` beside `client_id`: the client ID of an application that accepts `https://pr-<number>.<the product's preview address>/auth_oauth/signin` and is open to the same groups as Testing's. From its next version, a preview uses the sign-in Testing runs, through that application. It gets a way out to the sign-in server only. It takes none of Testing's keys, scheduled actions or services. Without `preview_client_id`, previews have no sign-in.
 
+An agent can use Launchplane's own Testing and previews in a browser as the Director can ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8230593892)). A copy lets in the agent account in the Authentik group `Launchplane Watch Viewers`, which also opens the sign-in applications of Testing and previews. The group holds one account, and adding another is the Director's decision. The copy makes the account when it first signs in, with the Director's roles, and again after a refresh. Production refuses any account in that group, even if Authentik lets it through. Both applications must send the `groups` claim and the same subject for one account.
+
 For the testing-access trial, a service declaration combines a destination, the parts that need it, its test settings and a read-only account check. On a disposable product, add a named entry under `odoo.testing.services` and enable it through testing settings, for example `{"store":true}`. Refresh testing to apply it.
 
 ```json
