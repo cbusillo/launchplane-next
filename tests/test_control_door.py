@@ -196,6 +196,7 @@ def test_wrong_keys_are_slowed_for_their_caller_only_and_no_key_is_logged(tmp_pa
     ran = ask_door(tmp_path, SEAT_ROUTE, f"for _ in $(seq 60); do {guess}; done\n{in_the_address}\n{other}")
     *guesses, misplaced, answered = [line.rpartition(" ")[2] for line in ran.stdout.splitlines()]
 
-    assert set(guesses) == {"401", "429"} and guesses.count("401") < 40
+    assert set(guesses) == {"401", "429"}
+    assert guesses.count("401") < len(guesses) / 2
     assert (misplaced, answered) == ("404", "200")
     assert "-key" not in ran.stderr

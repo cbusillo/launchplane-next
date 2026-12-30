@@ -141,8 +141,8 @@ def render_ports(nginx: str, base: int) -> str:
         "@WEB@": str(base + 8701),
         "@SOCKET@": str(base + 8702),
     }
-    for name, port in ports.items():
-        nginx = nginx.replace(name, port)
+    for name, listener in ports.items():
+        nginx = nginx.replace(name, listener)
     return nginx
 
 

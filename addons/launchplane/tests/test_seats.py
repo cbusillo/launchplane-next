@@ -450,9 +450,13 @@ class TestSeats(HttpCase):
         }
         questions = records(self.env, Question).with_user(self.seat)
         with patch("odoo.addons.launchplane.decisions.transcript_matches", return_value=False):
-            changed = questions.create({"subject": "Which name?", "product_id": self.first.id} | about)
-            settled = questions.create({"subject": "Which day?", "step": "Fixture"} | about)
-            questions.create({"subject": "Still open?", "step": "Fixture"} | about)
+            changed, settled, _still_open = questions.create(
+                [
+                    {"subject": "Which name?", "product_id": self.first.id} | about,
+                    {"subject": "Which day?", "step": "Fixture"} | about,
+                    {"subject": "Still open?", "step": "Fixture"} | about,
+                ]
+            )
         for minute, question, answer in ((1, changed, "Keep it"), (2, settled, "Friday"), (3, changed, "Shorten it")):
             with patch.object(
                 fields.Datetime, "now", return_value=datetime(2026, 12, 29, 21, minute, tzinfo=UTC).replace(tzinfo=None)
