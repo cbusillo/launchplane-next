@@ -197,9 +197,8 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
     status, tested = move_lane(site.name, "testing", NEW)
     assert status == 200, tested
-    # Neither the new version nor the old one can start, so the site stays closed.
-    hold(f"refuse.host.start_instance?only={site.name}-production")
-    hold(f"refuse.host.start_part?only={site.name}-production")
+    # Neither the new version nor the old one passes its check, so the site stays closed.
+    hold(f"refuse.proxy.check_instance?only={site.name}-production")
     try:
         live = pages.open(shows="Start hotfix")
         live.get_by_role("button", name="Start hotfix").click()
@@ -209,8 +208,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
         number = begun(site, set())
         wait_for(lambda: reads(number)["next_actor"] == "Director" or reads(number)["stands"] == "failed", seconds=400)
     finally:
-        let_go("refuse.host.start_instance")
-        let_go("refuse.host.start_part")
+        let_go("refuse.proxy.check_instance")
 
     page = pages.open()
     expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
