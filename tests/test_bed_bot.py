@@ -72,7 +72,7 @@ print(json.dumps(True))
 # Stands in for Discord: while it is up, every running copy hears from it. It also counts the live copies.
 DISCORD = """
 ok='{"status":"ok","components":{"discord":{"status":"ok","gateway":{"reason":"recent_ack"}}}}'
-while [ -e /tmp/NAME.exists ]; do
+while :; do
     if [ -e /tmp/NAME.up ]; then says=$ok; else says='{"status":"down"}'; fi
     for copy in $(docker ps -q --filter label=launchplane.product=NAME); do
         printf %s "$says" | docker exec -i "$copy" sh -c 'cat > /usr/local/apache2/htdocs/heartbeat' 2>/dev/null
@@ -87,7 +87,10 @@ class Discord:
     def __init__(self, name: str) -> None:
         self.name = name
         script = shlex.quote(DISCORD.replace("NAME", name))
-        on_scratch(f"touch /tmp/{name}.exists /tmp/{name}.up && nohup sh -c {script} > /dev/null 2>&1 &")
+        # A service, because a process left behind by the shell keeps the connection open.
+        on_scratch(
+            f"touch /tmp/{name}.up && printf %s {script} > /tmp/{name}.sh && systemd-run --collect --unit={name} sh /tmp/{name}.sh"
+        )
 
     def goes_down(self) -> None:
         on_scratch(f"rm -f /tmp/{self.name}.up")
@@ -104,7 +107,7 @@ class Discord:
 def discord() -> Generator[Discord]:
     made = Discord(f"bot-{uuid4().hex[:8]}")
     yield made
-    on_scratch(f"rm -f /tmp/{made.name}.exists")
+    on_scratch(f"systemctl stop {made.name}")
 
 
 @pytest.fixture(scope="module")
