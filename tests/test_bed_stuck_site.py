@@ -10,7 +10,9 @@ from uuid import uuid4
 import pytest
 from playwright.sync_api import Browser, Page, expect, sync_playwright
 
+from tests.backup_fixture import on_bed
 from tests.bed import (
+    CONTROL_SHELL,
     LAUNCHPLANE_URL,
     ask,
     hold,
@@ -20,14 +22,28 @@ from tests.bed import (
     odoo_directory,
     on_control,
     on_scratch,
+    optional_bed_fixture,
     request_ended,
     stopped_executor,
     wait_for,
 )
+from tests.bed_setup import prepare_paired_host
 from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, in_worker
 
-pytestmark = [needs_test_bed, pytest.mark.isolated_bed(shared_as="stuck_site")]
+SECOND = os.getenv("LAUNCHPLANE_SECOND_SHELL", "")
+pytestmark = [
+    needs_test_bed,
+    pytest.mark.isolated_bed(shared_as="stuck_site"),
+    optional_bed_fixture(not SECOND, reason="needs a second server for Testing"),
+]
 PICTURES = os.getenv("LAUNCHPLANE_PICTURES", "")
+PLACE_TESTING = """
+site, server = payload
+host = env["launchplane.host"].with_user(env.ref("base.user_admin")).create({"name": server})
+env["launchplane.lane.registration"].search([("product_id.name", "=", site), ("name", "=", "testing")]).host_id = host
+env.cr.commit()
+print(json.dumps(host.id))
+"""
 DIRECTOR = """
 login, password, site = payload
 user = env["res.users"].with_context(no_reset_password=True).create({
@@ -62,7 +78,17 @@ def site() -> Site:
     # The worker reads the stand-in for the server's backups when it starts.
     with stopped_executor():
         pass
-    return Site(name, in_worker(SEED, [name], OLD, {"database": {"image": "postgres:18"}})[name])
+    made = Site(name, in_worker(SEED, [name], OLD, {"database": {"image": "postgres:18"}})[name])
+    prepare_paired_host(
+        list(CONTROL_SHELL),
+        [SECOND],
+        os.environ["LAUNCHPLANE_SECOND_ADDRESS"],
+        "testing-server",
+        os.environ["LAUNCHPLANE_SECOND_IP"],
+    )
+    on_bed([SECOND], f"docker pull --quiet {NEW}")
+    in_worker(PLACE_TESTING, name, "testing-server")
+    return made
 
 
 @pytest.fixture(scope="module")
@@ -181,7 +207,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
         window.get_by_role("textbox").fill("Fix the checkout.")
         window.get_by_role("button", name="Start").click()
         number = begun(site, set())
-        wait_for(lambda: reads(number)["needs_operator"] or reads(number)["stands"] == "failed", seconds=300)
+        wait_for(lambda: reads(number)["next_actor"] == "Director" or reads(number)["stands"] == "failed", seconds=400)
     finally:
         let_go("refuse.host.start_instance")
         let_go("refuse.host.start_part")
