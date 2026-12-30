@@ -14,6 +14,7 @@ from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: igno
 from requests import Session
 
 from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
+from launchplane.instance import SITE_LANE_VARIABLE
 
 from .. import controllers, home
 from ..client import is_client
@@ -254,3 +255,26 @@ class TestClientSignin(TransactionCase):
             validate.assert_called_once_with(self.provider.id, access)
             outbound.assert_called_once()
             self.assertEqual(outbound.call_args_list[0].kwargs["url"], f"{issuer}jwks/")
+
+    def test_a_copy_signs_in_through_its_own_application_and_no_other(self) -> None:
+        site = "https://issuer.example.test/application/o/"
+        access, signer = "fixture-only", AuthentikSigner("fixture-signing-key")
+        self.provider.write({"auth_endpoint": f"{site}authorize/", "client_id": "copies"})
+        self.env["ir.config_parameter"].create(
+            [
+                {"key": "launchplane.production_provider", "value": str(self.provider.id)},
+                {"key": "launchplane.production_issuer", "value": f"{site}live/"},
+            ]
+        )
+        users: Any = self.env["res.users"]
+        with (
+            patch.dict(os.environ, {SITE_LANE_VARIABLE: "preview"}),
+            patch.object(Session, "request") as outbound,
+            patch.object(type(users), "_auth_oauth_validate", side_effect=AccessDenied) as validate,
+        ):
+            outbound.return_value.json.return_value = signer.published_keys()
+            for application, reaches_the_site in (("live", False), ("copies", True)):
+                token = signer.id_token(application_claims(f"{site}{application}/", application, access))
+                with TestCase.assertRaises(self, AccessDenied):
+                    users.auth_oauth(self.provider.id, {"id_token": token, "access_token": access})
+                self.assertEqual(validate.called, reaches_the_site)
