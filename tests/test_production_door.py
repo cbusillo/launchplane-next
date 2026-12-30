@@ -225,7 +225,7 @@ def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -
     assert products[0]["production"]["label"] == ""
     session = browser.post(URL + "/web/session/get_session_info", json={"jsonrpc": "2.0", "id": 2}, timeout=10)
     info = session.json()["result"]
-    assert info["show_environment_banner"] is False
+    assert "environment_banner" not in info
     version = info["bus_info"]["worker_version"]
     headers = {
         "Connection": "Upgrade",
