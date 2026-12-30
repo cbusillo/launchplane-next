@@ -362,6 +362,16 @@ CLOSED_UPDATE = "The update that closed the site."
 REPLACE_THIS_BUILD = "Needs a fix that keeps today's data. Test it, then start a hotfix."
 
 
+def accepted_by_client(row: MoveRequest) -> bool:
+    review = row["release_review_id"]
+    return bool(
+        not review.temporary_hotfix
+        and review.decision == "accept"
+        and review.build == row.build
+        and review["client_id"] == row["product_id"]["client_id"]
+    )
+
+
 def progress(row: MoveRequest, live: MoveRequest, confirmed_at: datetime | None, maintenance: bool) -> str:  # noqa: FBT001, RUF100
     rollback = bool(row["rollback_to_id"])
     if maintenance and rollback and retry_pending(row):
@@ -408,8 +418,8 @@ class Recovery:
     retry_label: str
     # What changed in the update that closed the site without switching, when Testing still has that build.
     again: str
-    # This very reading found the closed site's own storage. What is inside it is not looked at.
-    storage_found: bool
+    # The Client already accepted that very build.
+    approved: bool
 
     @property
     def can_stop(self) -> bool:
@@ -505,7 +515,7 @@ class LaneRecovery(models.Model):
             str(closed["release_review_id"].changes or CLOSED_UPDATE)
             if handover and hotfix and hotfix.build == closed.build
             else "",
-            bool(handover and fresh and closed.release_original in fresh.lane.storage_found),
+            accepted_by_client(closed),
         )
 
 
@@ -582,6 +592,7 @@ class SiteActions(models.Model):
                 build=target.build,
                 target=target.title,
                 again=reading.again,
+                approved=reading.approved,
                 hold_revision=release_hold_revision(cast(Product, self)),
                 offline="" if reading.maintenance else offline_line(self),
             )

@@ -35,8 +35,6 @@ class LaneAnswer(BaseModel):
     left_unfinished: list[str]
     unfit: list[str] = []
     parts: dict[str, Standing]
-    # Containers whose own storage was just found. A stopped one gives no finding when its storage could not be read.
-    storage_found: list[str] = []
 
 
 class HostInventory(BaseModel):
@@ -85,11 +83,6 @@ def lane_answer(judged: Judgement) -> LaneAnswer:
         left_unfinished=judged.shown_as(Shown.LEFT_UNFINISHED),
         unfit=unfit_to_serve(judged),
         parts=dict(judged.parts),
-        storage_found=[
-            part.container
-            for part in judged.lane.instances
-            if (data := judged.lane.data_set(part.data_set)) and data.storage_ready and not data.storage_error
-        ],
     )
 
 

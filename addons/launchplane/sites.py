@@ -124,7 +124,6 @@ def recovery_values(reading: recovery.Recovery) -> dict[str, Any]:
         "site_progress": f"{line} {reading.maintenance_next_step}".strip(),
         "site_hotfix": bool(reading.hotfix) and not reading.again,
         "site_hotfix_again": bool(reading.again),
-        "site_storage_found": reading.storage_found,
         "site_testing": reading.open_testing
         or (recovery.check_failed(job) and not job["rollback_to_id"] and not reading.maintenance),
         "site_stop": reading.can_stop,
@@ -168,7 +167,6 @@ class Site(models.Model):
     site_testing = fields.Boolean(compute="_compute_site")
     site_hotfix = fields.Boolean(compute="_compute_site")
     site_hotfix_again = fields.Boolean(compute="_compute_site")
-    site_storage_found = fields.Boolean(compute="_compute_site")
     site_stop = fields.Boolean(compute="_compute_site")
     site_retry = fields.Boolean(compute="_compute_site")
     site_backup = fields.Char(compute="_compute_site")
@@ -390,7 +388,8 @@ class SiteUpdate(models.Model):
             job, site = cast(MoveRequest, row), row["product_id"]
             row.site_state = False if job.stands == Stands.DONE else str(job.stands).capitalize()
             if is_going(job):
-                row.site_state = "Working"
+                needed = job.needs_operator and recovery.who_is_needed(self.env, job.next_actor)
+                row.site_state = needed or "Working"
             if job.work == Work.RESTART and recovery.restart_state(job) == "stuck":
                 row.site_state = "Stuck"
             elif row.id and row.id == site["site_running"]:

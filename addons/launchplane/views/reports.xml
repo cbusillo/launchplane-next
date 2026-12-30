@@ -101,7 +101,6 @@
                             </div>
                         </div>
                     </div>
-                    <p groups="base.group_system" role="status" class="mb-2" invisible="not site_storage_found">Found the site's storage.</p>
                     <div class="d-flex align-items-center gap-2 flex-wrap mb-3"
                          invisible="not (site_hotfix or site_hotfix_again or site_stop or site_retry or (site_details and site_details != site_release_request) or site_requests or site_testing)">
                         <button name="action_hotfix" type="object" string="Start hotfix" class="btn-primary" invisible="not site_hotfix"/>
