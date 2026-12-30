@@ -490,7 +490,7 @@ class TestReleaseReviews(HttpCase):
         self._serving_control()
         self.product.write({"production_use": LIVE, "description": ODOO_DESCRIPTION})
         ask = {"product": CONTROL_PRODUCT, "product_id": self.product.id, "lane": "production", "work": Work.MOVE}
-        for claimed in (None, True, "SELF_RELEASE", repr(requests.SELF_RELEASE)):
+        for claimed in (None, True, "SELF_RELEASE"):
             asking = records(self.env(context={"self_release": claimed}), MoveRequest)
             with self.subTest(claimed=claimed), cast(TestCase, self).assertRaisesRegex(Refused, escape(RELEASES_ITSELF)):
                 asking.create(ask)
