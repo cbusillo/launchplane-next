@@ -70,7 +70,7 @@ VIEWPORTS: dict[str, tuple[int, int, Literal["light", "dark"]]] = {
 RANDOM_KEY = """crypto.randomUUID ??= () => "10000000-1000-4000-8000-100000000000".replace(
     /[018]/g, (digit) => (digit ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (digit / 4)))).toString(16));"""
 AGAIN = "Try this update again"
-THERE = "The data is still there."
+FOUND = "Found the site's storage."
 
 
 @pytest.fixture(scope="module")
@@ -229,7 +229,7 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
 
     page = pages.open()
     expect(page.get_by_role("button", name=AGAIN)).to_be_visible(timeout=30_000)
-    expect(page.get_by_text(THERE)).to_be_visible()
+    expect(page.get_by_text(FOUND)).to_be_visible()
     pages.picture("1-closed")
     for size in VIEWPORTS:
         page = pages.open(size)
@@ -244,13 +244,13 @@ def go_through(site: Site, pages: SitePage, database: str) -> None:
     # The site's own database came up again, as after a restart of the server.
     on_scratch(f"docker start {database}")
     page = pages.open()
-    expect(page.get_by_text(THERE)).to_be_visible()
+    expect(page.get_by_text(FOUND)).to_be_visible()
     pages.picture("2-database-runs")
 
     on_scratch("docker pause launchplane-folder-reader")
     try:
         unread = pages.open()
-        expect(unread.get_by_text(THERE)).to_have_count(0)
+        expect(unread.get_by_text(FOUND)).to_have_count(0)
         press_again(unread)
         expect(unread.get_by_text("Couldn't read the site's storage. Try again.")).to_be_visible(timeout=60_000)
         assert not [row for row in ask("/requests")[1]["unfinished"] if row["product"] == site.name and row["id"] != number]

@@ -408,8 +408,8 @@ class Recovery:
     retry_label: str
     # What changed in the update that closed the site without switching, when Testing still has that build.
     again: str
-    # This very reading found the closed site's data whole.
-    data_there: bool
+    # This very reading found the closed site's own storage. What is inside it is not looked at.
+    storage_found: bool
 
     @property
     def can_stop(self) -> bool:
@@ -505,7 +505,7 @@ class LaneRecovery(models.Model):
             str(closed["release_review_id"].changes or CLOSED_UPDATE)
             if handover and hotfix and hotfix.build == closed.build
             else "",
-            bool(handover and fresh and closed.release_original in fresh.lane.data_read),
+            bool(handover and fresh and closed.release_original in fresh.lane.storage_found),
         )
 
 

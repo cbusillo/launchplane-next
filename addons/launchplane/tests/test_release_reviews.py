@@ -7988,13 +7988,13 @@ class TestReleaseReviews(HttpCase):
         )
         same, other = HotfixTarget(str(failed.build), "update"), HotfixTarget(f"fixture@sha256:{'d' * 64}", "fix")
         for tested, buttons in ((same, (False, True)), (other, (True, False)), (None, (False, False))):
-            for data_read in ((), ("source",)):
-                with self.subTest(tested=tested, data_read=data_read):
-                    reading = self._production_recovery(lane, address, tested=tested, data_read=data_read)
+            for storage_found in ((), ("source",)):
+                with self.subTest(tested=tested, storage_found=storage_found):
+                    reading = self._production_recovery(lane, address, tested=tested, storage_found=storage_found)
                     shown = sites.recovery_values(reading)
                     self.assertEqual(reading.again, failed["release_review_id"].changes if tested == same else "")
                     self.assertEqual((shown["site_hotfix"], shown["site_hotfix_again"]), buttons)
-                    self.assertEqual(shown["site_data_there"], bool(data_read))
+                    self.assertEqual(shown["site_storage_found"], bool(storage_found))
 
     def test_a_queued_hotfix_supersedes_the_closed_lanes_old_action(self) -> None:
         fixture = self._rollback_fixture()
@@ -8069,10 +8069,10 @@ class TestReleaseReviews(HttpCase):
         routed: InstanceAnswer | None = None,
         *,
         tested: HotfixTarget | None = None,
-        data_read: tuple[str, ...] = (),
+        storage_found: tuple[str, ...] = (),
     ) -> recovery.Recovery:
         check = LaneCheck(
-            Mock(in_maintenance=address.shows_back_soon_page, findings=[], data_read=data_read),
+            Mock(in_maintenance=address.shows_back_soon_page, findings=[], storage_found=storage_found),
             address,
             routed,
             datetime.now(UTC),
