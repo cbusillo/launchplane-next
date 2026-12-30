@@ -115,7 +115,7 @@ class HomeRows extends KanbanRenderer {
         this.orm = useService("orm");
         this.home = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
-            questions: null, oldestWake: "", look: null, hosts: {}, canEndHolds: false,
+            questions: null, oldestWake: "", copied: "", look: null, hosts: {}, canEndHolds: false,
         });
         this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
         this.sites = computed(() => this.shownSites());
@@ -234,6 +234,7 @@ class HomeRows extends KanbanRenderer {
             this.home.questions = data.questions;
             this.home.canEndHolds = data.canEndHolds;
             this.home.oldestWake = data.oldestWake || "";
+            this.home.copied = data.copied;
             this.home.at = Date.parse(data.at);
             // Counted from the question, so a slow answer never makes a check look newer.
             this.home.received = attempt.at;
@@ -475,7 +476,7 @@ class HomeRows extends KanbanRenderer {
         const value = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ") || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
         const { look } = this.home;
-        const tiles = [{ title: "Live sites", value, tone: state?.tone }];
+        const tiles = [this.home.copied ? { title: "Copied from the live site", value: this.home.copied } : { title: "Live sites", value, tone: state?.tone }];
         if (look) {
             const updates = `${look.releases} ${look.releases === 1 ? "update" : "updates"}`;
             tiles.push({ title: this.sinceTitle, value: look.failed ? `${updates} · ${look.failed} failed` : updates });

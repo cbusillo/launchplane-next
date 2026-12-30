@@ -17,7 +17,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import RELEASES_ITSELF, is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict, web_address_of
+from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, TEST_COPY_ONLY, Unread, Verdict, is_test_copy, web_address_of
 from launchplane.judge import Shown, Work, is_loaded_as_written, judge
 from launchplane.legacy_import import DIGEST
 from launchplane.product import Product, ProductError
@@ -190,13 +190,19 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
     return response
 
 
+def lane_refusal(asked: Asked) -> str | None:
+    if is_test_copy():
+        return TEST_COPY_ONLY
+    return RELEASES_ITSELF if is_control(asked.product, asked.lane) else None
+
+
 def admit_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
     if not can_work_on(env, asked.product):
         return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
-    if is_control(asked.product, asked.lane):
-        return error_response(RELEASES_ITSELF, HTTPStatus.FORBIDDEN)
+    if refusal := lane_refusal(asked):
+        return error_response(refusal, HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if asked.lane == "production" and asked.work == Work.RETIRE and asked.delete_data_set is None:

@@ -21,6 +21,7 @@ from psycopg2 import OperationalError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import TEST_COPY_ONLY, is_test_copy
 from launchplane.power import read_power
 from launchplane.secret_boundary import JsonValue
 from launchplane.slowness import read_slowness
@@ -98,6 +99,8 @@ def is_reader() -> bool:
 
 
 def call_operation(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
+    if is_test_copy():
+        return Reply(status=HTTPStatus.FORBIDDEN, body={"error": TEST_COPY_ONLY})
     settings = cast(Mapping[str, JsonValue], env.context)  # pyright: ignore[reportUnknownMemberType]
     context = {key: settings[key] for key in ("lang", "tz", "allowed_company_ids") if key in settings}
     bearer, session_id = authentication()
