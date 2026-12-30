@@ -1085,6 +1085,8 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
 
 
 def sites_backed_up_from(host: HostRecord, products: Product) -> list[int]:
+    if host == default_host_record(products.env):
+        return []
     return [row.ids[0] for row in products if row.production_use == LIVE and production_backup_host(row) == host]
 
 
