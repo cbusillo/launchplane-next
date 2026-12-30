@@ -80,7 +80,7 @@ On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to
 }
 ```
 
-Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install. There are two exceptions. `/client-bar` tells a Client's Testing site what its [release bar](docs/odoo.md#show-a-release-on-the-clients-testing-site) shows. It only reads, and without that release's pass it says nothing. `/house-assistant` lets a test site say that [someone wrote to its House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant). It takes none of their words.
+Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install. A [seat's call with its key](#reach-launchplane-as-a-seat) and two paths are the exceptions. `/client-bar` tells a Client's Testing site what its [release bar](docs/odoo.md#show-a-release-on-the-clients-testing-site) shows. It only reads, and without that release's pass it says nothing. `/house-assistant` lets a test site say that [someone wrote to its House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant). It takes none of their words.
 
 Repeat the same command with the recorded revision and unchanged settings to finish an interrupted install. It reuses the recorded local image ID, database and filestore and checks the sign-in configuration again. Changed settings are refused; they must go through the verified release path. A missing recorded image or a pending offline upgrade refuses the installer; finish the recorded upgrade or recover the exact recorded image first.
 
@@ -465,7 +465,7 @@ An archived site keeps its name and gives up its addresses. To bring it back, fi
 
 ## Questions and decisions
 
-A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Without a login on the control server, a seat uses [its own address](#reach-launchplane-as-a-seat). Seats own their questions and conversations, and their name appears on moves and release requests.
+A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Without a login on the control server, a seat calls [Launchplane's normal address](#reach-launchplane-as-a-seat). Seats own their questions and conversations, and their name appears on moves and release requests.
 
 On the control operator's Odoo environment, use the seat command with the control configuration and an existing private directory owned by the Odoo user.
 
@@ -497,11 +497,11 @@ The tool returns the turn number. The seat names it as `turn_id` in its reading,
 
 ### Reach Launchplane as a seat
 
-Seats have one address of their own on the private network. It takes a Seat key and nothing else. Keep the key in a private file and put the file's path in the seat's settings, never the key itself. In bash or zsh, this reads the decisions in force without showing the key to other programs:
+A seat calls Launchplane's normal HTTPS address with its key, from anywhere. A call without a key is treated as a browser's, as always. Keep the key in a private file and put the file's path in the seat's settings, never the key itself. In bash or zsh, this reads the decisions in force without showing the key to other programs:
 
 ```sh
 LAUNCHPLANE_KEY_FILE=~/.config/launchplane/seat.key
-curl -sS --fail-with-body "$LAUNCHPLANE_SEAT_URL/decisions" \
+curl -sS --fail-with-body https://launchplane-production.shinycomputers.com/decisions \
     -H @<(printf 'Authorization: Bearer %s\n' "$(<"$LAUNCHPLANE_KEY_FILE")")
 ```
 
@@ -513,27 +513,27 @@ curl -sS --fail-with-body "$LAUNCHPLANE_SEAT_URL/decisions" \
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on the seat's own questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading, and `read` or `search_read` the answers to the seat's own questions. |
 
-Everything else is closed there, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
+Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
 
 | Answer | Meaning |
 | --- | --- |
-| 401 | No key, a wrong or expired key, or a person's session. |
-| 403 | Not allowed here: a person's key, a caller outside the private network, or a record this seat can't use. |
-| 404 | The address doesn't open that call. |
+| 401 | No key, or one that is wrong, expired, replaced or disabled. |
+| 403 | A person's key, or a record this seat can't use. |
+| 404 | Seats can't make that call here. |
 | 422 | Something in the call is wrong. The answer says what. |
-| 429 | More than about five calls a second from one caller. Wait a few seconds. |
+| 429 | Too many calls. Wait a few seconds. |
 | 500 | Launchplane didn't answer. |
 | 503 | Back soon. Launchplane is being updated. |
 
-A closed call and Back soon are answered before the key is checked.
+Each caller's address may make 5 calls a second with a key, right or wrong, and 20 more in a burst. One caller's wrong guesses don't slow another. A wrong key gets the same 401 for every path, so it learns nothing about what exists. During an update everyone gets the Back soon page.
 
 Every Seat reads every product's decisions, because the Seat role is only for the Director's own agents. Nobody reads another seat's open questions or a conversation this way. A Client's agents must get a role of their own. `/decisions` refuses every other role until that role is given its own products' decisions. **Known limit:** Launchplane links an answer only to the earlier answer to the same question. When a new question changes an older decision, both still show as in force.
 
-To put the address on the network, a front proxy ends HTTPS for the private name and forwards to port 8781 on the control guest. It must be the proxy in the installed sign-in settings, and it must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The guest believes only that last address. It refuses any other sender, and any caller without a private IPv4 address. Let only the private network use the name, and turn off request logging on the route.
+The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
 
 ### Look a person up
 
-A Seat asks who someone is with the same scoped key, at the control API address or [its own](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
 
 ```sh
 curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
