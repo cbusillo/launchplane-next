@@ -15,7 +15,7 @@ from ipaddress import IPv4Address
 from math import ceil
 from pathlib import PurePosixPath
 from typing import Final, Literal, Protocol, Self, cast
-from urllib.parse import SplitResult, quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, quote, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
@@ -612,6 +612,13 @@ def page_redirect(status: int, location: str | None) -> bool:
     return location is not None and status in PAGE_REDIRECTS
 
 
+# A site only its own people may open sends everyone else to its sign-in server, which is asked to send them back here.
+def asks_to_sign_in(location: str, host: str) -> bool:
+    url = urlsplit(location)
+    returns_to = parse_qs(url.query).get("redirect_uri", [""])[0]
+    return url.scheme == "https" and url.netloc != host and urlsplit(returns_to).netloc == host
+
+
 async def page_text(response: ClientResponse) -> str:
     try:
         body = await response.content.readexactly(65536)
@@ -656,6 +663,11 @@ async def routed_health(
 
 
 HTTP_STATUS: Final = r"""awk '/^[[:space:]]*HTTP\// { code=$2 } END { print code }'"""
+STATUS_AND_REDIRECTS: Final = r"""awk '
+    /^[[:space:]]*HTTP\// { code = $2 }
+    tolower($1) == "location:" { to = to " " $2 }
+    END { print code to }
+'"""
 
 
 def root_status_command(url: str, headers: list[str]) -> list[str]:
@@ -672,18 +684,38 @@ async def compare_health(
     public_status: int,
     root_status: Callable[[], Awaitable[str]] | None,
 ) -> PageFailure | None:
-    if not identified:
-        return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
     if root_status is None or not (status := await root_status()):
         return PageFailure(PageState.UNCOMPARED, f"The protected page from {container} could not be checked.")
     if status != str(public_status):
         return PageFailure(PageState.WRONG, f"The public root returned a different status from {container}.", container)
+    return await compare_health_body(container, body, read_candidate, path, identified)
+
+
+async def compare_health_body(
+    container: str, body: str, read_candidate: Callable[[str], Awaitable[str | None]], path: str, identified: bool
+) -> PageFailure | None:
+    if not identified:
+        return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
     candidate = await read_candidate(path)
     if candidate is None:
         return PageFailure(PageState.UNCOMPARED, f"The health check from {container} could not be read.")
     if body != candidate.strip():
         return PageFailure(PageState.WRONG, f"The public health response differs from the one served by {container}.", container)
     return None
+
+
+async def away_from_the_lane(
+    destination: str,
+    web_address: str,
+    container: str,
+    health_body: str | None,
+    read_candidate: Callable[[str], Awaitable[str | None]],
+    health_path: str,
+    identified: bool,
+) -> PageFailure | None:
+    if health_body is None or not asks_to_sign_in(destination, web_address):
+        return PageFailure(PageState.REDIRECTED, "The public page redirected away from the lane.")
+    return await compare_health_body(container, health_body, read_candidate, health_path, identified)
 
 
 def public_lane_url(web_address: str) -> str:
@@ -743,7 +775,9 @@ async def public_page_failure(
             for _ in range(6):
                 target = urlsplit(public)
                 if target.netloc != web_address or target.scheme not in ("http", "https"):
-                    return PageFailure(PageState.REDIRECTED, "The public page redirected away from the lane.")
+                    return await away_from_the_lane(
+                        public, web_address, container, health_body, read_candidate, health_path, identified
+                    )
                 url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
                     redirect = page_redirect(response.status, response.headers.get("Location"))
@@ -973,15 +1007,16 @@ class TraefikProxy:
     index(tolower($0), "<title>welcome to nginx!</title>") { stock = 1 }
     END { if (!content || stock) exit 1 }
 '; } 2>&1 | """
-            + HTTP_STATUS
+            + STATUS_AND_REDIRECTS
         )
         while (remaining := deadline - self.clock()) > 0:
             result = self.host.run_in(PROXY_NAME, ["sh", "-ec", script, "check-page", str(remaining), url])
             left = deadline - self.clock()
             if left < 0:
                 break
-            status = result.output.strip()
-            if result.succeeded or (health_path != "/" and status in {"401", "403"}):
+            status, *redirects = result.output.split() or [""]
+            private = status in {"401", "403"} or any(asks_to_sign_in(to, urlsplit(url).netloc) for to in redirects)
+            if result.succeeded or (health_path != "/" and private):
                 return
             if status and status not in map(str, PAGE_REDIRECTS):
                 reason = f"{container} did not serve its own page at / (HTTP {status}, empty or stock nginx)."
