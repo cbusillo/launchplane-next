@@ -172,7 +172,7 @@ def copied_at(env: api.Environment) -> datetime | None:
     if not is_test_copy():
         return None
     last = records(env, PublicCheck).sudo().search([], order="observed desc", limit=1).observed
-    return last.replace(tzinfo=UTC) if last else None
+    return last.replace(tzinfo=UTC) if isinstance(last, datetime) else None
 
 
 def fresh_observation(at: datetime, now: datetime) -> bool:
@@ -993,7 +993,7 @@ def product_row(
         production = public_card(production, target, public)
     if production["label"] == Outcome.DOWN and public and check_surface(public).label == Outcome.DOWN and public.previous_observed:
         # When it went down says more than when it was last looked at.
-        production = production | {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
+        production |= {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING
