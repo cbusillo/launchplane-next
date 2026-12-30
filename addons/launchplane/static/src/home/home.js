@@ -418,6 +418,14 @@ class HomeRows extends KanbanRenderer {
         return this.home.at - Date.parse(value) + (this.home.copied ? 0 : this.home.now - this.home.received);
     }
 
+    // While a site is down, its check time is when that began.
+    checked({ checked, observed }, label) {
+        if (!this.home.copied) {
+            return this.ago(checked);
+        }
+        return label === "Down" ? `since ${this.ago(checked)}` : `checked ${this.ago(observed || checked)}`;
+    }
+
     ago(value) {
         return this.home.copied ? timeOrDate(value) : humanAge(this.age(value));
     }
@@ -442,7 +450,7 @@ class HomeRows extends KanbanRenderer {
             // Nobody looked from a copy, which a dash would show as nothing there.
             what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || (this.home.copied ? "" : "—")),
             why: reason,
-            age: value.checked && !stale && !off ? `${this.home.copied ? "checked " : ""}${this.ago(value.checked)}` : "",
+            age: value.checked && !stale && !off ? this.checked(value, label) : "",
         };
     }
 

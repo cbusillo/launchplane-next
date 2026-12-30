@@ -403,6 +403,11 @@ class TestReleaseStart(HttpCase):
             self.assertIn(alone["site_title"], back["site_note"])
             self.assertNotIn(WRITTEN_FOR_A_RELEASE, back["site_note"])
             self.assertIn("Dec 30", back["site_title"])
+            done = back["site_note"]
+            back.write({"stands": Stands.FAILED})
+            back.invalidate_recordset(["site_note"])
+            self.assertIn(alone["site_title"], back["site_note"])
+            self.assertNotEqual(back["site_note"], done, "A release that failed didn't go back.")
             listed = self._request(self.bot, "production", saved_release_changes=f"- {WHAT_CHANGED}\n- More", ended_at=noon)
             self.assertEqual(listed["site_note"], WHAT_CHANGED)
             self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])

@@ -88,6 +88,8 @@
     summary .badge { padding: 0 8px; font-size: 12px; font-weight: 600; line-height: 22px; }
     summary .rounded-pill { min-width: 40px; }
     .lp_home_reading { display: flex; align-items: baseline; gap: 6px; width: 100%; }
+    // On an iPad the time goes under the words rather than over them.
+    @include media-breakpoint-between(md, xl) { .lp_home_reading { flex-wrap: wrap; row-gap: 0; } }
     .lp_home_what, .lp_home_reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     // The name gives way before the reason does.
     .lp_home_reason { flex: none; max-width: calc(100% - 84px); }

@@ -405,7 +405,7 @@ class SiteUpdate(models.Model):
             if review := row._open_review():
                 note = note_title(str(review.changes)) or note
             if row["rollback_to_id"]:
-                note = f"Went back to the version from {version}"
+                note = f"{'Went back' if job.stands == Stands.DONE else 'Back'} to the version from {version}"
             elif job.sudo()["settings_source_id"]:
                 note = "Key change"
             row.site_note = note
