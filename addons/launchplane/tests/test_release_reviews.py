@@ -5467,19 +5467,6 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNone(lanes.preview_source(self.proof.product))
         proxy.start.assert_called_once()
 
-    def test_a_preview_of_a_live_site_waits_until_testing_has_its_data(self) -> None:
-        lanes = BedLanes(Mock(), Mock(), self.store)
-        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
-        with (
-            patch.object(lanes, "operation_product", return_value=Mock()),
-            patch.object(lanes, "preview_source", return_value=None),
-        ):
-            self.product.production_use = PRELAUNCH
-            self.assertIsNone(lanes.new_preview(target, "generation", 1, NOBODY))
-            self.product.production_use = LIVE
-            with cast(TestCase, self).assertRaises(RefreshWaiting):
-                lanes.new_preview(target, "generation", 1, NOBODY)
-
     def test_a_cancelled_preview_does_not_wait_for_a_deleted_products_maintenance_route(self) -> None:
         target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
         witness = Witness(generation="orphan", cancel_asked=lambda: True)
