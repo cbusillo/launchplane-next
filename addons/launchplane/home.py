@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import re
 from collections import defaultdict
@@ -89,7 +88,6 @@ RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
-WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
@@ -167,6 +165,14 @@ def production_targets(env: api.Environment, public: dict[int, Target] | None = 
 
 def same_target(row: PublicCheck | None, target: Target) -> bool:
     return bool(row and row.address == target.address and row.health_path == target.health_path)
+
+
+# The live site checks all the time, so its last check is when a copy was taken. A copy shows every site as it was then.
+def copied_at(env: api.Environment) -> datetime | None:
+    if not is_test_copy():
+        return None
+    last = records(env, PublicCheck).sudo().search([], order="observed desc", limit=1).observed
+    return last.replace(tzinfo=UTC) if isinstance(last, datetime) else None
 
 
 def fresh_observation(at: datetime, now: datetime) -> bool:
@@ -872,7 +878,7 @@ def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Sur
 
 
 def check_surface(check: PublicCheck) -> Surface:
-    if not check.observed or not fresh_observation(check.observed, datetime.now(UTC)):
+    if not check.observed or not fresh_observation(check.observed, copied_at(check.env) or datetime.now(UTC)):
         return Surface(UNKNOWN, "Last check too old")
     if check.outcome != Outcome.STUCK:
         return Surface(str(check.outcome), check.reason or "")
@@ -896,32 +902,13 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     }
 
 
-def copied_state(check: PublicCheck | None) -> str:
-    if not check or not check.observed or check.outcome == Outcome.STUCK:
-        return "Not checked when copied"
-    seen = "Up" if check.outcome == Outcome.HEALTHY else "Down"
-    return f"{seen} when copied, {eastern_time(check.observed.replace(tzinfo=UTC), datetime.now(UTC), show_date=True)}"
+# A copy has no server to ask, so what only a server knows stays empty.
+def copied_row(row: dict[str, Any]) -> dict[str, Any]:
+    def recorded(card: dict[str, Any]) -> dict[str, Any]:
+        return card | {"label": "" if card["label"] == CHECKING else card["label"]}
 
-
-# A copy asks no server, so nothing on it may look checked.
-def copied_row(row: dict[str, Any], check: PublicCheck | None) -> dict[str, Any]:
-    unread = {"label": "", "reason": "", "checked": None, "observed": None}
-    live = unread | ({"label": copied_state(check)} if row["production"]["label"] else {})
-    return row | {
-        "testing": row["testing"] | unread,
-        "production": row["production"] | live,
-        "previews": [card | unread for card in row["previews"]],
-        "preview": row["preview"] | unread,
-        "backup_status": "",
-    }
-
-
-# The live site looks at its sites every minute, so its last look is when this copy was taken.
-def copied_home(products: Product, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    checks = latest_public_checks(products.env, products.ids)
-    looks = [check.observed for check in checks.values() if check.observed]
-    copied = eastern_time(max(looks).replace(tzinfo=UTC), datetime.now(UTC), show_date=True) if looks else ""
-    return {"rows": [copied_row(row, checks.get(row["id"])) for row in rows], "copied": copied, "hosts": []}
+    lanes = {name: recorded(row[name]) for name in ("testing", "production", "preview")}
+    return row | lanes | {"previews": [recorded(card) for card in row["previews"]], "backup_status": ""}
 
 
 def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
@@ -1004,6 +991,9 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
+    if production["label"] == Outcome.DOWN and public and check_surface(public).label == Outcome.DOWN and public.previous_observed:
+        # When it went down says more than when it was last looked at.
+        production |= {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING
@@ -1113,15 +1103,10 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    viewer = is_watch_viewer(env)
-    if not (is_director_session(env) or viewer):
+    if not (is_director_session(env) or is_watch_viewer(env)):
         return None
     try:
         with env.cr.savepoint(flush=False):
-            action_model = env.ref("launchplane.action_needs_you")
-            if viewer:
-                action_model = action_model.sudo()
-            action = action_model.read(["context", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
             domain = fields.Domain("waiting_on", "=", "you") & scope
             # noinspection PyProtectedMember
@@ -1131,11 +1116,10 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
             )
     except (AccessError, MissingError, ProgrammingError, QueryCanceled, ValueError, SyntaxError) as error:
         _logger.warning("Could not read open questions for Home (%s)", type(error).__name__)
-        return {"total": None, "by_product": {}, "action": None}
+        return {"total": None, "by_product": {}}
     return {
         "total": sum(count for _, count, _ in groups),
         "by_product": {product.id: {"count": count, "first": first} for product, count, first in groups if product},
-        "action": {**action, "domain": list(scope)},
     }
 
 
@@ -1146,24 +1130,6 @@ def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[
     for review in open_rejection_incidents(env, products):
         incidents[review["product_id"].id].append(review["testing_id"].id)
     return incidents
-
-
-def watch_home() -> dict[str, Any] | None:
-    if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN:
-        return None
-    try:
-        day = WATCH_DAY.read_text().strip()
-    except FileNotFoundError:
-        return None
-    if day not in {"good", "bad"}:
-        return None
-    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("home.json").read_text())
-    overrides: dict[str, dict[str, Any]] = fixture["overrides"] if day == "bad" else {}
-    return {
-        "at": datetime.now(UTC).isoformat(),
-        "watch": fixture[day],
-        "rows": [fixture["defaults"] | row | overrides.get(row["id"], {}) for row in fixture["rows"]],
-    }
 
 
 class HomeUser(models.Model):
@@ -1209,26 +1175,13 @@ def _changes_since(env: api.Environment, products: list[int], since: datetime | 
             aggregates=["__count"],
         ),
     )
-    changed = {product_id for product_id, _, _, _ in moves}
-    checks = (
-        records(env, PublicCheck)
-        .sudo()
-        .search(
-            [
-                ("product_id", "in", products),
-                ("latest", "=", False),
-                ("observed", ">=", since),
-            ]
-        )
-    )
-    changed.update(checks["product_id"].ids)
     production = [(stands, count) for _, lane, stands, count in moves if lane == "production"]
     look = {
         "at": since.replace(tzinfo=UTC).isoformat(),
         "releases": sum(count for stands, count in production if stands == Stands.DONE),
         "failed": sum(count for stands, count in production if stands == Stands.FAILED),
     }
-    return look, changed
+    return look, {product_id for product_id, _, _, _ in moves}
 
 
 class HomeProduct(models.Model):
@@ -1250,6 +1203,11 @@ class HomeProduct(models.Model):
             and (not request or current_request.session.uid == self.env.uid)
         )
 
+    def action_questions(self) -> dict[str, Any]:
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        action = cast(Any, self.env["ir.actions.actions"])._for_xml_id("launchplane.action_needs_you")
+        return action | {"context": {"search_default_you": True, "search_default_product_id": self.id}}
+
     @api.model
     @api.readonly
     def home_wake(self) -> str:
@@ -1260,8 +1218,6 @@ class HomeProduct(models.Model):
     @api.readonly
     def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
         self._check_home_access()
-        if fixture := watch_home():
-            return fixture
         read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
         can_record_look = self._can_record_look()
@@ -1272,8 +1228,10 @@ class HomeProduct(models.Model):
         waits = product_waits(products) if is_director_session(self.env) else {}
         rows = home_rows(products, None, Observed(pending=True))
         shown: dict[str, Any]
+        copied = copied_at(self.env)
         if is_test_copy():
-            shown = copied_home(products, rows)
+            when = eastern_time(copied, read_started, show_date=True) if copied else ""
+            shown = {"rows": [copied_row(row) for row in rows], "copied": when, "hosts": []}
         else:
             hosts = inventory.inventory_hosts(self.env, visible_products(self.env))
             shown = {"rows": rows, "copied": "", "hosts": [host.ids[0] for host in hosts]}
@@ -1291,7 +1249,7 @@ class HomeProduct(models.Model):
             "canEndHolds": is_director_session(self.env),
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
-            "at": datetime.now(UTC).isoformat(),
+            "at": (copied or read_started).isoformat(),
             "questions": _open_questions(self.env, products.ids),
             "oldestWake": self.home_wake(),
         }

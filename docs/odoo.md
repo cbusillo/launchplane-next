@@ -264,7 +264,7 @@ Launchplane is the product `launchplane`. Its Testing and previews are ordinary 
 
 **What a copy keeps.** It gets the cleaning every Odoo copy gets, and keeps names, tickets, files, what Clients wrote and conversations. Unfinished requests are cancelled, House Assistant chats waiting on other sites are dropped, and the live web address goes.
 
-**What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home says "Up when copied" with the time, and never that a site is up now. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
+**What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home shows every site as it was when the copy was taken, in its usual colors, and one line says when that was. Versions, Testing and daily backups come from the servers, so a copy leaves them out. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
 
 ## Known and not fixed
 

@@ -51,8 +51,8 @@ from odoo.addons.launchplane.backup_work import ProductionStorage
 from odoo.addons.launchplane.boundary import process_secrets
 from odoo.addons.launchplane.hosts import default_host_record, host_connection
 
-names, build = payload
-host_row, plain = default_host_record(env), Product()
+names, build, description = payload
+host_row, plain = default_host_record(env), Product.model_validate(description)
 people = {}
 for name in names:
     password = secrets.token_urlsafe()
@@ -61,7 +61,7 @@ for name in names:
         "group_ids": [fields.Command.set(env.ref("launchplane.group_client").ids)],
     })
     product = env["launchplane.product"].create({
-        "name": name, "description": {}, "production_use": "live",
+        "name": name, "description": description, "production_use": "live",
         "client_id": user.partner_id.id, "responsible_id": env.ref("base.user_admin").id,
     })
     for lane in ("testing", "production"):
@@ -83,6 +83,7 @@ for name in names:
         **done, "lane": "production", "host_id": host_row.id, "generation": generation, "release_verdict": "committed",
         "release_switch_sent": True, "release_review_id": review.id, "release_client_id": user.partner_id.id,
         "accepted_build": build, "accepted_description": plain.model_dump(mode="json"), "invited_at": now, "asked_by_id": user.id,
+        "answer": moved.model_dump(mode="json"),
     })
     people[name] = {"login": name, "password": password, "user": user.id}
 env.cr.commit()
@@ -165,7 +166,7 @@ def sites() -> tuple[Site, Site]:
     # The worker reads the stand-in for the server's backups when it starts.
     with stopped_executor():
         pass
-    people = in_worker(SEED, names, OLD)
+    people = in_worker(SEED, names, OLD, {})
     return Site(names[0], people[names[0]]), Site(names[1], people[names[1]])
 
 
