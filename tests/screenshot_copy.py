@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlsplit
 
 from playwright.sync_api import Error, Page, TimeoutError, sync_playwright
 
-from .screenshot_view import ROOT, VIEWPORTS, context_for
+from .screenshot_view import READY, VIEWPORTS, context_for
 
 COPY = re.compile(r"https://(launchplane-testing|pr-[1-9][0-9]*\.launchplane-preview)\.shinycomputers\.com")
 SIGN_IN = "https://auth.shinycomputers.com/"
@@ -28,8 +28,8 @@ def copy_address(address: str) -> tuple[str, str]:
 
 def picture_folder(path: Path) -> Path:
     folder = path.resolve()
-    if folder.is_relative_to(ROOT):
-        raise ValueError("Copies show real names and tickets. Keep the pictures in private task evidence, outside the checkout.")
+    if any((parent / ".git").exists() for parent in (folder, *folder.parents)):
+        raise ValueError("Copies show real names and tickets. Keep the pictures in private task evidence, outside every checkout.")
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -45,20 +45,18 @@ def agent_password() -> str:
     return password
 
 
-def require_sign_in_server(page: Page) -> None:
-    if not page.url.startswith(SIGN_IN):
-        raise RuntimeError("This address didn't lead to the sign-in server, so the password was not typed.")
-
-
-# A preview runs code nobody has reviewed, so the password is typed only on the sign-in server itself.
+# A preview runs code nobody has reviewed. None of it runs in this browser before the password is typed.
 def sign_in(page: Page, origin: str, path: str) -> None:
-    page.goto(f"{origin}/authentik/login?{urlencode({'redirect': path})}", wait_until="domcontentloaded")
-    require_sign_in_server(page)
+    query = urlencode({"redirect": path})
+    asked = page.context.request.get(f"{origin}/authentik/login?{query}", max_redirects=0)
+    link = asked.headers.get("location", "")
+    if not link.startswith(SIGN_IN):
+        raise RuntimeError(f"{origin} didn't lead to the sign-in server, so the password was not typed.")
+    page.goto(link, wait_until="domcontentloaded")
     page.locator('input[name="uidField"]:visible').fill(AGENT)
     page.get_by_role("button", name=SUBMIT).click()
     field = page.locator('ak-stage-password input[type="password"]:visible')
     field.wait_for()
-    require_sign_in_server(page)
     try:
         field.fill(agent_password())
     except Error:
@@ -77,28 +75,31 @@ def sign_in(page: Page, origin: str, path: str) -> None:
 
 
 def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path]:
-    # With this set, Playwright would write every step to the terminal, the password with it.
-    os.environ.pop("DEBUG", None)
+    # With either of these set, Playwright would print every step, the password with it.
+    for name in ("DEBUG", "DEBUGP"):
+        os.environ.pop(name, None)
+    place = urlsplit(path).path
+    name = re.sub(r"[^a-z0-9]+", "-", f"{urlsplit(origin).netloc.partition('.')[0]}{place}".lower()).strip("-")
     taken: list[Path] = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            session = browser.new_context()
-            sign_in(session.new_page(), origin, path)
-            cookies = [cookie for cookie in session.cookies(origin) if cookie.get("name") != "color_scheme"]
-            session.close()
+            signed_in = browser.new_context()
+            sign_in(signed_in.new_page(), origin, path)
+            session = next(cookie["value"] for cookie in signed_in.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
+            signed_in.close()
             for variant in VIEWPORTS:
                 context = context_for(browser, origin, variant)
-                context.add_cookies(cookies)  # pyright: ignore[reportArgumentType]
+                context.add_cookies([{"name": "session_id", "value": session, "url": origin}])
                 page = context.new_page()
-                answer = page.goto(f"{origin}{path}", wait_until="domcontentloaded")
-                if not answer or not answer.ok or not page.url.startswith(f"{origin}/"):
-                    raise RuntimeError(f"{path} did not open: {answer.status if answer else 'no answer'}.")
+                page.goto(f"{origin}{path}", wait_until="domcontentloaded")
                 page.locator(ready).first.wait_for()
-                if variant == "dark" and path.startswith("/odoo"):
+                if variant == "dark" and place.startswith("/odoo"):
                     page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
                 page.evaluate("document.fonts.ready")
-                picture = folder / f"{re.sub(r'[^a-z0-9]+', '-', path.lower()).strip('-') or 'front'}-{variant}.png"
+                if page.url.partition("?")[0] != f"{origin}{place}":
+                    raise RuntimeError(f"{place} opened {urlsplit(page.url).path} instead.")
+                picture = folder / f"{name}-{variant}.png"
                 page.screenshot(path=picture, animations="disabled")
                 taken.append(picture)
                 context.close()
@@ -112,7 +113,7 @@ def main() -> None:
     parser.add_argument(
         "address", help="The full address, such as https://launchplane-testing.shinycomputers.com/odoo/launchplane-home"
     )
-    parser.add_argument("--output", required=True, type=Path, help="Private folder for the pictures, outside the checkout")
+    parser.add_argument("--output", required=True, type=Path, help="Private folder for the pictures, outside every checkout")
     parser.add_argument("--ready", help="CSS selector that signals the page has rendered")
     args = parser.parse_args()
     try:
@@ -120,7 +121,9 @@ def main() -> None:
         folder = picture_folder(args.output)
     except ValueError as error:
         parser.error(str(error))
-    for picture in take_pictures(origin, path, args.ready or (".o_action" if path.startswith("/odoo") else "body"), folder):
+    for picture in take_pictures(
+        origin, path, args.ready or READY.get(path.partition("?")[0].removeprefix("/odoo/"), ".o_action"), folder
+    ):
         sys.stdout.write(f"{picture}\n")
 
 

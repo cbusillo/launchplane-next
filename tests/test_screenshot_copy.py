@@ -10,7 +10,9 @@ from tests import screenshot_copy
 
 COPY = "https://pr-7.launchplane-preview.shinycomputers.com"
 FIRST = '<input name="uidField"><button onclick="{done}">Continue</button>'
-SECOND = '<ak-stage-password><input type="password"></ak-stage-password><button onclick="{done}">Log in</button>'
+SECOND = """<ak-stage-password><input type="password"></ak-stage-password>
+<button onclick="if (document.querySelector('input').value === 'fixture-only') {{ {done} }}">Log in</button>"""
+HOME = "/odoo/launchplane-home"
 # A page of the copy itself, whose own No must stay unpressed.
 NO_BUTTON = """<body><button onclick="location.href='/pressed'">No</button></body>"""
 Site = Callable[[dict[str, str]], str]
@@ -26,7 +28,7 @@ def page() -> Generator[Page]:
         browser.close()
 
 
-# Serves each path as a page, or as a redirect when it holds an address.
+# Serves each path as a page, or as a redirect when it holds an address. The callback signs in, and Home needs that.
 @pytest.fixture
 def site() -> Generator[Site]:
     servers: list[ThreadingHTTPServer] = []
@@ -34,10 +36,14 @@ def site() -> Generator[Site]:
     def serve(pages: dict[str, str]) -> str:
         class Answer(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                body = pages.get(self.path.partition("?")[0], NO_BUTTON)
-                moved = body.startswith("http")
+                place = self.path.partition("?")[0]
+                signed_out = place == HOME and "session_id=signed-in" not in self.headers.get("Cookie", "")
+                body = "/web/login" if signed_out else pages.get(place, NO_BUTTON)
+                moved = body.startswith(("http", "/"))
                 self.send_response(303 if moved else 200)
                 self.send_header("Location" if moved else "Content-Type", body if moved else "text/html")
+                if place == "/callback":
+                    self.send_header("Set-Cookie", "session_id=signed-in; Path=/; HttpOnly")
                 self.end_headers()
                 self.wfile.write(b"" if moved else body.encode())
 
@@ -57,45 +63,59 @@ def go(address: str) -> str:
     return f"location.href='{address}'"
 
 
-@pytest.mark.parametrize(("lands", "refusal"), [("/odoo/launchplane-home", ""), ("/web/login", "refused the agent")])
-def test_the_agent_signs_in_and_hears_when_the_copy_refuses_it(
-    page: Page, site: Site, monkeypatch: pytest.MonkeyPatch, lands: str, refusal: str
-) -> None:
-    asked = 0
-
-    def password() -> str:
-        nonlocal asked
-        asked += 1
-        return "fixture-only"
-
+@pytest.fixture
+def copy(site: Site, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     steps: dict[str, str] = {}
     server = site(steps)
-    copy = site({"/authentik/login": f"{server}/flow"})
-    steps |= {"/flow": FIRST.format(done=go(f"{server}/password")), "/password": SECOND.format(done=go(f"{copy}{lands}"))}
+    pages = {"/authentik/login": f"{server}/flow", "/callback": HOME}
+    origin = site(pages)
+    steps |= {"/flow": FIRST.format(done=go(f"{server}/password")), "/password": SECOND.format(done=go(f"{origin}/callback"))}
     monkeypatch.setattr(screenshot_copy, "SIGN_IN", f"{server}/")
-    monkeypatch.setattr(screenshot_copy, "agent_password", password)
-    if refusal:
-        with pytest.raises(RuntimeError, match=refusal):
-            screenshot_copy.sign_in(page, copy, "/odoo/launchplane-home")
-    else:
-        screenshot_copy.sign_in(page, copy, "/odoo/launchplane-home")
-    assert (page.url, asked) == (f"{copy}{lands}", 1)
+    monkeypatch.setattr(screenshot_copy, "agent_password", lambda: "fixture-only")
+    pages["origin"] = origin
+    return pages
 
 
-@pytest.mark.parametrize("starts_well", [False, True])
-def test_a_copy_that_leads_elsewhere_gets_no_password(
-    page: Page, site: Site, monkeypatch: pytest.MonkeyPatch, *, starts_well: bool
+def test_the_agent_signs_in_and_the_pictures_never_show_or_print_the_password(
+    copy: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    elsewhere = site({"/": SECOND.format(done=""), "/flow": FIRST.format(done="")})
-    server = site({"/flow": FIRST.format(done=go(elsewhere))})
-    copy = site({"/authentik/login": f"{server if starts_well else elsewhere}/flow"})
-    monkeypatch.setattr(screenshot_copy, "SIGN_IN", f"{server}/")
+    for name in ("DEBUG", "DEBUGP"):
+        monkeypatch.setenv(name, "pw:*")
+    copy[HOME] = NO_BUTTON.replace("<body>", "<body><link href='/assets_web_dark.css'>")
+    taken = screenshot_copy.take_pictures(copy["origin"], f"{HOME}?token=private", "button", tmp_path)
+    assert [picture.name for picture in taken] == [
+        f"127-odoo-launchplane-home-{variant}.png" for variant in ("desktop", "phone", "dark")
+    ]
+    assert all(picture.stat().st_size for picture in taken)
+    said = capfd.readouterr()
+    assert "fixture-only" not in said.out + said.err
+
+
+def test_a_page_that_opens_another_one_gives_no_picture(copy: dict[str, str], tmp_path: Path) -> None:
+    copy["/odoo/gone"] = "/odoo/other"
+    with pytest.raises(RuntimeError, match="/odoo/gone opened /odoo/other instead"):
+        screenshot_copy.take_pictures(copy["origin"], "/odoo/gone", "button", tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_refused_agent_is_told_so(copy: dict[str, str], page: Page) -> None:
+    copy["/callback"] = "/web/login?oauth_error=3"
+    with pytest.raises(RuntimeError, match="refused the agent"):
+        screenshot_copy.sign_in(page, copy["origin"], HOME)
+
+
+@pytest.mark.parametrize("answer", ["https://auth.shinycomputers.com.example.test/flow", FIRST.format(done="")])
+def test_a_copy_that_leads_elsewhere_gets_no_password_and_runs_nothing(
+    copy: dict[str, str], page: Page, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    copy["/authentik/login"] = answer
     monkeypatch.setattr(screenshot_copy, "agent_password", lambda: pytest.fail("The password was read."))
     with pytest.raises(RuntimeError, match="password was not typed"):
-        screenshot_copy.sign_in(page, copy, "/")
+        screenshot_copy.sign_in(page, copy["origin"], "/")
+    assert page.url == "about:blank"
 
 
-def test_only_a_copy_is_opened_and_its_pictures_stay_out_of_the_checkout(tmp_path: Path) -> None:
+def test_only_a_copy_is_opened_and_its_pictures_stay_out_of_every_checkout(tmp_path: Path) -> None:
     assert screenshot_copy.copy_address(f"{COPY}/odoo/x?a=1") == (COPY, "/odoo/x?a=1")
     for address in (
         "https://launchplane-production.shinycomputers.com/odoo",
@@ -107,5 +127,6 @@ def test_only_a_copy_is_opened_and_its_pictures_stay_out_of_the_checkout(tmp_pat
         with pytest.raises(ValueError, match="Testing"):
             screenshot_copy.copy_address(address)
     assert screenshot_copy.picture_folder(tmp_path / "pictures").is_dir()
-    with pytest.raises(ValueError, match="outside the checkout"):
-        screenshot_copy.picture_folder(screenshot_copy.ROOT / "pictures")
+    (tmp_path / "another/.git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="outside every checkout"):
+        screenshot_copy.picture_folder(tmp_path / "another/deep/pictures")
