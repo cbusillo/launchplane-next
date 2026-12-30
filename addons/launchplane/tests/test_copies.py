@@ -66,6 +66,8 @@ class TestCopies(HttpCase):
             self.assertTrue(shown["production"]["label"].startswith(word), shown["production"])
             self.assertIsNone(shown["production"]["observed"])
             self.assertFalse(answer["hosts"])
+            self.assertIn(answer["copied"], shown["production"]["label"] if word != "Not checked" else answer["copied"])
+            self.assertTrue(answer["copied"])
 
     def test_a_copy_shows_what_its_requests_recorded(self) -> None:
         recorded: dict[str, Any] = {"error": "The candidate did not answer.", "product": "copied-site"}

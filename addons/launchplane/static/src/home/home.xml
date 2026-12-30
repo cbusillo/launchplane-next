@@ -114,7 +114,7 @@
                         </article>
                     </section>
                     <section t-else="" class="lp_home_summary" aria-label="Overview">
-                        <strong t-att-data-tone="dashboard.tiles[0].tone">Live sites · <t t-out="dashboard.tiles[0].value"/></strong>
+                        <strong t-att-data-tone="dashboard.tiles[0].tone"><t t-out="dashboard.tiles[0].title"/> · <t t-out="dashboard.tiles[0].value"/></strong>
                         <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
                         <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
                     </section>
