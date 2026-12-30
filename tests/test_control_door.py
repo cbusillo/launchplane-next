@@ -220,4 +220,5 @@ def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_
     assert set(guesses) == {"401", "429"}
     assert guesses.count("401") < len(guesses) / 2
     assert (same_caller, other_caller) == ("429", "200")
-    assert "-key" not in ran.stderr and "203.0.113" not in ran.stderr
+    assert "-key" not in ran.stderr
+    assert "203.0.113" not in ran.stderr
