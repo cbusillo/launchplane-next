@@ -1721,7 +1721,7 @@ class TestHome(TransactionCase):
         self.assertEqual(stuck["request"]["id"], wake.id)
         self.assertEqual(stuck["url"], paused["url"])
 
-    def test_a_private_bot_has_no_site_link_and_says_how_long_it_has_been_down(self) -> None:
+    def test_a_private_bot_has_no_site_link_and_stays_down_while_its_server_cannot_tell(self) -> None:
         product = self._product("private-bot")
         product.write({"description": {"single_instance": True, "health_path": "/health", "port": 8787}})
         observed = LaneAnswer(
@@ -1759,24 +1759,33 @@ class TestHome(TransactionCase):
         down = replace(testing, address=address.model_copy(update={"answers": False}), at=now)
         state = home.Observed(checks={(product.ids[0], "production"): down})
         naive = now.replace(tzinfo=None, microsecond=0)
-        saved = {"product_id": product.id, "address": "https://down.example", "health_path": "/", "outcome": "Down", "latest": True}
+        target = home.Target("host:1", "production")
+        saved = {"product_id": product.id, "address": target.address, "health_path": target.health_path, "latest": True}
         check = self.env["launchplane.public.check"].create(
-            [saved | {"observed": naive, "previous_observed": naive - timedelta(hours=9)}]
+            [saved | {"outcome": "Down", "observed": naive, "previous_observed": naive - timedelta(hours=9)}]
         )
-        for seen, since in ((naive, naive - timedelta(hours=9)), (naive - timedelta(hours=8), now.replace(tzinfo=None))):
+
+        def live() -> dict[str, Any]:
+            public = cast(home.PublicCheck, check)
+            return home.product_row(product, state, {}, {}, {}, {}, data, public, target)["production"]
+
+        long_ago = naive - timedelta(hours=8)
+        for seen, since in ((naive, naive - timedelta(hours=9)), (long_ago, now.replace(tzinfo=None))):
             check["observed"] = seen
-            live = home.product_row(product, state, {}, {}, {}, {}, data, cast(home.PublicCheck, check))["production"]
             self.assertEqual(
-                (live["label"], live["checked"]),
+                (live()["label"], live()["checked"]),
                 ("Down", since.replace(tzinfo=UTC).isoformat()),
                 "Only an outage still going on tells when it began.",
             )
-        unsure = replace(down, address=address.model_copy(update={"answers": None}), serving=False)
-        state = home.Observed(checks={(product.ids[0], "production"): unsure})
-        for seen, label in ((naive, "Down"), (naive - timedelta(hours=8), home.UNKNOWN)):
-            check["observed"] = seen
-            live = home.product_row(product, state, {}, {}, {}, {}, data, cast(home.PublicCheck, check))["production"]
-            self.assertEqual(live["label"], label, "A server that can't tell doesn't outweigh a check that just saw the site down.")
+
+        for answers, seen, label in ((True, naive, home.UNKNOWN), (None, long_ago, home.UNKNOWN), (None, naive, "Down")):
+            with self.subTest(answers=answers, seen=seen):
+                unsure = replace(down, address=address.model_copy(update={"answers": answers}), serving=False)
+                state = home.Observed(checks={(product.ids[0], "production"): unsure})
+                check["observed"] = seen
+                self.assertEqual(live()["label"], label, "A bot that hangs stays Down until its server or a newer check says more.")
+        check["address"] = "https://moved.example"
+        self.assertEqual(live()["label"], home.UNKNOWN, "The outage of an address this bot no longer has says nothing.")
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)
