@@ -292,7 +292,7 @@ Declare product-specific text anonymization under `odoo.testing.anonymize`. For 
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The check names models with populated credential fields or undeclared columns. Gitleaks scans stored values, including declared safe fields, and reports the matching rule and field names. The copy stays closed until both checks pass.
 
-People keep their passwords and two-factor setup on a copy, so they sign in to Testing and previews as they do on the live site ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8226427630)). A changed password reaches Testing at its next refresh, and a preview when it is deleted and opens again. Copies send no email, so where a site asks for a sign-in code by email, a person without an authenticator app can't finish signing in there. Scrub removes API keys, OAuth tokens, passkeys, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
+People keep their passwords and two-factor setup on a copy, so they sign in to Testing and previews as they do on the live site ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8226427630)). A changed password reaches Testing at its next refresh, and a preview when it is deleted and opens again. Copies send no email, so where a site asks for a sign-in code by email, a person without an authenticator app can't finish signing in there. Scrub removes API keys except [seats' test keys](#one-key-for-launchplane-one-for-its-copies), OAuth tokens, passkeys, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
 
 A plain update of a checked testing copy or preview also clears sign-in tokens, trusted devices, passkeys, API keys, sharing and invitation tokens, browser push subscriptions and queued bus and push notifications before checking the copy. Testers may need to sign in again and request new links. Leads, messages, inbox read state, files and visitor history stay on the copy. Anonymous visitor and chat guest identifiers change.
 
@@ -472,10 +472,11 @@ On the control operator's Odoo environment, use the seat command with the contro
 ```sh
 odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat -c /etc/odoo.conf
 odoo launchplane_seat rotate example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
+odoo launchplane_seat test-key example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
 odoo launchplane_seat disable example-seat -c /etc/odoo.conf
 ```
 
-Supply one `--product` per initial assignment. New keys expire after 90 days and go to new owner-readable files. Rotation writes the new file and revokes the old keys. Disabling an account revokes its keys and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
+Supply one `--product` per initial assignment. Keys go to new owner-readable files and have no end date. `create` makes two: the seat's own key, and beside it a [test key](#one-key-for-launchplane-one-for-its-copies) in a file ending in `.test`. `rotate` replaces only the seat's own key. `test-key` makes or replaces only the test key. Each revokes the key it replaces. Disabling an account revokes both and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
 
 A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. `product_id` takes the name of a product the seat holds, or its number. When an answer would change a decision made under another question, send that decision's `id` from `GET /decisions` as `replaces_id`, say what changed and what it costs in `replaces_why`, and add `"keeps": true` to each choice that leaves the older decision as it is. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
@@ -503,9 +504,34 @@ A seat calls Launchplane's normal HTTPS address with its key, from anywhere. A c
 
 ```sh
 LAUNCHPLANE_KEY_FILE=~/.config/launchplane/seat.key
-curl -sS --fail-with-body https://launchplane-production.shinycomputers.com/decisions \
-    -H @<(printf 'Authorization: Bearer %s\n' "$(<"$LAUNCHPLANE_KEY_FILE")")
+seat_call() {
+    local key arg live='^https://launchplane-production\.shinycomputers\.com/'
+    local copies='^https://(launchplane-testing|pr-[0-9]+\.launchplane-preview)\.shinycomputers\.com/'
+    if [[ $1 =~ $live ]]; then key=$LAUNCHPLANE_KEY_FILE
+    elif [[ $1 =~ $copies ]]; then key=$LAUNCHPLANE_KEY_FILE.test
+    else echo "Start with a full address on Launchplane, its Testing or a preview." >&2; return 1; fi
+    for arg in "${@:2}"; do
+        if [[ $arg == http*://* ]]; then echo "One address at a time." >&2; return 1; fi
+    done
+    if [[ ! -r $key ]]; then echo "This seat has no key in $key. The control operator makes it with launchplane_seat." >&2; return 1; fi
+    curl -sS --fail-with-body "$@" -H @<(printf 'Authorization: Bearer %s\n' "$(<"$key")")
+}
+seat_call https://launchplane-production.shinycomputers.com/decisions
 ```
+
+### One key for Launchplane, one for its copies
+
+A seat can use Launchplane's own Testing and previews as it uses Launchplane, with its test key. The call above picks the key by the address: the seat's own key goes only to Launchplane, and the test key only to its Testing and previews.
+
+```sh
+seat_call https://launchplane-testing.shinycomputers.com/decisions
+```
+
+- Launchplane refuses a test key, and a copy refuses a seat's own key. Each says which one to send.
+- The test key comes along with every refresh and every new preview, and a new build keeps it. Replacing the seat's own key doesn't touch it.
+- A copy made before the test key existed doesn't know it. Refresh Testing, or delete the preview with its data so it opens again. A refresh of Launchplane's own Testing always takes a new backup first, so it knows the key.
+- Disabling a seat ends both keys on Launchplane at once. A copy that already exists takes the test key until Testing's next refresh, and an open preview until it is deleted.
+- One test key opens every copy of Launchplane. Copies hold real names and tickets, so if a test key leaks, replace it, refresh Testing and delete the open previews with their data.
 
 | Call | What it does |
 | --- | --- |
@@ -519,7 +545,7 @@ Everything else is closed to a call with a key, whatever the key may do at the c
 
 | Answer | Meaning |
 | --- | --- |
-| 401 | No key, or one that is wrong, expired, replaced or disabled. |
+| 401 | No key, or one that is wrong, replaced or disabled, or a test key. |
 | 403 | A person's key, or a record this seat can't use. |
 | 404 | Seats can't make that call here. |
 | 413 | The call is larger than 1 MB. |

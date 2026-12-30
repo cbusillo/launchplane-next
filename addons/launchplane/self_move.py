@@ -1775,6 +1775,9 @@ class BedLanes(Lanes):
             archives = guest.restorable_archives(registration)
             since = self.store.live_since(registration)
             found = [copy for copy in archives if copy.is_from_production(production) and (since is None or copy.created >= since)]
+            # A seat's test key reaches a copy only through its data, so an earlier backup would lock out a new key.
+            if request.product == CONTROL_PRODUCT and request.work is Work.REFRESH:
+                found = [copy for copy in found if copy.created >= request.asked_at or copy.facts.generation == request.generation]
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
