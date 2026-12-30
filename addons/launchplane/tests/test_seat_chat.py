@@ -173,6 +173,18 @@ class TestSeatChat(TransactionCase):
         self.assertEqual(self._unread(), ["1. Yes", "1. No (changed)", "1. Not quite."])
         self.assertEqual([row["settled"] for row in self.chat._what_waits()["messages"]], [{"1": "Yes"}, {"1": "No"}, {}])
 
+    def test_a_confirmed_reading_reaches_the_session_as_settled(self) -> None:
+        self._asks("1. Paint it?", "Paint it?")
+        self._writes("sure, go on then")
+        turn = self.chat._waiting()
+        read = self.env["launchplane.decision"].with_user(self.seat)
+        read.create([{"question_id": self._question(1).id, "reading": "Yes", "turn_id": turn.id}])
+        self._writes("1 no")
+        self.assertEqual(self._answers(), {})
+        self._presses(1, "action_confirm_reading", reading_id=self._question(1)["reading_id"].id)
+        self.assertEqual(self.chat._what_waits()["messages"][-1]["settled"], {"1": "Yes"})
+        self.assertEqual(self._question(1)["current_id"]["turn_id"], turn)
+
     def test_an_answer_that_would_replace_an_older_decision_needs_its_button(self) -> None:
         self._asks("1. Paint it?", "Paint it?")
         self._writes("1 yes")

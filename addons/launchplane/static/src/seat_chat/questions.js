@@ -14,7 +14,7 @@ const ACTION = "launchplane-questions";
 const LINK = { fields: {} };
 const SHOWN = {
     chat_number: {}, subject: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
-    current_id: LINK, reading_id: LINK, older_id: LINK, replaced_by_id: LINK,
+    older_note: {}, current_id: LINK, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
 };
 const lists = new Map();
 
@@ -56,6 +56,7 @@ class ChatAnswerBox extends AnswerBox {
     setup() {
         super.setup();
         useOnChange(() => [this.data], () => this.settle(), { initialRun: false });
+        onWillDestroy(() => (this.state.settling = false));
     }
 
     refresh() {}

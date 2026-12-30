@@ -5,6 +5,8 @@
             <p t-if="!this.list.state.rows.length" class="text-muted text-center my-4">No open questions</p>
             <section t-foreach="this.list.state.rows" t-as="row" t-key="row.id" class="lp_chat_question px-2 py-3">
                 <h3 class="lp_chat_question_title"><span class="lp_chat_question_number text-muted" t-out="row.chat_number + '.'"/><span t-out="row.subject"/></h3>
+                <div t-if="row.older_note" class="mt-2" t-out="this.markup(row.older_note)"/>
+                <p t-if="row.reading_id" class="mt-2 mb-0">I took that as: <strong t-out="row.reading_id.display_name"/></p>
                 <ChatAnswerBox record="this.list.recordOf(row)" part="'answer'"/>
                 <details class="mt-2">
                     <summary class="text-muted">Details</summary>

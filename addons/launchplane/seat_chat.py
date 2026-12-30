@@ -40,6 +40,7 @@ class ChatTurn(models.Model):
 
     chat_id = fields.Many2one("discuss.channel", ondelete="restrict", index="btree_not_null")
     chat_message_id = fields.Many2one("mail.message", ondelete="restrict")
+    pressed_id = fields.Many2one("launchplane.decision", ondelete="restrict")
 
 
 class ChatQuestion(models.Model):
@@ -84,12 +85,12 @@ class ChatQuestion(models.Model):
     def action_not_quite(self) -> bool:
         parent: Any = super()
         parent.action_not_quite()
-        self._tell_session("Not quite.")
+        self._tell_session("Not quite.", decided=False)
         return True
 
-    def _tell_session(self, pressed: str) -> None:
+    def _tell_session(self, pressed: str, *, decided: bool = True) -> None:
         if chat := self.sudo()["chat_id"]:
-            chat._say_what_was_pressed(self, pressed)
+            chat._say_what_was_pressed(self, pressed, self["current_id"] if decided else self["current_id"].browse())
 
 
 class SeatChat(models.Model):
@@ -146,7 +147,9 @@ class SeatChat(models.Model):
         parent: Any = super()
         parent._check_can_update_message_content(message)
 
-    def _keep(self, message: models.BaseModel, harness: str, session: str, entry: Entry) -> Turn:
+    def _keep(
+        self, message: models.BaseModel, harness: str, session: str, entry: Entry, pressed: models.BaseModel | None = None
+    ) -> Turn:
         author = self._director() if entry.speaker == "director" else self.sudo()["seat_id"]
         values: dict[str, Any] = {
             "harness": harness,
@@ -158,6 +161,7 @@ class SeatChat(models.Model):
             "author_id": author.id,
             "chat_id": self.id,
             "chat_message_id": message.id,
+            "pressed_id": pressed.id if pressed else False,
         }
         return records(self.env, Turn).sudo().create([values])
 
@@ -203,14 +207,14 @@ class SeatChat(models.Model):
             director._mark_as_read(message.id)
         return message
 
-    def _say_what_was_pressed(self, question: models.BaseModel, pressed: str) -> None:
+    def _say_what_was_pressed(self, question: models.BaseModel, pressed: str, decision: models.BaseModel) -> None:
         text = f"{question['chat_number']}. {pressed}"
         message = self._post_for(self._director(), text)
         said = message["date"].replace(tzinfo=UTC).isoformat()
-        turn = self._keep(message, "launchplane", f"chat-{self.ids[0]}", Entry(str(message.id), "director", text, said))
-        decision = question.sudo()["current_id"]
-        if decision and not decision["turn_id"]:
-            decision.write({"turn_id": turn.id})
+        entry = Entry(str(message.id), "director", text, said)
+        turn = self._keep(message, "launchplane", f"chat-{self.ids[0]}", entry, decision)
+        if decision and not decision.sudo()["turn_id"]:
+            decision.sudo().write({"turn_id": turn.id})
 
     def _store_channel_fields(self, res: Any) -> None:  # noqa: ANN401
         parent: Any = super()
@@ -225,8 +229,10 @@ class SeatChat(models.Model):
         return self._questions().filtered(lambda row: not row["current_id"] and not row["withdrawn"])
 
     def _settle(self, turn: Turn, replied_to: models.BaseModel) -> None:
-        # Replacing an older decision needs the page that says so.
-        asked = self._open_questions().filtered(lambda row: bool(row["chat_message_id"]) and not row["older_id"])
+        # Replacing an older decision or passing over a seat's reading needs the buttons beside it, which say so.
+        asked = self._open_questions().filtered(
+            lambda row: bool(row["chat_message_id"]) and not row["older_id"] and not row["reading_id"]
+        )
         only_one_there = False
         if replied_to:
             asked = asked.filtered(lambda row: row["chat_message_id"] == replied_to)
@@ -290,5 +296,6 @@ class SeatChat(models.Model):
         }
 
     def _settled_by(self, turn: Turn) -> dict[str, str]:
-        decided = records(self.env, Decision).sudo().search([("turn_id", "=", turn.id), ("state", "=", "decided")])
+        decisions = records(self.env, Decision).sudo()
+        decided = decisions.search([("turn_id", "=", turn.id), ("state", "=", "decided")]) | decisions.browse(turn["pressed_id"].ids)
         return {str(row["question_id"]["chat_number"]): str(row.reading) for row in decided}
