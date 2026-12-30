@@ -479,6 +479,7 @@ class TestSites(TransactionCase):
             ]
         )
         old, live, failed = jobs
+        shown = live.id, failed.id
         site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
         with (
             patch.multiple(self.sites, request=True, signed_in_director=lambda: True, last_backup=MagicMock(return_value="")),
@@ -486,9 +487,14 @@ class TestSites(TransactionCase):
             patch.object(type(site), "_director_reading", MagicMock(return_value={"site_running": live.id})),
         ):
             states = {row.id: row.site_state for row in site.site_updates}
+            self.assertTrue(site.site_has_states)
+            failed.unlink()
+            with patch.object(type(site), "_director_reading", MagicMock(return_value={})):
+                site.invalidate_recordset()
+                self.assertFalse(site.site_has_states, "The column has nothing to say.")
         self.assertFalse(states[old.id])
-        self.assertTrue(states[live.id] and states[failed.id])
-        self.assertNotEqual(states[live.id], states[failed.id])
+        self.assertTrue(all(states[number] for number in shown))
+        self.assertNotEqual(*(states[number] for number in shown))
 
     def test_a_release_that_waits_for_a_person_says_so_in_the_list(self) -> None:
         job: Any = self.env["launchplane.request"].create(

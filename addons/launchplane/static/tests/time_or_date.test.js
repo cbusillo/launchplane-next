@@ -20,9 +20,9 @@ defineMailModels();
 defineModels([Question]);
 
 const field = /* language=XML */ `<field name="since" widget="launchplane_time_or_date"/>`;
-const shown = ["7:10 PM", "9:05 PM", "Dec 28", "Dec 24", "Dec 24, 2025"];
+const shown = ["7:10 PM", "Yesterday, 9:05 PM", "Dec 28", "Dec 24", "Dec 24, 2025"];
 
-test("a list shows the reader's own time for 24 hours, then the date, with only another year named", async () => {
+test("a list shows the reader's own time for 24 hours, naming yesterday, then the date, with only another year named", async () => {
     mockDate("2026-12-30 02:00:00", "America/New_York");
     await mountView({ type: "list", resModel: "launchplane.question", arch: `<list>${field}</list>` });
     expect(queryAllTexts(".o_data_cell[name=since]")).toEqual(shown);
