@@ -3,10 +3,13 @@ UPDATE launchplane_attempt
    SET saved_ended = 'interrupted', ended_at = now() AT TIME ZONE 'UTC'
  WHERE ended_at IS NULL;
 UPDATE launchplane_request
-   SET stands = 'cancelled', ended_at = now() AT TIME ZONE 'UTC', needs_operator = false, retry_at = NULL, waiting_for = NULL
+   SET stands = 'cancelled', ended_at = now() AT TIME ZONE 'UTC', needs_operator = false, waiting_for = NULL,
+       release_pause_observed_at = NULL
  WHERE stands IN ('waiting', 'working');
+UPDATE launchplane_request SET retry_at = NULL WHERE retry_at IS NOT NULL;
 UPDATE launchplane_client_ask SET stopped = true;
 DELETE FROM launchplane_source_wake;
+DELETE FROM launchplane_release_start;
 
 -- Someone who wrote to a House Assistant is waiting for the live site's answer
 DELETE FROM launchplane_assistant_ring;
