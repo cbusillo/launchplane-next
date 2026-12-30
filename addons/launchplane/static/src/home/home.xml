@@ -37,7 +37,7 @@
     </t>
 
     <t t-name="launchplane.HomeFacts">
-        <p t-foreach="this.facts" t-as="fact" t-key="fact_index" class="lp_home_fact mb-0" t-att-data-release="fact.release ? '' : undefined">
+        <p t-foreach="this.facts" t-as="fact" t-key="fact_index" class="lp_home_fact mb-0" t-att-data-tone="fact.tone || 'secondary'">
             <span t-out="fact.text"/>
             <a t-if="fact.href" class="btn btn-secondary" t-att-href="fact.href" t-att-target="fact.outside ? '_blank' : undefined" t-att-rel="fact.outside ? 'noopener' : undefined" t-out="fact.link"/>
             <button t-elif="fact.link" type="button" class="btn btn-secondary" t-on-click="this.openQuestions" t-out="fact.link"/>
@@ -45,12 +45,13 @@
     </t>
 
     <t t-name="launchplane.HomeSite">
-        <div class="lp_home_open" t-att-data-tone="this.site()?.facts[0]?.tone || this.site()?.tone">
-            <t t-if="this.state.failed">
-                <p role="status" class="text-muted">Couldn't open. Try again.</p>
-                <HomeFacts record="this.props.record"/><HomeFacts record="this.props.record" part="'rest'"/>
-            </t>
-            <View t-else="" t-props="this.form"/>
+        <div class="lp_home_open" t-att-data-tone="this.site()?.tone">
+            <div class="lp_home_early">
+                <p t-if="this.state.failed" role="status" class="text-muted">Couldn't open. Try again.</p>
+                <div class="lp_home_box alert"><HomeFacts record="this.props.record"/></div>
+                <HomeFacts record="this.props.record" part="'rest'"/>
+            </div>
+            <View t-if="!this.state.failed" t-props="this.form"/>
         </div>
     </t>
 </templates>
