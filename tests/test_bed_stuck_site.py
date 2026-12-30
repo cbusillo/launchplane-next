@@ -2,6 +2,7 @@ import json
 import os
 import secrets
 from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -64,7 +65,8 @@ def site() -> Site:
 @pytest.fixture(scope="module")
 def browser() -> Generator[Browser]:
     with sync_playwright() as playwright:
-        opened = playwright.chromium.launch()
+        # The confirmation windows need a secure page, as the installed site is.
+        opened = playwright.chromium.launch(args=[f"--unsafely-treat-insecure-origin-as-secure={LAUNCHPLANE_URL}"])
         yield opened
         opened.close()
 
@@ -72,6 +74,7 @@ def browser() -> Generator[Browser]:
 class SitePage:
     def __init__(self, browser: Browser, site: Site) -> None:
         self.browser, self.site = browser, site.name
+        self.shown: Page | None = None
         self.account = {"login": f"director-{uuid4().hex[:6]}", "password": secrets.token_urlsafe()}
         self.url = f"{LAUNCHPLANE_URL}/odoo/launchplane-products/{in_worker(DIRECTOR, *self.account.values(), site.name)}"
 
@@ -86,33 +89,32 @@ class SitePage:
         assert signed_in.json().get("result", {}).get("uid"), "The Director could not sign in."
         page = context.new_page()
         page.goto(self.url, wait_until="domcontentloaded")
-        try:
-            expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
-        except AssertionError:
-            if PICTURES:
-                details = page.get_by_text("See technical details")
-                if details.count():
-                    details.last.click()
-                page.screenshot(path=Path(PICTURES) / "unexpected.png")
-                (Path(PICTURES) / "unexpected.txt").write_text(page.locator("body").inner_text())
-                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
-                (Path(PICTURES) / "odoo.log").write_text(log)
-                why = {"lanes": self.call(page, "launchplane.lane", "search_read", [[["product", "=", self.site]]])}
-                shown = [
-                    "site_progress",
-                    "site_hotfix",
-                    "site_hotfix_again",
-                    "site_testing",
-                    "site_retry",
-                    "site_update",
-                    "site_now",
-                ]
-                number = int(self.url.rpartition("/")[2])
-                context = {"site_reading": number, "site_update_reading": number}
-                why["site"] = self.call(page, "launchplane.product", "read", [[number], shown], context=context)
-                (Path(PICTURES) / "why.json").write_text(json.dumps(why, indent=1))
-            raise
+        self.shown = page
+        expect(page.get_by_text(shows).first).to_be_visible(timeout=60_000)
         return page
+
+    # A failure keeps what the page showed, what the Director's session reads and what the server said.
+    @contextmanager
+    def explained(self) -> Generator[None]:
+        try:
+            yield
+        except Exception:
+            if PICTURES and (page := self.shown):
+                folder, number = Path(PICTURES), int(self.url.rpartition("/")[2])
+                if (details := page.get_by_text("See technical details")).count():
+                    details.last.click()
+                page.screenshot(path=folder / "unexpected.png")
+                (folder / "unexpected.txt").write_text(page.locator("body").inner_text())
+                shown = ["site_progress", "site_hotfix", "site_hotfix_again", "site_testing", "site_retry"]
+                why = {
+                    "site": self.call(page, "launchplane.product", "read", [[number], shown], context={"site_reading": number}),
+                    "lanes": self.call(page, "launchplane.lane", "search_read", [[["product", "=", self.site]]]),
+                    "requests": ask("/requests")[1],
+                }
+                (folder / "why.json").write_text(json.dumps(why, indent=1))
+                log = on_control(f"cd {odoo_directory()} && docker compose logs --no-color --tail 400 odoo worker")
+                (folder / "odoo.log").write_text(log)
+            raise
 
     def call(self, page: Page, model: str, method: str, args: list[object], **more: object) -> object:
         params = {"model": model, "method": method, "args": args, "kwargs": more}
@@ -158,6 +160,11 @@ def press_again(page: Page) -> None:
 
 def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site: Site, browser: Browser) -> None:
     pages, database = SitePage(browser, site), database_of(site)
+    with pages.explained():
+        go_through(site, pages, database)
+
+
+def go_through(site: Site, pages: SitePage, database: str) -> None:
     in_database(database, "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('today')")
     status, tested = move_lane(site.name, "testing", NEW)
     assert status == 200, tested
