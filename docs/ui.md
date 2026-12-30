@@ -84,7 +84,7 @@ In the box, Enter sends on a computer and Shift+Enter or Alt+Enter starts a new 
 
 The answer area and the box are a small view widget, `launchplane_answer_box`, placed twice: once for the answer and once for the box. A native form cannot keep **Change answer** open without storing a status, and it saves the record before a button runs, which the Director cannot do. The widget checks for new messages every 5 seconds while the page is in view and reloads only when one arrived, so a seat's reply appears without a reload. Each open question page costs one small read every 5 seconds, and nothing while the page is hidden. After a change, its buttons ignore taps for 1.5 seconds so nothing new lands under a finger.
 
-One **Questions** menu holds **Needs you**, **With a seat** and **Settled**. Odoo's top bar opens a menu with entries as a dropdown, so Needs you is its first entry and Home links straight to it. Each is a native list showing product, question and since when. On a phone they show cards. Settled also marks each question Answered or Withdrawn.
+**Questions** is one native list of every question, with its product, status and since when: the time for the first 24 hours, then the date. On a phone it shows cards. It opens with the **Needs you** filter on, which can be taken off like any Odoo filter. **With a seat**, **Answered** and **Withdrawn** are filters beside it, and it groups by status, product, seat or, under **Since**, month. The links to the three older lists open it with their own filters on. Keys to renew and "Nothing needs you" show only while **Needs you** is on.
 
 The page focuses no button when it opens. Odoo's read-only forms otherwise focus the first primary button, which draws its focus ring before anyone touches it.
 

@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import re
-from ast import literal_eval
 from collections import defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
@@ -1094,9 +1093,9 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
             action_model = env.ref("launchplane.action_needs_you")
             if viewer:
                 action_model = action_model.sudo()
-            action = action_model.read(["context", "domain", "name", "path", "res_model", "target", "type", "views"])[0]
+            action = action_model.read(["context", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
-            domain = fields.Domain(literal_eval(action["domain"])) & scope
+            domain = fields.Domain("waiting_on", "=", "you") & scope
             # noinspection PyProtectedMember
             groups = cast(
                 list[tuple[Product, int, int]],
@@ -1108,7 +1107,7 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
     return {
         "total": sum(count for _, count, _ in groups),
         "by_product": {product.id: {"count": count, "first": first} for product, count, first in groups if product},
-        "action": {**action, "domain": list(domain)},
+        "action": {**action, "domain": list(scope)},
     }
 
 
