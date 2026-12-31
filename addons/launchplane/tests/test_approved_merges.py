@@ -748,7 +748,11 @@ class TestApprovedMerges(MergeFixture):
         self.now[CHANGE.number] = CHANGE
         self._work()
         self.assertEqual(pressed_merges.find_press(self.env, self.product, CHANGE.number).ended, "withdrawn")
+        self._work()
         self.host.submit_merge.assert_not_called()
+        self.product["merges_finished"] = True
+        self._work()
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_launchplanes_own_changes_never_merge_by_themselves_even_when_switched_on(self) -> None:
         own = self.product.copy({"name": merges.CONTROL_PRODUCT, "description": self.product["description"]})

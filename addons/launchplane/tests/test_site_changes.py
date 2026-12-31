@@ -186,6 +186,8 @@ class TestSiteChanges(MergeFixture):
         press = pressed_merges.find_press(self.env, self.product, CHANGE.number)
         press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator", "ended": "refused"})
         self.assertEqual(self._shown(), ("stuck", "You", False, True))
+        press.write({"ended": "withdrawn"})
+        self.assertEqual(self._shown(), ("ready_to_merge", "You", False, True), "One that was withdrawn leaves nothing on the page.")
         self.host.submit_merge.assert_not_called()
 
     def test_the_merge_window_still_works_when_another_change_lands_while_it_opens(self) -> None:

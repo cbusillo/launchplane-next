@@ -184,7 +184,8 @@ def press_updates(product: Product, source: Publisher) -> None:
     with review_host(source.repository) as host:
         for each in (each for each in host.open_changes() if each.author == RENOVATE):
             press = find_press(env, product, each.number)
-            considered = press and (not press.ended or press.head == each.head)
+            # One that was only withdrawn is taken up again once merges are switched back on.
+            considered = press and (not press.ended or (press.head == each.head and press.ended != "withdrawn"))
             if not considered and is_small_update(host.signed_messages(each.number, RENOVATE)):
                 keep_press(env, str(product.name), each.number, each.head, "A small dependency update.")
 
