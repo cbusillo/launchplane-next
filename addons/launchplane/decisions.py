@@ -461,15 +461,11 @@ class Question(models.Model):
         director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin"))
         if not self or not director.partner_id or asked.search_count([("rang_at", ">", now - ONE_RING_WITHIN)], limit=1):
             return
-        # Of questions filed at the same moment, one takes the devices. The others see that it rings, or start again and see it.
-        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
-            "UPDATE mail_push_device SET write_date = write_date WHERE id IN "
-            "(SELECT id FROM mail_push_device WHERE partner_id = %s FOR UPDATE SKIP LOCKED) RETURNING id",
-            (director.partner_id.id,),
-        )
-        devices = [row[0] for row in self.env.cr.fetchall()]
+        devices: Any = self.env["mail.push.device"].sudo().search([("partner_id", "=", director.partner_id.id)], order="id")
         if not devices:
             return
+        # Of questions filed at the same moment, one writes this row. The others start again and see that it rings.
+        self.env.cr.execute("UPDATE mail_push_device SET write_date = write_date WHERE id = %s", (devices.ids[0],))  # pyright: ignore[reportUnknownMemberType]
         first = asked[0]
         first.rang_at = now
         # noinspection PyProtectedMember
@@ -483,7 +479,7 @@ class Question(models.Model):
                 },
             }
         )
-        waiting = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices]
+        waiting = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
         self.env["mail.push"].sudo().create(waiting)
         sender: Any = self.env.ref("mail.ir_cron_web_push_notification").sudo()
         sender._trigger()
