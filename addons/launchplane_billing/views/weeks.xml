@@ -1,0 +1,17 @@
+<odoo>
+    <record id="invoice_weeks" model="ir.ui.view">
+        <field name="name">Weeks on an invoice's lines</field>
+        <field name="model">account.move</field>
+        <field name="inherit_id" ref="account.view_move_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='invoice_line_ids']/list/field[@name='quantity']" position="before">
+                <field name="launchplane_weeks" optional="show" readonly="not launchplane_weeks"/>
+            </xpath>
+        </field>
+    </record>
+    <template id="paper_weeks" inherit_id="account.report_invoice_document">
+        <xpath expr="//td[@name='account_invoice_line_name']" position="inside">
+            <div t-if="line.launchplane_weeks" t-field="line.launchplane_weeks" class="text-muted small"/>
+        </xpath>
+    </template>
+</odoo>

@@ -1,28 +1,33 @@
-import re
 from datetime import date, timedelta
-from itertools import count
 from typing import Any
 
-from odoo import fields, models
-from odoo.fields import Command
+from odoo import api, fields, models
 from odoo.tools import format_date
 
-WEEK = re.compile(r"\bweek of [a-z]+ ([0-9]{1,2})(, [0-9]{4})?$", re.IGNORECASE)
+WEEKS = "launchplane_billing.uom_weeks"
 
 
 # A week belongs to the month its Monday is in.
-def weeks_of(month: date) -> list[str]:
+def mondays_in(month: date) -> list[date]:
     days = (month.replace(day=1) + timedelta(days=after) for after in range(31))
-    return [f"week of {day:%B} {day.day}" for day in days if day.month == month.month and day.weekday() == 0]
-
-
-def in_order(invoice: models.BaseModel) -> models.BaseModel:
-    lines: models.BaseModel = invoice["invoice_line_ids"]
-    return lines.sorted(lambda line: (line["sequence"], line.ids[0]))
+    return [day for day in days if day.month == month.month and day.weekday() == 0]
 
 
 def is_monthly(move: models.BaseModel) -> bool:
     return move["move_type"] == "out_invoice" and move["auto_post"] == "monthly"
+
+
+class WeeklyLine(models.Model):
+    _inherit = "account.move.line"
+
+    launchplane_weeks = fields.Char(string="Weeks", compute="_compute_launchplane_weeks", store=True, readonly=False, copy=False)
+
+    @api.depends("product_uom_id", "move_id.invoice_date")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_launchplane_weeks(self) -> None:
+        for line in self:
+            month = line["product_uom_id"] == self.env.ref(WEEKS) and line["move_id"]["invoice_date"]
+            *others, last = [str(day.day) for day in mondays_in(month)] if month else [""]
+            line["launchplane_weeks"] = f"Weeks of {month:%B} {', '.join(others)} and {last}" if month else False
 
 
 class MonthlyInvoice(models.Model):
@@ -66,36 +71,14 @@ class MonthlyInvoice(models.Model):
         odoo: Any = super()
         odoo.button_cancel()
 
+    # Only what is counted in weeks comes back next month.
     def copy(self, default: dict[str, Any] | None = None) -> models.BaseModel:
         copies = super().copy(default)
         if default and default.get("auto_post_origin_id"):
             for invoice in copies.filtered(is_monthly):
-                invoice._write_weeks()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                lines = invoice["invoice_line_ids"].filtered_domain([("display_type", "=", "product")])
+                weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
+                if weekly:
+                    (lines - weekly).unlink()
+                    weekly["quantity"] = len(mondays_in(invoice["invoice_date"]))
         return copies
-
-    # The last week's price is the newest one, so it's the one that carries on.
-    def _write_weeks(self) -> None:
-        lines = in_order(self)
-        works: dict[int, tuple[object, ...]] = {}
-        newest: dict[tuple[object, ...], tuple[int, models.BaseModel]] = {}
-        section = ""
-        for line in lines:
-            if line["display_type"] == "line_section":
-                section = line["name"]
-            elif line["display_type"] == "product" and (week := WEEK.search(line["name"] or "")):
-                work = works[line.ids[0]] = (section, line["product_id"].id, line["name"][: week.start()])
-                newest[work] = max(newest.get(work, (0, line)), (int(week[1]), line), key=lambda known: known[0])
-        if not works:
-            return
-        changes: list[Any] = [Command.delete(line) for line in works]
-        sequence = count(1)
-        for line in lines:
-            work = works.get(line.ids[0])
-            if work is None:
-                changes.append(Command.update(line.ids[0], {"sequence": next(sequence)}))
-            elif work in newest:
-                _day, last = newest.pop(work)
-                for week in weeks_of(self["invoice_date"] or self["date"]):
-                    written = {"name": f"{work[-1]}{week}", "sequence": next(sequence)}
-                    changes.append(Command.create(last.copy_data()[0] | written))
-        self.write({"invoice_line_ids": changes})
