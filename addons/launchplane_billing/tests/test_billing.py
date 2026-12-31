@@ -1,8 +1,5 @@
 import os
-import re
 from collections import ChainMap
-from datetime import date
-from html import unescape
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
@@ -10,93 +7,15 @@ from urllib.parse import parse_qs, urlsplit
 
 from odoo import fields, models
 from odoo.addons.base_report_wkhtmltox.models.ir_actions_report import IrActionsReport  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
-from odoo.addons.mail.tests.common import MockEmail  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import AccessError, UserError
-from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import config
 
 from .. import billing
-
-SIGNATURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-SITE = re.compile(r'href="([^"]*/mail/view[^"]*)"')
+from .cases import SIGNATURE, BillingCase
 
 
-class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBaseClass]
-    @classmethod
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        company = cls.env.ref("base.main_company")
-        if not company["chart_template"]:
-            chart: Any = cls.env["account.chart.template"]
-            chart.try_loading("generic_coa", company, install_demo=False)
-        cls.clients = {name: cls._client(name) for name in ("first", "second")}
-        cls.papers = {name: cls._papers(user["partner_id"], name) for name, user in cls.clients.items()}
-
-    @classmethod
-    def _client(cls, name: str) -> models.BaseModel:
-        user = cast(models.BaseModel, new_test_user(cls.env, login=f"billing-{name}", groups="launchplane.group_client"))
-        cls._product(user["partner_id"])
-        return user
-
-    @classmethod
-    def _product(cls, contact: models.BaseModel) -> None:
-        responsible = cls.env.ref("base.user_admin").ids[0]
-        cls.env["launchplane.product"].create(
-            [{"name": f"site-{contact.ids[0]}", "client_id": contact.ids[0], "responsible_id": responsible}]
-        )
-
-    @classmethod
-    def _papers(cls, contact: models.BaseModel, name: str) -> dict[str, Any]:
-        service = cls.env["product.product"].create([{"name": "Invented work", "type": "service"}])
-        line = {"product_id": service.ids[0], "name": f"Week for {name}", "price_unit": 100}
-        agreement: Any = cls.env["sale.order"].create(
-            [{"partner_id": contact.ids[0], "require_signature": True, "order_line": [fields.Command.create(line)]}]
-        )
-        agreement.action_quotation_sent()
-        week = line | {"quantity": 1, "tax_ids": [fields.Command.clear()]}
-        invoice: Any = cls.env["account.move"].create(
-            [
-                {
-                    "move_type": "out_invoice",
-                    "partner_id": contact.ids[0],
-                    "invoice_date": date(2026, 12, 31),
-                    "invoice_line_ids": [fields.Command.create(week)],
-                }
-            ]
-        )
-        invoice.action_post()
-        for paper in (agreement, invoice):
-            files = [("statement.pdf", f"%PDF-1.4\nStatement for {name}".encode()), ("notes.txt", b"Invented notes")]
-            paper.message_post(body=f"Note to {name}", message_type="comment", subtype_xmlid="mail.mt_comment", attachments=files)
-            costs = [("costs.pdf", f"%PDF-1.4\nCosts for {name}".encode())]
-            paper.message_post(
-                body=f"Internal about {name}", message_type="comment", subtype_xmlid="mail.mt_note", attachments=costs
-            )
-        return {"agreement": agreement, "invoice": invoice}
-
-    def _call(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        sent = {"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}
-        return self.url_open(path, json=sent).json()  # pyright: ignore[reportUnknownMemberType]
-
-    def _sign_in(self, name: str) -> None:
-        self.env.invalidate_all()
-        login = self.clients[name]["login"]
-        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
-
-    def _shows(self, path: str, words: str) -> bool:
-        answer = self.url_open(path)  # pyright: ignore[reportUnknownMemberType]
-        return answer.ok and words in answer.text
-
-    def _sign(self, agreement: models.BaseModel) -> dict[str, Any]:
-        signed = {"order_id": agreement.ids[0], "name": "Invented signature", "signature": SIGNATURE}
-        answer = self._call(f"/my/orders/{agreement.ids[0]}/accept", signed)
-        self.env.invalidate_all()
-        return answer
-
-    def _messages(self, paper: Any) -> str:  # noqa: ANN401 Odoo's own records
-        thread: dict[str, Any] = {"thread_model": paper._name, "thread_id": paper.id, "fetch_params": {}, "access_params": {}}
-        return str(self._call("/mail/store", {"fetch_params": [["/mail/chatter_fetch", thread]]}))
-
+class TestBillingPapers(BillingCase):
     def test_each_client_opens_and_signs_only_their_own(self) -> None:
         for reader, other in (("first", "second"), ("second", "first")):
             self._sign_in(reader)
@@ -167,19 +86,6 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
             self.env.invalidate_all()
             self.assertEqual(("error" in answer, statement.has_thumbnail), (fails, False))
 
-    def _email_button(self, paper: Any) -> str:  # noqa: ANN401 Odoo's own records
-        outbox: Any = self
-        with outbox.mock_mail_gateway():
-            if paper._name == "sale.order":
-                composer: Any = self.env["mail.compose.message"].with_context(**paper.action_quotation_send()["context"])  # pyright: ignore[reportUnknownMemberType]
-                composer.create([{}])._action_send_mail()
-            else:
-                wizard: Any = self.env["account.move.send.wizard"].create([{"move_id": paper.id, "sending_methods": ["email"]}])
-                wizard.action_send_and_print()
-        (sent,) = [mail["body"] for mail in outbox._mails if paper.partner_id.email in str(mail["email_to"])]
-        (button,) = set(SITE.findall(sent))
-        return unescape(button)
-
     def _first_visit(self, address: str, email: str) -> Any:  # noqa: ANN401 Odoo's own response
         self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
         users = type(self.env["res.users"])
@@ -247,17 +153,12 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
                         with TestCase.assertRaisesRegex(self, UserError, "Nobody could open this"):
                             getattr(sent, send)()
 
-    def test_several_invoices_are_sent_at_once_without_a_scheduled_job(self) -> None:
-        invoices: Any = self.env["account.move"].union(*(papers["invoice"] for papers in self.papers.values()))
+    def test_several_invoices_go_out_together_without_a_scheduled_job(self) -> None:
+        invoices: Any = self.env["account.move"].union(papers["invoice"] for papers in self.papers.values())
         for user in self.clients.values():
             user["partner_id"]["email"] = f"{user['login']}@example.test"
-        invoices.partner_id.invoice_sending_method = "email"
-        outbox: Any = self
-        with outbox.mock_mail_gateway():
-            self.env["account.move.send.batch.wizard"].create(
-                [{"move_ids": [fields.Command.set(invoices.ids)]}]
-            ).action_send_and_print()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        self.assertEqual((invoices.mapped("is_move_sent"), len(outbox._mails)), ([True, True], 2))
+        self.env["account.move.send.batch.wizard"].create([{"move_ids": [fields.Command.set(invoices.ids)]}]).action_send_and_print()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertEqual(invoices.mapped("launchplane_email_stands"), ["waiting", "waiting"])
 
     def test_an_invoice_offers_no_payment_while_nothing_is_connected(self) -> None:
         self._sign_in("first")

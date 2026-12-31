@@ -1,0 +1,163 @@
+import os
+from datetime import timedelta
+from pathlib import Path
+from smtplib import SMTPDataError
+from tempfile import TemporaryDirectory
+from threading import Event
+from typing import Any
+from unittest import TestCase
+from unittest.mock import patch
+
+from odoo.addons.launchplane import client_email
+from odoo.addons.launchplane.tests.test_client_bar import ClientBarCase
+from odoo.exceptions import UserError
+from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
+
+from launchplane.instance import SITE_LANE_VARIABLE
+
+from .. import emails
+from .cases import BillingCase
+
+
+class TestBillingEmails(BillingCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.env.company["email"] = "office@launchplane.example"
+        for user in cls.clients.values():
+            user["partner_id"]["email"] = f"{user['login']}@example.test"
+        cls.invoice: Any = cls.papers["first"]["invoice"]
+
+    def _work(self, key: str = "fixture-key", problem: Exception | None = None) -> list[Any]:
+        self.env.flush_all()
+        server = type(self.env["ir.mail_server"])
+        with (
+            patch.object(emails, "read_mail_key", return_value=key),
+            patch.object(server, "send_email", side_effect=problem) as send,
+        ):
+            emails.send_billing_emails(self.env.registry, Event())
+        self.env.invalidate_all()
+        return [call.args[0] for call in send.call_args_list]
+
+    def _later(self) -> None:
+        self.invoice.launchplane_email_id.sudo().next_try_at = False
+
+    def test_one_press_sends_one_email_and_only_then_says_sent(self) -> None:
+        before = self.env["mail.mail"].search_count([])
+        link = self._email_button(self.invoice)
+        self.assertEqual((self.invoice.launchplane_email_stands, self.invoice.is_move_sent), ("waiting", False))
+        (message,) = self._work()
+        self.assertEqual((message["To"], message["Reply-To"]), ("billing-first@example.test", message["From"]))
+        self.assertIn("office@launchplane.example", message["From"])
+        self.assertTrue(message["Resend-Idempotency-Key"])
+        self.assertIn(f"{self.invoice.name.replace('/', '_')}.pdf", [part.get_filename() for part in message.walk()])
+        self.assertTrue(link.endswith(f"/my/invoices/{self.invoice.id}"))
+        self.assertEqual((self.invoice.launchplane_email_stands, self.invoice.is_move_sent), ("sent", True))
+        self.assertEqual(self._work(), [])
+        self.assertEqual(self.env["mail.mail"].search_count([]), before, "Odoo's own mail must stay off.")
+
+    def test_a_refusal_or_a_missing_key_shows_on_the_paper(self) -> None:
+        agreement = self.papers["first"]["agreement"].copy()
+        unverified = SMTPDataError(550, b"Domain not verified")
+        for key, problem, words in (("", None, "no key"), ("fixture-key", unverified, "Domain not verified")):
+            for paper in (self.invoice, agreement):
+                self._email_button(paper)
+            self._work(key, problem)
+            for paper in (self.invoice, agreement):
+                with self.subTest(words=words, paper=paper.name):
+                    self.assertEqual(paper.launchplane_email_stands, "refused")
+                    self.assertIn(words, paper.launchplane_email_problem)
+            self.assertEqual((self.invoice.is_move_sent, agreement.state), (False, "draft"))
+        agreement.action_try_email_again()
+        self.assertEqual((agreement.state, len(self._work())), ("sent", 1))
+
+    def test_a_restart_or_a_broken_line_never_sends_a_second_email(self) -> None:
+        self._email_button(self.invoice)
+        tried = [self._work(problem=ConnectionError("fixture"))]
+        self.assertEqual(self._work(), [], "It waits a minute before it tries again.")
+        self._later()
+        self.invoice.launchplane_email_id.sudo().stands = "sending"
+        tried.append(self._work())
+        self.assertEqual(len({message["Resend-Idempotency-Key"] for (message,) in tried}), 1)
+        self.assertEqual(self.invoice.launchplane_email_stands, "sent")
+        self._email_button(self.invoice)
+        row = self.invoice.launchplane_email_id.sudo()
+        row.write({"stands": "sending", "started_at": emails.right_now() - timedelta(days=2)})
+        self.assertEqual((self._work(), self.invoice.launchplane_email_stands), ([], "unsure"))
+
+    def test_it_gives_up_after_a_few_tries(self) -> None:
+        self._email_button(self.invoice)
+        for _try in range(emails.MOST_TRIES):
+            self.assertEqual(len(self._work(problem=ConnectionError("fixture"))), 1)
+            self._later()
+        self.assertEqual((self.invoice.launchplane_email_stands, self._work()), ("refused", []))
+
+    def test_a_copy_shows_the_email_and_sends_nothing(self) -> None:
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "preview"}):
+            self._email_button(self.invoice)
+        self.assertEqual(
+            (self.invoice.launchplane_email_stands, self.invoice.launchplane_email_address), ("copy", "billing-first@example.test")
+        )
+        self.assertEqual((self._work(), self.invoice.is_move_sent), ([], False))
+
+    def test_nothing_goes_out_that_was_not_sent_by_hand(self) -> None:
+        before = self.env["mail.mail"].search_count([])
+        agreement = self.papers["first"]["agreement"]
+        self._sign_in("first")
+        self.assertNotIn("error", self._sign(agreement)["result"])
+        said = {"thread_model": "account.move", "thread_id": self.invoice.id}
+        words = {"body": "A question", "message_type": "comment", "subtype_xmlid": "mail.mt_comment"}
+        self.assertNotIn("error", self._call("/mail/message/post", said | {"post_data": words}))
+        self.invoice.message_post(
+            body="A reminder", message_type="comment", subtype_xmlid="mail.mt_comment", partner_ids=self.invoice.partner_id.ids
+        )
+        self.assertFalse(self.env[emails.EMAIL].search_count([]))
+        self.assertEqual((self._work(), self.env["mail.mail"].search_count([])), ([], before))
+        composer: Any = self.env["mail.compose.message"].with_context(**agreement.action_quotation_send()["context"])  # pyright: ignore[reportUnknownMemberType]
+        with TestCase.assertRaisesRegex(self, UserError, "planned for later"):
+            composer.create([{}]).action_schedule_message()
+
+    def test_a_statement_goes_out_when_the_director_sends_it_with_a_message(self) -> None:
+        new_test_user(self.env, login="billing-sender", groups="launchplane.group_director")
+        self.authenticate("billing-sender", "billing-sender")  # pyright: ignore[reportUnknownMemberType]
+        file = {"name": "January statement.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": self.invoice.id}
+        statement = self.env["ir.attachment"].create([file])
+        said = {"thread_model": "account.move", "thread_id": self.invoice.id}
+        for files, goes in (([], 0), (statement.ids, 1)):
+            words = {
+                "body": "Your statement",
+                "message_type": "comment",
+                "subtype_xmlid": "mail.mt_comment",
+                "attachment_ids": files,
+            }
+            self.assertNotIn("error", self._call("/mail/message/post", said | {"post_data": words}))
+            self.env.invalidate_all()
+            self.assertEqual(len(self._work()), goes)
+
+    def test_a_paper_goes_only_to_its_own_client(self) -> None:
+        agreement = self.papers["first"]["agreement"]
+        composer: Any = self.env["mail.compose.message"].with_context(**agreement.action_quotation_send()["context"]).create([{}])  # pyright: ignore[reportUnknownMemberType]
+        composer.partner_ids |= self.clients["second"]["partner_id"]
+        with TestCase.assertRaisesRegex(self, UserError, "can only go to"):
+            composer.action_send_mail()
+
+
+class TestKeyFiles(ClientBarCase):
+    def test_one_key_file_never_starts_the_other_kind_of_email(self) -> None:
+        self.client["partner_id"].email = "client@bikes.example"
+        self.env.company["email"] = "shop@launchplane.example"
+        with TemporaryDirectory() as folder:
+            release, billing = Path(folder) / "resend-key", Path(folder) / "billing-key"
+            billing.write_text("fixture-key")
+            with (
+                patch.object(client_email, "MAIL_KEY_FILE", release),
+                patch.object(emails, "BILLING_KEY_FILE", billing),
+                patch.object(type(self.env["ir.mail_server"]), "send_email") as send,
+            ):
+                for sender in (client_email.send_waiting_emails, *client_email.OTHER_SENDERS):
+                    sender(self.env.registry, Event())
+                send.assert_not_called()
+                self.assertEqual((client_email.read_mail_key(), client_email.read_mail_key(billing)), ("", "fixture-key"))
+                release.write_text("fixture-key")
+                client_email.send_waiting_emails(self.env.registry, Event())
+                send.assert_called_once()

@@ -6,3 +6,5 @@ access_client_invoice_lines,Client reads own invoice lines,account.move.line,lau
 access_client_payment_terms,Client reads payment plan names,account.payment.term,launchplane.group_client,r,
 access_client_currencies,Client reads currencies,res.currency,launchplane.group_client,r,
 access_client_countries,Client reads countries,res.country,launchplane.group_client,r,
+access_seller_billing_emails,Read billing emails,launchplane.billing.email,sales_team.group_sale_salesman,r,
+access_biller_billing_emails,Read billing emails,launchplane.billing.email,account.group_account_invoice,r,

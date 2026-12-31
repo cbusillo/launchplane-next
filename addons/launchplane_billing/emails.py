@@ -1,0 +1,308 @@
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+from smtplib import SMTPResponseException
+from threading import Event
+from typing import Any, Final, cast
+from uuid import uuid4
+
+from odoo import api, fields, http, models
+from odoo.addons.launchplane.client import client_address, is_client
+from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
+from odoo.exceptions import UserError
+from odoo.orm.registry import Registry
+from odoo.orm.utils import SUPERUSER_ID
+
+from launchplane.instance import is_test_copy
+
+from .billing import BILLING_PAPERS, BILLING_ROLES, is_billing_paper
+
+BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
+EMAIL: Final = "launchplane.billing.email"
+PAPER_FIELDS: Final = {"sale.order": "order_id", "account.move": "invoice_id"}
+MOST_TRIES: Final = 3
+BETWEEN_TRIES: Final = timedelta(minutes=1)
+# Resend knows a repeated email by its key for 24 hours.
+KNOWN_FOR: Final = timedelta(hours=23)
+_logger = logging.getLogger(__name__)
+
+
+def new_key(_emails: models.BaseModel) -> str:
+    return str(uuid4())
+
+
+def right_now() -> datetime:
+    return fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+
+
+class BillingEmail(models.Model):
+    _name = EMAIL
+    _description = "Billing paper sent by hand"
+    _order = "id desc"
+    _rec_name = "subject"
+
+    message_id = fields.Many2one("mail.message", required=True, readonly=True, ondelete="cascade")
+    order_id = fields.Many2one("sale.order", readonly=True, ondelete="cascade", index=True)
+    invoice_id = fields.Many2one("account.move", readonly=True, ondelete="cascade", index=True)
+    address = fields.Char("To", required=True, readonly=True)
+    sender = fields.Char("From", readonly=True)
+    subject = fields.Char(required=True, readonly=True)
+    body = fields.Html("Email", readonly=True, sanitize=False)
+    file_ids = fields.Many2many(related="message_id.attachment_ids", string="Files")
+    was_draft = fields.Boolean(readonly=True)
+    stands = fields.Selection(
+        [
+            ("waiting", "Going out"),
+            ("sending", "Going out"),
+            ("sent", "Sent"),
+            ("refused", "Not sent"),
+            ("unsure", "Not certain"),
+            ("copy", "Test copy"),
+        ],  # pyright: ignore[reportArgumentType]
+        required=True,
+        readonly=True,
+    )
+    problem = fields.Char(readonly=True)
+    key = fields.Char(required=True, readonly=True, default=new_key, groups=fields.NO_ACCESS)
+    tries = fields.Integer(readonly=True)
+    started_at = fields.Datetime(readonly=True)
+    next_try_at = fields.Datetime(readonly=True)
+    sent_at = fields.Datetime(readonly=True)
+
+    _once_per_press = models.Constraint("unique (message_id)")
+
+    def _paper(self) -> models.BaseModel:
+        return self["order_id"] or self["invoice_id"]
+
+    def _end(self, stands: str, problem: str = "") -> None:
+        self.write({"stands": stands, "problem": problem})
+        order = self["order_id"]
+        if stands == "refused" and self["was_draft"] and order["state"] == "sent":
+            order["state"] = "draft"
+        if stands != "sent":
+            told = {"type": "danger", "title": f"Not sent: {self['subject']}", "message": problem, "sticky": True}
+            self["create_uid"]._bus_send("simple_notification", told)
+
+    def action_try_again(self) -> None:
+        self.ensure_one()
+        self._paper().sudo(False).check_access("write")
+        row = self.sudo()
+        if row["stands"] != "refused":
+            raise UserError("This email is not waiting for another try.")
+        if row["was_draft"] and row["order_id"]["state"] == "draft":
+            row["order_id"]["state"] = "sent"
+        row.write(
+            {
+                "stands": "waiting",
+                "problem": False,
+                "tries": 0,
+                "next_try_at": False,
+                "key": row["key"] if row.is_known() else str(uuid4()),
+            }
+        )
+
+    @api.private
+    def is_known(self) -> bool:
+        return not self["started_at"] or right_now() - self["started_at"] < KNOWN_FOR
+
+
+def paper_field(paper: models.BaseModel) -> str:
+    return PAPER_FIELDS[paper._name]  # pyright: ignore[reportPrivateUsage]
+
+
+def context_of(records: models.BaseModel) -> dict[str, Any]:
+    return dict(cast(Any, records.env).context)
+
+
+class PaperWithEmails(models.AbstractModel):
+    _inherit = "mail.thread"
+
+    # Odoo's own mail stays off. What a Client writes on a paper reaches the Director's inbox, and nobody is emailed.
+    def _notify_get_recipients(self, message: models.BaseModel, **options: Any) -> list[dict[str, Any]]:  # noqa: ANN401 Odoo's own options
+        odoo: Any = super()
+        recipients: list[dict[str, Any]] = odoo._notify_get_recipients(message, **options)
+        if not is_billing_paper(self):
+            return recipients
+        staff = [each for each in recipients if each["uid"] and not is_client(self.env(user=each["uid"], su=False))]
+        return [each | {"notif": "inbox"} for each in staff]
+
+    def _notify_thread(self, message: models.BaseModel, **options: Any) -> list[dict[str, Any]]:  # noqa: ANN401 Odoo's own options
+        odoo: Any = super()
+        told: list[dict[str, Any]] = odoo._notify_thread(message, **options)
+        by_hand = context_of(self).get("billing_sent_by_hand") or self._is_statement(message)
+        if is_billing_paper(self) and by_hand:
+            self._email_to_client(message)
+        return told
+
+    # A statement goes out as a message with a file, written on the paper itself.
+    def _is_statement(self, message: models.BaseModel) -> bool:
+        asked: Any = http.request
+        user: Any = self.env.user
+        by_hand = asked and asked.httprequest.path == "/mail/message/post"
+        external = message["message_type"] == "comment" and not message["is_internal"] and not message["subtype_id"]["internal"]
+        return bool(by_hand and external and message["attachment_ids"] and user.has_groups(BILLING_ROLES))
+
+    def _email_to_client(self, message: models.BaseModel) -> None:
+        contact = self["partner_id"]
+        address = client_address(contact)
+        if not address:
+            raise UserError(f"This can't be sent: {contact['display_name']} can't sign in here.")
+        if (message["partner_ids"] or contact) != contact or message["outgoing_email_to"]:
+            raise UserError(f"This can only go to {contact['display_name']}. Take everyone else out of To, then send it again.")
+        name = self["display_name"]
+        shown = {"message": message["body"], "link": f"{self.get_base_url()}{self['access_url']}", "name": self["name"]}
+        pages: Any = self.env["ir.qweb"]
+        self.env[EMAIL].sudo().create(
+            [
+                {
+                    "message_id": message.ids[0],
+                    paper_field(self): self.ids[0],
+                    "address": address,
+                    "sender": self.env.company["email_formatted"],
+                    "subject": message["subject"] or f"{self.env.company['name']}: {name}",
+                    "body": pages._render("launchplane_billing.paper_email", shown),
+                    "was_draft": self.ids[0] in context_of(self).get("billing_drafts", ()),
+                    "stands": "copy" if is_test_copy() else "waiting",
+                }
+            ]
+        )
+
+
+class EmailedPaper(models.AbstractModel):
+    _name = "launchplane.billing.emailed"
+    _description = "Paper that shows what happened to its email"
+
+    launchplane_email_id = fields.Many2one(EMAIL, compute="_compute_launchplane_email", groups=BILLING_ROLES)
+    launchplane_email_stands = fields.Char(compute="_compute_launchplane_email", groups=BILLING_ROLES)
+    launchplane_email_address = fields.Char(compute="_compute_launchplane_email", groups=BILLING_ROLES)
+    launchplane_email_problem = fields.Char(compute="_compute_launchplane_email", groups=BILLING_ROLES)
+    launchplane_email_sent_at = fields.Datetime(compute="_compute_launchplane_email", groups=BILLING_ROLES)
+
+    def _compute_launchplane_email(self) -> None:
+        for paper in self:
+            email = self.env[EMAIL].search([(paper_field(self), "in", paper.ids)], limit=1)
+            paper["launchplane_email_id"] = email
+            for name in ("stands", "address", "problem", "sent_at"):
+                paper[f"launchplane_email_{name}"] = email[name]
+
+    def action_try_email_again(self) -> None:
+        self["launchplane_email_id"].action_try_again()
+
+
+class AgreementEmails(models.Model):
+    _name = "sale.order"
+    _inherit = ["sale.order", "launchplane.billing.emailed"]  # noqa: RUF012 Odoo reads it once
+
+
+class InvoiceEmails(models.Model):
+    _name = "account.move"
+    _inherit = ["account.move", "launchplane.billing.emailed"]  # noqa: RUF012 Odoo reads it once
+
+
+class Composer(models.TransientModel):
+    _inherit = "mail.compose.message"
+
+    def action_send_mail(self) -> object:
+        composer: Any = self
+        if self["model"] in BILLING_PAPERS:
+            papers = self.env[self["model"]].browse(composer._evaluate_res_ids())
+            drafts = [paper.id for paper in papers if paper["state"] == "draft"]
+            composer = composer.with_context(billing_sent_by_hand=True, billing_drafts=drafts)
+        odoo: Any = super(Composer, composer)
+        return odoo.action_send_mail()
+
+    def action_schedule_message(self) -> object:
+        if self["model"] in BILLING_PAPERS:
+            raise UserError("A billing paper goes out when you press Send. It can't be planned for later.")
+        odoo: Any = super()
+        return odoo.action_schedule_message()
+
+
+class SendOne(models.TransientModel):
+    _inherit = "account.move.send.wizard"
+
+    def action_send_and_print(self, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
+        wizard: Any = self
+        odoo: Any = super(SendOne, wizard.with_context(billing_sent_by_hand=True))
+        return odoo.action_send_and_print(**options)
+
+
+class SendInvoices(models.AbstractModel):
+    _inherit = "account.move.send"
+
+    # Odoo says SENT as soon as it has made the PDF. Here only an email that Resend took says so.
+    def _link_invoice_documents(self, invoices_data: dict[Any, Any]) -> None:
+        said = {invoice: invoice["is_move_sent"] for invoice in invoices_data}
+        odoo: Any = super()
+        odoo._link_invoice_documents(invoices_data)
+        for invoice, sent in said.items():
+            invoice["is_move_sent"] = sent
+
+
+def refusal(error: BaseException | None) -> str:
+    while error:
+        if isinstance(error, SMTPResponseException) and error.smtp_code >= 500:
+            said = error.smtp_error.decode(errors="replace") if isinstance(error.smtp_error, bytes) else str(error.smtp_error)
+            return f"Resend refused it: {said[:200]}"
+        if isinstance(error, ValueError):
+            return str(error)
+        error = error.__cause__ or error.__context__
+    return ""
+
+
+def email_in(cursor: Any, number: int) -> Any:  # noqa: ANN401 Odoo's own cursor and record
+    return api.Environment(cursor, SUPERUSER_ID, {})[EMAIL].browse([number])
+
+
+def send_one(registry: Registry, number: int, key: str) -> None:
+    with registry.cursor() as cursor:
+        row = email_in(cursor, number).exists()
+        cut_off = row["stands"] == "sending"
+        if not row or row["stands"] not in ("waiting", "sending"):
+            return
+        now = right_now()
+        if cut_off and not row.is_known():
+            row._end("unsure", "Launchplane was cut off while sending this and can't tell if it went out.")
+            return
+        if not key:
+            row._end("refused", "Launchplane has no key for sending billing emails.")
+            return
+        if client_address(row._paper()["partner_id"]) != row["address"] or row._paper()["state"] == "cancel":
+            row._end("refused", "The paper changed after you pressed Send. Send it again.")
+            return
+        row.write({"stands": "sending", "tries": row["tries"] + 1, "started_at": row["started_at"] or now})
+    with registry.cursor() as cursor:
+        row = email_in(cursor, number)
+        files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
+        headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row['key']}"}
+        once = {"message_id": f"<{row['key']}@launchplane>", "headers": headers}
+        try:
+            hand_to_resend(row.env, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
+        except Exception as error:  # noqa: BLE001
+            _logger.warning("Could not send billing email %s (%s).", number, type(error).__name__)
+            problem = refusal(error)
+            if problem and cut_off:
+                row._end("unsure", f"An earlier try was cut off, so this may have gone out. {problem}")
+            elif problem or row["tries"] >= MOST_TRIES:
+                row._end("refused", problem or "Launchplane could not reach Resend.")
+            else:
+                row.write({"stands": "waiting", "next_try_at": right_now() + BETWEEN_TRIES})
+            return
+        row.write({"stands": "sent", "problem": False, "sent_at": right_now()})
+        row["invoice_id"].write({"is_move_sent": True})
+
+
+def send_billing_emails(registry: Registry, stopped: Event) -> None:
+    if is_private_check() or EMAIL not in registry:
+        return
+    with registry.cursor() as cursor:
+        emails = api.Environment(cursor, SUPERUSER_ID, {})[EMAIL]
+        due = ["|", ("next_try_at", "=", False), ("next_try_at", "<=", right_now())]
+        waiting = emails.search([("stands", "in", ("waiting", "sending")), *due], order="id").ids
+    for number in waiting:
+        if stopped.is_set():
+            return
+        send_one(registry, number, read_mail_key(BILLING_KEY_FILE))
+
+
+OTHER_SENDERS.append(send_billing_emails)

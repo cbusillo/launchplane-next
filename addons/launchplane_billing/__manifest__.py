@@ -5,7 +5,7 @@
     "version": "20.0.1.0.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
-    "depends": ["launchplane", "sale_management", "sale_margin"],
+    "depends": ["launchplane", "sale_management", "sale_margin", "spreadsheet_dashboard"],
     "auto_install": ["launchplane"],
-    "data": ["security/roles.xml", "security/ir.access.csv", "data/billing.xml"],
+    "data": ["security/roles.xml", "security/ir.access.csv", "data/billing.xml", "views/emails.xml"],
 }
