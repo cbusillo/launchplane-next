@@ -384,6 +384,13 @@ class TestTypedAnswers(SessionLineCase):
                 self._hears("user_message", message="yes")
                 self.assertEqual(self._answers_to(paint), [None])
 
+    def test_a_question_put_without_a_question_mark_takes_the_place_of_the_one_before(self) -> None:
+        paint, sell, keep = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Keep a month of backups.")
+        self._hears("user_message", message=f"Q{sell} yes")
+        self._says(f"Q{paint}: Should I paint it?", f"**Q{keep}: Keep a month of backups.**", f"Q{sell}: answered.")
+        self._hears("user_message", message="yes")
+        self.assertEqual(self._answers_to(paint, keep), [None, "Yes"])
+
     def test_a_question_never_gets_the_number_of_a_decision_on_github_or_of_an_earlier_question(self) -> None:
         first = self._asks("Paint it?")
         records(self.env, Question).init()

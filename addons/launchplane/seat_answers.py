@@ -5,8 +5,10 @@ from typing import Literal, NamedTuple
 
 NUMBER = re.compile(r"\b(q?)(\d{1,9})[\s.:)]+")
 ASKS = re.compile(r"\?(?!\w)")
-# "Q2001: Should it ship?" or "**Q2001. Should it ship?**", where the Q may be a link.
-LABELLED = re.compile(r"(?:^|[.!?]\s)[*_\[ ]*q(\d{1,9})\]?(?:\(\S+\))?[^\w\s]*[:.](?:[^.!?\n]|[.!?](?=\w))*\?(?!\w)", re.MULTILINE)
+# "Q2001: Keep a month of backups." or "**Q2001. Should it ship?**", where the Q may be a link.
+LABELLED = re.compile(
+    r"(?:^|[.!?]\s)[-#*_\[ ]*q(\d{1,9})\]?(?:\(\S+\))?[^\w\s]*[:.](?:[^.!?\n]|[.!?](?=\w))*(\?(?!\w))?", re.MULTILINE
+)
 BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+(?=q?\d))?")
 ENDS = re.compile(r"$|[\s,;.!]")
 
@@ -24,11 +26,10 @@ def numbers_answered_in(text: str) -> list[int]:
     return [int(number) for _, number in NUMBER.findall(text)] if NUMBER.match(text) else []
 
 
-# None when the text asks nothing. Zero when it asks something, but not plainly one numbered question.
-def question_asked_in(text: str) -> int | None:
-    asked = len(ASKS.findall(text))
-    labelled = LABELLED.search(text.casefold())
-    return (int(labelled[1]) if labelled and asked == 1 else 0) if asked else None
+def questions_put_in(text: str) -> tuple[set[int], bool]:
+    lines = list(LABELLED.finditer(text.casefold()))
+    asks_more = len(ASKS.findall(text)) > sum(bool(line[2]) for line in lines)
+    return {int(line[1]) for line in lines}, asks_more
 
 
 def label_at_the_start(words: str, labels: Sequence[str]) -> tuple[str, str] | None:
