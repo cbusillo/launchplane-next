@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -298,8 +299,57 @@ def test_a_copy_refused_a_part_brings_the_old_version_back(monkeypatch: pytest.M
     result = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
     # A second server can't be made beside the first, so there is nothing left to try.
     assert (result.outcome, refused.call_count) == (Outcome.NOT_UPDATED, 1 if made_only else 3)
-    assert str(result.error).startswith(why)
+    assert str(result.error).startswith(f"{updating.COPY_REFUSED} {why}")
     assert (proxy.loaded_to(address), host.instances[web].state) == (web, InstanceState.RUNNING)
+
+
+class Crash(BaseException):
+    pass
+
+
+# A new attempt doesn't know that the last one gave up. It may go forward only while nobody could have written anything:
+# the site was never open, and what it switches to holds all that the old version's server holds.
+@pytest.mark.parametrize("part", ["create_data_set_network", "create_database"])
+@pytest.mark.parametrize("crash_at", range(8))
+def test_after_a_crash_on_the_way_back_no_update_goes_live_without_todays_data(
+    monkeypatch: pytest.MonkeyPatch, part: str, crash_at: int
+) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    mount_release_overlays(monkeypatch, proxy)
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    host, address = proxy.host, web_address_of(old.product, old.lane)
+    make, take = getattr(host, part), lanes.take_behind_back_soon
+    refused = Mock(side_effect=ContainerHostRefused("No room."))
+    monkeypatch.setattr(host, part, refused)
+    taken: list[steps.Action] = []
+
+    def crash(web_address: str, action: steps.Action, witness: Witness, *, with_logs: bool = False) -> steps.Event:
+        if refused.call_count == 3:
+            if len(taken) == crash_at:
+                raise Crash
+            taken.append(action)
+        return take(web_address, action, witness, with_logs=with_logs)
+
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    monkeypatch.setattr(lanes, "take_behind_back_soon", crash)
+    with pytest.raises(Crash) if crash_at < 7 else nullcontext():
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    opening = any(isinstance(action, steps.EditRoute) for action in taken)
+    restarted = any(isinstance(action, steps.StartDatabase) for action in taken)
+    if crash_at == 7:
+        assert proxy.loaded_to(address) == web, "The way back has no more steps than these."
+        return
+    monkeypatch.setattr(host, part, make)
+    again = Mock(side_effect=take)
+    monkeypatch.setattr(lanes, "take_behind_back_soon", again)
+    result = lanes.move_with_backup(target, GENERATION, 2, first(), backup=(1, Mock()), writes=writes)
+    if result.outcome is Outcome.SWITCHED:
+        copied_again = any(isinstance(call.args[1], steps.CloneDataSet) for call in again.call_args_list)
+        assert not opening and (copied_again or not restarted)
+    else:
+        assert (result.outcome, proxy.loaded_to(address)) == (Outcome.NOT_UPDATED, web)
 
 
 @pytest.mark.parametrize("whose", ["the version that was serving", "another update", "a switched update"])

@@ -6,6 +6,8 @@ from functools import partial
 import pytest
 from playwright.sync_api import Browser, Page, expect
 
+from launchplane.docker_answers import NO_PRIVATE_NETWORK
+from launchplane.updating import COPY_REFUSED
 from tests.bed import (
     LAUNCHPLANE_URL,
     ask,
@@ -17,6 +19,7 @@ from tests.bed import (
     on_control,
     on_scratch,
     request_ended,
+    request_loop,
 )
 from tests.test_bed_planned_release import NEW, OLD, SAYS, Site, in_worker
 from tests.test_bed_stuck_site import SECOND, SitePage, begun, in_database, optional_bed_fixture, web_of
@@ -63,11 +66,6 @@ def refused_part(site: Site, part: str) -> Generator[None]:
 
 def finished(number: int) -> bool:
     return ask(f"/requests/{number}")[1]["stands"] not in ("waiting", "working")
-
-
-def ends_while_seen(site: Site, number: int, answers: set[str]) -> bool:
-    answers.add(site.answers)
-    return finished(number)
 
 
 def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Site, browser: Browser) -> None:
@@ -149,22 +147,25 @@ def go_back(site: Site, page: Page) -> None:
     # the copy after the site closed, the version that ran opens again by itself.
     known = {update, back}
     for turned_away, why, closes in (
-        (no_free_networks(), "no private network left", False),
-        (refused_part(site, "create_data_set_network"), "The bed refused host.create_data_set_network", True),
-        (refused_part(site, "create_database"), "The bed refused host.create_database", True),
+        (no_free_networks(), NO_PRIVATE_NETWORK, False),
+        (refused_part(site, "create_data_set_network"), COPY_REFUSED, True),
+        (refused_part(site, "create_database"), COPY_REFUSED, True),
     ):
         open_row()
-        row.get_by_role("button", name="Start hotfix").click(timeout=90_000)
+        row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
         window.get_by_role("textbox").fill("Fix the checkout again.")
-        with turned_away:
+        with turned_away, request_loop(lambda: site.answers) as visits:
             window.get_by_role("button", name="Start").click()
-            refused, answers = begun(site, known), set[str]()
-            watch(partial(ends_while_seen, site, refused, answers), 300)
+            refused = begun(site, known)
+            watch(partial(finished, refused), 300)
         known.add(refused)
         ended = request_ended(refused)
         assert ended["stands"] == "failed", ended
         assert why in ended["error"], ended
-        assert (answers == {SAYS[OLD]}) is not closes, answers
-        assert site.answers == SAYS[OLD], "The version that ran is open."
+        assert (set(visits.answers), site.answers) == ({SAYS[OLD]}, SAYS[OLD])
+        assert bool(visits.failures) is closes, visits.failures
+        assert visits.longest_outage < 120, "The version that ran opens again within two minutes."
         watch(is_up, 120)
+        open_row()
+        expect(row).to_contain_text(why, timeout=60_000)
     assert not loads, "Home had to be loaded again."

@@ -23,7 +23,7 @@ from psycopg2.errors import QueryCanceled
 
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.down_alert import confirm_outcome, eastern_time, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, background_service_container_of, is_test_copy, web_address_of
@@ -35,7 +35,7 @@ from launchplane.running import InstanceAnswer, LaneAnswer, WebAddressJudged
 from launchplane.steps import PREVIOUS_CHECK_PROBLEM
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.telling import CHECK_SAVED_FIELDS
-from launchplane.updating import FAILED_TO_REOPEN
+from launchplane.updating import COPY_REFUSED, FAILED_TO_REOPEN
 
 from . import inventory
 from .assistant_waits import product_waits
@@ -802,6 +802,8 @@ def recovery_failure_reason(move: MoveRequest, target: str, previous: str) -> st
             else problem or f"The {attempted} didn't finish."
         )
         return f"{failed} The {previous or 'previous version'} still has an earlier problem."
+    if plain := next((said for said in (NO_PRIVATE_NETWORK, COPY_REFUSED) if said in error), None):
+        return plain
     match answer.get("outcome"):
         case MoveOutcome.PUBLIC_CHECK_FAILED:
             return f"The {target or 'requested version'} failed the public check."

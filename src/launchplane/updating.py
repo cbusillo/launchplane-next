@@ -21,6 +21,7 @@ KEPT: Final = (
     "Nothing was switched, and the lane serves from its own data again. What was copied is kept offline, and asking "
     "again makes a new copy."
 )
+COPY_REFUSED: Final = "The server refused a part of the new copy."
 NOT_FINISHED: Final = (
     "An earlier attempt of this request put the site in maintenance and did not finish, so whether its update "
     "ran is not known and its copy is not used."

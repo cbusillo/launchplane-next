@@ -2260,7 +2260,7 @@ class Lanes:
                 raise
             if self.makes_an_undecided_copy(web_address, action, witness):
                 time.sleep(SECONDS_BETWEEN_REFUSALS)
-                return steps.PartRefused(web_address, str(error))
+                return steps.PartRefused(web_address, f"{updating.COPY_REFUSED} {error}")
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
     def connect_live(self, lane: Lane | None, container: str, *, private: bool = False) -> str | None:
