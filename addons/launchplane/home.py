@@ -73,6 +73,8 @@ PUBLIC_CHECK_INTERVAL = 30
 CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
+NEEDS_YOU = "Needs you. Open the site."
+NEEDS_AGENT = "Needs an agent."
 PAUSED_CHECK = "Production is intentionally paused."
 WORK_UNDER_WAY = "Update or maintenance."
 SHOWS_BACK_SOON = "Back soon page."
@@ -141,6 +143,8 @@ class ManagedTarget(Target):
 @dataclass(frozen=True)
 class ManagedCheck(Result):
     generation: str | None = None
+    # Set only while a release behind Back soon waits for a person.
+    back_soon_since: datetime | None = None
 
 
 def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
@@ -189,14 +193,14 @@ def checked_live_sites(env: api.Environment) -> set[int]:
     return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
 
 
-# None for a planned pause or an update, which says nothing about the worker.
+# None for a planned pause, an update or a site that waits for a person, which says nothing about the worker.
 def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
     at = row.observed if row else None
     if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
         return False
     if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
         return True
-    return False if check_unread(row.reason) else None
+    return False if check_unread(row.reason) and row.reason not in (NEEDS_YOU, NEEDS_AGENT) else None
 
 
 def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
@@ -434,7 +438,14 @@ def deliver_production_notice(
         reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
     message = production_notice(
-        product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
+        product.display_name,
+        result.outcome,
+        since,
+        datetime.now(UTC),
+        reason=reason,
+        title=title,
+        down_for=down_for,
+        back_soon_since=result.back_soon_since if isinstance(result, ManagedCheck) else None,
     )
     if managed and result.reason == JOBS_OFF:
         message = f"{product.display_name} is up, but scheduled jobs are off."
@@ -628,10 +639,12 @@ def managed_check(
     if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
-    if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
+    stuck = waiting and not address_down(check)
+    # A release runs under Testing's server. When production has its own, it shows only Back soon, as for a planned pause.
+    if not lane.a_move_is_at_work and (check.paused or (lane.in_maintenance and not stuck)):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
-    if waiting and not address_down(check):
-        return ManagedCheck(Outcome.STUCK, waiting, check.at)
+    if stuck:
+        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:
@@ -675,11 +688,11 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
     )
     for move in waiting:
         if release_can_retry(move):
-            reason = "Needs you. Open the site."
+            reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
-            reason = "Needs an agent."
+            reason = NEEDS_AGENT
         else:
-            reason = "Needs you. Open the site."
+            reason = NEEDS_YOU
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}

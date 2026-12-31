@@ -780,11 +780,22 @@ class TestHome(TransactionCase):
 
     def test_a_waiting_release_behind_back_soon_keeps_the_directors_next_action(self) -> None:
         now = datetime.now(UTC)
-        lane = MagicMock(a_move_is_at_work=True, in_maintenance=True)
         page = MagicMock(answers=False, shows_back_soon_page=True)
-        check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
-        waiting = home.managed_check(MagicMock(), check, 1, now, waiting="Open production.")
-        self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
+        # Production's own server doesn't see a release that runs under Testing's.
+        closed = now - timedelta(minutes=3)
+        for seen in (True, False):
+            lane = MagicMock(a_move_is_at_work=seen, in_maintenance=True, in_maintenance_since=closed)
+            check = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
+            waiting = home.managed_check(MagicMock(), check, 1, now, waiting=home.NEEDS_YOU)
+            self.assertEqual((waiting.reason, waiting.back_soon_since), (home.NEEDS_YOU, closed))
+            self.assertTrue(home.check_unread(waiting.reason))
+            self.assertEqual(home.combined_check(waiting, Result(Outcome.STUCK, at=now)), waiting)
+        # Closed with nobody to wait for is a pause on purpose, or a release under Testing's server. Both stay quiet.
+        for on_purpose in (check, replace(check, paused=True)):
+            waits = home.NEEDS_YOU if on_purpose.paused else ""
+            paused = home.managed_check(MagicMock(), on_purpose, 1, now, waiting=waits)
+            self.assertEqual(paused.reason, home.PAUSED_CHECK)
+            self.assertFalse(home.check_unread(paused.reason))
 
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
@@ -990,6 +1001,8 @@ class TestHome(TransactionCase):
             (paused, Result(Outcome.STUCK, home.LANE_UNVERIFIED, at=now), True),
             (paused, paused, False),
             (paused, updating, False),
+            (paused, Result(Outcome.STUCK, home.NEEDS_YOU, at=now), False),
+            (paused, Result(Outcome.STUCK, home.NEEDS_AGENT, at=now), False),
         ):
             with self.subTest(one=one.reason or one.outcome, other=other.reason):
                 records(self.env, home.PublicCheck).search([]).unlink()
@@ -1111,15 +1124,28 @@ class TestHome(TransactionCase):
             site("Switched fixture", **committed): failed_releases.UNKNOWN,
             site("Unchecked fixture", None): failed_releases.UNKNOWN,
             site("Jobs fixture", **jobs_off, **committed): failed_releases.JOBS_OFF,
-            site("Overtaken fixture"): failed_releases.LATER,
         }
+        site("Overtaken fixture")
+        # Neither a later release that went back nor new keys replaced the failed one, so it still reports.
+        expected |= {site(name): failed_releases.EARLIER for name in ("Went back fixture", "New keys fixture")}
         products = {str(row["display_name"]): row for row in records(self.env, Product).search([])}
         overtaken = next(product for name, product in products.items() if name.startswith("Overtaken"))
         self._move(overtaken, release_verdict=Verdict.COMMITTED)
+        older_keys = self._move(self._product("Older keys")).id
+        laters: dict[str, dict[str, Any]] = {
+            "Went back fixture": {"stands": "failed", "failure_notified": True},
+            "New keys fixture": {"settings_source_id": older_keys},
+        }
+        for name, later in laters.items():
+            product = records(self.env, Product).search([("name", "=", name)])
+            self._move(product, release_verdict=Verdict.COMMITTED, **later)
         prelaunch = next(product for name, product in products.items() if name.startswith("Unchecked"))
         prelaunch.production_use = reports.PRELAUNCH
         late: dict[str, Any] = {"stands": "waiting", "ended_at": False, "waiting_for": "Release window", "waiting_since": ended}
         unstarted = site("Late fixture", **late, error=f"{LATE} Updates were paused.")
+        passed_over = site("Passed over fixture", **late, error=f"{LATE} Updates were paused.")
+        newer = records(self.env, Product).search([("name", "=", "Passed over fixture")])
+        self._move(newer, release_verdict=Verdict.COMMITTED)
         site("Cancelled fixture", stands="cancelled", cancel_asked_at=ended)
         site("Keys fixture", settings_source_id=self._move(self._product("Keys source")).id)
         again = self._move(self._product("Queued source"))
@@ -1155,6 +1181,7 @@ class TestHome(TransactionCase):
             [
                 *(f"{name}'s release failed. {runs}" for name, runs in expected.items()),
                 f"{unstarted}'s release didn't start. Updates were paused. {failed_releases.EARLIER}",
+                f"{passed_over}'s release didn't start. Updates were paused. {failed_releases.LATER}",
             ],
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
