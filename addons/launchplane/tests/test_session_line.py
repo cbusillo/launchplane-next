@@ -325,39 +325,59 @@ class TestTypedAnswers(SessionLineCase):
                 self.assertIn(effect, self._shown()[-1][1])
                 self.assertEqual(not records(self.env, Question).browse(older)["replaced_by_id"], in_force)
 
-    def test_a_plain_choice_answers_the_one_question_the_last_answer_named(self) -> None:
-        paint = self._asks("Paint it?")
-        self._hears("turn_complete", assistant_message=f"Should I paint it? That's Q{paint}. I recommend yes.")
-        self._hears("user_message", message="Yes.")
-        self.assertEqual(self._answers_to(paint), ["Yes"])
-        self.assertIn(f"Settled in the terminal: Q{paint}, Yes.", self._shown()[-1][1])
+    def _says(self, *answers: str) -> None:
+        for answer in answers:
+            self._hears("turn_complete", assistant_message=answer)
+
+    def test_a_plain_choice_answers_the_question_just_asked_through_ten_quiet_answers_and_a_reconnect(self) -> None:
+        forms = {"a colon": "Q%s: Should I paint it?", "the usual form": "Ready.\n\n**Q%s. Should I paint it?**\n\nI recommend yes."}
+        forms["a link"] = "**[Q%s](https://example.com/1): Should v3.5 go out?**"
+        for name, ask in forms.items():
+            with self.subTest(form=name):
+                paint = self._asks("Paint it?")
+                self._says(ask % paint)
+                for check in range(10):
+                    self._hears("user_message", message='<cross-session-message from="x">\nIt is done.\n</cross-session-message>')
+                    self._says(f"Check {check}: all is well. Q{paint} is still open.")
+                self.assertTrue(self._begins("first", connection="again"))
+                self._hears("user_message", connection="again", message="Yes.")
+                self.assertTrue(self._begins("first"))
+                self.assertEqual(self._answers_to(paint), ["Yes"])
+                self.assertIn(f"Settled in the terminal: Q{paint}, Yes.", self._shown()[-1][1])
 
     def test_a_plain_choice_settles_nothing_when_it_could_mean_something_else(self) -> None:
         paint, sell = self._asks("Paint it?"), self._asks("Sell it?")
-        asks = ("turn_complete", {"assistant_message": f"Q{paint} waits for you."})
-        both = ("turn_complete", {"assistant_message": f"Q{paint} and Q{sell} wait for you."})
-        no_number = ("turn_complete", {"assistant_message": "Shall I go on?"})
-        typed = ("user_message", {"message": "Wait a moment."})
-        told = ("user_message", {"message": '<cross-session-message from="x">\nHello\n</cross-session-message>'})
-        notice = ("notice", {"message": "Waiting for permission."})
-        for name, events, words in (
-            ("two questions", [both], "yes"),
-            ("no number", [asks, no_number], "yes"),
-            ("another line", [asks, typed], "yes"),
-            ("another session", [asks, told], "yes"),
-            ("a notice", [asks, notice], "yes"),
-            ("more words", [asks], "yes, but wait"),
-            ("a question", [asks], "yes?"),
-        ):
-            with self.subTest(between=name):
-                for kind, more in events:
-                    self._hears(kind, **more)
+        ask = f"Q{paint}: Should I paint it?"
+        cases: dict[str, tuple[list[str], str]] = {
+            "a question beside an open one": ([f"The bars are ready, do they look right? Q{paint} is still open."], "yes"),
+            "a question after an open one": ([f"Still open: Q{paint}. Do the bars look right?"], "yes"),
+            "a question about an open one": ([f"Shall I drop Q{paint}?"], "yes"),
+            "a report": ([f"Q{paint} is still open."], "yes"),
+            "two questions": ([f"{ask} Q{sell}: Should I sell it?"], "yes"),
+            "two in one": ([f"Yes to both Q{paint} and Q{sell}?"], "yes"),
+            "another question in the same answer": ([f"{ask} And do the bars look right?"], "yes"),
+            "another question later": ([ask, "Do the bars look right?"], "yes"),
+            "more words": ([ask], "yes, but wait"),
+            "a question back": ([ask], "yes?"),
+        }
+        for name, (answers, words) in cases.items():
+            with self.subTest(name):
+                self._says(*answers)
                 self._hears("user_message", message=words)
                 self.assertEqual(self._answers_to(paint, sell), [None, None])
-        self._hears(asks[0], **asks[1])
-        self._writes("And the fence?")
-        self._hears("user_message", message="yes")
-        self.assertEqual(self._answers_to(paint), [None])
+        between: dict[str, Callable[[], object]] = {
+            "typed": lambda: self._hears("user_message", message="Wait a moment."),
+            "written in the chat": lambda: self._writes("And the fence?"),
+            "waiting in the terminal": lambda: self._hears("notice", message="Waiting for permission."),
+            "a lost line": self.line._say_it_was_not_copied,
+            "a new session": lambda: (self._hears("session_end"), self._begins("first")),
+        }
+        for name, happens in between.items():
+            with self.subTest(name):
+                self._says(ask)
+                happens()
+                self._hears("user_message", message="yes")
+                self.assertEqual(self._answers_to(paint), [None])
 
     def test_a_question_never_gets_the_number_of_a_decision_on_github_or_of_an_earlier_question(self) -> None:
         first = self._asks("Paint it?")

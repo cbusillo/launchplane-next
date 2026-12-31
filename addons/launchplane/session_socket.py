@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from .controllers import bearer_get, bearer_post, current, json_response
 from .people import is_seat, seat_scope
 from .requests import records
-from .session_line import TRANSCRIPT, UNCHECKED, Event, SessionLine
+from .session_line import TRANSCRIPT, Event, SessionLine
 
 _logger = logging.getLogger(__name__)
 COPY = "/agent-session/line"
@@ -100,7 +100,7 @@ class SessionSocket(Websocket):
             ).raise_for_status()
         except requests.RequestException:
             _logger.exception("A session's line could not be copied into its chat")
-            self.with_line(lambda line: line._show(UNCHECKED))
+            self.with_line(lambda line: line._say_it_was_not_copied())
 
     def listen(self, line: SessionLine) -> None:
         bus: Any = line.env["bus.bus"].sudo()

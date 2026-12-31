@@ -16,7 +16,7 @@ from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
 from .requests import records
-from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_named_in
+from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, question_asked_in
 
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
@@ -94,7 +94,7 @@ class SessionLine(models.Model):
     just_asked_id = fields.Many2one(
         "launchplane.question",
         ondelete="set null",
-        help="The one open question the last finished answer named, until anything follows it.",
+        help="The one question the session last asked, until it asks something else or the Director writes.",
     )
 
     _one_for_each_seat = models.UniqueIndex("(seat_id, scope)")
@@ -130,6 +130,7 @@ class SessionLine(models.Model):
         by_an_agent = was_started_by_an_agent(hello)
         if self._is_held_by_another(hello.session_id) or (by_an_agent and not is_test_copy()):
             return False
+        is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
         self.write(
             {
                 "session": hello.session_id,
@@ -138,7 +139,7 @@ class SessionLine(models.Model):
                 "heard_at": now(),
                 "takes_messages": "reply" in hello.capabilities,
                 "is_an_agents_trial": by_an_agent,
-                "just_asked_id": False,
+                "just_asked_id": self["just_asked_id"].id if is_the_same else False,
             }
         )
         return True
@@ -157,12 +158,14 @@ class SessionLine(models.Model):
         )
 
     def _copy(self, event: Event) -> None:
-        is_an_answer = event.type == "turn_complete"
         if event.type == "user_message":
             self._copy_what_was_typed(event)
-        elif text := event.assistant_message if is_an_answer else event.message:
+        elif text := event.assistant_message if event.type == "turn_complete" else event.message:
             self._show(without_secrets(text))
-        self["just_asked_id"] = is_an_answer and self._only_question_named_in(event.assistant_message or "")
+        if event.type == "notice":
+            self["just_asked_id"] = False
+        elif event.type == "turn_complete" and (asked := question_asked_in(event.assistant_message or "")) is not None:
+            self["just_asked_id"] = self._own_open_question(asked)
 
     # The client reports a message from another session as typed too.
     def _copy_what_was_typed(self, event: Event) -> None:
@@ -172,11 +175,11 @@ class SessionLine(models.Model):
         # noinspection PyProtectedMember
         body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
         self._show(without_secrets(text), before=body, after=self._settle_what_was_typed(text), is_new=False)
+        self["just_asked_id"] = False
 
-    def _only_question_named_in(self, text: str) -> Question:
-        named: Any = [("id", "in", list(questions_named_in(text))), ("create_uid", "=", self["seat_id"].id)]
-        still_open = records(self.env, Question).sudo().search(named).filtered(lambda row: not self._why_closed(row))
-        return still_open if len(still_open) == 1 else still_open.browse()
+    def _own_open_question(self, number: int) -> Question:
+        question = records(self.env, Question).sudo().search([("id", "=", number)])
+        return question if question and not self._why_closed(question) else question.browse()
 
     def _answers_typed_in(self, text: str) -> list[Answer]:
         questions = records(self.env, Question).sudo()
@@ -244,10 +247,14 @@ class SessionLine(models.Model):
         return Markup('<div>%s <a href="/odoo/%s/%s" target="_blank">%s</a></div>') % (told, path, question.ids[0], name)
 
     def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
-        self["just_asked_id"] = False
         body = before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after
         # noinspection PyProtectedMember
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
+
+    # What was lost may be the Director's, so their next plain choice may answer something else.
+    def _say_it_was_not_copied(self) -> None:
+        self["just_asked_id"] = False
+        self._show(UNCHECKED)
 
     def _next_message(self, connection: str) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:

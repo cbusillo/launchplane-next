@@ -4,7 +4,9 @@ from collections.abc import Mapping, Sequence
 from typing import Literal, NamedTuple
 
 NUMBER = re.compile(r"\b(q?)(\d{1,9})[\s.:)]+")
-NAMED = re.compile(r"\bq(\d{1,9})\b")
+ASKS = re.compile(r"\?(?!\w)")
+# "Q2001: Should it ship?" or "**Q2001. Should it ship?**", where the Q may be a link.
+LABELLED = re.compile(r"(?:^|[.!?]\s)[^\w\n]*q(\d{1,9})\]?(?:\(\S+\))?[^\w\s]*[:.](?:[^.!?\n]|[.!?](?=\w))*\?", re.MULTILINE)
 BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+(?=q?\d))?")
 ENDS = re.compile(r"$|[\s,;.!]")
 
@@ -22,8 +24,11 @@ def numbers_answered_in(text: str) -> list[int]:
     return [int(number) for _, number in NUMBER.findall(text)] if NUMBER.match(text) else []
 
 
-def questions_named_in(text: str) -> set[int]:
-    return {int(number) for number in NAMED.findall(text.casefold())}
+# None when the text asks nothing. Zero when it asks something, but not plainly one numbered question.
+def question_asked_in(text: str) -> int | None:
+    asked = len(ASKS.findall(text))
+    labelled = LABELLED.search(text.casefold())
+    return (int(labelled[1]) if labelled and asked == 1 else 0) if asked else None
 
 
 def label_at_the_start(words: str, labels: Sequence[str]) -> tuple[str, str] | None:
