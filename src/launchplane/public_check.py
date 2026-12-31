@@ -194,7 +194,7 @@ async def check_product(visitor: ClientSession, target: Target, slots: asyncio.S
             # The first name already proves the app's health, so this one only has to lead to the site.
             second = Target(f"https://{target.second_name}", "/")
             checks.append(check_name(visitor, second, urlsplit(target.address).hostname))
-        return await asyncio.gather(*checks)
+        return list(await asyncio.gather(*checks))
 
 
 def worst_answer(target: Target, answers: Sequence[Result]) -> Result:
