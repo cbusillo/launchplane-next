@@ -162,8 +162,7 @@ def whose_turn(
     replaced: bool = False,
     retracted: int | None = None,
 ) -> Turns:
-    # A retracted answer asks him again, as a new reading does.
-    director, reply, reading = director or 0, reply or 0, max(reading or 0, retracted or 0)
+    director, reply, reading, retracted = director or 0, reply or 0, reading or 0, retracted or 0
     if replaced:
         # He can't confirm a reading here any more, but the seat did respond.
         reply, reading = max(reply, reading), 0
@@ -174,9 +173,10 @@ def whose_turn(
         if reading > max(settled, director):
             return Turns("you", reading, max(settled, director))
         return Turns("answered" if answered else "withdrawn", settled, max(settled, director))
-    if director > max(reply, reading):
+    # A retracted answer asks him again with the choices, not with a reading from before.
+    if director > max(reply, reading, retracted):
         return Turns("seat", director, director)
-    return Turns("you", max(reply, reading), director)
+    return Turns("you", max(reply, reading, retracted), max(director, retracted))
 
 
 # Message ids order the conversation: a decision and a seat's reading each log a line. The last columns say
@@ -730,7 +730,9 @@ class Question(models.Model):
         if not reading:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
-        replaces = bool(reading["replaces"]) or not self["older_id"]
+        # Once he has retracted the older answer, a seat no longer says whether a reading replaces it.
+        gone = self["replaces_id"].sudo()["retracted_message_id"].id or 0
+        replaces = bool(reading["replaces"]) or (not self["older_id"] and reading["message_id"].id > gone)
         records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=replaces)  # pyright: ignore[reportPrivateUsage]
         self._tell_the_session(str(reading.reading))
         return True
@@ -892,6 +894,9 @@ class Decision(models.Model):
     # What is in force now where this decision was, leaving out what the asking question's own answer replaced.
     def _standing(self, asking: Question) -> Self:
         latest = self.browse(self["question_id"]["current_id"].ids)
+        if not latest and self["question_id"]["replaces_id"]:
+            # He retracted it, so what it had been asked about stands in its place again.
+            return self.browse(self["question_id"]["replaces_id"].ids)._standing(asking)
         newer = latest._replacement()
         if newer and newer["question_id"] != asking:
             return newer._standing(asking)
@@ -915,7 +920,8 @@ class Decision(models.Model):
         }
 
     def _describe(self) -> dict[str, object]:
-        question, overturned = self["question_id"], self["overturned_id"]
+        question = self["question_id"]
+        overturned = self["overturned_id"].filtered_domain([("state", "=", "decided")])
         replaced = overturned or self["predecessor_id"]
         why = question["replaces_why"] if overturned else None
         return {
