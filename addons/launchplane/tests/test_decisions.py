@@ -635,6 +635,11 @@ class TestDecisions(TransactionCase):
         self.assertEqual(talk.xpath("//a/@href"), ["https://seats.example.test"])
         self.assertEqual(talk.xpath("//code/text()"), ["that"])
 
+    def test_a_question_that_is_not_saved_yet_can_be_shown(self) -> None:
+        draft = self.questions.with_user(self.director).new(self._question_values())
+        shown = [draft[name] for name in ("number", "source", "waiting_on", "conversation", "brief", "older_note")]
+        self.assertEqual((shown[0], shown[2]), (False, "you"))
+
     def test_a_question_is_found_by_its_number_and_sorted_by_it(self) -> None:
         self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
             "SELECT setval('launchplane_question_id_seq', GREATEST(last_value, 9999)) FROM launchplane_question_id_seq"

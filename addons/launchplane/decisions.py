@@ -349,7 +349,7 @@ class Question(models.Model):
         clocks = [turn.clock for turn in turns.values() if turn.clock]
         dates = {message.id: message["date"] for message in self.env["mail.message"].sudo().browse(clocks)}
         for question in self:
-            turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None, None)
+            turn = turns.get(question.ids[0] if question.ids else 0) or whose_turn(None, None, None, None, None)
             waiting = [] if question["replaced_by_id"] else question._decisions("proposed")
             readings = [row for row in waiting if row["message_id"].id > turn.floor]
             question.waiting_on = turn.waiting_on
@@ -362,7 +362,7 @@ class Question(models.Model):
 
     def _compute_number(self) -> None:
         for question in self:
-            question.number = f"Q{question.ids[0]}" if question.ids[0] else False
+            question.number = f"Q{question.ids[0]}" if question.ids else False
 
     def _number_sql(self, table: TableSQL) -> SQL:
         return SQL("'Q' || %s", table.id)
@@ -417,7 +417,7 @@ class Question(models.Model):
         for question in self:
             created = question["create_date"]
             asked = format_date(self.env, created, date_format="MMM d") if created else ""
-            number = f"Q{question.ids[0]}" if question.ids[0] else ""
+            number = str(question.number or "")
             question.source = ", ".join(filter(None, [question.sudo()["create_uid"]["name"], number, asked]))
 
     @api.depends("why", "choices", "senior", "you_do", "due", "checked")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
@@ -438,7 +438,7 @@ class Question(models.Model):
             question.conversation = Markup("").join(question._lines())
 
     def _lines(self) -> list[Markup]:
-        if not self.ids[0]:
+        if not self.ids:
             return []
         seat = self.sudo()["create_uid"]["partner_id"]
         turns = records(self.env, Turn).sudo().search([("question_id", "=", self.ids[0])])
