@@ -436,6 +436,8 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
     if serving_container(host, site.web).id != web.id:
         refuse("The legacy web container was replaced during preparation.")
     web.reload()
+    ingress.reload()
+    overlay_ip(ingress, overlay)
     if web.attrs["State"]["StartedAt"] != web_at:
         refuse("The web container restarted during the checks.")
     if cut:
