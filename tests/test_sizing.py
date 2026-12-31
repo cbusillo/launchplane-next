@@ -2,9 +2,11 @@ from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 
 import pytest
+from docker.errors import NotFound
 from pydantic import ValidationError
+from requests.exceptions import JSONDecodeError, ReadTimeout
 
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import ContainerHost, PreviewRoom
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.docker_sizing import ConfiguredLimit, UsageSample, observed_limit
 from launchplane.instance import LaneBuild
@@ -152,6 +154,40 @@ def test_a_preview_leaves_every_other_site_room_for_its_next_version() -> None:
     assert room.free == (after_reserve - 1500 - 700 - 1500) * MIB
     assert room.sites == {("shop", "testing"): 1500 * MIB}
     assert room.awake == {("shop", "preview-1"): (700 * MIB, datetime(2026, 12, 28, 10, 0, 3, 123456, tzinfo=UTC))}
+
+
+NOTHING = JSONDecodeError("Expecting value", "", 0)
+GONE = NotFound("No such container")
+
+
+def room_beside(answer: Exception, *, found: str | Exception) -> PreviewRoom:
+    host = server_with(("shop/testing", "web", True, 1000))
+    asked = Mock(attrs={"HostConfig": {}}, labels={}, status="running")
+    asked.stats.side_effect = answer
+
+    def reload() -> None:
+        if isinstance(found, Exception):
+            raise found
+        asked.status = found
+
+    asked.reload.side_effect = reload
+    with patch.object(host.client.containers, "list", return_value=[*host.client.containers.list(), asked]):
+        return host.room_for_previews()
+
+
+@pytest.mark.parametrize("found", [GONE, "removing", "exited", "dead"])
+@pytest.mark.parametrize("answer", [NOTHING, GONE])
+def test_a_container_that_ends_while_the_room_is_read_uses_none(answer: Exception, found: str | Exception) -> None:
+    assert room_beside(answer, found=found) == server_with(("shop/testing", "web", True, 1000)).room_for_previews()
+
+
+@pytest.mark.parametrize(
+    ("answer", "found"),
+    [(NOTHING, "running"), (NOTHING, "restarting"), (NOTHING, ReadTimeout("no reply")), (ReadTimeout("no reply"), GONE)],
+)
+def test_the_room_is_never_guessed_for_a_container_that_may_still_run(answer: Exception, found: str | Exception) -> None:
+    with pytest.raises(ContainerHostError, match="Reading deployment capacity"):
+        room_beside(answer, found=found)
 
 
 def test_the_room_is_unknown_while_a_site_stands_still_even_if_its_database_runs() -> None:
