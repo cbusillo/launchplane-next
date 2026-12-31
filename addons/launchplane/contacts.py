@@ -66,7 +66,7 @@ class ExternalId(models.Model):
     @api.constrains("external_id", "system_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_discord_id(self) -> None:
         for row in self:
-            if row["system_id"]["code"] == "discord" and not DISCORD_ID.fullmatch(row["external_id"]):
+            if row["system_id"]["code"] == "discord" and not DISCORD_ID.fullmatch(row["external_id"] or ""):
                 raise ValidationError(
                     self.env._(  # pyright: ignore[reportUnknownMemberType]
                         "A Discord ID is a number of 17 to 20 digits, not the user name. In Discord, turn on Developer Mode "

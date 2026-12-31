@@ -116,7 +116,7 @@ class TestContacts(TransactionCase):
 
     def test_a_discord_user_name_is_refused_with_the_way_to_find_the_id(self) -> None:
         contact = self.env["res.partner"].create({"name": "Contact fixture"})
-        for typed in ("sample.name", "@sample", DISCORD[:16], f"{DISCORD}000", f"<@{DISCORD}>"):
+        for typed in (" ", "sample.name", "@sample", DISCORD[:16], f"{DISCORD}000", f"<@{DISCORD}>"):
             with self.subTest(typed=typed), cast(TestCase, self).assertRaisesRegex(ValidationError, "not the user name"):
                 self._add_id(contact, "discord", typed)
 
@@ -160,3 +160,23 @@ class TestContacts(TransactionCase):
         with cast(TestCase, self).assertRaises(AccessError):
             entry.with_user(client).read(["external_id"])
         self.assertEqual(entry.with_user(staff).read(["external_id"])[0]["external_id"], DISCORD)
+
+    def test_a_contact_never_tells_a_client_its_ids_whichever_call_they_make(self) -> None:
+        director = self._user("calls.director", "base.group_system", "launchplane.group_director")
+        client = self._user("calls.client", "launchplane.group_client")
+        contact = client["partner_id"]
+        self._add_id(contact, "discord", DISCORD)
+        calls: dict[str, tuple[object, ...]] = {
+            "get_external_id_record": ("discord",),
+            "get_external_system_id": ("discord",),
+            "get_external_url": ("discord", "profile", "default"),
+            "search_by_external_id": ("discord", DISCORD),
+            "map_by_external_id": ("discord", [DISCORD]),
+            "domain_by_external_id": ("discord", DISCORD),
+            "domain_by_external_ids": ("discord", [DISCORD]),
+        }
+        for name, arguments in calls.items():
+            with self.subTest(call=name):
+                self.assertTrue(getattr(contact.with_user(director), name)(*arguments))
+                with cast(TestCase, self).assertRaises(AccessError):
+                    getattr(contact.with_user(client), name)(*arguments)
