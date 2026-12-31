@@ -63,11 +63,18 @@ class PaperFile(models.Model):
         allowed = super()._access_domain(operation)
         if operation != "read" or self.env.su or not is_client(self.env):
             return allowed
-        own = fields.Domain.FALSE
-        for name in BILLING_PAPERS:
-            own |= fields.Domain("model", "=", name) & fields.Domain("res_id", "in", self.env[name].search([]).ids)
-        files = fields.Domain("attachment_ids", "in", self.ids) if self else fields.Domain("attachment_ids", "!=", False)
-        sent = self.env["mail.message"].sudo().search(own & fields.Domain(SENT) & files)
+        agreements, invoices = (self.env[name].search([]).ids for name in BILLING_PAPERS)
+        own = [
+            "|",
+            "&",
+            ("model", "=", "sale.order"),
+            ("res_id", "in", agreements),
+            "&",
+            ("model", "=", "account.move"),
+            ("res_id", "in", invoices),
+        ]
+        files = ("attachment_ids", "in", self.ids) if self else ("attachment_ids", "!=", False)
+        sent = self.env["mail.message"].sudo().search([*own, *SENT, files])
         return allowed | fields.Domain("id", "in", sent["attachment_ids"].ids)
 
 
