@@ -64,6 +64,7 @@ from launchplane.docker_answers import (
     GENERATION_LABEL,
     INSTANCE_LABEL,
     LANE_LABEL,
+    NO_PRIVATE_NETWORK,
     ODOO_PRIVATE_VOLUME,
     PART_LABEL,
     PRODUCT_LABEL,
@@ -849,7 +850,7 @@ class ContainerHost:
         except APIError as error:
             if "address pool" not in str(error):
                 raise
-            raise ContainerHostRefused("The server has no private network left.") from error
+            raise ContainerHostRefused(NO_PRIVATE_NETWORK) from error
 
     # Only Docker knows what its address pools still hold, so these are made and taken away again.
     def network_room(self, count: int) -> None:
