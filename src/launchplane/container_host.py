@@ -860,8 +860,7 @@ class ContainerHost:
                 for _ in range(count):
                     self.create_network(f"launchplane-room-{uuid4().hex}", {ROOM_LABEL: ""}, quiet=True)
             finally:
-                with suppress(APIError):
-                    self.clear_room_networks()
+                self.clear_room_networks()
 
     def remove_network(self, name: str) -> None:
         with suppress(NotFound):
@@ -1734,10 +1733,6 @@ class ContainerHost:
         part = "files" if files else "database"
         marks = {PART_LABEL: "files"} if files else {}
         with attempting(f"Making the {part} volume of the data set {data_set}", self.address):
-            # A copy's own network says that its data is there, so it comes later, when the site is closed. A server can be
-            # out of networks by then, so one is held for it from here, while the site is still open.
-            if copy_of is not None:
-                self.ensure_network(held_network(data_set), quiet=True)
             copy = {} if copy_of is None else {COPY_OF_LABEL: copy_of}
             labels = data_set_labels(product, lane, data_set) | marks | copy | stamp_of(generation)
             if release_copy and generation:
@@ -1749,6 +1744,10 @@ class ContainerHost:
             volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
             if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
                 raise ContainerHostRefused(f"The existing volume {name} has another owner or backing directory.")
+            # A copy's own network says that its data is there, so it comes later, when the site is closed. A server can be
+            # out of networks by then, so one is held for a release's copy from here, while the site is still open.
+            if release_copy:
+                self.ensure_network(held_network(data_set), quiet=True)
 
     def require_idle_storage(
         self, data_set: str, volumes: tuple[str, ...], *, stopped_too: bool = False, files_only: bool = False

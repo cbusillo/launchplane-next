@@ -779,12 +779,10 @@ def test_looks_that_are_cut_off_or_cannot_clean_up_never_fill_the_pool_themselve
     host = ContainerHost(docker.as_client(), "test")
     with monkeypatch.context() as broken:
         broken.setattr(RecordingNetwork, "remove", Mock(side_effect=refused_network("the network is busy")))
-        host.network_room(2)
-        left = [*docker.networks.made]
         for _ in range(3):
             with pytest.raises(ContainerHostRefused, match="busy"):
                 host.network_room(2)
-        assert [*docker.networks.made] == left, "Nothing is added to what could not be removed."
+        assert len(docker.networks.made) == 2, "Nothing is added to what could not be removed."
     host.network_room(2)
     assert not docker.networks.made, "The next look on the server clears them, whichever site it is for."
 
@@ -807,14 +805,16 @@ def test_a_copy_holds_a_network_from_before_its_site_closes_until_its_own_takes_
 
     docker.networks.create = create
     for files in (False, True):
-        host.create_data_set_volume("shop", "production", "copy", files, "live", GENERATION)
+        host.create_data_set_volume("shop", "production", "copy", files, "live", GENERATION, release_copy=True)
     assert [*docker.networks.made] == ["launchplane-held-copy"]
     with pytest.raises(ContainerHostRefused, match="no private network left"):
-        host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION)
+        host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION, release_copy=True)
+    host.create_data_set_volume("shop", "testing", "kept", False, "source", GENERATION)
+    assert [*docker.networks.made] == ["launchplane-held-copy"], "A copy nothing will run on needs none."
     host.create_data_set_network("shop", "production", "copy", GENERATION)
     assert [*docker.networks.made] == ["launchplane-data-copy"], "The last one on the server was kept for it."
     room = 2
-    host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION)
+    host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION, release_copy=True)
     host.delete_data_set(DataSet.model_construct(data_set="other", networks=(), databases=(), volumes=(), files=()))
     assert [*docker.networks.made] == ["launchplane-data-copy"], "A copy that is deleted gives its place back."
 
