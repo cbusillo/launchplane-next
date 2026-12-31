@@ -228,7 +228,8 @@ class Site(models.Model):
         number = self.ids[0]
         row = latest_public_checks(self.env, [number]).get(number)
         problem = second_name_problem(row, production_targets(self.env).get(number), copied_at(self.env) or datetime.now(UTC))
-        return f"Other address isn't working. {problem}" if problem else ""
+        name, _, reason = problem.partition(": ")
+        return f"{name} isn't working. {reason}." if problem else ""
 
     def _last_check(self) -> str:
         number = self.ids[0]

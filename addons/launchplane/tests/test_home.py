@@ -752,6 +752,7 @@ class TestHome(TransactionCase):
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
         broken: list[str] = []
         no_connection: list[str] = []
+        server = Outcome.HEALTHY
 
         def visit(url: str, *, allow_redirects: bool) -> MagicMock:
             self.assertFalse(allow_redirects)
@@ -763,7 +764,7 @@ class TestHome(TransactionCase):
             return page
 
         def serving(*_: object) -> dict[int, home.ManagedCheck]:
-            return {number: home.ManagedCheck(Outcome.HEALTHY)}
+            return {number: home.ManagedCheck(server)}
 
         def sweep(*failing: str, unread: tuple[str, ...] = ()) -> tuple[str, str]:
             broken[:] = [f"https://{name}.example.com" for name in failing]
@@ -798,6 +799,15 @@ class TestHome(TransactionCase):
                     self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
                     post.assert_called_once()
                     post.reset_mock()
+            for server, failing in ((Outcome.HEALTHY, "side"), (Outcome.HEALTHY, "side"), (Outcome.DOWN, "")):  # noqa: B007
+                sweep(failing)
+            server = Outcome.HEALTHY
+            sweep("side")
+            post.assert_called_once()
+            sweep("side")
+            self.assertEqual([call.kwargs["message"] for call in post.call_args_list], [message, message])
+            sweep()
+            post.reset_mock()
             self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
             self.assertEqual(sweep(unread=("side",)), (Outcome.HEALTHY, ""))
             self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))

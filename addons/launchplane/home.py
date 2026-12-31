@@ -541,12 +541,13 @@ def record_production_checks(
 
 
 def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck:
+    managed = replace(managed, second=public.second if public else None)
     if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
         return managed
     if not public or not fresh_observation(public.at, datetime.now(UTC)):
         return replace(managed, outcome=Outcome.STUCK, reason=managed.reason or "No public check")
     if public.outcome == Outcome.DOWN or managed.outcome == Outcome.HEALTHY:
-        return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at), second=public.second)
+        return replace(managed, outcome=public.outcome, reason=public.reason, at=min(public.at, managed.at))
     return managed
 
 
