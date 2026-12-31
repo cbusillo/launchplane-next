@@ -12,7 +12,7 @@ path = "."
 [repos.devkit]
 name = "odoo-devkit"
 repository = "cbusillo/odoo-devkit"
-ref = "b7f9106d674f26bdfc58b264a648cc29b478b326"
+ref = "d4d9a96cda1cdca46ca538ce135767198f47bcc2"
 
 [repos.shared_addons]
 name = "odoo-shared-addons"
