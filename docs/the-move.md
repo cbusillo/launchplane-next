@@ -144,7 +144,10 @@ Rehearse on a disposable host. A Live cut needs the Director's window. The
 host operator runs the preparation with the current Docker ID, the registered
 production address and the names read from the host. For a Swarm service give the service's
 name as `web`, not the name of its container, which changes. The ingress and the
-web container must already share an attachable overlay. Give every rule name
+web container must already share an attachable overlay. Only this site's
+containers and the ingress may run on it, because Launchplane's proxy takes a
+visitor's address from anything there. `stage` and `check` refuse and name any
+other. Give every rule name
 shown for this site by the ingress's existing Traefik API, including its events rule if
 it has a separate WebSocket listener. Set `"events": false` if the web listener
 handles all paths. If the old rules have different TLS settings, middleware
@@ -172,12 +175,10 @@ or path policies, the ingress operator must preserve those in the override.
 3. Run `uv run python -m launchplane.prepare_serving_route check site.json --worker-origin https://ASSIGNED-HOST`
    before handing off. Use the worker's actual HTTPS origin on port 443. The
    check requires the Launchplane instance header there and at the visitor
-   address. Recheck the ingress source if it restarts.
+   address.
 4. Before takeover, remove the same override file to undo the cut and check
-   the legacy path from outside. If the ingress address changed, recreate
-   only the Launchplane proxy, keeping its routes and gate volume. Rerun
-   preparation, the cut and both checks. Once takeover starts, leave the
-   override in place and use Launchplane's release recovery.
+   the legacy path from outside. Once takeover starts, leave the override in
+   place and use Launchplane's release recovery.
 
 ### Shut the old tool out
 

@@ -5,7 +5,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -43,7 +43,7 @@ from launchplane.adoption import (
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
-from launchplane.prepare_serving_route import Site, prepare
+from launchplane.prepare_serving_route import PreparationError, Site, prepare
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
@@ -110,7 +110,7 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, BUILD)
+        self.answer(200, self.headers.get("X-Forwarded-For", "") if self.path == "/visitor" else BUILD)
 
     def do_POST(self):
         message = self.rfile.read(int(self.headers["Content-Length"]))
@@ -667,6 +667,19 @@ class OldTool:
         self.run("rm", f"/old/routes/{name}")
         sleep(3)
 
+    def address(self) -> str:
+        self.front.reload()
+        return str(self.front.attrs["NetworkSettings"]["Networks"][INGRESS]["IPAddress"])
+
+    # A server restart hands out the overlay's addresses again, and this proxy rarely gets its own back.
+    def restart_elsewhere(self) -> None:
+        before, network = self.address(), self.host.client.networks.get(INGRESS)
+        self.front.stop()
+        network.disconnect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        network.connect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        self.front.start()
+        assert self.address() != before
+
 
 @contextmanager
 def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
@@ -704,6 +717,30 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
     finally:
         front.remove(force=True)
         client.swarm.leave(force=True)
+
+
+# Another product's container on the shared network could name any visitor it likes.
+def refuses_a_neighbor(host: ContainerHost, site: Site) -> None:
+    neighbor = host.client.containers.run(TAKEOVER_BASE, ["sleep", "infinity"], name="bakery-web", network=INGRESS, detach=True)
+    try:
+        prepare(host, site, None)
+    except PreparationError as refusal:
+        assert "bakery-web" in str(refusal), refusal
+    else:
+        raise AssertionError("The preparation accepted another product on the shared network.")
+    finally:
+        neighbor.remove(force=True)
+    assert host.find_container("launchplane-proxy") is None
+
+
+def visitor_seen(site: Website) -> str:
+    for _ in range(20):
+        with suppress(requests.RequestException):
+            answer = requests.get(f"{site.forms.origin}/visitor", headers={"Host": ADDRESS}, timeout=5, verify=False)  # noqa: S501
+            if answer.ok and INSTANCE_HEADER in answer.headers:
+                return answer.text
+        sleep(1)
+    raise AssertionError("The site did not answer through both proxies.")
 
 
 def staged_site(site: Website) -> tuple[str, Site]:
@@ -826,6 +863,7 @@ def exercise_takeover(base: str) -> None:
         override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
+            refuses_a_neighbor(host, old)
             staged = io.StringIO()
             with redirect_stdout(staged):
                 prepare(host, old, None)
@@ -862,6 +900,10 @@ def exercise_takeover(base: str) -> None:
                 site.check_forms(build, "operator")
         site.check_forms("one", "operator")
         assert not site.forms.told_failed
+        visitor = visitor_seen(site)
+        assert visitor
+        tool.restart_elsewhere()
+        assert visitor_seen(site) == visitor
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 
