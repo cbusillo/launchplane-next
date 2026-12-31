@@ -147,13 +147,17 @@ CLOSED_CALLS = [
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),
-    *(("GET", path) for path in ("/agent-session/connect?key=1", "/agent-session/connect/", "/agent-session/line")),
+    *(
+        ("GET", path)
+        for path in ("/agent-session/connect?key=1", "/agent-session/connect/", "/Agent-Session/connect", "/agent-session/line")
+    ),
     *(("POST", f"/agent-session/{call}") for call in ("connect", "line")),
 ]
 
 
-def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "") -> str:
+def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "", stays: bool = False) -> str:
     headers = {"Host": SITE, "X-Forwarded-For": caller, "Authorization": key and f"Bearer {key}", "Cookie": cookie}
+    headers |= {"Upgrade": "websocket", "Connection": "Upgrade"} if stays else {}
     named = " ".join(f"-H '{name}: {value}'" for name, value in headers.items() if value)
     return f"curl -s --path-as-is -X {method} {named} -w ' %{{http_code}}\\n' 'http://127.0.0.1:8780{path}'"
 
@@ -178,10 +182,8 @@ def test_a_seat_key_opens_the_listed_calls_from_anywhere_and_nothing_else(tmp_pa
 
 def test_a_seats_session_arrives_as_a_live_connection_and_only_with_its_key(tmp_path: Path) -> None:
     site = SEAT_ROUTE.replace("key=[$http_authorization]", "$http_upgrade $http_connection")
-    connect = call_door("GET", "/agent-session/connect", key="seat-key").replace(
-        "curl -s", "curl -s -H 'Upgrade: websocket' -H 'Connection: Upgrade'"
-    )
-    said = ask_door(tmp_path, site, "\n".join([connect, connect.replace("seat-key", "person-key")])).stdout.splitlines()
+    calls = [call_door("GET", "/agent-session/connect", key=key, stays=True) for key in ("seat-key", "person-key")]
+    said = ask_door(tmp_path, site, "\n".join(calls)).stdout.splitlines()
 
     assert said[0].endswith("websocket upgrade 200")
     assert said[1].endswith(" 403")

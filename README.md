@@ -512,6 +512,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, and `read` or `search_read` every answer. |
