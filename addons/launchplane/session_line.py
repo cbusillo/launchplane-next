@@ -35,6 +35,8 @@ NOT_COUNTED = {
     "twice": "the line answers it twice.",
     "unclear": "the line has other words too, so none of it counts.",
 }
+RECEIPTS = "event_receipts"
+ANSWERS = {"command_ack", "command_reject"}
 TRANSCRIPT = {"user_message", "turn_complete", "notice", "error"}
 
 
@@ -55,6 +57,12 @@ class Event(BaseModel):
     reason: str | None = None
     delivery_unconfirmed: bool = False
     capabilities: list[str] = []
+    client_features: list[str] = []
+    event_stream: str | None = Field(default=None, pattern=NAME)
+    event_seq: int | None = Field(default=None, ge=1, lt=2**31)
+
+    def wants_receipts(self) -> bool:
+        return RECEIPTS in self.client_features and self.event_stream is not None
 
 
 def words_typed_in(body: object) -> str:
@@ -90,6 +98,8 @@ class SessionLine(models.Model):
     connection = fields.Char()
     heard_at = fields.Datetime()
     takes_messages = fields.Boolean()
+    stream = fields.Char(help="The client run that numbers what it sends.")
+    last_stored = fields.Integer(help="The last number of that run whose line is in the chat.")
     is_an_agents_trial = fields.Boolean()
     just_asked_id = fields.Many2one(
         "launchplane.question",
@@ -141,21 +151,34 @@ class SessionLine(models.Model):
                 "is_an_agents_trial": by_an_agent,
                 "just_asked_id": self["just_asked_id"].id if is_the_same else False,
             }
+            | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
 
-    # What an earlier connection of the same session still sends is copied, since the client won't send it again.
-    # Only the connection that holds the line now can confirm a message, keep the line or end it.
-    def _hear(self, event: Event, connection: str) -> None:
+    # What an earlier connection of the same session still sends is taken too. Only the connection that holds the line now
+    # can confirm a message, keep the line or end it. Says whether the client may forget the event.
+    def _hear(self, event: Event, connection: str) -> bool:
         if (self.session, self.epoch) != (event.session_id, event.session_epoch):
-            return
+            return False
+        if self._has_stored(event):
+            return True
         if event.type in TRANSCRIPT:
             self._copy(event)
-        if self.connection != connection:
-            return
-        self.write(
-            {"heard_at": now()} | ({"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {})
-        )
+        elif event.type in ANSWERS:
+            self._settle(event, connection)
+        if self.connection == connection:
+            ended = {"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {}
+            self.write({"heard_at": now()} | ended)
+        return True
+
+    # The number is kept together with the line, so a repeat after a lost confirmation shows once.
+    def _has_stored(self, event: Event) -> bool:
+        if event.event_seq is None:
+            return False
+        if event.event_seq <= self.last_stored:
+            return True
+        self.last_stored = event.event_seq
+        return False
 
     def _copy(self, event: Event) -> None:
         if event.type == "user_message":
@@ -257,9 +280,10 @@ class SessionLine(models.Model):
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
 
     # What was lost may be the Director's, so their next plain choice may answer something else.
-    def _say_it_was_not_copied(self) -> None:
-        self["just_asked_id"] = False
-        self._show(UNCHECKED)
+    def _say_it_was_not_copied(self, event: Event) -> None:
+        if not self._has_stored(event):
+            self["just_asked_id"] = False
+            self._show(UNCHECKED)
 
     def _next_message(self, connection: str) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:

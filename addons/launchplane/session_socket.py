@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from .controllers import bearer_get, bearer_post, current, json_response
 from .people import is_seat, seat_scope
 from .requests import records
-from .session_line import TRANSCRIPT, Event, SessionLine
+from .session_line import ANSWERS, RECEIPTS, TRANSCRIPT, Event, SessionLine
 
 _logger = logging.getLogger(__name__)
 COPY = "/agent-session/line"
@@ -30,7 +30,7 @@ NO_CONVERSATION = "This Seat has no conversation here."
 
 
 class SessionSocket(Websocket):
-    # A client that was cut off sends up to 256 waiting messages at once, and counts each as delivered.
+    # A client that was cut off sends up to 256 waiting messages at once.
     RL_BURST = 1000
     _db: str
 
@@ -42,6 +42,7 @@ class SessionSocket(Websocket):
         self.on_its_way: object = None
         self.one_at_a_time = Lock()
         self.is_called = False
+        self.identity: dict[str, object] = {}
 
     # Odoo's bus calls this when the Director has written something. The same thread serves every open page.
     def send(self, payload: object, opcode: object = None) -> None:
@@ -86,21 +87,29 @@ class SessionSocket(Websocket):
         if not chat:
             self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
             return
-        self.say({"type": "hello_ack", "thread_id": chat, "features": []})
+        self.identity = {"session_id": hello.session_id, "session_epoch": hello.session_epoch}
+        self.say({"type": "hello_ack", "thread_id": chat, "features": [RECEIPTS] if hello.wants_receipts() else []})
         self.with_line(self.listen)
         self.hand_over()
 
     # Checking a line for secrets starts a program, which this process can't do without disturbing the others it serves.
-    def copy(self, event: Event) -> None:
+    def copy(self, event: Event) -> bool:
         port = str(config["http_port"])  # pyright: ignore[reportUnknownArgumentType]
         body = {"connection": self.name, "event": event.model_dump()}
         try:
-            requests.post(
+            answer = requests.post(
                 f"http://127.0.0.1:{port}{COPY}", json=body, headers={"Authorization": f"Bearer {self.key}"}, timeout=60
-            ).raise_for_status()
-        except requests.RequestException:
+            )
+            answer.raise_for_status()
+            return bool(answer.json()["copied"])
+        except requests.RequestException as problem:
             _logger.exception("A session's line could not be copied into its chat")
-            self.with_line(lambda line: line._say_it_was_not_copied())
+            # A client that waits for the confirmation sends it again. It goes on from here only on a new connection.
+            if event.event_seq is not None and not isinstance(problem, requests.HTTPError):
+                self.hang_up(CloseCode.TRY_LATER, "Launchplane can't take a line right now.")
+                return False
+            self.with_line(lambda line: line._say_it_was_not_copied(event))
+            return True
 
     def listen(self, line: SessionLine) -> None:
         bus: Any = line.env["bus.bus"].sudo()
@@ -112,15 +121,12 @@ class SessionSocket(Websocket):
         if event.type == "hello":
             self.begin(event)
             return
-        if event.type in ("command_ack", "command_reject"):
-            if event.command_id == self.on_its_way:
-                self.with_line(lambda line: line._settle(event, self.name))
-        elif event.type in TRANSCRIPT:
-            self.copy(event)
-        else:
-            self.with_line(lambda line: line._hear(event, self.name))
-            self.on_its_way = None if event.type == "heartbeat" else self.on_its_way
-        if event.type in ("command_ack", "command_reject", "heartbeat"):
+        stored = self.copy(event) if event.type in TRANSCRIPT else self.with_line(lambda line: line._hear(event, self.name))
+        if stored and event.event_seq is not None:
+            self.say({"type": "event_ack", **self.identity, "event_seq": event.event_seq})
+        if event.type == "heartbeat":
+            self.on_its_way = None
+        if event.type in ANSWERS or event.type == "heartbeat":
             self.hand_over()
 
 
@@ -168,5 +174,5 @@ class SessionController(http.Controller):
         if not (line := line_of_the_key()):
             return json_response({"error": NO_CONVERSATION}, HTTPStatus.FORBIDDEN)
         # noinspection PyProtectedMember
-        line._hear(Event.model_validate(event), connection)  # pyright: ignore[reportPrivateUsage]
-        return json_response({"copied": True})
+        copied = line._hear(Event.model_validate(event), connection)  # pyright: ignore[reportPrivateUsage]
+        return json_response({"copied": copied})
