@@ -31,6 +31,13 @@ def test_a_website_keeps_serving_with_its_own_private_values(case: str) -> None:
     print(proof, end="")  # noqa: T201
 
 
+def test_a_site_returns_to_its_earlier_build_after_a_cleanup_with_the_registry_gone() -> None:
+    try:
+        odoo_exec("worker", "/venv/bin/python", "-", "way back", TAKEOVER_BASE, given=PROBE)
+    except CalledProcessError as error:
+        pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
+
+
 def test_a_websites_own_database_change_reaches_live_data_only_after_it_worked_on_a_copy() -> None:
     assert TK.database is not None
     try:

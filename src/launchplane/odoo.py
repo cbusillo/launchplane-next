@@ -515,8 +515,6 @@ if retired_columns:
     remove_retired_columns(retired_columns, stored)
     stored = stored_columns()
 columns = {(table, name) for table, name, _kind in stored}
-if "iap.account" in env:
-    env["iap.account"].sudo().search([]).unlink()
 if ("website", "website_slide_google_app_key") in columns:
     env.cr.execute("UPDATE website SET website_slide_google_app_key = NULL WHERE website_slide_google_app_key IS NOT NULL")
 if ("payment_provider", "is_published") in columns:
@@ -533,6 +531,8 @@ CLEAR_TEST_ACCESS: Final = """\
 env["res.users.apikeys"].sudo().search([("scope", "!=", TEST_KEY)])._remove()
 if "auth.passkey.key" in env:
     env["auth.passkey.key"].sudo().search([]).unlink()
+if "iap.account" in env:
+    env["iap.account"].sudo().search([]).unlink()
 if "mail.push.device" in env:
     env["mail.push.device"].sudo().search([]).unlink()
     parameters.search([("key", "in", ["mail.web_push_vapid_private_key", "mail.web_push_vapid_public_key"])]).unlink()
