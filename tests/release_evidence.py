@@ -52,7 +52,7 @@ def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]
         raise ValueError(f"Independent collection found no cases for ordinary CI in {DNS_MODULE}.")
     return {
         HOSTED_WORKFLOW: {f"{HOSTED_JOB}{name})": cases for name, cases in hosted.items()},
-        CI_WORKFLOW: {"checks": dns},
+        CI_WORKFLOW: {"tests": dns},
     }
 
 
