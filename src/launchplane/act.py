@@ -1144,7 +1144,7 @@ class Lanes:
                 requested_rollback=requested_rollback,
                 judged_work=Work.END_MAINTENANCE if placed_data else None,
             )
-            self.finish_control_barrier(write_barrier, result, original_instance)
+            self.finish_control_barrier(target, write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, None if source_stays_closed else deferred)
         return result
 
@@ -1320,8 +1320,9 @@ class Lanes:
             raise BarrierUnproven("The switched control database could not be identified.")
         return steps.OpenControlDatabase(data.databases[0].container)
 
-    @staticmethod
-    def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
+    def finish_control_barrier(
+        self, target: LaneBuild, barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None
+    ) -> None:
         if barrier is None:
             return
         if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED and barrier.receipt() is not None:
@@ -1336,17 +1337,29 @@ class Lanes:
             earlier is None or (result.container_receiving_visitors, result.data_set) != (earlier.container, earlier.data_set)
         ):
             raise BarrierUnproven("The release did not put the earlier control build back on current data.")
-        Lanes.open_control_door(barrier, result.container_receiving_visitors, earlier, returned=returned)
+        self.open_control_door(target, barrier, result.container_receiving_visitors, earlier, returned=returned)
 
-    @staticmethod
     def open_control_door(
-        barrier: ControlWriteBarrier, serving: str | None, earlier: RunningInstance | None = None, *, returned: bool = False
+        self,
+        target: LaneBuild,
+        barrier: ControlWriteBarrier,
+        serving: str | None,
+        earlier: RunningInstance | None = None,
+        *,
+        returned: bool = False,
     ) -> None:
         if serving is not None:
             try:
                 barrier.host.prove_control_roles(serving, earlier=earlier)
             except ContainerHostError as error:
                 raise RefreshWaiting(str(error), "Control administrator") from error
+        receipt, door = barrier.receipt(), self.control_door
+        # Without this release's receipt the door is open already, and people are on the site.
+        if not returned and receipt and receipt.phase == "checked" and door and door.update_proxy:
+            door.update_proxy()
+            # The door is proven through one exact proxy, now and for the rest of the release, and that may be another one now.
+            if renewed := self.control_barrier(target, barrier.generation, backed=True):
+                barrier.door = renewed.door
         barrier.open_door(returned=returned)
 
     @contextmanager
@@ -1854,7 +1867,7 @@ class Lanes:
         witness: Witness,
     ) -> None:
         if isinstance(action, steps.OpenControlDoor):
-            self.open_control_door(barrier, action.container)
+            self.open_control_door(target, barrier, action.container)
         else:
             self.disarm_control_barrier(action, barrier, target, witness)
 
