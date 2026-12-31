@@ -8,6 +8,9 @@ from odoo.tools import file_path
 
 from launchplane.instance import SITE_LANE_VARIABLE
 
+from .controllers import current
+from .people import has_group
+
 DARK_BLUE: Final = "#193348"
 # A copy is made from the live site's data, so what it is called comes from which site it is, not from a saved setting.
 COPIES: Final = {"testing": "LP Testing", "preview": "LP Preview"}
@@ -48,6 +51,15 @@ class AppManifest(WebManifest):
                 for name, size, purpose in icons
             ],
         }
+
+    def _get_service_worker_content(self) -> str:
+        parent: Any = super()
+        # noinspection PyProtectedMember
+        worker = str(parent._get_service_worker_content())
+        # Odoo gives its part on alerts to the same people.
+        if not has_group(current.env, "base.group_user"):
+            return worker
+        return worker + Path(file_path("launchplane/static/worker/waiting_count.js")).read_text()
 
     @http.route(
         "/launchplane/app/<any('icon-180.png','icon-192.png','icon-512.png','icon-mask.png'):name>",

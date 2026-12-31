@@ -107,5 +107,6 @@
         <field name="path">launchplane-answered</field>
         <field name="context">{"search_default_answered": True, "search_default_withdrawn": True}</field>
     </record>
+    <function model="launchplane.question" name="_match_activities"/>
     <menuitem id="menu_questions" name="Questions" parent="menu_launchplane" action="action_needs_you" groups="group_director" sequence="2"/>
 </odoo>

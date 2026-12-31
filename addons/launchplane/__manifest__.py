@@ -25,11 +25,13 @@
             "launchplane/static/src/home/*",
             "launchplane/static/src/answer_box/*",
             "launchplane/static/src/client_ticket/*",
+            "launchplane/static/src/device_rings/*",
             "launchplane/static/src/key_reminders/*",
             "launchplane/static/src/lane_placement/*",
             "launchplane/static/src/recovery/*",
             "launchplane/static/src/registration/*",
             "launchplane/static/src/seat_chat/*",
+            "launchplane/static/src/waiting_count/*",
         ],
         "web.assets_frontend": [
             "launchplane/static/src/preview_entry.scss",

@@ -47,20 +47,27 @@ def local_destination(target: object) -> str:
     return HOME if target == "/" else target
 
 
+# Home is the Director's. A Client starts on their own site.
+def start_page(env: api.Environment) -> str:
+    return client_home(env) if is_client(env) else HOME
+
+
 class ProductionLogin(AuthentikOAuthLogin):
     @http.route()
     def index(self, s_action: str | None = None, db: str | None = None, **kwargs: object) -> http.Response:
-        if os.getenv("PLATFORM_INSTANCE") == "prod" and not current.session.uid:
+        if os.getenv("PLATFORM_INSTANCE") != "prod":
+            return cast(WebRoot, super()).index(s_action=s_action, db=db, **kwargs)
+        if not current.session.uid:
             return http.Response(status=HTTPStatus.UNAUTHORIZED)
-        return cast(WebRoot, super()).index(s_action=s_action, db=db, **kwargs)
+        # A page shown at "/" itself can't ring: Odoo's alerts reach only pages under /odoo.
+        return http.Response(status=HTTPStatus.SEE_OTHER, headers={"Location": start_page(current.env(user=current.session.uid))})
 
     @http.route()
     def web_client(self, s_action: str | None = None, **kwargs: object) -> http.Response:
-        # Home is the Director's. A Client starts on their own site.
         if current.httprequest.path.rstrip("/") in STARTS and current.session.uid:
-            client = current.env(user=current.session.uid)
-            if is_client(client):
-                return http.Response(status=303, headers={"Location": client_home(client)})
+            env = current.env(user=current.session.uid)
+            if is_client(env):
+                return http.Response(status=303, headers={"Location": start_page(env)})
         return cast(WebRoot, super()).web_client(s_action=s_action, **kwargs)
 
     @http.route()

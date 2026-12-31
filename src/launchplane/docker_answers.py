@@ -223,6 +223,19 @@ class DockerImageDetails(BaseModel, extra="ignore", frozen=True):
     config: DockerImageConfig = Field(alias="Config")
 
 
+class DockerImageSummary(BaseModel, extra="ignore", frozen=True):
+    id: str = Field(alias="Id")
+    digests: list[str] | None = Field(default=None, alias="RepoDigests")
+
+
+class DockerImageMetadata(BaseModel, extra="ignore", frozen=True):
+    fetched_at: AwareDatetime = Field(alias="LastTagTime")
+
+
+class DockerImageFetch(BaseModel, extra="ignore", frozen=True):
+    metadata: DockerImageMetadata = Field(alias="Metadata")
+
+
 class DockerContainerState(BaseModel, extra="ignore", frozen=True):
     running: bool = Field(alias="Running")
     restarting: bool = Field(alias="Restarting")
@@ -245,6 +258,8 @@ class DockerSystemTime(BaseModel, extra="ignore", frozen=True):
 
 DOCKER_CONTAINER_DETAILS: Final[TypeAdapter[DockerContainerDetails]] = TypeAdapter(DockerContainerDetails)
 DOCKER_IMAGE_DETAILS: Final = TypeAdapter(DockerImageDetails)
+DOCKER_IMAGE_LIST: Final = TypeAdapter(list[DockerImageSummary])
+DOCKER_IMAGE_FETCH: Final = TypeAdapter(DockerImageFetch)
 DOCKER_SYSTEM_TIME: Final = TypeAdapter(DockerSystemTime)
 DOCKER_CONTAINER_LIST: Final = TypeAdapter(list[DockerContainerSummary])
 DOCKER_NETWORK_LIST: Final = TypeAdapter(list[DockerNetworkSummary])
