@@ -352,6 +352,8 @@ class TestTypedAnswers(SessionLineCase):
             "a question beside an open one": ([f"The bars are ready, do they look right? Q{paint} is still open."], "yes"),
             "a question after an open one": ([f"Still open: Q{paint}. Do the bars look right?"], "yes"),
             "a question about an open one": ([f"Shall I drop Q{paint}?"], "yes"),
+            "a link beside an open one": ([f"Q{paint}: https://example.com/build?id=42\nDo the bars look right?"], "yes"),
+            "a quoted question": ([f"> {ask}\n\nThat went out this morning."], "yes"),
             "a report": ([f"Q{paint} is still open."], "yes"),
             "two questions": ([f"{ask} Q{sell}: Should I sell it?"], "yes"),
             "two in one": ([f"Yes to both Q{paint} and Q{sell}?"], "yes"),

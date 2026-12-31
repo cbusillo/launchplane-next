@@ -6,7 +6,7 @@ from typing import Literal, NamedTuple
 NUMBER = re.compile(r"\b(q?)(\d{1,9})[\s.:)]+")
 ASKS = re.compile(r"\?(?!\w)")
 # "Q2001: Should it ship?" or "**Q2001. Should it ship?**", where the Q may be a link.
-LABELLED = re.compile(r"(?:^|[.!?]\s)[^\w\n]*q(\d{1,9})\]?(?:\(\S+\))?[^\w\s]*[:.](?:[^.!?\n]|[.!?](?=\w))*\?", re.MULTILINE)
+LABELLED = re.compile(r"(?:^|[.!?]\s)[*_\[ ]*q(\d{1,9})\]?(?:\(\S+\))?[^\w\s]*[:.](?:[^.!?\n]|[.!?](?=\w))*\?(?!\w)", re.MULTILINE)
 BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+(?=q?\d))?")
 ENDS = re.compile(r"$|[\s,;.!]")
 
