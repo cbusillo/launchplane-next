@@ -7,6 +7,7 @@ from odoo.exceptions import UserError
 from odoo.tools import config, format_amount  # pyright: ignore[reportUnknownVariableType]
 
 WEEKS = "launchplane_billing.uom_weeks"
+PRICED = ("discount", "price_unit", "price_total", "product_uom_id", "product_uom_qty")
 BILLING_PAPERS = ("sale.order", "account.move")
 BILLING_ROLES = "sales_team.group_sale_salesman,account.group_account_invoice"
 SENT = [("is_internal", "=", False), ("subtype_id", "!=", False), ("subtype_id.internal", "=", False)]
@@ -50,6 +51,25 @@ class PortalPaper(models.AbstractModel):
         return cast(dict[str, Any], super()._get_access_action(access_uid, **options))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
 
+# A Client signs these words, so a discount names the full price and what is left to pay.
+def price_words(lines: models.BaseModel, each: str, billed: str = "") -> str:
+    full = left = 0.0
+    for line in lines:
+        count = line["product_uom_qty"] if billed else 1
+        taxed = line["price_total"] / line["price_subtotal"] if line["price_subtotal"] else 1
+        full += line["price_unit"] * line["product_uom_qty"] * taxed / count
+        left += line["price_total"] / count
+    currency: Any = lines["currency_id"]
+    whole, rest = (format_amount(lines.env, amount, currency) for amount in (full, left))
+    if not lines or currency.compare_amounts(left, full) >= 0:
+        return f"{rest}{each}{billed}"
+    if currency.is_zero(left):
+        return f"{whole}{each}, free of charge"
+    shares = set(lines.mapped("discount"))
+    off = f"{shares.pop():g}% off" if len(shares) == 1 else "less discounts"
+    return f"{whole}{each}, {off}: {rest}{billed}"
+
+
 # Odoo shows these to everyone it counts as internal, and a Client is one of them.
 class Agreement(models.Model):
     _inherit = "sale.order"
@@ -59,17 +79,16 @@ class Agreement(models.Model):
     launchplane_price = fields.Char(compute="_compute_launchplane_price")
 
     # The total of an agreement for weekly work is one week, which reads as the whole price.
-    @api.depends("currency_id", "order_line.price_total", "order_line.product_uom_id", "order_line.product_uom_qty")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends("currency_id", *(f"order_line.{name}" for name in PRICED))  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_launchplane_price(self) -> None:
         for order in self:
             lines = order["order_line"].filtered_domain([("product_uom_qty", "!=", 0)])
             weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
-            once = sum((lines - weekly).mapped("price_total"))
-            prices = [format_amount(self.env, once, order["currency_id"])] if once or not weekly else []
+            once = lines - weekly
+            prices = [price_words(once, " once" if weekly else "")] if once or not weekly else []
             if weekly:
-                week = sum(line["price_total"] / line["product_uom_qty"] for line in weekly)
-                prices.append(f"{format_amount(self.env, week, order['currency_id'])} a week, billed once a month")
-            order["launchplane_price"] = " once, and ".join(prices)
+                prices.append(price_words(weekly, " a week", ", billed once a month"))
+            order["launchplane_price"] = ", and ".join(prices)
 
     def _find_mail_template(self) -> models.BaseModel:
         if self["state"] == "sale":
