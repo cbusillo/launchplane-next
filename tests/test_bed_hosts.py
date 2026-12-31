@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 import requests
 
+from deploy.odoo.host_access import EXCHANGE_IMAGE
 from launchplane.secret_boundary import SECRET_REMOVED
 from tests.bed import (
     CONTROL_SHELL,
@@ -241,17 +242,13 @@ def test_deploy_waits_for_the_control_data_lock() -> None:
 
 def test_renewal_pulls_the_missing_exchange_image() -> None:
     attach()
-    image = "busybox:1.37"
-    saved = f"launchplane-exchange-proof:{uuid4().hex}"
+    image = shlex.quote(EXCHANGE_IMAGE)
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
         # Stopping the timer leaves any renewal it already started running.
         on_control("systemctl start launchplane-host-renewal.service")
-        peer(f"docker tag {image} {saved}")
-        restore.callback(
-            peer, f"docker image inspect {image} >/dev/null 2>&1 || docker tag {saved} {image}; docker image rm {saved}"
-        )
+        restore.callback(peer, f"docker image inspect {image} >/dev/null 2>&1 || docker pull {image}")
         peer(f"docker image rm {image} && ! docker image inspect {image} >/dev/null 2>&1")
         on_control("systemctl start launchplane-host-renewal.service")
         renewed = json.loads(on_control(f"cat {DEPLOY}/tls/hosts/{ATTACHED}/renewal.json"))
@@ -491,7 +488,8 @@ env.cr.commit()
         name = f"history-proof-{uuid4().hex[:8]}"
         peer(
             f"docker run --pull never --detach --name {name} --network none --label launchplane.product={person['login']} "
-            f"--label launchplane.secret-variables=HISTORY_PROOF --env HISTORY_PROOF={token} busybox:1.37 sleep infinity"
+            f"--label launchplane.secret-variables=HISTORY_PROOF --env HISTORY_PROOF={token} "
+            f"{shlex.quote(EXCHANGE_IMAGE)} sleep infinity"
         )
         restore.callback(peer, f"docker rm -f {name}")
 
@@ -548,7 +546,7 @@ def stage_client_bundle(bundle: str) -> None:
 @contextmanager
 def held_docker_call(request: Callable[[str], str], caller: Callable[[str], str]) -> Generator[tuple[str, Future[str]]]:
     name = f"launchplane-tls-wait-{uuid4().hex[:12]}"
-    peer(f"docker run --detach --rm --pull never --network none --name {name} busybox:1.37 sleep 240")
+    peer(f"docker run --detach --rm --pull never --network none --name {name} {shlex.quote(EXCHANGE_IMAGE)} sleep 240")
     with ThreadPoolExecutor(max_workers=1) as watcher:
         call = watcher.submit(caller, f"({request(name)}) >/dev/null 2>&1 && echo completed || echo refused")
         try:
