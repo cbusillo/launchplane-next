@@ -286,6 +286,8 @@ The Director bills Clients with Odoo's own Sales and Invoicing. They install wit
 
 The worker sends within about a minute. The paper then says **Sent** and when, or **Not sent** and why, or that Resend didn't answer. **Try again** can't send it twice. An invoice wears Odoo's SENT only once Resend has taken the email. If the connection fails, the worker tries three times. One press never sends twice, also after a restart: Resend knows the email by its key for a day. If Launchplane was cut off longer than that, the paper says to ask the Client. On a copy nothing is sent. The paper shows the email that would have gone out, and to whom.
 
+**What an agreement says.** Give weekly work the unit **Week(s)**, with the price for one week. The email, the Client's page and the signing window then say, for example, "$120.00 a week, billed once a month". One-time work beside it is named as paid once.
+
 **Where to put things.** Send a statement as a PDF with **Send statement** on an invoice. A Client doesn't see a file attached without a message or in an internal note. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them.
 
 ## Known and not fixed
