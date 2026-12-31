@@ -27,7 +27,17 @@ from ..store import PreviewPaused, RequestStore
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestSourceEvents(HttpCase):
     def test_a_second_source_event_can_be_processed_while_housekeeping_is_blocked(self) -> None:
-        from .. import executor, home, hosts, late_releases, preview_idle, production_secrets, proxy_updates, snapshot_retention
+        from .. import (
+            client_email,
+            executor,
+            home,
+            hosts,
+            late_releases,
+            preview_idle,
+            production_secrets,
+            proxy_updates,
+            snapshot_retention,
+        )
         from ..cli import lane_worker
 
         stopped, first_seen, next_seen = Event(), Event(), Event()
@@ -67,6 +77,7 @@ class TestSourceEvents(HttpCase):
             patch.object(lane_worker.signal, "signal"),
             patch.object(executor, "running_executor", side_effect=nullcontext),
             patch.object(hosts, "discover_hosts", return_value=[]),
+            patch.object(client_email, "OTHER_SENDERS", []),
             patch.object(home, "run_public_checks") as public_checks,
             patch.object(production_secrets, "serve_private_settings") as private_settings,
             patch.object(event_intake, "run_testing_updates", side_effect=wait_for_end),
