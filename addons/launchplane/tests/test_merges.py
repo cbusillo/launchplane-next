@@ -864,7 +864,7 @@ class TestMerges(MergeFixture):
 
     def test_merge_waits_when_the_reread_is_still_unknown(self) -> None:
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
-        with patch.object(pressed_merges, "merge_host", return_value=nullcontext(self.host)):
+        with patch.object(pressed_merges, "review_host", return_value=nullcontext(self.host)):
             result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
         self.assertEqual((result.outcome, result.next_actor), ("updating", "Launchplane"))
         self.host.submit_merge.assert_not_called()

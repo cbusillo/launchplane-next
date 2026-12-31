@@ -634,6 +634,7 @@ class OpenChange:
     title: str
     body: str
     head: str
+    author: str = ""
 
 
 def merge_client(repository: str, access: Access) -> GitHub[Any]:
@@ -819,7 +820,15 @@ class MergeHost:
 
     def open_changes(self) -> list[OpenChange]:
         changes = self.read_list(f"{self.path}/pulls", state="open", per_page=100)
-        return [OpenChange(row["number"], row["title"], row["body"] or "", row["head"]["sha"]) for row in changes]
+        return [
+            OpenChange(
+                row["number"], row["title"], row["body"] or "", row["head"]["sha"], row["user"]["login"] if row["user"] else ""
+            )
+            for row in changes
+        ]
+
+    def messages(self, number: int) -> list[str]:
+        return [row["commit"]["message"] for row in self.read_list(f"{self.path}/pulls/{number}/commits", per_page=100)]
 
     def rules(self, base: str) -> None:
         target = quote(self.target, safe="")

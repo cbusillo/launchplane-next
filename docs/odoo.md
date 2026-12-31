@@ -148,6 +148,14 @@ If the numbered preview records a failed module update for that build, the merge
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Either must require pull requests and strict up-to-date checks. Classic protection must include administrators. Rulesets read this way must have an empty bypass list.
 
+#### Say a change is ready
+
+On a product whose Client is the Director, a finished change needs no press. The seat that holds the product says it is ready with `POST /lanes/<product>/changes/<number>/ready` and `{"head":"<the 40-character head it reviewed>"}`. Say it after weighing the outside review of that head. Launchplane brings the change up to date if needed and merges it once every check below passes. `GET` on the same address answers `Ready` or `Stopped`, what it waits for and who acts next. This only merges. A release still needs its own acceptance.
+
+- **Say it again** after someone pushes to the change, after a conflict, after it was closed or made a draft, or after GitHub refused the merge. Launchplane's own update from the default branch and a failed check that later passes don't need it.
+- **Renovate's patch, minor and digest updates** need nobody. Launchplane takes them up by itself. A major update, a minor one before version 1, or one with somebody else's commit waits until someone says it is ready.
+- **On a product with its own Client,** only an administrator can start a merge without that Client.
+
 #### Changes a Client would not see
 
 An administrator can merge a change without asking its Client when the whole section under `## Client test notes` is one line: `Nothing for the Client to test:` and the reason. Bare links may follow it. **Changes** says that the Client isn't asked and why. The merge still needs every other check, and Launchplane reads the notes again just before it sends the merge.

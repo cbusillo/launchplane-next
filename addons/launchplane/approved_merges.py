@@ -32,8 +32,9 @@ from .merges import (
     waiting,
 )
 from .people import AUTOMATIC
-from .pressed_merges import SETTLED, PressedMerge, merge_pressed, pressed_merges, waiting_presses
+from .pressed_merges import PressedMerge, has_ended, merge_pressed, press_updates, pressed_merges, waiting_presses
 from .reports import Product
+from .requests import records
 
 _logger = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ def bring_up_to_date(review: MergeReceipt | PressedMerge, source: Publisher) -> 
                 return changed_since_approval()
             host.update_branch(change)
     except MergeRefused as error:
-        return waiting(str(error), "Change author")
+        return Result("refused", str(error), "Change author")
     except GitHostError as error:
         return unknown(str(error))
     return waiting("Bringing the change up to date.", "Launchplane")
@@ -124,12 +125,10 @@ def continue_press(registry: Registry, number: int, source: Publisher, *, update
         press = pressed_merges(api.Environment(cursor, SUPERUSER_ID, {})).browse(number).exists()
         if (press.head, press["write_date"]) != pressed:
             return result  # Someone pressed again meanwhile, and that press still counts.
-        if result.outcome in SETTLED:
-            press.unlink()
-        else:
-            actor = "Launchplane" if result.can_retry else result.next_actor
-            if (press.merge_wait, press.merge_next_actor) != (result.reason, actor):
-                press.write({"merge_wait": result.reason, "merge_next_actor": actor})
+        actor = "Launchplane" if result.can_retry else result.next_actor
+        values = {"merge_wait": result.reason, "merge_next_actor": actor, "stopped": has_ended(result)}
+        if any(press[name] != value for name, value in values.items()):
+            press.write(values)
     return result
 
 
@@ -169,17 +168,30 @@ def merge_what_is_open(registry: Registry, reviews: list[int], presses: list[int
     return result.can_retry
 
 
+def open_presses(registry: Registry, number: int, source: Publisher) -> list[int]:
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+        product = records(env, Product).browse(number)
+        try:
+            press_updates(product, source)
+        except GitHostError as error:
+            _logger.info("Could not read the open updates of %s. %s", source.repository, error)
+        return waiting_presses(env, product).ids
+
+
 def merge_approved_changes(registry: Registry, repository: str, repository_id: int, stopped: Event) -> bool:
     try:
         with registry.cursor() as cursor:
             env = api.Environment(cursor, SUPERUSER_ID, {})
             match = publisher_for(env, repository)
             reviews = approved_reviews(env, match[0], repository_id).ids if match else []
-            presses = waiting_presses(env, match[0]).ids if match else []
         # A new version checks its worker before it serves, and must not touch a repository then.
         idle = stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
-        if not match or not (reviews or presses) or idle:
-            return bool(reviews or presses)
+        if not match or idle:
+            return bool(reviews)
+        presses = open_presses(registry, match[0].ids[0], match[1])
+        if not (reviews or presses):
+            return False
         return merge_what_is_open(registry, reviews, presses, match[1], stopped)
     except (IntegrityError, OperationalError, ProductError, ValueError) as error:
         _logger.warning("Could not merge what a Client approved in %s. Trying again. %s", repository, error)

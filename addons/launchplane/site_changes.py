@@ -259,6 +259,11 @@ def notify(message: str) -> dict[str, Any]:
     return {"type": "ir.actions.client", "tag": "display_notification", "params": done}
 
 
+# One that stopped only tells more than a fresh look when GitHub refused that same version.
+def shows_press(press: PressedMerge, head: str) -> bool:
+    return not press.stopped or (press.head == head and press.merge_wait not in READ_AGAIN)
+
+
 class SiteChange(models.TransientModel):
     _name = "launchplane.change"
     _description = "Open change of a site"
@@ -302,7 +307,8 @@ class SiteChange(models.TransientModel):
             asking = ask.head == row.head and not ask.stopped
             unasked = bool(row.unasked) and not review and not asking
             # A Client's question or answer always shows over a press.
-            press = find_press(self.env, product, number).filtered(lambda _press, shows=internal or unasked: shows)
+            press = find_press(self.env, product, number)
+            press = press if (internal or unasked) and press and shows_press(press, str(row.head)) else press.browse()
             if press:
                 row.status, row.who, waits = row._describe_merging(press, "")
                 row.detail = f"{row._say_unasked()} {waits}".strip() if unasked else waits
