@@ -80,6 +80,18 @@ def test_a_finished_release_finds_its_door_and_database_already_open(tmp_path: P
     barrier.open_door(returned=False)
 
 
+def test_a_door_that_needs_a_moment_after_opening_calls_no_person(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE)
+    barrier.reopen_database(DATABASE, returning=False)
+    late = iter([Door.FAILED, Door.FAILED])
+    barrier.door = lambda: Door.RELEASE if barrier.closed.is_file() else next(late, Door.ANSWERING)
+
+    barrier.open_door(returned=False)
+
+    assert host.sleep.call_count == 2
+
+
 def test_a_door_that_does_not_answer_after_opening_is_not_taken_for_open(tmp_path: Path) -> None:
     barrier, _ = installed(tmp_path)
     barrier.arm(DATABASE)

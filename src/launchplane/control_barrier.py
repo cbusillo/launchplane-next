@@ -18,6 +18,9 @@ from launchplane.instance import InstanceState
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
 TCP_PORTS: Final = range(1, 2**16)
+# An opened door that needs a moment, as after a restart of the server, calls no person.
+OPEN_ASKS: Final = 20
+SECONDS_BETWEEN_ASKS: Final = 2
 LOOPBACK_PORT_REQUIRED: Final = "The control proxy and its release probe must use the same loopback-only HTTPS port."
 FENCE: Final = Ask(
     "SET synchronous_commit = on; ALTER DATABASE app WITH ALLOW_CONNECTIONS false;",
@@ -219,6 +222,14 @@ class ControlWriteBarrier:
         except BarrierUnproven:
             return False
 
+    def await_open(self, is_open: Callable[[], bool]) -> bool:
+        for ask in range(OPEN_ASKS):
+            if ask:
+                self.host.sleep(SECONDS_BETWEEN_ASKS)
+            if is_open():
+                return True
+        return False
+
     def is_open(self, database: str) -> bool:
         try:
             return self.is_door_open() and self.query(database, ALLOWS_CONNECTIONS) == "t"
@@ -344,5 +355,5 @@ class ControlWriteBarrier:
                 self.closed.unlink()
             except OSError as error:
                 raise BarrierUnproven("The checked control site could not reopen the sign-in door.") from error
-            if not self.is_door_open():
+            if not self.await_open(self.is_door_open):
                 raise DoorNotOpen("The sign-in door was opened and NGINX does not yet answer that no release needs attention.")

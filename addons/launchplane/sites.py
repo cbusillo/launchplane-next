@@ -8,6 +8,7 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.http import request
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome
 from launchplane.guest_backup import GuestBackupError
 from launchplane.instance import TEST_COPY_ONLY, is_test_copy
@@ -235,6 +236,8 @@ class Site(models.Model):
         number = self.ids[0]
         target = production_targets(self.env).get(number)
         row = latest_public_checks(self.env, [number]).get(number)
+        if self["name"] == CONTROL_PRODUCT and not is_test_copy():
+            return "Up"
         if not target or not row or not same_target(row, target) or not row.observed:
             return "Not checked"
         at = recovery.eastern(row.observed).removesuffix(" ET")

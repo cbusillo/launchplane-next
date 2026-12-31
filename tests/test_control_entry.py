@@ -445,9 +445,8 @@ def test_the_proxy_is_swapped_only_behind_back_soon_and_the_door_is_proven_again
     lanes = Lanes(Mock(), Mock(), control_door=Mock(update_proxy=update))
     lanes.control_barrier = Mock(return_value=renewed)
     barrier = Mock(receipt=Mock(return_value=phase and Mock(phase=phase)))
-    outcome = Outcome.PUBLIC_CHECK_FAILED if returned else Outcome.SWITCHED
-    earlier = Mock(container="web", data_set="main")
-    result = Mock(outcome=outcome, container_receiving_visitors="web", data_set="main")
-    lanes.finish_control_barrier(Mock(), barrier, result, earlier)
+    lanes.open_control_door(Mock(), barrier, "web", returned=returned)
     assert update.called == swaps
-    (renewed if swaps else barrier).open_door.assert_called_once_with(returned=returned)
+    barrier.open_door.assert_called_once_with(returned=returned)
+    # What is asked of the door later in the release goes through the proxy that stands there now.
+    assert (barrier.door is renewed.door) == swaps

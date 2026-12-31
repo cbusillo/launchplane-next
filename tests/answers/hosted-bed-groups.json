@@ -282,6 +282,8 @@
     "tests/test_bed_self_release.py::test_an_update_that_is_cut_off_ends_by_itself[cut-after-later]",
     "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[new-proxy]",
     "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[cut-proxy]",
-    "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[bad-proxy]"
+    "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[bad-proxy]",
+    "tests/test_bed_self_release.py::test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up",
+    "tests/test_bed_self_release.py::test_an_opened_site_whose_door_never_answers_stops_for_a_person_and_is_told_down_from_outside"
   ]
 }
