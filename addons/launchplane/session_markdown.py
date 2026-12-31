@@ -1,4 +1,7 @@
+import re
 from collections.abc import Sequence
+from itertools import takewhile
+from urllib.parse import urlsplit
 
 from linkify_it import LinkifyIt  # pyright: ignore[reportMissingTypeStubs]
 from markdown_it import MarkdownIt
@@ -32,6 +35,30 @@ READER = MarkdownIt("commonmark", {"html": False, "breaks": True, "linkify": Tru
 READER.enable(["table", "strikethrough", "linkify"]).disable(["html_block", "html_inline", "image"])
 # Only a whole address becomes a link, not every word with a dot, such as a file's name.
 READER.linkify = LinkifyIt(options={"fuzzy_link": False, "fuzzy_email": False})
+
+
+def _spans(text: str) -> list[Token]:
+    return [kept for token in READER.parseInline(text) for kept in without_dead_links(token.children or [])]
+
+
+# Links, code and emphasis inside a text of its own line or paragraph. Its line breaks are left to the page.
+def inline(text: str) -> Markup:
+    return Markup(re.sub(r"<br ?/?>\n", "\n", READER.renderer.render(_spans(text), READER.options, {})))  # noqa: S704
+
+
+# Each address in the text as a button. One without words of its own is named after its site.
+def link_buttons(text: str) -> Markup:
+    spans = _spans(text)
+    buttons: list[Markup] = []
+    for at, span in enumerate(spans):
+        if span.type == "link_open":
+            address = str(span.attrGet("href"))
+            words = "".join(inside.content for inside in takewhile(lambda inside: inside.type != "link_close", spans[at + 1 :]))
+            label = f"Open {urlsplit(address).hostname or words}" if span.markup == "linkify" else words
+            buttons.append(
+                Markup('<a class="btn btn-primary" href="%s" target="_blank" rel="noreferrer noopener">%s</a>') % (address, label)
+            )
+    return Markup("").join(buttons)
 
 
 def formatted(text: str) -> Markup:

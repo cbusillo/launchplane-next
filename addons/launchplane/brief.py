@@ -3,7 +3,8 @@ from datetime import date
 from typing import Any, NamedTuple, cast
 
 from markupsafe import Markup
-from odoo.tools import plaintext2html
+
+from .session_markdown import inline, link_buttons
 
 # What fits the Director's approved example with room to spare.
 LIMITS = {
@@ -119,23 +120,26 @@ def brief_problems(values: dict[str, Any]) -> list[str]:
 
 
 def brief_html(why: str, choices: list[Choice], senior: str, you_do: str, due: date | None, checked: str) -> Markup:
-    parts = [Markup("<p>%s</p>") % why]
+    parts = [Markup("<p>%s</p>") % inline(why)]
     parts.extend(
-        Markup("<p><strong>Recommended: %s.</strong> %s %s</p>") % (choice.label, choice.reason, choice.outcome)
+        Markup("<p><strong>Recommended: %s.</strong> %s %s</p>") % (choice.label, inline(choice.reason), inline(choice.outcome))
         for choice in choices
         if choice.recommended
     )
-    others = [Markup("<em>%s.</em> %s") % (choice.label, choice.outcome) for choice in choices if not choice.recommended]
+    others = [Markup("<em>%s.</em> %s") % (choice.label, inline(choice.outcome)) for choice in choices if not choice.recommended]
     if others:
         parts.append(Markup("<p><strong>Other ways:</strong> %s</p>") % Markup(" ").join(others))
-    parts.append(Markup("<p><strong>A senior developer would say:</strong> %s</p>") % senior)
+    parts.append(Markup("<p><strong>A senior developer would say:</strong> %s</p>") % inline(senior))
     if you_do:
-        parts.append(Markup("<p><strong>You do:</strong> %s</p>") % you_do)
+        parts.append(Markup("<p><strong>You do:</strong> %s</p>") % inline(you_do))
     if due:
         parts.append(Markup("<p><strong>By when:</strong> %s</p>") % due.strftime("%b %-d, %Y"))
     if checked:
-        parts.append(
-            Markup('<div class="text-muted small">What I checked: %s</div>')
-            % plaintext2html(checked, container_tag="span", with_paragraph=False)
-        )
-    return Markup("").join(parts)
+        parts.append(Markup('<div class="text-muted small">What I checked: %s</div>') % inline(checked))
+    return Markup('<div class="text-break">%s</div>') % Markup("").join(parts)
+
+
+def to_do_html(you_do: str) -> Markup:
+    buttons = link_buttons(you_do)
+    row = Markup('<div class="d-flex flex-wrap gap-2 mt-2">%s</div>') % buttons if buttons else ""
+    return Markup('<div class="text-break"><strong>You do:</strong> %s%s</div>') % (inline(you_do), row)

@@ -17,11 +17,12 @@ from launchplane.instance import is_test_copy
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
-from .brief import brief_html, brief_problems, choices_of, tidy, words_of
+from .brief import brief_html, brief_problems, choices_of, tidy, to_do_html, words_of
 from .controllers import RoutedRequest, bearer_get, json_response
 from .people import can_work_on, has_group, is_seat, production_id
 from .reports import product_named
 from .requests import records
+from .session_markdown import inline
 
 DIRECTOR = "launchplane.group_director"
 AGENT = "launchplane.group_agent"
@@ -200,7 +201,7 @@ SELECT q.id,
 """
 
 
-def _line(text: str, meta: str, kind: str, *, mine: bool) -> Markup:
+def _line(text: str | Markup, meta: str, kind: str, *, mine: bool) -> Markup:
     if kind != "comment":
         style = "white-space: pre-wrap; overflow-wrap: anywhere"
         return Markup('<div class="text-center text-muted small my-3" style="%s">%s\n%s</div>') % (style, text, meta)
@@ -285,6 +286,8 @@ class Question(models.Model):
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
     conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=f"{DIRECTOR},{AGENT}")
     brief = fields.Html(compute="_compute_brief", sanitize=False)
+    reason = fields.Html("Why, with its links", compute="_compute_brief", sanitize=False)
+    to_do = fields.Html("What is left to do", compute="_compute_brief", sanitize=False)
     source = fields.Char(compute="_compute_source")
     mine = fields.Boolean(compute="_compute_mine", search="_search_mine", help="Whether the seat that reads this asked it.")
 
@@ -400,6 +403,8 @@ class Question(models.Model):
         for question in self:
             parts = [str(question[name] or "") for name in ("why", "senior", "you_do")]
             choices = choices_of(question["choices"])
+            question.reason = inline(parts[0])
+            question.to_do = to_do_html(parts[2]) if parts[2] else False
             question.brief = brief_html(
                 parts[0], choices, parts[1], parts[2], question["due"] or None, str(question["checked"] or "")
             )
@@ -434,7 +439,8 @@ class Question(models.Model):
             who = str(message["author_id"]["name"]) if is_seat(self.env) or not mine else self.env._("You")  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyStringConversionWithoutDunderMethod
             when = format_datetime(self.env, message["date"], tz=str(self.env.tz), dt_format="MMM d, h:mm a")
-            lines.append(_line(text, f"{who} · {when}", message["message_type"], mine=mine))
+            is_from_seat = not mine and message["message_type"] == "comment"
+            lines.append(_line(inline(text) if is_from_seat else text, f"{who} · {when}", message["message_type"], mine=mine))
         return lines
 
     @api.model_create_multi
@@ -852,7 +858,7 @@ def older_note(question: Question) -> Markup | bool:
     if not older or (question["withdrawn"] and not answer):
         return False
     asked = Markup("“%s”, your answer of %s to “%s”") % (older["reading"], _day(older), older["question_id"]["subject"])
-    changed = Markup("<strong>What changed:</strong> %s") % question["replaces_why"]
+    changed = Markup("<strong>What changed:</strong> %s") % inline(str(question["replaces_why"] or ""))
     if answer and not question["reading_id"]:
         if answer["overturned_id"]:
             return _note(Markup("<strong>This replaced</strong> %s") % asked, changed)
@@ -860,7 +866,7 @@ def older_note(question: Question) -> Markup | bool:
     lines = [Markup("<strong>This would replace</strong> %s") % asked]
     if words := older["turn_id"]["text"]:
         lines.append(Markup("<strong>Your words then:</strong> %s") % words)
-    lines.append(Markup("<strong>Why it was asked:</strong> %s") % older["question_id"]["why"])
+    lines.append(Markup("<strong>Why it was asked:</strong> %s") % inline(str(older["question_id"]["why"])))
     lines.append(changed)
     if reading := question["reading_id"]:
         lines.append(

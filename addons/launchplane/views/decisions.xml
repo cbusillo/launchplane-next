@@ -41,6 +41,7 @@
                 <field name="replaced_by_id" invisible="1"/>
                 <field name="choices" invisible="1"/>
                 <field name="withdrawn" invisible="1"/>
+                <field name="to_do" invisible="1"/>
                 <sheet>
                     <div class="lp_question">
                         <div class="lp_question_side">
