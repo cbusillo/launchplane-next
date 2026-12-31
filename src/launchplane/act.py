@@ -426,7 +426,7 @@ def start_background(host: InstanceHost, _proxy: Proxy, step: steps.StartBackgro
     try:
         host.start_background_service(step.target, step.instance, step.use, list(step.command), step.generation, by)
     except ContainerHostRefused as error:
-        if step.target.lane == "production" and step.target.run.jobs is not None:
+        if step.production_jobs:
             return steps.BackgroundServiceRefused(background_service_container_of(step.instance), str(error))
         raise
     return None

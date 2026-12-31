@@ -33,6 +33,7 @@
                         <field name="site_director" invisible="1"/>
                         <div invisible="not public_address"><field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Also <field name="site_alias" widget="url" class="w-auto"/></div>
+                        <field name="site_alias_problem" class="d-block text-warning-emphasis" invisible="not site_alias_problem"/>
                     </div>
                     <div groups="base.group_system" class="d-flex align-items-center gap-2 mb-2" role="status" invisible="not site_hold">
                         <strong>Live site</strong><field name="site_hold" class="w-auto mb-0"/>

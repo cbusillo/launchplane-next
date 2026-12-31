@@ -402,9 +402,12 @@ def follow_main(registry: Registry, number: int) -> None:
 
 # An event sent while Launchplane was closed never arrives, so previews are also looked at without one.
 def wake_previews(registry: Registry, number: int) -> None:
+    from .pressed_merges import waiting_presses
+
     with registry.cursor() as cr:
         product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
-        if not product or RequestStore.is_bot(product):
+        # A bot has no previews, but a merge someone pressed can still wait there.
+        if not product or (RequestStore.is_bot(product) and not waiting_presses(product.env, product)):
             return
         source = RequestStore.description(product).publishing_source
     if source is None or not git_host.has_reader():
