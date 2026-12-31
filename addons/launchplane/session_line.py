@@ -16,7 +16,7 @@ from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
 from .requests import records
-from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, question_asked_in
+from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
 
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
@@ -165,8 +165,7 @@ class SessionLine(models.Model):
         if event.type == "notice":
             self["just_asked_id"] = False
         elif event.type == "turn_complete":
-            asked = question_asked_in(event.assistant_message or "")
-            self["just_asked_id"] = self["just_asked_id"] if asked is None else self._own_open_question(asked)
+            self._note_what_it_asks(event.assistant_message or "")
 
     # The client reports a message from another session as typed too.
     def _copy_what_was_typed(self, event: Event) -> None:
@@ -178,9 +177,14 @@ class SessionLine(models.Model):
         self._show(without_secrets(text), before=body, after=self._settle_what_was_typed(text), is_new=False)
         self["just_asked_id"] = False
 
-    def _own_open_question(self, number: int) -> Question:
-        question = records(self.env, Question).sudo().search([("id", "=", number)])
-        return question if question and not self._why_closed(question) else question.browse()
+    # A line about a closed question is a report. One about a question Launchplane doesn't know may still ask it.
+    def _note_what_it_asks(self, text: str) -> None:
+        named, asks_more = questions_put_in(text)
+        known = records(self.env, Question).sudo().search([("id", "in", list(named))])
+        put = named - set(known.filtered(lambda row: row["current_id"] or row["withdrawn"]).ids)
+        if put or asks_more:
+            own = known.filtered(lambda row: {row.ids[0]} == put and row["create_uid"] == self["seat_id"])
+            self["just_asked_id"] = own if not asks_more else False
 
     def _answers_typed_in(self, text: str) -> list[Answer]:
         questions = records(self.env, Question).sudo()
