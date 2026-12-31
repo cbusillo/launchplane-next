@@ -375,7 +375,8 @@ import http.client, ssl, sys
 link = http.client.HTTPSConnection(sys.argv[1], timeout=5, context=ssl._create_unverified_context())
 try:
     link.request("GET", "/visitor", headers={"Host": sys.argv[2], "X-Forwarded-For": sys.argv[3]})
-    print(link.getresponse().read().decode())
+    answer = link.getresponse()
+    print(answer.status, answer.read().decode())
 except OSError:
     print("no connection")
 """
@@ -388,19 +389,19 @@ def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> No
     def called(network: Network, server: str) -> str:
         command = ["python", "-c", CALL, server, web_address, CLAIMED]
         seen: bytes = client.containers.run(TAKEOVER_BASE, command, network=network.name, remove=True)
-        return seen.decode()
+        return seen.decode().strip()
 
     with caller_network(client, "10.213.7.0/24") as door:
-        assert CLAIMED in called(door, "10.213.7.1")
+        assert called(door, "10.213.7.1") == f"200 {CLAIMED}"
     with caller_network(client, "203.0.113.0/24") as internet:
         # Docker hides the address of a caller on the server itself, so this one calls the proxy and not the server.
         internet.connect(proxy, ipv4_address="203.0.113.9")  # pyright: ignore[reportUnknownMemberType]
         try:
-            assert CLAIMED not in called(internet, "203.0.113.9")
+            assert called(internet, "203.0.113.9") == "200"
         finally:
             internet.disconnect(proxy)  # pyright: ignore[reportUnknownMemberType]
     with caller_network(client, "2001:db8:15::/64") as internet:
-        assert CLAIMED not in called(internet, "[2001:db8:15::1]")
+        assert called(internet, "[2001:db8:15::1]") == "no connection"
 
 
 @contextmanager
