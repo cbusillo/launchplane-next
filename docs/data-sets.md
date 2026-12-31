@@ -155,9 +155,9 @@ Launchplane compares mounts with the expected mounts for the product, including 
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
-| `background service failed` | 422 | Only where the move switched nothing: the lane already served the build, and its background service did not stay up 3 s. `error` has why and its last log lines. The background service is left as it is, since the instance it belongs to serves. Asking again retires it and starts it again. |
+| `background service failed` | 422 | The lane serves the build, and its background service did not start or stay up 3 s. `error` has why. On production see below. Elsewhere this is only for a move that switched nothing. The background service is left as it is, and asking again retires it and starts it again. |
 
-If the background service fails after the switch, the request ends `failed`. Read `error` for the reason and the cleaned log lines. The old instance stays. A new move can deploy a corrected build on the serving data.
+If the background service fails after the switch on production, the request ends `failed` with this outcome. The site stays open on the new version, and a part that stopped is removed. Choose **Try again** on the site's page after repair, or release another version. On Testing or a preview the old instance stays. Read `error` for the reason and the cleaned log lines. A new move can deploy a corrected build on the serving data.
 
 The other outcomes are those of [the move](the-move.md). `data_set` in the answer is the data set of the instance receiving visitors. After an interruption the request is taken up again, reads the host and goes on from what is there.
 
