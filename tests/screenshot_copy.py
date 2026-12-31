@@ -3,12 +3,13 @@ import os
 import re
 import subprocess
 import sys
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlencode, urlsplit
 
-from playwright.sync_api import BrowserContext, Error, Page, TimeoutError, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Error, Page, TimeoutError, sync_playwright
 
 from .screenshot_view import READY, VIEWPORTS, context_for
 
@@ -16,6 +17,8 @@ COPY = re.compile(r"https://(launchplane-testing|pr-[1-9][0-9]*\.launchplane-pre
 SIGN_IN = "https://auth.shinycomputers.com/"
 # Both the account and the name its password has in the Keychain.
 AGENT = "launchplane-watch-viewer"
+SIGNED_OUT = 100
+OFFER_WAIT = 5_000
 SUBMIT = re.compile(r"^(continue|log in|sign in|next|submit)$", re.IGNORECASE)
 
 
@@ -27,7 +30,8 @@ Look at a page yourself before you send the Director its link:
 2. uv run python -m tests.screenshot_copy ADDRESS --output FOLDER
    ADDRESS is a page on Launchplane's Testing, or on a preview: https://pr-NUMBER.launchplane-preview.shinycomputers.com/odoo/...
    FOLDER is your task's private evidence folder.
-3. Open the three pictures it names: a computer, a phone and dark mode. Look for what a person would trip over.
+3. Open the pictures it names: a computer, a phone, an iPad upright and sideways, and dark mode.
+   The Director mostly works on an iPad. Look for what a person would trip over.
 4. The pictures show real names and tickets. Never post them, and delete them when you're done.
 
 If the Keychain asks for permission, stop. Only the Director answers that.
@@ -82,7 +86,7 @@ def sign_in(page: Page, origin: str, path: str) -> None:
     page.get_by_role("button", name=SUBMIT).click()
     # The server may offer to remember this browser. A copy's own pages can have a No as well.
     with suppress(TimeoutError):
-        page.locator("ak-flow-executor").get_by_role("button", name="No", exact=True).click(timeout=5_000)
+        page.locator("ak-flow-executor").get_by_role("button", name="No", exact=True).click(timeout=OFFER_WAIT)
     try:
         page.wait_for_url(f"{origin}/**")
     except TimeoutError:
@@ -105,6 +109,50 @@ def follow_device_colors(context: BrowserContext, origin: str) -> None:
     ask(context, f"{origin}/web/dataset/call_kw/res.users/write", model="res.users", method="write", args=change, kwargs={})
 
 
+def ends_on_the_copy(context: BrowserContext, origin: str) -> bool:
+    answer = context.request.post(f"{origin}/web/session/destroy", data={"jsonrpc": "2.0", "method": "call", "params": {}})
+    # Odoo reports a refusal inside a good answer. This one means nobody was signed in.
+    return answer.ok and answer.json().get("error", {}).get("code", SIGNED_OUT) == SIGNED_OUT
+
+
+def ends_on_the_sign_in_server(context: BrowserContext, _origin: str) -> bool:
+    page = context.new_page()
+    page.goto(f"{SIGN_IN}flows/-/default/invalidation/")
+    with suppress(TimeoutError):
+        page.wait_for_load_state("networkidle", timeout=10_000)
+    return context.request.get(f"{SIGN_IN}api/v3/core/users/me/").status in (401, 403)
+
+
+# Both sessions would outlive the browser, so each is ended whatever happened to the other.
+def still_signed_in(context: BrowserContext, origin: str) -> str:
+    left: list[str] = []
+    for name, ends in (("the copy", ends_on_the_copy), ("the sign-in server", ends_on_the_sign_in_server)):
+        try:
+            ended = ends(context, origin)
+        except Error, ValueError:
+            ended = False
+        if not ended:
+            left.append(name)
+    return f"The agent may still be signed in on {' and '.join(left)}." if left else ""
+
+
+@contextmanager
+def signed_in(browser: Browser, origin: str, path: str) -> Generator[str]:
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        sign_in(page, origin, path)
+        page.close()
+        follow_device_colors(context, origin)
+        yield next(cookie["value"] for cookie in context.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    except BaseException as error:
+        if left := still_signed_in(context, origin):
+            error.add_note(left)
+        raise
+    if left := still_signed_in(context, origin):
+        raise RuntimeError(f"{left} The pictures are fine.")
+
+
 def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path]:
     # With either of these set, Playwright would print every step, the password with it.
     for name in ("DEBUG", "DEBUGP"):
@@ -115,29 +163,25 @@ def take_pictures(origin: str, path: str, ready: str, folder: Path) -> list[Path
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            signed_in = browser.new_context()
-            sign_in(signed_in.new_page(), origin, path)
-            session = next(cookie["value"] for cookie in signed_in.cookies(origin) if cookie["name"] == "session_id")  # pyright: ignore[reportTypedDictNotRequiredAccess]
-            follow_device_colors(signed_in, origin)
-            signed_in.close()
-            for variant in VIEWPORTS:
-                context = context_for(browser, origin, variant)
-                context.add_cookies([{"name": "session_id", "value": session, "url": origin}])
-                page = context.new_page()
-                page.goto(f"{origin}{path}", wait_until="domcontentloaded")
-                page.locator(ready).first.wait_for()
-                # A page can fill itself in after it opens, and some never stop asking.
-                with suppress(TimeoutError):
-                    page.wait_for_load_state("networkidle", timeout=5_000)
-                if variant == "dark" and place.startswith("/odoo"):
-                    page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
-                page.evaluate("document.fonts.ready")
-                if page.url.partition("?")[0] != f"{origin}{place}":
-                    raise RuntimeError(f"{place} opened {urlsplit(page.url).path} instead.")
-                picture = folder / f"{name}-{variant}.png"
-                page.screenshot(path=picture, animations="disabled")
-                taken.append(picture)
-                context.close()
+            with signed_in(browser, origin, path) as session:
+                for variant in VIEWPORTS:
+                    context = context_for(browser, origin, variant)
+                    context.add_cookies([{"name": "session_id", "value": session, "url": origin}])
+                    page = context.new_page()
+                    page.goto(f"{origin}{path}", wait_until="domcontentloaded")
+                    page.locator(ready).first.wait_for()
+                    # A page can fill itself in after it opens, and some never stop asking.
+                    with suppress(TimeoutError):
+                        page.wait_for_load_state("networkidle", timeout=5_000)
+                    if variant == "dark" and place.startswith("/odoo"):
+                        page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
+                    page.evaluate("document.fonts.ready")
+                    if page.url.partition("?")[0] != f"{origin}{place}":
+                        raise RuntimeError(f"{place} opened {urlsplit(page.url).path} instead.")
+                    picture = folder / f"{name}-{variant}.png"
+                    page.screenshot(path=picture, animations="disabled")
+                    taken.append(picture)
+                    context.close()
         finally:
             browser.close()
     return taken

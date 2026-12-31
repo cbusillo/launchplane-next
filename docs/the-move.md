@@ -46,7 +46,7 @@ Whether a release is real is answered in one place, [the gate](#the-gate) on the
 | `repaired` | 200 | It already did, and the move put something right on the lane. `did` lists what, such as an instance left by a move that failed, stopped and removed. A request that renamed the routes file never answers this. A request taken up more than once answers for all its attempts: `did` then lists what each changed, in the words of the request's events, and a request whose last attempt changed nothing still answers `repaired`. |
 | `check failed` | 422 | Nothing switched. `error` has the check's error and the instance's last log lines. The instance is gone. |
 | `not updated` | 422 | Only for [a release that updates](odoo.md#a-release-that-updates): nothing switched, and the lane serves from its own data again. |
-| `background service failed` | 422 | Only for a product with a background service, and only where nothing was switched: see [a move with data](data-sets.md#a-move-with-data). After a switch the request fails with the service error. |
+| `background service failed` | 422 | Only for a product with a background service, where nothing was switched or on production after a switch: see [a move with data](data-sets.md#a-move-with-data). After a switch on Testing or a preview the request fails with the service error. |
 
 A move does not answer success while the lane's web address does not answer a request for `/` with success: it answers `503` with the sentence the status call has for it.
 
@@ -116,6 +116,10 @@ Production address changes appear in the release review and travel through the
 gated release path. A build rollback keeps the serving address. Point DNS and the
 outside proxy to the lane separately. Configure the outside proxy to pass the
 original Host through to the lane proxy, including on WebSocket requests.
+It must reach the server over IPv4 from a private address and write its visitor's
+address last in `X-Forwarded-For`. The proxy believes that header only from private
+networks and adds nothing to it, so a site sees the visitor and not the door. It
+doesn't listen on IPv6, where Docker would make any caller look private.
 Launchplane verifies the responding page through the lane proxy with that Host
 and links to the address once the route is loaded. Before downgrading Launchplane to a version
 that expects single-host routes, clear the extra addresses through lane moves.
@@ -144,7 +148,10 @@ Rehearse on a disposable host. A Live cut needs the Director's window. The
 host operator runs the preparation with the current Docker ID, the registered
 production address and the names read from the host. For a Swarm service give the service's
 name as `web`, not the name of its container, which changes. The ingress and the
-web container must already share an attachable overlay. Give every rule name
+web container must already share an attachable overlay. Only this site's
+containers and the ingress may run on it, because Launchplane's proxy takes a
+visitor's address from anything there. `stage` and `check` refuse and name any
+other. Give every rule name
 shown for this site by the ingress's existing Traefik API, including its events rule if
 it has a separate WebSocket listener. Set `"events": false` if the web listener
 handles all paths. If the old rules have different TLS settings, middleware
@@ -172,12 +179,50 @@ or path policies, the ingress operator must preserve those in the override.
 3. Run `uv run python -m launchplane.prepare_serving_route check site.json --worker-origin https://ASSIGNED-HOST`
    before handing off. Use the worker's actual HTTPS origin on port 443. The
    check requires the Launchplane instance header there and at the visitor
-   address. Recheck the ingress source if it restarts.
+   address.
 4. Before takeover, remove the same override file to undo the cut and check
-   the legacy path from outside. If the ingress address changed, recreate
-   only the Launchplane proxy, keeping its routes and gate volume. Rerun
-   preparation, the cut and both checks. Once takeover starts, leave the
-   override in place and use Launchplane's release recovery.
+   the legacy path from outside. Once takeover starts, leave the override in
+   place and use Launchplane's release recovery.
+
+### Proxy updates
+
+The proxy is part of the server, and Launchplane keeps it up to date like the server's other security updates ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8243587597)). Between 2:00 and 5:00 AM ET it replaces a proxy whose version or any other setting differs from the one it would make today, one server at a time. Visitors notice a second or two.
+
+1. Servers without a site in use go first.
+2. A live server follows once the same proxy has run for a day on one of those that carries sites. With no such server, live ones keep their proxy.
+3. A live server's first update waits for the Director's yes under **Needs you**. It is asked once for each server.
+4. An update waits while anything works on the server, and on a live server while one of its addresses doesn't answer.
+
+A major version of Traefik never gets this far without the Director. Renovate offers it as a draft pull request of its own, to try on a throwaway server and merge after his yes. Small versions go on meanwhile.
+
+After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. After one that can't start, the old one is back within about five seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets a message, and that server keeps the old proxy until Launchplane brings a different one. To try the same one again, remove `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer.
+
+A server that can't be reached is caught up on a later night. **Hosts** shows the version each server runs.
+
+A proxy that another one passes visitors to keeps its local port and its shared network. If the server or Launchplane stops halfway, the old proxy serves again and the update is tried another time. If only the connection between them breaks in the second between stopping one and starting the other, the sites there stay away until it is back.
+
+Launchplane isn't connected to its own server, so this doesn't update the proxy there.
+
+### Shut the old tool out
+
+A tool that ran the site before keeps treating it as its own. It can deploy the old copy, tell the Client that a release
+shipped, and turn the old scheduled jobs back on. Do this at the start of the hour in which the site moves, before anything
+on the server changes.
+
+1. Hold the site's releases in the old tool. No release or hotfix may still wait for the Client's answer there, so settle
+   those before the day.
+2. Take the old tool's SSH key out of the server's `authorized_keys`, and keep that line in a private file. Without the key
+   the tool can't start a deploy, a rollback or a scheduled job there. Check that the server refuses the key and still
+   accepts the host operator's.
+3. What the tool had already started keeps running. Wait until none of its sessions or jobs is left on the server.
+
+From here until the new site runs them, nobody runs the site's scheduled jobs. If the move can't finish the same day, call it
+off. To call it off, first cancel the release here, so it can't start later. Have the old site running as it did before, with
+any swap undone. Then put the line back, and end the hold last. Never put it back once Launchplane has switched the address.
+
+Before the day, end every cleanup that could delete the build the site runs or the one before it, on the server and in the
+registry. **Go back** fetches a build the server no longer has, so the registry must keep it. Leave the site in the old
+tool's records while a cleanup still asks that tool what to keep.
 
 ### Take over a plain website
 
@@ -186,15 +231,16 @@ One with no database needs no copy and no pause. Its takeover is an ordinary fir
 release, made while the old site's route already serves.
 
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
-2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
+2. In the hour of the move, [shut the old tool out](#shut-the-old-tool-out).
+   Then put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
 3. Register the site as **Live**, the default for a site already in use, with **Host** set to the production server.
    Set the public production address, and any `production_alias`, exactly as staged. Then an administrator posts
    `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where production runs, and nothing
    moves it afterward, so check **Host** first.
-4. Assign Testing to another server, because `stage` refuses one that already has a lane. Request the release by
-   putting the build the old site runs on Testing: post `{"run": <number>, "release_changes": "<what changes>"}` to
-   `/lanes/<product>/testing/move`.
+4. Assign Testing to another server, because `stage` refuses one that already has a lane. Put the build the old site runs
+   there: post `{"run": <number>}` to `/lanes/<product>/testing/move`. Once Testing runs it, request the release with
+   `{"run": <number>, "release_changes": "<what changes>"}` to the same address.
 
 Compare the old container's variable names with `production_settings` first. Launchplane refuses a declared file that is
 missing. It cannot know about a variable nobody declared, and the page can pass its check while the forms fail.
@@ -230,8 +276,9 @@ once the Client is happy. The next release can roll back to the build taken over
 ### Keep a second production name
 
 Set `production_alias` in the product description to one lowercase DNS name,
-for example `"production_alias": "staff.example.net"`. Keep the public URL
-as the address Launchplane checks. Point the alias proxy at the production
+for example `"production_alias": "staff.example.net"`. Launchplane
+checks both names once they are saved. The first one alone decides whether the
+site is up. Point the alias proxy at the production
 server's own address on 443, preserving the incoming Host and WebSocket
 upgrades. Register the exact sign-in callback on that name. Change both names together in a release review.
 A rollback or settings change keeps the serving names. An older Launchplane cannot

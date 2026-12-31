@@ -1,8 +1,11 @@
 import { expect, test } from "@odoo/hoot";
 import { edit, press } from "@odoo/hoot-dom";
-import { mockUserAgent } from "@odoo/hoot-mock";
+import { animationFrame, mockMatchMedia, mockUserAgent } from "@odoo/hoot-mock";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
-import { contains, defineModels, fields, models, mountView, onRpc, patchWithCleanup } from "@web/../tests/web_test_helpers";
+import { contains, defineModels, fields, mockService, models, mountView, onRpc, patchWithCleanup } from "@web/../tests/web_test_helpers";
+import { location } from "@web/core/browser/browser";
+import { _makeUser, user } from "@web/core/user";
+import "@house_standard/color_scheme";
 import "@launchplane/answer_box/answer_box";
 
 class Question extends models.Model {
@@ -36,3 +39,26 @@ for (const [device, { width, height, sends }] of Object.entries(devices)) {
         await expect.waitForSteps(sends ? ["Blue, please"] : []);
     });
 }
+
+test("a reply being typed survives the device turning dark", async () => {
+    mockService("color_scheme", () => ({}));
+    patchWithCleanup(user, _makeUser({ user_settings: { dark_mode_device_dependent: true } }));
+    patchWithCleanup(location, { reload: () => expect.step("reload") });
+    await mountView({
+        type: "form",
+        resModel: "launchplane.question",
+        resId: 1,
+        arch: /* language=XML */ `<form><field name="subject"/><widget name="launchplane_answer_box" part="write"/></form>`,
+    });
+    await contains("textarea").click();
+    await edit("Blue, please");
+    mockMatchMedia({ "prefers-color-scheme": "dark" });
+    await animationFrame();
+    expect.verifySteps([]);
+    expect("textarea").toHaveValue("Blue, please");
+
+    await edit("");
+    mockMatchMedia({ "prefers-color-scheme": "light" });
+    await animationFrame();
+    expect.verifySteps(["reload"]);
+});

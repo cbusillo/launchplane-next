@@ -19,7 +19,7 @@ from docker.models.containers import Container
 from docker.models.networks import Network
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from launchplane.adoption import serving_container
+from launchplane.adoption import COMPOSE_PROJECT_LABEL, SWARM_SERVICE_LABEL, serving_container
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostError
 from launchplane.gate import LOST
@@ -139,8 +139,11 @@ def overlay_ip(container: Container, overlay: Network) -> IPv4Address:
 
 def read_site(host: ContainerHost, site: Site) -> tuple[Network, Container, Container]:
     info = host.client.info()
-    if info.get("ID") != site.docker_id or info.get("Swarm", {}).get("LocalNodeState") != "active":
+    swarm = info.get("Swarm", {})
+    if info.get("ID") != site.docker_id or swarm.get("LocalNodeState") != "active":
         refuse("Docker did not identify the expected Swarm host.")
+    if swarm.get("Nodes") != 1:
+        refuse("This Swarm has another server, so Docker can't say what else is on the ingress network.")
     web = serving_container(host, site.web)
     ingress = host.client.containers.get(site.ingress)
     network = host.client.networks.get(site.overlay)
@@ -153,6 +156,19 @@ def read_site(host: ContainerHost, site: Site) -> tuple[Network, Container, Cont
     ):
         refuse("The source must be the old web container and a separate ingress on an attachable overlay.")
     return network, web, ingress
+
+
+# The proxy believes what anything on this network says about a visitor's address.
+def refuse_neighbors(host: ContainerHost, overlay: Network, web: Container, ingress: Container) -> None:
+    ours = {(label, web.labels[label]) for label in (COMPOSE_PROJECT_LABEL, SWARM_SERVICE_LABEL) if web.labels.get(label)}
+    known = {web.id, ingress.id}
+    others = sorted(
+        str(each.name)
+        for each in host.client.containers.list(filters={"network": str(overlay.id)})
+        if each.id not in known and each.name != PROXY_NAME and not ours & each.labels.items()
+    )
+    if others:
+        refuse(f"The network {overlay.name} must hold only this site. It also has {', '.join(others)}.")
 
 
 def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: bool) -> dict[str, object]:
@@ -275,7 +291,6 @@ def open_proxy(
     host: ContainerHost,
     site: Site,
     overlay: Network,
-    ingress_ip: IPv4Address,
     *,
     cut: bool,
 ) -> TraefikProxy:
@@ -286,11 +301,7 @@ def open_proxy(
     if existing is not None:
         host.client.networks.get(PROXY_UPLINK)
     helper = proxy.helper()
-    trust = "--entrypoints.web.forwardedheaders.trustedips="
-    command = [f"{flag},{ingress_ip}" if flag.startswith(trust) else flag for flag in helper.command]
-    helper = replace(helper, command=[*command, "--entrypoints.web.forwardedheaders.notappendxforwardedfor=true"])
     if existing is None:
-        host.ensure_helper(helper)
         proxy.start()
         existing = host.client.containers.get(PROXY_NAME)
     config = existing.attrs["Config"]
@@ -416,13 +427,15 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
         refuse("Use a health path on the site.")
     cut = worker is not None
     overlay, web, ingress = read_site(host, site)
-    web_at, ingress_at = web.attrs["State"]["StartedAt"], overlay_ip(ingress, overlay)
+    web_at = web.attrs["State"]["StartedAt"]
+    overlay_ip(ingress, overlay)
+    refuse_neighbors(host, overlay, web, ingress)
     rule = ingress_rule(host, site, overlay_ip(web, overlay), cut=cut)
     if not cut:
         current = host.read_once(None, storage=False)
         if current.instances or current.background_services or current.data_sets:
             refuse("This host already has a managed lane or data set.")
-    proxy = open_proxy(host, site, overlay, ingress_at, cut=cut)
+    proxy = open_proxy(host, site, overlay, cut=cut)
     stage_route(proxy, site, datetime.fromisoformat(web_at), cut=cut)
     check_page(proxy, site, "Private origin")
     if site.events:
@@ -435,8 +448,9 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
         refuse("The legacy web container was replaced during preparation.")
     web.reload()
     ingress.reload()
-    if web.attrs["State"]["StartedAt"] != web_at or overlay_ip(ingress, overlay) != ingress_at:
-        refuse("The web container restarted or the ingress address changed during the checks.")
+    overlay_ip(ingress, overlay)
+    if web.attrs["State"]["StartedAt"] != web_at:
+        refuse("The web container restarted during the checks.")
     if cut:
         sys.stdout.write("Private, worker and outside checks identify the same legacy web container.\n")
     else:

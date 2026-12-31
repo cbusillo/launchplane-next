@@ -128,6 +128,7 @@ CHANGING = (
     steps.Update(BUILD_A, "a", DataSetUse("d1", "network", "database"), ("update",)),
     steps.StartDatabase("database"),
     steps.OpenControlDatabase("database"),
+    steps.OpenControlDoor("a"),
     steps.DisarmControlBarrier("database"),
     steps.DeleteDataSet(D1),
     steps.SetAside(D1.data_set, GENERATION),

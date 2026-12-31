@@ -7,7 +7,7 @@ Launchplane is an Odoo app. Every screen follows these rules. They come from the
 The home screen is a dashboard, not a to-do list.
 
 - Home opens on the last recorded checks with their age, and asks no server first. Each server is then read on its own and its facts replace the recorded ones, so a slow or dead server holds up only its own sites. Its last answer stays on screen for a minute, then reads Unknown. A green dot also ends a minute after its check, whatever else happens, and time a computer sleeps counts. A failed update shows its reason once its server has answered.
-- The boxes on top say how many sites need you, whether the live sites are up and, after the first visit, changes since the previous look. Pressing **Needs you** shows only those sites and opens them. Pressing it again brings back the rest.
+- The boxes on top say how many sites need you, whether the live sites are up, and which were updated today. Pressing **Needs you** shows only those sites and opens them. Pressing it again brings back the rest.
 - Below them, one row per site. A site that is down comes first, then what needs you, then other trouble, then the rest. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge, which counts open questions, work that waits for you and people waiting. The column headings stay in view. Each row shows the site's kind and Client under its name, and a thin line for the last seven days, half a day at a time: it drops where the site was down for five minutes or more, or is down now. Shorter times, such as an ordinary update, count in the percentage only.
 - **Last 7 days** is the share of checked time that the live sites were up. It is rounded down, so a short outage never reads 100%. Time nobody checked, a planned pause and an update are left out. The numbers come from the same record as **Uptime** on the site's page.
 - Home is Odoo's own kanban view with styling. Only what keeps it live is ours: it fills the rows, reads each server by itself every 20 seconds, and orders them.
@@ -19,7 +19,7 @@ The home screen is a dashboard, not a to-do list.
 
 ## Sites
 
-A site opens on the last check with its clock time. The version running now and the recovery actions appear after a fresh reading of that site's own servers, so another site's slow server never holds the page up. The second address is listed without a separate health claim.
+A site opens on the last check with its clock time. The version running now and the recovery actions appear after a fresh reading of that site's own servers, so another site's slow server never holds the page up.
 
 The line under it says whether a new version is ready and what's new in it, that the site is up to date, or why Launchplane can't tell. A version is ready once Testing runs it and it passed there. An Odoo version also needs a pass [on live data](../README.md#check-a-version-on-fresh-data) at most 24 hours old. Until then the line says it is being tested, what it waits for, or that it failed. **Check again** appears when a check failed, was stopped or is too old. It arrives by itself after the page is drawn. The page asks the git host once when it opens, again when the running version, the pause or a Testing hold changes, and otherwise every 30 minutes, because GitHub allows 60 reads an hour without a key. When a version is ready, a box lists what's new with **Release**. The window says only what happens to the site, and asks once. A bot or a site with a database will be offline for a moment; a plain website switches while it stays up, so its window says nothing. It also asks [when it goes live](#when-a-release-goes-live). When a Client decides, the window says only whom it asks, and its button is **Ask**. If the build, the running version or what's new changed after the page read them, the window says so and starts nothing.
 
@@ -103,11 +103,13 @@ The Director set the first four on December 26, 2026.
 6. **One fixed set of states, each with one meaning:** Up, Updating, Back soon, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
 7. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
-9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. Truncate the title, never the age or the reason.
+9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. On Home a time under a minute says nothing, because fresh is what it should always be. Truncate the title, never the age or the reason.
 
-Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and a blue dot marks a site with a finished update on any lane.
+Every live site says Up while it answers, and under it when its version went live: **Updated 3:30 PM** today, **Updated yesterday**, then **Updated Dec 27**, in Eastern time. New keys on the same version don't count as an update. The opened row's **History** names the version. Testing says the date of the version it runs. More than one preview shows as a count, and the opened row lists each one; a preview in trouble shows in place of the count. A site that hasn't moved here says **Not moved** and has no **Updated** line, because Launchplane doesn't know its version. Launchplane itself says Up, since whoever reads Home got it from there. On a copy the line is empty, because only the server knows which version runs. After a failed update the site says **Still up**, with that line for the version that serves. **Updated today** counts the live sites that got a version since midnight Eastern, each once. While an update that failed today is unsolved, it says only **1 failed**, in red.
 
-For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
+Home mentions a GitHub change only when it has waited half an hour for Launchplane itself. A new change is looked at within 30 seconds and a failed look is tried again every five minutes, so by then about six tries failed. A sleeping preview and an approved change wait for something else, so they never count, and a change with no build yet isn't kept waiting.
+
+For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. A site's [second production name](the-move.md#keep-a-second-production-name) is checked with it. That name may show the site or send visitors to the first name. If only the second name fails, the site stays Up and keeps its uptime. The open row on Home and the site's page name that address, and after two failed checks the Director gets one message about it. There is no message when it works again. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
@@ -123,7 +125,7 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 
 ## How a screen gets right
 
-- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
+- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what was updated today.
 - Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deployment running, at the same time.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - CI runs every test in `addons/launchplane/static/tests` in a browser, at desktop and phone size.
@@ -144,7 +146,7 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, iPad (upright and sideways), and dark-mode PNGs. The Director mostly works on an iPad. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
 To check a page on Launchplane's own Testing or a preview before the Director gets its link, open it as the agent:
 
@@ -152,7 +154,7 @@ To check a page on Launchplane's own Testing or a preview before the Director ge
 uv run python -m tests.screenshot_copy https://launchplane-testing.shinycomputers.com/odoo/launchplane-home --output /path/to/private/task-evidence
 ```
 
-It signs in through Authentik as `launchplane-watch-viewer` and saves the same three pictures. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
+It signs in through Authentik as `launchplane-watch-viewer` and saves the same pictures. It signs out at the end. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
 
 ## Launchplane theme
 

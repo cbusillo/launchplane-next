@@ -63,7 +63,7 @@ from launchplane.test_settings import TestEndpoint as Endpoint
 from tests import odoo_probe
 from tests.odoo_probe import holds
 from tests.pretend_host import GENERATION
-from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
+from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, RecordingNetwork
 
 DATA_SET_LABELS = {"launchplane.product": "shop", "launchplane.lane": "testing", "launchplane.data-set": "d1"}
 QUIET_OPTIONS = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
@@ -746,6 +746,77 @@ def test_a_generation_label_that_is_no_generation_is_read_as_unread_and_makes_on
         asked="Which generation made web", why="its label launchplane.generation, 2 characters long, is not a generation"
     )
     assert [(finding.subject, finding.shown) for finding in judged.of_kind(Kind.STAMP_UNREAD)] == [("web", "wrong")]
+
+
+def refused_network(why: str) -> APIError:
+    refusal = Response()
+    refusal.status_code = 400
+    return APIError("400 Client Error", response=refusal, explanation=why)
+
+
+def test_a_look_for_free_networks_says_plainly_when_there_is_none_and_leaves_none_behind() -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    docker.networks.create("launchplane-data-d1")
+    create_network, full = docker.networks.create, "all predefined address pools have been fully subnetted"
+
+    def create_one(name: str, **options: object) -> None:
+        if len(docker.networks.made) == 2:
+            raise refused_network(full)
+        create_network(name, **options)
+
+    docker.networks.create = create_one
+    with pytest.raises(ContainerHostRefused, match=r"^The server has no private network left\.$"):
+        host.network_room(2)
+    assert [*docker.networks.made] == ["launchplane-data-d1"]
+    docker.networks.create = Mock(side_effect=refused_network("invalid option"))
+    with pytest.raises(ContainerHostRefused, match="invalid option"):
+        host.network_room(2)
+
+
+def test_looks_that_are_cut_off_or_cannot_clean_up_never_fill_the_pool_themselves(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    with monkeypatch.context() as broken:
+        broken.setattr(RecordingNetwork, "remove", Mock(side_effect=refused_network("the network is busy")))
+        for _ in range(3):
+            with pytest.raises(ContainerHostRefused, match="busy"):
+                host.network_room(2)
+        assert len(docker.networks.made) == 2, "Nothing is added to what could not be removed."
+    host.network_room(2)
+    assert not docker.networks.made, "The next look on the server clears them, whichever site it is for."
+
+
+def test_a_copy_holds_a_network_from_before_its_site_closes_until_its_own_takes_the_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+
+    def volume(_name: str, *, driver_opts: object, labels: object, **_options: object) -> Mock:
+        return Mock(attrs={"Options": driver_opts, "Labels": labels})
+
+    monkeypatch.setattr(docker, "volumes", Mock(create=volume), raising=False)
+    host = ContainerHost(docker.as_client(), "test")
+    host.storage = Mock(volume_options=Mock(return_value={}))
+    create_network, room = docker.networks.create, 1
+
+    def create(name: str, **options: object) -> None:
+        if len(docker.networks.made) == room:
+            raise refused_network("all predefined address pools have been fully subnetted")
+        create_network(name, **options)
+
+    docker.networks.create = create
+    for files in (False, True):
+        host.create_data_set_volume("shop", "production", "copy", files, "live", GENERATION, release_copy=True)
+    assert [*docker.networks.made] == ["launchplane-held-copy"]
+    with pytest.raises(ContainerHostRefused, match="no private network left"):
+        host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION, release_copy=True)
+    host.create_data_set_volume("shop", "testing", "kept", False, "source", GENERATION)
+    assert [*docker.networks.made] == ["launchplane-held-copy"], "A copy nothing will run on needs none."
+    host.create_data_set_network("shop", "production", "copy", GENERATION)
+    assert [*docker.networks.made] == ["launchplane-data-copy"], "The last one on the server was kept for it."
+    room = 2
+    host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION, release_copy=True)
+    host.delete_data_set(DataSet.model_construct(data_set="other", networks=(), databases=(), volumes=(), files=()))
+    assert [*docker.networks.made] == ["launchplane-data-copy"], "A copy that is deleted gives its place back."
 
 
 def test_two_executors_that_find_the_proxy_missing_both_finish_on_the_helpers_docker_created() -> None:

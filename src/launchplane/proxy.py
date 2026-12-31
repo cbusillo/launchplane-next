@@ -21,6 +21,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, C
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
@@ -39,6 +40,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
     events_port_for,
+    is_routine_lane,
     lane_at_address,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
@@ -61,6 +63,7 @@ PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
 CONTROL_HEALTH_PATH: Final = "/web/health"
+SESSION_PATH: Final = "/agent-session/connect"
 PREVIEW_ACCESS_LOG: Final = [
     "--accesslog=true",
     "--accesslog.format=json",
@@ -71,6 +74,11 @@ PREVIEW_ACCESS_LOG: Final = [
     f"--accesslog.fields.headers.names.{PROBE_HEADER}=keep",
     f"--entrypoints.{ENTRY_POINT}.observability.accessLogs=false",
 ]
+# An outside door reaches a server from a private network and writes its visitor's address last, where Odoo reads it.
+DOORS_WORD: Final = [
+    f"--entrypoints.{ENTRY_POINT}.forwardedheaders.trustedips=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+    f"--entrypoints.{ENTRY_POINT}.forwardedheaders.notappendxforwardedfor=true",
+]
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK: Final = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY: Final = HelperContainer(
@@ -80,6 +88,7 @@ PROXY: Final = HelperContainer(
         *ROUTES_FOLDER_THEN_TRAEFIK,
         f"--entrypoints.{ENTRY_POINT}.address=:{PRODUCT_HTTPS_PORT}",
         f"--entrypoints.{ENTRY_POINT}.http.tls=true",
+        *DOORS_WORD,
         f"--entrypoints.{LOOPBACK}.address=127.0.0.1:8080",
         f"--entrypoints.{BRIDGE}.address=:{BRIDGE_PORT}",
         f"--entrypoints.{BRIDGE}.observability.accessLogs=false",
@@ -88,7 +97,8 @@ PROXY: Final = HelperContainer(
         "--providers.file.watch=true",
         *PREVIEW_ACCESS_LOG,
     ],
-    ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT, BRIDGE_PORT: BRIDGE_PORT},
+    # Docker gives any IPv6 caller its own private address, so one from the internet would pass for a door.
+    ports={PRODUCT_HTTPS_PORT: ("0.0.0.0", PRODUCT_HTTPS_PORT), BRIDGE_PORT: BRIDGE_PORT},  # noqa: S104
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
     quiet_networks=[LANE_NETWORK],
     outside_network=PROXY_UPLINK,
@@ -239,8 +249,19 @@ def host_rule(web_address: str, public_host: str | None, alias: str | None = Non
     return "(" + " || ".join(f"Host(`{name}`)" for name in (web_address, public_host, alias) if name) + ")"
 
 
-def events_rule(host: str) -> str:
-    return f"{host} && PathPrefix(`/websocket`)"
+def events_rule(host: str, *, sessions: bool = False) -> str:
+    return f"{host} && (PathPrefix(`/websocket`) || Path(`{SESSION_PATH}`))" if sessions else f"{host} && PathPrefix(`/websocket`)"
+
+
+# A seat's running session reaches Launchplane's own Testing and previews. The live site has its own door, which stays closed.
+def takes_sessions(web_address: str) -> bool:
+    lane = lane_at_address(web_address)
+    return bool(lane) and lane[0] == CONTROL_PRODUCT and is_routine_lane(lane[1])
+
+
+# A copy that was opened before sessions could reach it keeps its route until its next switch.
+def session_forms(web_address: str) -> set[bool]:
+    return {False, takes_sessions(web_address)}
 
 
 def probe_rule(host: str, events: bool) -> str:
@@ -305,6 +326,7 @@ def route_body(
     bridge: tuple[str, ...] = (),
     public_host: str | None = None,
     alias: str | None = None,
+    sessions: bool | None = None,
 ) -> str:
     host = host_rule(web_address, public_host, alias)
     router: dict[str, object] = {
@@ -345,7 +367,10 @@ def route_body(
         }
     if events:
         event_service = service + EVENTS_SUFFIX
-        routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(host), "service": event_service}
+        routers[web_address + EVENTS_SUFFIX] = router | {
+            "rule": events_rule(host, sessions=takes_sessions(web_address) if sessions is None else sessions),
+            "service": event_service,
+        }
         services[event_service] = {"loadBalancer": {"servers": [{"url": instance_url(container, events_port_for(port))}]}}
     return json.dumps({"http": http}, indent=2)
 
@@ -456,7 +481,8 @@ def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
-    if len(main) != 1 or main[0].private or router.rule != events_rule(host_rule(address, main[0].public_host, main[0].alias)):
+    host = host_rule(address, main[0].public_host, main[0].alias) if main else ""
+    if len(main) != 1 or main[0].private or router.rule not in {events_rule(host, sessions=form) for form in session_forms(address)}:
         raise ProxyError(f"The websocket route for {address} does not match its web route.")
     [web] = main
     if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
@@ -505,9 +531,11 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                     bridge=bridge,
                     public_host=public_host,
                     alias=alias,
+                    sessions=sessions,
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
+                for sessions in session_forms(web_address)
             ):
                 return WrittenRoute(
                     found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host, alias
@@ -829,15 +857,7 @@ class TraefikProxy:
     def helper(self) -> HelperContainer:
         if self.control_port is None:
             return PROXY
-        if not isinstance(self.host, ContainerHost):
-            raise ProxyError("The private control proxy must start on its own Docker host.")
-        self.host.ensure_network(PROXY_UPLINK, quiet=False)
-        try:
-            gateway = IPv4Address(self.host.client.networks.get(PROXY_UPLINK).attrs["IPAM"]["Config"][0]["Gateway"])
-        except (KeyError, TypeError, IndexError, ValueError) as error:
-            raise ProxyError("The private control proxy could not identify its local gateway.") from error
-        command = [*PROXY.command, f"--entrypoints.web.forwardedheaders.trustedips={gateway}"]
-        return replace(PROXY, command=command, ports={PRODUCT_HTTPS_PORT: ("127.0.0.1", self.control_port)})
+        return replace(PROXY, ports={PRODUCT_HTTPS_PORT: ("127.0.0.1", self.control_port)})
 
     def is_running(self) -> bool:
         return self.host.is_running(PROXY_NAME)
