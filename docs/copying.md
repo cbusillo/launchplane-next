@@ -54,6 +54,12 @@ The prior trials measured overlay setup, refusals, merge-back and restores on in
 
 Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
+Testing and its previews share one base. A refresh of an Odoo site first makes a copy-on-write copy of the files the serving Testing saved for previews, and keeps those whose bytes still match their names. It then reads the whole backup, compares each of those files with it and writes only the files that are new or different, or larger than 64 MiB. A saved file that the backup doesn't have is left out. The first refresh on a server has nothing to share and writes everything, and so does one that can't use the saved files. Testing serves its own data until the switch, and a refresh that stops part way can be asked for again.
+
+The time is mostly the reading of the backup, so it depends on the link to the backup server and not on how much changed. Files share disk space only where the server's storage allows it, as ZFS on prox-main does. On other storage the copy is a full one.
+
+ZFS counts each copy in full against a dataset's quota, although shared files take no extra space on the disk. A quota therefore refuses work that would fit. With one, allow for every copy at its full size: the serving Testing and its saved base, the same two again during a refresh, and one for each preview. Without one, Launchplane sees the space that is really free on the disk, and starts no new preview with less than 15% of it free. A refresh and a check of a new version look at memory and processor only, not at the disk. On a disk shared with other servers, watch its free space.
+
 A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
 
 Before scrubbing, Launchplane compares the restored database and any filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
@@ -246,6 +252,37 @@ goes first. Two PostgreSQL servers on one volume damage it.
 
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
 `swap`. If the lane proxy is already in front, take its file out of the ingress first. Then [let the old tool back in](the-move.md#shut-the-old-tool-out). Never run it while a takeover is under way or after one has finished.
+
+#### Keep a scheduled job running through the move
+
+The old tool's schedule can't reach the plain containers, and Launchplane starts the new background service only at the switch.
+For the time between, give the swap the new version's own `background_service` command. It runs in a container of its own beside
+the old site.
+
+1. The version the old site runs must already have the command, and the command must
+   [read when the job last ran](data-sets.md#work-that-must-run-only-on-the-live-site). Release that version through the old tool first.
+   The takeover needs the old site to run the same build anyway.
+2. Here the old tool is shut out last, not first, because until then its schedule runs the job. Write down which of its
+   schedules are on. Take the snapshot and the backup and check them. Then turn those schedules off, take away the old
+   tool's access to the server, wait for what it already started, and swap at once.
+3. Swap with the command at the end:
+
+   ```sh
+   python3 swap-swarm-pair.py swap WEB_SERVICE DATABASE_SERVICE JOB_COMMAND
+   ```
+
+   Check in the log of `WEB_SERVICE-job` that the job ran. Leave the command out of an `undo`.
+
+4. Add the Docker ID of `WEB_SERVICE-job` to `jobs` under `serving` in the adoption profile, then rehearse. The takeover stops
+   that container before the site. If Launchplane brings the old site back, it starts the job again too.
+5. Launchplane starts the new service once the public address answers. It catches up on a run that came due meanwhile. Check that
+   it ran.
+
+If the swap refuses, fails or is undone, give the old tool its access back and turn on at once exactly the schedules that were
+on. They don't read when the job last ran, so one can run that period once more. A job that only does what is due finds
+nothing left to do.
+
+A run is missed only if the site is closed for its whole period.
 
 #### When going back stops being free
 

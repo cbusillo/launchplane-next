@@ -46,7 +46,7 @@ Whether a release is real is answered in one place, [the gate](#the-gate) on the
 | `repaired` | 200 | It already did, and the move put something right on the lane. `did` lists what, such as an instance left by a move that failed, stopped and removed. A request that renamed the routes file never answers this. A request taken up more than once answers for all its attempts: `did` then lists what each changed, in the words of the request's events, and a request whose last attempt changed nothing still answers `repaired`. |
 | `check failed` | 422 | Nothing switched. `error` has the check's error and the instance's last log lines. The instance is gone. |
 | `not updated` | 422 | Only for [a release that updates](odoo.md#a-release-that-updates): nothing switched, and the lane serves from its own data again. |
-| `background service failed` | 422 | Only for a product with a background service, and only where nothing was switched: see [a move with data](data-sets.md#a-move-with-data). After a switch the request fails with the service error. |
+| `background service failed` | 422 | Only for a product with a background service, where nothing was switched or on production after a switch: see [a move with data](data-sets.md#a-move-with-data). After a switch on Testing or a preview the request fails with the service error. |
 
 A move does not answer success while the lane's web address does not answer a request for `/` with success: it answers `503` with the sentence the status call has for it.
 
@@ -252,8 +252,9 @@ once the Client is happy. The next release can roll back to the build taken over
 ### Keep a second production name
 
 Set `production_alias` in the product description to one lowercase DNS name,
-for example `"production_alias": "staff.example.net"`. Keep the public URL
-as the address Launchplane checks. Point the alias proxy at the production
+for example `"production_alias": "staff.example.net"`. Launchplane
+checks both names once they are saved. The first one alone decides whether the
+site is up. Point the alias proxy at the production
 server's own address on 443, preserving the incoming Host and WebSocket
 upgrades. Register the exact sign-in callback on that name. Change both names together in a release review.
 A rollback or settings change keeps the serving names. An older Launchplane cannot

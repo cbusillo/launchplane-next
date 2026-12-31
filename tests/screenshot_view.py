@@ -6,18 +6,24 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import requests
 from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, sync_playwright
 
+from launchplane.host_backup import BackupStatus
+
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
 HOME = "launchplane-home"
-READY = {HOME: ".lp_home_cell:visible", "seat": '[name="launchplane_seat_product_ids"]'}
+# Home draws before its servers have answered.
+SETTLED_HOME = '.o_kanban_renderer:has(.lp_home_cell):not(:has(.lp_home_what:text-is("Checking…")))'
+READY = {HOME: SETTLED_HOME, "seat": '[name="launchplane_seat_product_ids"]'}
 FIXTURE_LOGIN = "screenshot-fixture"
+SERVER = "example-server"
 VIEWPORTS: dict[str, ViewportSize] = {
     "desktop": {"width": 1440, "height": 1000},
     "phone": {"width": 390, "height": 844},
@@ -30,6 +36,9 @@ SEED = """
 from datetime import datetime, timedelta
 
 from odoo import Command
+from odoo.addons.launchplane.requests import SELF_RELEASE
+
+from launchplane.judge import Work
 from launchplane.public_check import Outcome
 
 viewer = env["res.users"].create({
@@ -45,7 +54,9 @@ products = []
 for slug, label, outcome in (
     ("example-shop", "Example Shop", Outcome.HEALTHY),
     ("example-repairs", "Example Repairs", Outcome.DOWN),
-    ("example-catalog", "Example Catalog", Outcome.STUCK),
+    ("example-catalog", "Example Catalog", Outcome.HEALTHY),
+    ("example-boats", "Example Boats", Outcome.HEALTHY),
+    ("example-parts", "Example Parts", Outcome.HEALTHY),
 ):
     address = f"https://{slug}.example.invalid"
     contact = env["res.partner"].create({"name": f"{label} Client"})
@@ -53,19 +64,65 @@ for slug, label, outcome in (
         "name": slug, "label": label, "description": {"health_path": "/"},
         "public_address": address, "client_id": contact.id, "responsible_id": viewer.id,
     })
-    checked = datetime.now().replace(microsecond=0)
-    env["launchplane.public.check"].create({
-        "product_id": product.id, "address": address, "health_path": "/", "outcome": outcome,
-        "observed": checked, "checked": checked, "latest": True,
-    })
+    now = datetime.now().replace(microsecond=0)
+    check = {"product_id": product.id, "address": address, "health_path": "/"}
+    # Parts was away for a while three days ago, and Repairs went down half an hour ago.
+    began = {"example-parts": now - timedelta(days=3), "example-repairs": now - timedelta(minutes=30)}.get(slug, now)
+    history = [(now - timedelta(days=9), Outcome.HEALTHY), (began, Outcome.DOWN), (began + timedelta(minutes=40), Outcome.HEALTHY)]
+    env["launchplane.public.check"].create([
+        check | {"observed": at, "outcome": said, "latest": False} for at, said in history if at < now
+    ] + [check | {"observed": now, "checked": now if outcome == Outcome.HEALTHY else began, "outcome": outcome, "latest": True}])
     products.append(product)
+# Shop and Parts run here, and so does Launchplane. The others haven't moved, though Catalog already has a preview.
+host = env["launchplane.host"].create({"name": "example-server"})
+home = env["launchplane.product"].search([("name", "=", "launchplane")]) or env["launchplane.product"].create({
+    "name": "launchplane", "label": "Launchplane", "client_id": viewer.partner_id.id, "responsible_id": viewer.id,
+})
+home.backup_binding = "control"
+ended = datetime.now().replace(microsecond=0) - timedelta(minutes=20)
+
+
+def runs(product, lane, words="", placed=True, **more):
+    if placed:
+        env["launchplane.lane.registration"].create({"product_id": product.id, "name": lane, "host_id": host.id})
+    return env["launchplane.request"].with_context(self_release=SELF_RELEASE).create({
+        "product": product.name, "product_id": product.id, "host_id": host.id, "lane": lane, "work": Work.MOVE, "stands": "done",
+        "ended_at": ended, "build": f"{product.name}:{lane}", "saved_release_changes": words,
+        "attempt_ids": [Command.create({"ended": "done"})], **more,
+    })
+
+
+shop, parts = products[0], products[4]
+runs(shop, "testing", "Orders over fifty dollars ship free.")
+runs(shop, "production", "The checkout remembers the address someone used last time.")
+for number in (31, 34, 35, 38, 40):
+    runs(shop, f"preview-{number}")
+runs(home, "testing", "Home fits an iPad held upright.")
+# Nobody checks the site this page comes from.
+runs(home, "production", "Questions name yesterday.", placed=False, ended_at=ended - timedelta(days=1))
+for number in (912, 915):
+    runs(home, f"preview-{number}")
+runs(parts, "production", "Each part shows which bikes it fits.", ended_at=ended - timedelta(days=4))
+runs(parts, "testing", "Prices come from the new catalog.")
+for number in (7, 9):
+    runs(parts, f"preview-{number}")
+for lane, reason in (
+    ("production", "The new catalog could not load its pricing table."), ("preview-9", "The preview ran out of room."),
+):
+    env["launchplane.request"].create({
+        "product": parts.name, "product_id": parts.id, "host_id": host.id, "lane": lane, "work": Work.MOVE, "stands": "failed",
+        "ended_at": ended + timedelta(minutes=10), "build": "example-parts:failed", "error": reason,
+        "release_original": "example-parts-production-web" if lane == "production" else False,
+        "attempt_ids": [Command.create({"ended": "failed"})],
+    })
 seat = env["res.users"].create({
     "name": "Example seat", "login": "example-seat",
     "launchplane_seat_product_ids": [Command.set([product.id for product in products])],
     "group_ids": [Command.set([env.ref("launchplane.group_agent").id])],
 })
 now = datetime.now().replace(microsecond=0)
-preview = env["launchplane.lane.registration"].create({"product_id": products[2].id, "name": "preview-12"})
+runs(products[2], "preview-12")
+preview = env["launchplane.lane.registration"].search([("product_id", "=", products[2].id), ("name", "=", "preview-12")])
 ring = env["launchplane.assistant.ring"].create({"lane_id": preview.id, "rung_at": now, "looked_at": now})
 env["launchplane.assistant.wait"].create({
     "ring_id": ring.id, "chat": 4, "message": 40, "who": "Pat Example", "since": now - timedelta(minutes=8),
@@ -165,12 +222,103 @@ env.cr.commit()
 """
 
 
-def compose_files(directory: Path, lane: str) -> Path:
-    (directory / "tls").mkdir()
+# A pretend server that runs the newest finished version of every lane placed on `host`.
+READING = """
+import json
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+from odoo.addons.launchplane import operations
+from odoo.addons.launchplane.inventory import InventoryAnswer, Snapshot
+
+from launchplane.instance import InstanceState, web_address_of
+from launchplane.judge import Condition, Standing, WebAddressJudged
+from launchplane.public_check import Outcome
+from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
+
+assert not operations.SOCKET.exists(), "The pretend server needs a disposable reader socket."
+served = []
+for place in env["launchplane.lane.registration"].search([("host_id", "=", host.id)]):
+    version = env["launchplane.request"].search(
+        [("product_id", "=", place.product_id.id), ("lane", "=", place.name), ("stands", "=", "done")], order="id desc", limit=1
+    )
+    served.append(((place.product_id.name, place.name), place.product_id.id, version.generation, version.build))
+
+
+# Nothing else checks the invented sites, and Home greys a check that is a minute old.
+def check_sites():
+    with env.registry.cursor() as cursor:
+        cursor.execute(
+            "UPDATE launchplane_public_check SET observed = now() AT TIME ZONE 'UTC', "
+            "checked = CASE WHEN outcome = %s THEN now() AT TIME ZONE 'UTC' ELSE checked END WHERE latest", [Outcome.HEALTHY.value],
+        )
+
+
+def inventory():
+    check_sites()
+    now = datetime.now(UTC)
+    part = {key: f"{'-'.join(key)}-web" for key, *_ in served}
+    reading = RunningAnswer(
+        read_at=now,
+        instances=[InstanceAnswer(
+            container=part[key], product=key[0], lane=key[1], state=InstanceState.RUNNING, generation=generation, build=build,
+            receives_visitors_for=web_address_of(*key), networks=(),
+        ) for key, _, generation, build in served],
+        web_addresses=[WebAddressJudged(
+            web_address=web_address_of(*key), product=key[0], lane=key[1], sends_to_container=part[key],
+            answers=True, shows_back_soon_page=False, error=None, says="", standing=Standing.GOOD,
+        ) for key, *_ in served],
+        lanes=[LaneAnswer(
+            product=key[0], lane=key[1], condition=Condition.GOOD, work=None, a_move_is_at_work=False,
+            in_maintenance=False, in_maintenance_since=None, findings=[], problems=[], release_under_way=[],
+            left_unfinished=[], parts={},
+        ) for key, *_ in served],
+        background_services=[], data_sets=[], networks=[], requests=[], cancels=[],
+    )
+    return InventoryAnswer.from_snapshot(Snapshot(
+        reading.model_dump_json().encode(), {(*key, generation): number for key, number, generation, _ in served},
+        {key: number for key, number, *_ in served}, {key: build for key, _, _, build in served}, {}, {},
+        {key: now for key, *_ in served},
+    )).model_dump(mode="json")
+
+
+def reply(_registry, call):
+    if call.operation == "inventory":
+        return operations.Reply(status=200, body=inventory())
+    if call.operation == "history":
+        return operations.Reply(status=200, body=[])
+    if call.operation == "site_backups":
+        return operations.Reply(status=200, body={"at": int(datetime.now(UTC).timestamp()) - 3600, "failed": False})
+    return operations.Reply(status=404, body={})
+
+
+print(json.dumps(details), flush=True)
+# One pretend server answers for both of the real ones.
+operations.PRIVATE_SETTINGS_SOCKET.unlink(missing_ok=True)
+operations.PRIVATE_SETTINGS_SOCKET.symlink_to(operations.SOCKET)
+try:
+    with patch.multiple(operations, perform=reply, WORKER_OPERATIONS=()):
+        operations.serve_operations(env.registry)
+finally:
+    operations.PRIVATE_SETTINGS_SOCKET.unlink()
+"""
+
+
+def compose_files(directory: Path, lane: str, project: str) -> Path:
+    prepare_server(directory / "tls", SERVER)
     for name in ("reader", "events", "merge-fixture", "host-backups"):
         (directory / "private" / name).mkdir(parents=True)
     for name in ("odoo", "postgres"):
         (directory / f"{name}-password").write_text(secrets.token_hex())
+    now = datetime.now(UTC)
+    backup = BackupStatus(
+        subject=SERVER,
+        checked_at=now,
+        valid_until=now + timedelta(days=1),
+        newest_at=now - timedelta(hours=1),
+        max_age_seconds=172800,
+    )
+    (directory / "private" / "host-backups" / "control.json").write_text(backup.model_dump_json())
     override = directory / "compose.json"
     override.write_text(
         json.dumps(
@@ -179,8 +327,13 @@ def compose_files(directory: Path, lane: str) -> Path:
                     "odoo": {
                         "build": {"context": str(ROOT)},
                         "command": ["odoo", "-c", "/etc/odoo.conf", "--workers=0", "--max-cron-threads=0"],
-                        "environment": {"LAUNCHPLANE_DEFAULT_HOST": "", "PLATFORM_INSTANCE": lane},
+                        "environment": {
+                            "LAUNCHPLANE_DEFAULT_HOST": "",
+                            "LAUNCHPLANE_CONTROL_DATASET": SERVER,
+                            "PLATFORM_INSTANCE": lane,
+                        },
                     },
+                    "reader": {"image": f"{project}-odoo", "environment": {"LAUNCHPLANE_DEFAULT_HOST": ""}},
                 },
                 "secrets": {name + "_password": {"file": str(directory / f"{name}-password")} for name in ("odoo", "postgres")},
             }
@@ -203,16 +356,73 @@ def compose(command: list[str], *args: str, input_text: str | None = None, captu
     return result.stdout.strip() if capture else ""
 
 
+def prepare_server(tls: Path, name: str) -> Path:
+    prepared = tls / "hosts" / name
+    if not prepared.exists():
+        prepared.mkdir(parents=True)
+        (prepared / "address").write_text("tcp://127.0.0.1:1\n")
+        (prepared / "current").symlink_to("unused")
+    return prepared
+
+
+@contextmanager
+def serve_reading(command: list[str], tls: Path, name: str, source: str) -> Generator[dict[str, str | int]]:
+    prepared = prepare_server(tls, name)
+    container = f"{name}-{uuid4().hex[:8]}"
+    run = [
+        *command,
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--name",
+        container,
+        "reader",
+        "odoo",
+        "shell",
+        "-c",
+        "/etc/odoo.conf",
+        "--no-http",
+        "--log-level=error",
+    ]
+    try:
+        with subprocess.Popen(run, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:  # noqa: S603
+            try:
+                assert process.stdin and process.stdout
+                process.stdin.write(f"{source}\n{READING}")
+                process.stdin.close()
+                if not (witness := process.stdout.readline()):
+                    raise RuntimeError("The disposable Odoo reader exited before its server could answer.")
+                details = json.loads(witness)
+                compose(
+                    command,
+                    "exec",
+                    "-T",
+                    "odoo",
+                    "sh",
+                    "-ec",
+                    "for n in $(seq 1 30); do test ! -S /run/launchplane-operations/reader.sock || exit 0; sleep 1; done; exit 1",
+                )
+                yield details
+            finally:
+                subprocess.run(["docker", "stop", "--time", "3", container], check=False, capture_output=True)  # noqa: S603, S607
+    finally:
+        (prepared / "current").unlink()
+        (prepared / "address").unlink()
+        prepared.rmdir()
+
+
 @contextmanager
 def fixture(directory: Path, password: str, lane: str) -> Generator[str]:
-    config = compose_files(directory, lane)
+    project = f"launchplane-shots-{uuid4().hex[:12]}"
+    config = compose_files(directory, lane, project)
     command = [
         "docker",
         "compose",
         "--project-directory",
         str(directory),
         "-p",
-        f"launchplane-shots-{uuid4().hex[:12]}",
+        project,
         "-f",
         str(ODOO / "compose.yaml"),
         "-f",
@@ -243,6 +453,9 @@ def fixture(directory: Path, password: str, lane: str) -> Generator[str]:
             "run",
             "--rm",
             "-T",
+            # A copy's rows come from the live site. It can't make them itself.
+            "-e",
+            "PLATFORM_INSTANCE=",
             "odoo",
             "odoo",
             "shell",
@@ -254,7 +467,10 @@ def fixture(directory: Path, password: str, lane: str) -> Generator[str]:
         )
         compose(command, "up", "-d", "--wait", "odoo")
         return_address = compose(command, "port", "odoo", "8069", capture=True)
-        yield f"http://{return_address}"
+        # A copy has no server to ask.
+        server = f'details = {{}}\nhost = env["launchplane.host"].search([("name", "=", {SERVER!r})])'
+        with nullcontext() if lane else serve_reading(command, directory / "tls", SERVER, server):
+            yield f"http://{return_address}"
     finally:
         compose(command, "down", "--rmi", "local", "--volumes", "--remove-orphans")
 
