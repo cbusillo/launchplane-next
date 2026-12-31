@@ -32,7 +32,8 @@
                     <div groups="base.group_system" class="mb-2">
                         <field name="site_director" invisible="1"/>
                         <div invisible="not public_address"><field name="public_address" widget="url" class="w-auto"/></div>
-                        <div invisible="not site_alias">Also <field name="site_alias" widget="url" class="w-auto"/></div>
+                        <div invisible="not site_alias">Also <field name="site_alias" widget="url" class="w-auto"/>
+                            <field name="site_alias_problem" class="text-warning-emphasis" invisible="not site_alias_problem"/></div>
                     </div>
                     <div groups="base.group_system" class="d-flex align-items-center gap-2 mb-2" role="status" invisible="not site_hold">
                         <strong>Live site</strong><field name="site_hold" class="w-auto mb-0"/>
@@ -243,6 +244,7 @@
                         <widget name="launchplane_home_facts" part="week" colspan="2"/>
                         <field name="site_backup" nolabel="1" colspan="2" invisible="not site_backup"/>
                         <field name="site_check" nolabel="1" colspan="2" invisible="not site_check"/>
+                        <field name="site_alias_problem" nolabel="1" colspan="2" class="text-warning-emphasis" invisible="not site_alias_problem"/>
                     </group>
                     <group string="Open">
                         <field name="public_address" nolabel="1" colspan="2" widget="url" text="Live site" invisible="not public_address"/>

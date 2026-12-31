@@ -743,26 +743,35 @@ class TestHome(TransactionCase):
                 self.assertEqual(sweep(401), Outcome.HEALTHY)
                 self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.HEALTHY])
 
-    def test_a_broken_second_name_shows_down_and_the_notice_says_which_before_and_after_a_move(self) -> None:
+    def test_a_broken_second_name_sends_one_message_and_leaves_the_site_up_before_and_after_a_move(self) -> None:
         product = self._product("two-names")
-        product.write({"public_address": "https://shop.example.com", "description": {"production_alias": "www.shop.example.com"}})
+        product.write({"public_address": "https://shop.example.com", "description": {"production_alias": "side.example.com"}})
         number, host = product.ids[0], self._external_host()
         registry = MagicMock(spec=Registry)
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
-        broken = False
+        broken: set[str] = set()
 
         def visit(url: str, *, allow_redirects: bool) -> MagicMock:
             self.assertFalse(allow_redirects)
             page = MagicMock()
             reply = page.__aenter__.return_value
-            reply.status, reply.headers = 204 if url == REFERENCE else 401, {}
-            if url == "https://www.shop.example.com":
-                reply.status, reply.headers = (502, {}) if broken else (308, {"Location": "https://shop.example.com/"})
+            reply.status, reply.headers = 204 if url == REFERENCE else 502 if url in broken else 401, {}
             return page
 
         def serving(*_: object) -> dict[int, home.ManagedCheck]:
             return {number: home.ManagedCheck(Outcome.HEALTHY)}
 
+        def sweep(*failing: str) -> tuple[str, str]:
+            broken.clear()
+            broken.update(f"https://{name}.example.com" for name in failing)
+            home.sweep_public_checks(registry, Event())
+            row = home.latest_public_checks(self.env, [number])[number]
+            target = home.production_targets(self.env)[number]
+            return str(row.outcome), home.second_name_problem(row, target, datetime.now(UTC))
+
+        problem = "side.example.com: Site returned HTTP 502"
+        message = f"{product.display_name}'s other address, side.example.com, isn't working. The site is up."
+        history = records(self.env, home.PublicCheck).sudo()
         with (
             patch.object(self.env.cr, "commit"),
             patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
@@ -775,16 +784,20 @@ class TestHome(TransactionCase):
                     if moved:
                         lane = {"product_id": number, "name": "production", "host_id": host.id}
                         records(self.env, LaneRegistration).create(lane)
-                    for answer in (False, True, True):
-                        broken = answer
-                        home.sweep_public_checks(registry, Event())
-                    row = home.latest_public_checks(self.env, [number])[number]
-                    problem = "www.shop.example.com: Site returned HTTP 502"
-                    self.assertEqual((row.outcome, row.reason), (Outcome.DOWN, problem))
-                    self.assertIn(f"{problem}.", post.call_args.kwargs["message"])
-                    broken = False
-                    home.sweep_public_checks(registry, Event())
-                    self.assertEqual(post.call_args.args[-1], Outcome.HEALTHY)
+                    self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
+                    self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+                    post.assert_not_called()
+                    for _ in range(3):
+                        self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+                    self.assertEqual([call.kwargs["message"] for call in post.call_args_list], [message])
+                    self.assertFalse(history.search([("product_id", "=", number), ("outcome", "!=", Outcome.HEALTHY)]))
+                    self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
+                    post.assert_called_once()
+                    post.reset_mock()
+            for _ in range(3):
+                self.assertEqual(sweep("shop", "side"), (Outcome.DOWN, ""))
+            self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN])
+            self.assertNotIn("side.example.com", post.call_args.kwargs["message"])
 
     def test_a_lost_server_sends_one_notice_while_its_public_page_still_answers(self) -> None:
         product = self._product("lost-server")

@@ -2,7 +2,6 @@ import asyncio
 import errno
 import re
 import socket
-from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -36,7 +35,6 @@ CHECK_SECONDS: Final = 5
 SWEEP_SECONDS: Final = 20
 PARALLEL_CHECKS: Final = 8
 MAX_REDIRECTS: Final = 5
-WORST_LAST: Final = (Outcome.HEALTHY, Outcome.STUCK, Outcome.DOWN)
 SIGN_IN_PATHS: Final = frozenset(
     {"/authentik/login", "/web/login", "/login", "/signin", "/sign-in", "/accounts/login", "/users/sign_in"}
 )
@@ -54,6 +52,8 @@ class Result:
     outcome: Outcome
     reason: str = ""
     at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # The site's other public name. It never changes what the site itself is.
+    second: Result | None = field(default=None, kw_only=True)
 
 
 class PublicAddressError(ValueError):
@@ -197,15 +197,6 @@ async def check_product(visitor: ClientSession, target: Target, slots: asyncio.S
         return list(await asyncio.gather(*checks))
 
 
-def worst_answer(target: Target, answers: Sequence[Result]) -> Result:
-    first, *others = answers
-    at = min(answer.at for answer in answers)
-    for other in others:
-        if WORST_LAST.index(other.outcome) > WORST_LAST.index(first.outcome):
-            return Result(other.outcome, f"{target.second_name}: {other.reason}", at)
-    return replace(first, at=at)
-
-
 async def check_products(targets: dict[int, Target]) -> dict[int, Result]:
     if not targets:
         return {}
@@ -228,6 +219,8 @@ async def check_products(targets: dict[int, Target]) -> dict[int, Result]:
             still_online = await reference_online(visitor)
             if not (online.result() and still_online):
                 unreachable = Result(Outcome.STUCK, "Internet check unavailable")
-        return {
-            number: worst_answer(targets[number], [answer or unreachable for answer in answers]) for number, answers in read.items()
-        }
+        results: dict[int, Result] = {}
+        for number, answers in read.items():
+            first, *second = (answer or unreachable for answer in answers)
+            results[number] = replace(first, second=second[0]) if second else first
+        return results
