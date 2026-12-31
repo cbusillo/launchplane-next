@@ -34,9 +34,7 @@
       "groupName": "Odoo devkit and base images",
       "groupSlug": "cbusillo-odoo-devkit-digest",
       "groupSingleUpdates": true,
-      "schedule": [],
-      "updateNotScheduled": true,
-      "minimumReleaseAge": null
+      "schedule": []
     }
   ]
 }
