@@ -1,4 +1,7 @@
 import json
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from itertools import groupby
 from typing import Any
 
 import pytest
@@ -98,39 +101,57 @@ def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None
     assert read_today() == [f"{WORDS} {name}"] * 2
 
 
-def parts() -> set[str]:
-    return set(on_control(f"docker ps -a {LANE} --format '{{{{.ID}}}} {{{{.Names}}}}'").splitlines())
+def running_parts() -> dict[str, str]:
+    """When each running part of Launchplane started. A restart changes it, and a stopped part is missing."""
+    said = on_control(
+        f"docker ps -q --filter status=running {LANE} | xargs docker inspect --format '{{{{.Name}}}} {{{{.State.StartedAt}}}}'"
+    )
+    return dict(line.removeprefix("/").split() for line in said.splitlines())
+
+
+def all_parts() -> set[str]:
+    return set(on_control(f"docker ps -a {LANE} --format '{{{{.Names}}}}'").split())
 
 
 def data_sets() -> set[str]:
     return set(on_control(f"docker volume ls -q {LANE}").split())
 
 
-@pytest.mark.isolated_bed(shared_as="self_release")
-def test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up() -> None:
-    name = "cut-open"
-    write_today(f"{WORDS} {name}")
-    earlier, volumes = parts(), data_sets()
-
-    cut_off(name, "opened")
-    cut = parts()
-    new = {part for part in cut - earlier if "-database-" not in part}
-    [database] = [part for part in earlier if "-database-" in part]
-    assert new and cut > new | {database}, "Nothing of the earlier version was left to clean up."
-    visits = f"{FIXTURE}/visits"
-    on_control(
-        f"systemd-run --unit=drill-visitor sh -c 'while sleep 0.5; do "
-        f'curl -s --cacert {FIXTURE}/ca.pem -m 4 -o /dev/null -w "%{{http_code}}\\n" {SITE}/; done > {visits}\''
-    )
+@contextmanager
+def visitor() -> Generator[Callable[[], list[str]]]:
+    """Opens the site twice a second, as a browser does."""
+    answers = f"{FIXTURE}/visits"
+    visit = f'curl -s --cacert {FIXTURE}/ca.pem -m 4 -H "Accept: text/html" -o /dev/null -w "%{{http_code}}\\n" {SITE}/'
+    on_control(f"rm -f {answers}; systemd-run --unit=drill-visitor sh -c 'while sleep 0.5; do {visit}; done > {answers}'")
     try:
-        ends_by_itself()
+        yield lambda: on_control(f"cat {answers}").split()
     finally:
         on_control("systemctl stop drill-visitor")
 
-    answers = on_control(f"cat {visits}").split()
-    assert len(answers) > 20 and set(answers) <= {"303", "401"}, answers
-    # What the new version runs with was not even restarted, and what the earlier one left is gone.
-    assert parts() == new | {database}
+
+@pytest.mark.isolated_bed(shared_as="self_release")
+def test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up() -> None:
+    name = "cut-open"
+    earlier, volumes, before = all_parts(), data_sets(), last_request()["id"]
+
+    with visitor() as answers:
+        cut_off(name, "opened")
+        new = running_parts()
+        assert revision_of(name) == serving()
+        [web] = [part for part in new if part + "-background-service" in new]
+        assert new.keys() >= {web, f"{web}-host-reader", f"{web}-scheduled-jobs"}
+        assert all_parts() - new.keys(), "Nothing of the earlier version was left to clean up."
+        # Somebody writes before the next try cleans up.
+        write_today(f"{WORDS} {name}")
+        ends_by_itself()
+        seen = [answer for answer, _ in groupby(answers())]
+
+    # Closed once, and never again after it opened.
+    assert seen == ["303", "503", "303"]
+    assert all_parts() == new.keys() and running_parts() == new
+    assert earlier & new.keys() == {part for part in earlier if "-database-" in part}
     assert data_sets() == volumes
-    assert (serving(), last_request()["stands"]) == (revision_of(name), "done")
+    last = last_request()
+    assert last["id"] > before and (last["stands"], last["outcome"]) == ("done", Outcome.SWITCHED)
+    assert serving() == revision_of(name)
     assert read_today() == [f"{WORDS} {name}"] * 2

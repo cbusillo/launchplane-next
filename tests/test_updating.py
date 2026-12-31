@@ -27,7 +27,7 @@ from launchplane.act import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
+from launchplane.control_barrier import BarrierReceipt, BarrierUnproven, DoorNotOpen
 from launchplane.control_handoff import ControlHandoff, PendingControlMove
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlResult, move_control_release
 from launchplane.control_move import ControlRelease as HostControlRelease
@@ -575,18 +575,30 @@ def test_visitors_are_back_before_anything_of_the_earlier_version_is_removed(mon
     assert not left_behind(control)
 
 
-def test_a_release_cut_off_right_after_it_opened_stays_open_and_the_next_try_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("problem", "expected"),
+    [
+        (LaunchplaneKilled(), LaunchplaneKilled),
+        (BarrierUnproven("The control write barrier could not be locked."), RefreshWaiting),
+        (DoorNotOpen("NGINX does not yet answer."), RefreshWaiting),
+        (ContainerHostError("Docker did not answer."), ContainerHostError),
+    ],
+)
+def test_a_release_cut_off_right_after_it_opened_stays_open_and_the_next_try_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, problem: BaseException, expected: type[BaseException]
+) -> None:
     control = ControlRelease(monkeypatch, writer=True)
     host = control.proxy.host
 
     def cut_off(*, returned: bool) -> None:
         control.open_door(returned=returned)
-        raise LaunchplaneKilled
+        raise problem
 
     control.barrier.open_door.side_effect = cut_off
-    with pytest.raises(LaunchplaneKilled):
+    with pytest.raises(expected):
         control.release()
     serving, parts = control.serving, dict(host.background_services)
+    assert parts and all(part.state is InstanceState.RUNNING for part in parts.values())
     assert left_behind(control) and serving not in (BACK_SOON, control.old)
 
     control.barrier.open_door.side_effect = control.open_door

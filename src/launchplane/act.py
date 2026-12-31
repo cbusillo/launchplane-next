@@ -1329,6 +1329,8 @@ class Lanes:
         if result.outcome not in (steps.Outcome.SWITCHED, steps.Outcome.PUBLIC_CHECK_FAILED):
             return
         returned = result.outcome is steps.Outcome.PUBLIC_CHECK_FAILED
+        if not returned and barrier.receipt() is None:
+            return
         if returned and (
             earlier is None or (result.container_receiving_visitors, result.data_set) != (earlier.container, earlier.data_set)
         ):
@@ -1355,8 +1357,12 @@ class Lanes:
         except BarrierBusy as error:
             raise Waiting(str(error)) from error
         except DoorNotOpen as error:
-            raise NeedsOperator(f"The control release finished. {error}") from error
+            raise RefreshWaiting(f"The control release switched. {error}", "Control administrator") from error
         except (BarrierUnproven, Stopped, ContainerHostError, ProxyError) as error:
+            if self.is_control_released(target, witness, barrier):
+                if not isinstance(error, BarrierUnproven):
+                    raise
+                raise RefreshWaiting(f"The control site is open. {error}", "Control administrator") from error
             if not isinstance(error, BarrierUnproven) and not is_door_closed_by(barrier):
                 raise
             # A wait or a host that did not answer is asked again and goes on from the same route; anything else leaves
@@ -1373,6 +1379,13 @@ class Lanes:
             if waiting:
                 raise
             raise NeedsOperator(f"The control site is in maintenance. {error}") from error
+
+    # A switched release keeps its receipt until its door opens. From then on visitors write, and nothing closes the site again.
+    def is_control_released(self, target: LaneBuild, witness: Witness, barrier: ControlWriteBarrier | None) -> bool:
+        if barrier is None or is_door_closed_by(barrier):
+            return False
+        gate = self.proxy.gate.verdict(web_address_of(target.product, target.lane), witness.generation)
+        return gate.verdict is Verdict.COMMITTED
 
     # Behind the closed door nothing serves visitors, but a background service runs its jobs on its own. Only the
     # writers this release started are touched: a stale attempt must not stop a newer release's.
