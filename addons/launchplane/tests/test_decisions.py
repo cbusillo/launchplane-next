@@ -118,6 +118,13 @@ class TestDecisions(TransactionCase):
         self.assertEqual(rings[0]["title"], "decisions-test-agent asks")
         self.assertEqual(rings[0]["options"]["body"], asked[0]["subject"])
 
+    def test_a_device_is_registered_only_for_the_person_it_rings(self) -> None:
+        endpoint = self._device()["endpoint"]
+        devices: Any = self.env["mail.push.device"]
+        self.assertTrue(devices.with_user(self.director).is_registered(endpoint))
+        self.assertFalse(devices.with_user(self.agent).is_registered(endpoint))
+        self.assertFalse(devices.with_user(self.director).is_registered(f"{endpoint}-new"))
+
     def test_a_question_launchplane_files_itself_rings_in_its_own_name(self) -> None:
         self._device()
         self.questions.with_user(api.SUPERUSER_ID).create([self._question_values()])
