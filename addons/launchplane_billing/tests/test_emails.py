@@ -1,5 +1,4 @@
 import os
-from base64 import b64decode
 from datetime import timedelta
 from pathlib import Path
 from smtplib import SMTPDataError, SMTPRecipientsRefused
@@ -19,8 +18,6 @@ from launchplane.instance import SITE_LANE_VARIABLE
 
 from .. import emails
 from .cases import BillingCase
-
-PICTURE = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 
 
 class TestBillingEmails(BillingCase):
@@ -158,47 +155,40 @@ class TestBillingEmails(BillingCase):
         with TestCase.assertRaisesRegex(self, UserError, "planned for later"):
             composer.create([{}]).action_schedule_message()
 
-    def test_a_statement_goes_out_when_the_director_sends_it_with_a_message(self) -> None:
-        new_test_user(self.env, login="billing-sender", groups="launchplane.group_director")
-        self.authenticate("billing-sender", "billing-sender")  # pyright: ignore[reportUnknownMemberType]
+    def _pdf(self) -> list[int]:
         file = {"name": "January statement.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": self.invoice.id}
-        statement = self.env["ir.attachment"].create([file])
-        said = {"thread_model": "account.move", "thread_id": self.invoice.id}
-        picture = self.env["ir.attachment"].create([file | {"name": "screen.png", "raw": PICTURE}])
-        for files, goes in (([], 0), (picture.ids, 0), (statement.ids, 1)):
-            words = {
-                "body": "Your statement",
-                "message_type": "comment",
-                "subtype_xmlid": "mail.mt_comment",
-                "attachment_ids": files,
-            }
-            self.assertNotIn("error", self._call("/mail/message/post", said | {"post_data": words}))
-            self.env.invalidate_all()
-            self.assertEqual(len(self._work()), goes)
+        return self.env["ir.attachment"].create([file]).ids
+
+    def test_a_statement_goes_out_from_send_statement(self) -> None:
+        composer: Any = self.env["mail.compose.message"].with_context(**self.invoice.action_send_statement()["context"])  # pyright: ignore[reportUnknownMemberType]
+        composer.create([{"body": "Your statement", "attachment_ids": [Command.set(self._pdf())]}]).action_send_mail()
+        (message,) = self._work()
+        self.assertEqual([name for part in message.walk() if (name := part.get_filename())], ["January statement.pdf"])
+        self.assertEqual(self.invoice.launchplane_email_stands, "sent")
         self.assertFalse(self.invoice.is_move_sent, "Only the statement went out.")
 
-    def test_a_reply_from_the_large_message_window_is_not_emailed(self) -> None:
+    def test_a_message_with_a_pdf_is_not_emailed(self) -> None:
+        new_test_user(self.env, login="billing-sender", groups="launchplane.group_director")
+        self.authenticate("billing-sender", "billing-sender")  # pyright: ignore[reportUnknownMemberType]
+        words = {"body": "For you", "message_type": "comment", "subtype_xmlid": "mail.mt_comment", "attachment_ids": self._pdf()}
+        said = {"thread_model": "account.move", "thread_id": self.invoice.id, "post_data": words}
+        self.assertNotIn("error", self._call("/mail/message/post", said))
         reply = {"model": "account.move", "res_ids": str(self.invoice.ids), "composition_mode": "comment", "body": "A reply"}
+        reply |= {"attachment_ids": [Command.set(self._pdf())]}
         self.env["mail.compose.message"].create([reply]).action_send_mail()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
-    def test_a_statement_never_sends_a_draft_agreement(self) -> None:
-        draft = self.papers["first"]["agreement"].copy()
-        file = {"name": "January statement.pdf", "raw": b"%PDF-1.4", "res_model": "sale.order", "res_id": draft.id}
-        statement = self.env["ir.attachment"].create([file])
-        said = {"model": "sale.order", "res_ids": str(draft.ids), "composition_mode": "comment", "body": "Your statement"}
-        said |= {"attachment_ids": [Command.set(statement.ids)]}
-        self.env["mail.compose.message"].create([said]).action_send_mail()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        self.assertEqual((self._work(), draft.launchplane_email_stands), ([], "refused"))
-        draft.action_try_email_again()
-        self.assertEqual((self._work(), draft.state), ([], "draft"))
+    def test_a_note_odoo_writes_during_a_send_is_not_emailed(self) -> None:
+        during = self.invoice.with_context(billing_sends="paper")
+        during.message_post(body="Attachment not imported")
+        during.message_post(body="A note", message_type="comment", subtype_xmlid="mail.mt_note")
+        self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
-    def test_a_file_on_a_vendor_bill_is_not_emailed(self) -> None:
-        bill: Any = self.env["account.move"].create([{"move_type": "in_invoice", "partner_id": self.invoice.partner_id.id}])
-        file = {"name": "Bill.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": bill.id}
-        files = self.env["ir.attachment"].create([file])
-        said = {"message_type": "comment", "subtype_xmlid": "mail.mt_comment", "attachment_ids": files.ids}
-        bill.with_context(billing_written_by_hand=True).message_post(body="For the books", **said)
+    def test_a_client_can_not_start_an_email(self) -> None:
+        self._sign_in("first")
+        words = {"body": "Mine", "message_type": "comment", "subtype_xmlid": "mail.mt_comment"}
+        said = {"thread_model": "account.move", "thread_id": self.invoice.id, "post_data": words}
+        self.assertNotIn("error", self._call("/mail/message/post", said | {"context": {"billing_sends": "statement"}}))
         self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
     def test_a_paper_goes_only_to_its_own_client(self) -> None:

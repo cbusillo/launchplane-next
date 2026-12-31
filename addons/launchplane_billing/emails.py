@@ -6,7 +6,7 @@ from threading import Event
 from typing import Any, Final, cast
 from uuid import uuid4
 
-from odoo import api, fields, http, models
+from odoo import api, fields, models
 from odoo.addons.launchplane.client import client_address, is_client
 from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
 from odoo.exceptions import UserError
@@ -15,7 +15,7 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.instance import is_test_copy
 
-from .billing import BILLING_PAPERS, BILLING_ROLES, is_billing_paper
+from .billing import BILLING_PAPERS, BILLING_ROLES, is_billing_paper, require_a_reader
 
 BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
 EMAIL: Final = "launchplane.billing.email"
@@ -55,8 +55,8 @@ class BillingEmail(models.Model):
     was_draft = fields.Boolean(readonly=True)
     stands = fields.Selection(
         [
-            ("waiting", "Going out"),
-            ("sending", "Going out"),
+            ("waiting", "Sending"),
+            ("sending", "Sending"),
             ("sent", "Sent"),
             ("refused", "Not sent"),
             ("unsure", "Not certain"),
@@ -143,21 +143,13 @@ class PaperWithEmails(models.AbstractModel):
     def _notify_thread(self, message: models.BaseModel, **options: Any) -> list[dict[str, Any]]:  # noqa: ANN401 Odoo's own options
         odoo: Any = super()
         told: list[dict[str, Any]] = odoo._notify_thread(message, **options)
-        by_hand = context_of(self).get("billing_sent_by_hand") or self._is_statement(message)
-        if is_billing_paper(self) and by_hand:
+        user: Any = self.env.user
+        by_hand = context_of(self).get("billing_sends") and user.has_groups(BILLING_ROLES)
+        # Odoo also writes notes of its own on the paper during a Send.
+        to_client = message["message_type"] == "comment" and not message["subtype_id"]["internal"]
+        if is_billing_paper(self) and by_hand and to_client:
             self._email_to_client(message)
         return told
-
-    # A statement goes out as a message with a PDF, written on the paper itself. Any other reply stays here.
-    def _is_statement(self, message: models.BaseModel) -> bool:
-        if "move_type" in self and self["move_type"] not in ("out_invoice", "out_refund"):
-            return False
-        asked: Any = http.request
-        user: Any = self.env.user
-        by_hand = context_of(self).get("billing_written_by_hand") or (asked and asked.httprequest.path == "/mail/message/post")
-        has_pdf = "application/pdf" in message["attachment_ids"].mapped("mimetype")
-        external = message["message_type"] == "comment" and not message["is_internal"] and not message["subtype_id"]["internal"]
-        return bool(by_hand and external and has_pdf and user.has_groups(BILLING_ROLES))
 
     def _email_to_client(self, message: models.BaseModel) -> None:
         contact = self["partner_id"]
@@ -178,7 +170,7 @@ class PaperWithEmails(models.AbstractModel):
                     "sender": self.env.company["email_formatted"],
                     "subject": message["subject"] or f"{self.env.company['name']}: {name}",
                     "body": pages._render("launchplane_billing.paper_email", shown),
-                    "is_paper": bool(context_of(self).get("billing_sent_by_hand")),
+                    "is_paper": context_of(self)["billing_sends"] == "paper",
                     "was_draft": self.ids[0] in context_of(self).get("billing_drafts", ()),
                     "stands": "copy" if is_test_copy() else "waiting",
                 }
@@ -216,6 +208,26 @@ class InvoiceEmails(models.Model):
     _name = "account.move"
     _inherit = ["account.move", "launchplane.billing.emailed"]  # noqa: RUF012 Odoo reads it once
 
+    def action_send_statement(self) -> dict[str, Any]:
+        require_a_reader(self)
+        written = {
+            "default_model": "account.move",
+            "default_res_ids": self.ids,
+            "default_composition_mode": "comment",
+            "default_partner_ids": self["partner_id"].ids,
+            "default_attachment_ids": [],
+            "default_subject": f"Statement from {self.env.company['name']}",
+            "billing_sends": "statement",
+        }
+        return {
+            "name": "Send statement",
+            "type": "ir.actions.act_window",
+            "res_model": "mail.compose.message",
+            "views": [(False, "form")],
+            "target": "new",
+            "context": written,
+        }
+
 
 class Composer(models.TransientModel):
     _inherit = "mail.compose.message"
@@ -224,9 +236,9 @@ class Composer(models.TransientModel):
         composer: Any = self
         if self["model"] in BILLING_PAPERS:
             papers = self.env[self["model"]].browse(composer._evaluate_res_ids())
-            is_paper = bool(context_of(self).get("mark_so_as_sent"))
-            drafts = [paper.id for paper in papers if is_paper and paper["state"] == "draft"]
-            composer = composer.with_context(billing_sent_by_hand=is_paper, billing_written_by_hand=True, billing_drafts=drafts)
+            sends = "paper" if context_of(self).get("mark_so_as_sent") else context_of(self).get("billing_sends")
+            drafts = [paper.id for paper in papers if paper["state"] == "draft"]
+            composer = composer.with_context(billing_sends=sends, billing_drafts=drafts)
         odoo: Any = super(Composer, composer)
         return odoo.action_send_mail()
 
@@ -242,7 +254,7 @@ class SendOne(models.TransientModel):
 
     def action_send_and_print(self, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
         wizard: Any = self
-        odoo: Any = super(SendOne, wizard.with_context(billing_sent_by_hand=True))
+        odoo: Any = super(SendOne, wizard.with_context(billing_sends="paper"))
         return odoo.action_send_and_print(**options)
 
 

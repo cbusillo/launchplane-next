@@ -282,11 +282,11 @@ The Director bills Clients with Odoo's own Sales and Invoicing. They install wit
 
 **A Client signs in to see a paper.** Odoo's emails lead to the sign-in and then to that agreement or invoice, also on a Client's first visit. Only the Client it is addressed to can open or sign it, and Launchplane refuses to send one nobody could open, such as one addressed to a company ([Chris, December 31, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8255061920)). A link that is passed on opens nothing for anyone else. The email itself still shows the amount, and an invoice email carries the PDF. A Client finds the rest at `/my/quotes`, `/my/orders` and `/my/invoices`. A Client needs their sign-in before they can sign a first agreement: they must be recorded on a product and be in the `Launchplane Clients` group.
 
-**Sending.** **Send** on an agreement or invoice emails it to that paper's Client, with the PDF and a button to the paper. A message on an agreement or invoice goes out the same way when it carries a PDF, such as a statement. Nothing else is emailed: no replies, reminders or signature notices, and nothing at a planned time. What a Client writes on a paper reaches the Director's Odoo inbox.
+**Sending.** **Send** on an agreement or invoice emails it to that paper's Client, with the PDF and a button to the paper. **Send statement** on an invoice emails a message with the statement you attach. Nothing else is emailed: no messages, replies, reminders or signature notices, and nothing at a planned time. What a Client writes on a paper reaches the Director's Odoo inbox.
 
 The worker sends within about a minute. The paper then says **Sent** and when, or **Not sent** and why, or that Resend didn't answer. **Try again** can't send it twice. An invoice wears Odoo's SENT only once Resend has taken the email. If the connection fails, the worker tries three times. One press never sends twice, also after a restart: Resend knows the email by its key for a day. If Launchplane was cut off longer than that, the paper says to ask the Client. On a copy nothing is sent. The paper shows the email that would have gone out, and to whom.
 
-**Where to put things.** Send a statement as a PDF in a message on the invoice. A Client doesn't see a file attached without a message or in an internal note. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them.
+**Where to put things.** Send a statement as a PDF with **Send statement** on an invoice. A Client doesn't see a file attached without a message or in an internal note. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them.
 
 ## Known and not fixed
 

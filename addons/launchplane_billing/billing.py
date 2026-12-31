@@ -132,7 +132,7 @@ class SendSeveral(models.TransientModel):
     # The scheduled job Odoo hands these to has no web part beside it, so its PDFs would lose their styles.
     def action_send_and_print(self, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
         wizard: Any = self
-        odoo: Any = super(SendSeveral, wizard.with_context(billing_sent_by_hand=True))
+        odoo: Any = super(SendSeveral, wizard.with_context(billing_sends="paper"))
         return odoo.action_send_and_print(**options | {"force_synchronous": True})
 
 
