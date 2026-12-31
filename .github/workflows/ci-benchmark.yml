@@ -1,0 +1,64 @@
+name: Issue 1016 CI benchmark
+
+on:
+  push:
+    branches: [work/1016-ci-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["serial"]'
+      samples: '[1,2,3]'
+      max-parallel: 1
+
+  split_a:
+    needs: baseline
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["odoo-browser","pytest","types"]'
+      samples: '[1]'
+      max-parallel: 3
+
+  split_b:
+    needs: split_a
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["odoo-browser","pytest","types"]'
+      samples: '[1]'
+      max-parallel: 3
+
+  split_c:
+    needs: split_b
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["odoo-browser","pytest","types"]'
+      samples: '[1]'
+      max-parallel: 3
+
+  burst_a:
+    needs: split_c
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["odoo-browser","pytest","types"]'
+      samples: '[1,2,3,4]'
+      max-parallel: 12
+
+  burst_b:
+    needs: burst_a
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["odoo-browser","pytest","types"]'
+      samples: '[1,2,3,4]'
+      max-parallel: 12
+
+  burst_c:
+    needs: burst_b
+    uses: ./.github/workflows/benchmark-workload.yml
+    with:
+      groups: '["odoo-browser","pytest","types"]'
+      samples: '[1,2,3,4]'
+      max-parallel: 12

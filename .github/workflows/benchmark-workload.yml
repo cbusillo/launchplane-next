@@ -1,0 +1,67 @@
+name: Issue 1016 benchmark workload
+
+on:
+  workflow_call:
+    inputs:
+      groups:
+        type: string
+        required: true
+      samples:
+        type: string
+        required: true
+      max-parallel:
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.group }} / sample ${{ matrix.sample }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max-parallel }}
+      matrix:
+        group: ${{ fromJSON(inputs.groups) }}
+        sample: ${{ fromJSON(inputs.samples) }}
+    env:
+      COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run ruff check
+        if: matrix.group == 'serial' || matrix.group == 'types'
+      - run: uv run ruff format --check
+        if: matrix.group == 'serial' || matrix.group == 'types'
+      - name: Install and test the addon on the house Odoo
+        if: matrix.group == 'serial' || matrix.group == 'odoo-browser'
+        run: |
+          command=$(jq -er '.qualityGate.test.ci | strings | select(test("\\S"))' .github/github.json)
+          bash -euo pipefail -c "$command"
+      - name: Check the installed Odoo
+        if: matrix.group == 'serial' || matrix.group == 'odoo-browser'
+        working-directory: deploy/odoo
+        run: |
+          docker compose up -d odoo
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
+          test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
+      - run: ./scripts/check-types
+        if: matrix.group == 'serial' || matrix.group == 'types'
+      - run: uv run playwright install chromium --only-shell
+        if: matrix.group == 'serial' || matrix.group == 'odoo-browser'
+      - run: uv run pytest --ignore=tests/test_bed_dns.py
+        if: matrix.group == 'serial' || matrix.group == 'pytest'
+      - name: Test the bed DNS wrapper
+        if: matrix.group == 'serial' || matrix.group == 'pytest'
+        run: uv run pytest tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
+        if: matrix.group == 'serial' || matrix.group == 'odoo-browser'
+      - name: Open a failed release and run the screens' browser tests
+        if: matrix.group == 'serial' || matrix.group == 'odoo-browser'
+        run: uv run python -m tests.home_release_browser
