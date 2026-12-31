@@ -86,6 +86,9 @@ class PretendHost:
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
         pass
 
+    def network_room(self) -> None:
+        pass
+
     def __init__(self) -> None:
         self.refuses_helpers = False
         self.instances: dict[str, RunningInstance] = {}

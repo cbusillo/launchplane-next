@@ -19,7 +19,7 @@ from psycopg2 import IntegrityError, OperationalError
 from pydantic import HttpUrl, ValidationError
 
 from launchplane.act import Proxy, Stopped
-from launchplane.container_host import ContainerHost, PreviewRoom
+from launchplane.container_host import NETWORKS_OF_A_MOVE, ContainerHost, PreviewRoom
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import CannotComment, GitHostError, publish_preview_comment, published_build
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
@@ -218,10 +218,13 @@ def has_room(store: RequestStore, host: ContainerHost, proxy: Proxy, request: in
         others = {lane: use for lane, use in room.awake.items() if lane != key}
         own = room.awake[key][0] if key in room.awake else 0
         if need <= room.free + own + sum(held for held, _ in others.values()):
-            # Sleeping frees no disk.
+            # Sleeping frees no disk and no network.
             if not wakes and host.storage is not None and host.storage.is_nearly_full():
                 _logger.warning("%s/%s waits because the disk of its server is nearly full.", *key)
                 return False
+            if not wakes:
+                # The last ones are for the next version of a site.
+                host.network_room(2 * NETWORKS_OF_A_MOVE)
             if need <= room.free:
                 return True
             if need <= room.free + own:

@@ -205,3 +205,12 @@ def test_server_waits_for_control_and_can_switch_after_a_missed_window(
     host_access.refresh_server_ca("host", control)
     assert host_access.publish_server_issuers() == [active]
     assert (server / "current").resolve() == replacement
+
+
+@pytest.mark.parametrize(("pools", "warned"), [(b"null\n", True), (b'[{"Base":"172.16.0.0/16","Size":24}]\n', False)])
+def test_preparing_a_server_names_a_missing_address_pool(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pools: bytes, warned: bool
+) -> None:
+    monkeypatch.setattr(host_access, "checked", Mock(return_value=pools))
+    host_access.warn_of_small_pool()
+    assert ("default-address-pools" in capsys.readouterr().err) is warned

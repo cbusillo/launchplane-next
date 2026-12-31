@@ -63,7 +63,7 @@ from launchplane.test_settings import TestEndpoint as Endpoint
 from tests import odoo_probe
 from tests.odoo_probe import holds
 from tests.pretend_host import GENERATION
-from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
+from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, RecordingNetwork
 
 DATA_SET_LABELS = {"launchplane.product": "shop", "launchplane.lane": "testing", "launchplane.data-set": "d1"}
 QUIET_OPTIONS = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
@@ -746,6 +746,47 @@ def test_a_generation_label_that_is_no_generation_is_read_as_unread_and_makes_on
         asked="Which generation made web", why="its label launchplane.generation, 2 characters long, is not a generation"
     )
     assert [(finding.subject, finding.shown) for finding in judged.of_kind(Kind.STAMP_UNREAD)] == [("web", "wrong")]
+
+
+def refused_network(why: str) -> APIError:
+    refusal = Response()
+    refusal.status_code = 400
+    return APIError("400 Client Error", response=refusal, explanation=why)
+
+
+def test_a_look_for_free_networks_says_plainly_when_there_is_none_and_leaves_none_behind() -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    docker.networks.create("launchplane-data-d1")
+    create_network, full = docker.networks.create, "all predefined address pools have been fully subnetted"
+
+    def create_one(name: str, **options: object) -> None:
+        if len(docker.networks.made) == 2:
+            raise refused_network(full)
+        create_network(name, **options)
+
+    docker.networks.create = create_one
+    with pytest.raises(ContainerHostRefused, match=r"^The server has no private network left for the next version\.$"):
+        host.network_room()
+    assert [*docker.networks.made] == ["launchplane-data-d1"]
+    docker.networks.create = Mock(side_effect=refused_network("invalid option"))
+    with pytest.raises(ContainerHostRefused, match="invalid option"):
+        host.network_room()
+
+
+def test_looks_that_are_cut_off_or_cannot_clean_up_never_fill_the_pool_themselves(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    with monkeypatch.context() as broken:
+        broken.setattr(RecordingNetwork, "remove", Mock(side_effect=refused_network("the network is busy")))
+        host.network_room()
+        left = [*docker.networks.made]
+        for _ in range(3):
+            with pytest.raises(ContainerHostRefused, match="busy"):
+                host.network_room()
+        assert [*docker.networks.made] == left, "Nothing is added to what could not be removed."
+    host.network_room()
+    assert not docker.networks.made, "The next look on the server clears them, whichever site it is for."
 
 
 def test_two_executors_that_find_the_proxy_missing_both_finish_on_the_helpers_docker_created() -> None:

@@ -317,7 +317,7 @@ def test_the_status_call_reads_every_lane_once_and_a_call_reads_only_its_own_lan
     proxy.host.lanes_read.clear()
     lanes_on(proxy).read_status()
     lanes_on(proxy).move(BUILD_A, GENERATION, 1)
-    assert proxy.host.lanes_read == [None, ("site", "testing")]
+    assert (proxy.host.lanes_read[0], set(proxy.host.lanes_read[1:])) == (None, {("site", "testing")})
 
 
 def test_a_proxy_failure_is_told_only_once_the_containers_and_their_secrets_are_read() -> None:

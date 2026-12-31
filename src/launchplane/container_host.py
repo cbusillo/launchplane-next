@@ -15,7 +15,7 @@ from math import ceil
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Any, Final, Literal, NamedTuple
-from uuid import NAMESPACE_OID, uuid5
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
@@ -376,6 +376,9 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
 # Docker's own name for being on no network at all.
 NO_NETWORK: Final = "none"
+# One for a copy of the data, and one for the new instance.
+NETWORKS_OF_A_MOVE: Final = 2
+ROOM_LABEL: Final = "launchplane.room"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -846,6 +849,28 @@ class ContainerHost:
             self.client.networks.create(name, driver="bridge", internal=True, options=options, labels=labels)
         else:
             self.client.networks.create(name, driver="bridge", labels=labels)
+
+    # Only Docker knows what its address pools still hold, so these networks are made and taken away again.
+    def network_room(self, count: int = NETWORKS_OF_A_MOVE) -> None:
+        with attempting("Looking for free private networks", self.address):
+            # What a cut-off look left goes first. Where that fails, no more are made.
+            self.clear_room_networks()
+            try:
+                for _ in range(count):
+                    self.create_network(f"launchplane-room-{uuid4().hex}", {ROOM_LABEL: ""}, quiet=True)
+            except APIError as error:
+                if "address pool" not in str(error):
+                    raise
+                raise ContainerHostRefused("The server has no private network left for the next version.") from error
+            finally:
+                with suppress(APIError):
+                    self.clear_room_networks()
+
+    # Another look may be clearing the same ones. Each has already had its answer.
+    def clear_room_networks(self) -> None:
+        for network in self.client.networks.list(filters={"label": ROOM_LABEL}):  # pyright: ignore[reportUnknownMemberType]
+            with suppress(NotFound):
+                network.remove()
 
     def ensure_network(self, name: str, *, quiet: bool) -> None:
         try:

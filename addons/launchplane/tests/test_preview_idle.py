@@ -11,7 +11,7 @@ from odoo.tests import TransactionCase
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, Scope, Stopped
 from launchplane.container_host import PreviewRoom
-from launchplane.docker_answers import ContainerHostError, LoginRemovalRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused
 from launchplane.git_host import CannotComment, Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
@@ -151,6 +151,12 @@ class TestPreviewIdle(TransactionCase):
         self.assertTrue(self._has_room(*self._server(4096, testing=0)))
         self.assertFalse(self._has_room(*self._server(499, testing=0, preview_7=timedelta())), "It counts as the largest here.")
         self.assertTrue(self._has_room(*self._server(500, testing=0, preview_7=timedelta())))
+
+    def test_a_new_preview_waits_while_the_server_has_no_networks_to_spare_and_a_sleeping_one_still_wakes(self) -> None:
+        host, proxy = self._server(10000, testing=0)
+        host.network_room.side_effect = ContainerHostRefused("The server has no private network left for the next version.")
+        self.assertFalse(self._has_room(host, proxy))
+        self.assertTrue(self._has_room(host, proxy, work=Work.END_MAINTENANCE), "It kept its networks.")
 
     def test_an_update_takes_the_place_of_its_old_copy_where_both_do_not_fit_and_nobody_looks(self) -> None:
         update = self._ask(self.lane, error=ROOM_WAIT, asked_by=EVENT_ACTOR)
