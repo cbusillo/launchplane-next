@@ -2,7 +2,6 @@ import base64
 import io
 import os
 import re
-import sys
 import zipfile
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
@@ -430,19 +429,6 @@ def public_reader(*, base_url: str | None = None) -> GitHub[Any]:
     )
 
 
-def print_production_build() -> None:
-    repository, image, commit = sys.argv[1:]
-    try:
-        with public_reader() as client:
-            build = main_build(client, Publisher(repository, ".github/workflows/ci.yml", image), commit)
-    except BuildNotPublished as error:
-        sys.stderr.write(f"No verified production image for {commit}. {error}\n")
-        return
-    except (GitHubException, GitHostError) as error:
-        raise SystemExit(f"Could not verify the production build of {commit}: {error}") from None
-    sys.stdout.write(f"{build.run} {build.attempt} {build.image}\n")
-
-
 @dataclass(frozen=True)
 class PublicationTarget:
     repository_id: int
@@ -545,10 +531,6 @@ class EventSource:
                 continue
             return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
         return None
-
-
-if __name__ == "__main__":
-    print_production_build()
 
 
 class RepositoryIdentity(BaseModel):

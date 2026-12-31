@@ -19,7 +19,7 @@ The home screen is a dashboard, not a to-do list.
 
 ## Sites
 
-A site opens on the last check with its clock time. The version running now and the recovery actions appear after a fresh reading of that site's own servers, so another site's slow server never holds the page up. The second address is listed without a separate health claim.
+A site opens on the last check with its clock time. The version running now and the recovery actions appear after a fresh reading of that site's own servers, so another site's slow server never holds the page up.
 
 The line under it says whether a new version is ready and what's new in it, that the site is up to date, or why Launchplane can't tell. A version is ready once Testing runs it and it passed there. An Odoo version also needs a pass [on live data](../README.md#check-a-version-on-fresh-data) at most 24 hours old. Until then the line says it is being tested, what it waits for, or that it failed. **Check again** appears when a check failed, was stopped or is too old. It arrives by itself after the page is drawn. The page asks the git host once when it opens, again when the running version, the pause or a Testing hold changes, and otherwise every 30 minutes, because GitHub allows 60 reads an hour without a key. When a version is ready, a box lists what's new with **Release**. The window says only what happens to the site, and asks once. A bot or a site with a database will be offline for a moment; a plain website switches while it stays up, so its window says nothing. It also asks [when it goes live](#when-a-release-goes-live). When a Client decides, the window says only whom it asks, and its button is **Ask**. If the build, the running version or what's new changed after the page read them, the window says so and starts nothing.
 
@@ -107,7 +107,7 @@ The Director set the first four on December 26, 2026.
 
 Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and a blue dot marks a site with a finished update on any lane.
 
-For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
+For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. A site's [second production name](the-move.md#keep-a-second-production-name) is checked with it. That name may show the site or send visitors to the first name. If only the second name fails, the site stays Up and keeps its uptime. The open row on Home and the site's page name that address, and after two failed checks the Director gets one message about it. There is no message when it works again. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
@@ -144,7 +144,7 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, iPad (upright and sideways), and dark-mode PNGs. The Director mostly works on an iPad. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
 To check a page on Launchplane's own Testing or a preview before the Director gets its link, open it as the agent:
 
@@ -152,7 +152,7 @@ To check a page on Launchplane's own Testing or a preview before the Director ge
 uv run python -m tests.screenshot_copy https://launchplane-testing.shinycomputers.com/odoo/launchplane-home --output /path/to/private/task-evidence
 ```
 
-It signs in through Authentik as `launchplane-watch-viewer` and saves the same three pictures. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
+It signs in through Authentik as `launchplane-watch-viewer` and saves the same pictures. It signs out at the end. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
 
 ## Launchplane theme
 
