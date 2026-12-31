@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any, Self, cast
+from uuid import uuid4
 
 from lxml import html
 from markupsafe import Markup
@@ -10,19 +12,29 @@ from pydantic import BaseModel, ConfigDict, Field
 from launchplane.instance import is_test_copy
 from launchplane.secret_scan import SecretScanUnavailable, transcript_matches
 
-from .decisions import is_director_session, refuse_secrets
+from .brief import choices_of
+from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
 from .requests import records
+from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, question_asked_in
 
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
 
 
+NOTHING = Markup("")
 LEFT_OUT = "[Not copied: this looked like it had a secret in it.]"
 UNCHECKED = "[Not copied: this couldn't be checked for secrets. It is in the terminal.]"
 COMMAND = "message-"
 QUOTED = 60
 NAME = r"^[A-Za-z0-9_.:-]{1,128}$"
+FROM_ANOTHER_SESSION = "<cross-session-message"
+NOT_COUNTED = {
+    "short": "a number this short needs its Q.",
+    "unknown": "Launchplane has no question with that number.",
+    "twice": "the line answers it twice.",
+    "unclear": "the line has other words too, so none of it counts.",
+}
 TRANSCRIPT = {"user_message", "turn_complete", "notice", "error"}
 
 
@@ -54,9 +66,9 @@ def words_typed_in(body: object) -> str:
     return str(page.text_content()).replace("\N{NO-BREAK SPACE}", " ").removesuffix("\n")
 
 
-# A copy lets an agent's own trial in, under its true label.
+# A session without a label may be an agent's, so it counts as one.
 def was_started_by_an_agent(hello: Event) -> bool:
-    return hello.session_kind != "director" and not is_test_copy()
+    return hello.session_kind != "director"
 
 
 def without_secrets(text: str) -> str:
@@ -78,6 +90,12 @@ class SessionLine(models.Model):
     connection = fields.Char()
     heard_at = fields.Datetime()
     takes_messages = fields.Boolean()
+    is_an_agents_trial = fields.Boolean()
+    just_asked_id = fields.Many2one(
+        "launchplane.question",
+        ondelete="set null",
+        help="The one question the session last asked, until it asks something else or the Director writes.",
+    )
 
     _one_for_each_seat = models.UniqueIndex("(seat_id, scope)")
 
@@ -109,8 +127,10 @@ class SessionLine(models.Model):
 
     def _begin(self, hello: Event, connection: str) -> bool:
         self._wait_for_a_turn()
-        if self._is_held_by_another(hello.session_id) or was_started_by_an_agent(hello):
+        by_an_agent = was_started_by_an_agent(hello)
+        if self._is_held_by_another(hello.session_id) or (by_an_agent and not is_test_copy()):
             return False
+        is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
         self.write(
             {
                 "session": hello.session_id,
@@ -118,6 +138,8 @@ class SessionLine(models.Model):
                 "connection": connection,
                 "heard_at": now(),
                 "takes_messages": "reply" in hello.capabilities,
+                "is_an_agents_trial": by_an_agent,
+                "just_asked_id": self["just_asked_id"].id if is_the_same else False,
             }
         )
         return True
@@ -136,18 +158,104 @@ class SessionLine(models.Model):
         )
 
     def _copy(self, event: Event) -> None:
-        typed = event.type == "user_message"
-        text = event.assistant_message if event.type == "turn_complete" else event.message
-        if text:
-            self._show(self._director() if typed else self["seat_id"], without_secrets(text), typed_in_the_terminal=typed)
+        if event.type == "user_message":
+            self._copy_what_was_typed(event)
+        elif text := event.assistant_message if event.type == "turn_complete" else event.message:
+            self._show(without_secrets(text))
+        if event.type == "notice":
+            self["just_asked_id"] = False
+        elif event.type == "turn_complete":
+            asked = question_asked_in(event.assistant_message or "")
+            self["just_asked_id"] = self["just_asked_id"] if asked is None else self._own_open_question(asked)
 
-    def _show(self, author: models.BaseModel, text: str, *, typed_in_the_terminal: bool = False) -> None:
-        body = Markup('<span style="white-space: pre-wrap">%s</span>') % text
-        if typed_in_the_terminal:
-            # noinspection PyProtectedMember
-            body += Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal")  # pyright: ignore[reportUnknownMemberType]
+    # The client reports a message from another session as typed too.
+    def _copy_what_was_typed(self, event: Event) -> None:
+        text = event.message or ""
+        if not text.strip() or text.lstrip().startswith(FROM_ANOTHER_SESSION):
+            return
         # noinspection PyProtectedMember
-        self["chat_id"]._post_from_session(author, body)
+        body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
+        self._show(without_secrets(text), before=body, after=self._settle_what_was_typed(text), is_new=False)
+        self["just_asked_id"] = False
+
+    def _own_open_question(self, number: int) -> Question:
+        question = records(self.env, Question).sudo().search([("id", "=", number)])
+        return question if question and not self._why_closed(question) else question.browse()
+
+    def _answers_typed_in(self, text: str) -> list[Answer]:
+        questions = records(self.env, Question).sudo()
+        if (asked := questions.browse(self["just_asked_id"].ids)) and (label := only_label_in(text, self._labels(asked))):
+            return [Answer(asked.ids[0], label)]
+        if not (numbers := numbers_answered_in(text)):
+            return []
+        named = questions.search([("id", "in", numbers)])
+        return answers_in(text, {row.ids[0]: self._labels(row) for row in named})
+
+    @staticmethod
+    def _labels(question: Question) -> list[str]:
+        return [choice.label for choice in choices_of(question["choices"])]
+
+    def _settle_what_was_typed(self, text: str) -> Markup:
+        if self["is_an_agents_trial"]:
+            return NOTHING
+        turn = records(self.env, Turn)
+        told = NOTHING
+        for answer in self._answers_typed_in(text):
+            question = records(self.env(user=self._director().ids[0], su=False), Question)
+            if answer.problem not in {"short", "unknown"}:
+                question = question.browse(answer.question)
+            why = NOT_COUNTED.get(answer.problem) or self._why_closed(question.sudo())
+            if why:
+                told += self._not_counted(answer, question, why)
+                continue
+            turn = turn or self._keep_as_a_turn(text)
+            told += self._settled(answer, question, turn)
+        return told
+
+    def _settled(self, answer: Answer, question: Question, turn: Turn) -> Markup:
+        # noinspection PyProtectedMember
+        question._make_a_withdrawal_retry()  # pyright: ignore[reportPrivateUsage]
+        decisions = records(question.env, Decision)
+        older = question["older_id"].sudo()
+        replaces = bool(older) and not any(row.keeps for row in choices_of(question["choices"]) if row.label == answer.label)
+        # noinspection PyProtectedMember
+        decisions._decide(question, answer.label, replaces=replaces, typed=turn)  # pyright: ignore[reportPrivateUsage]
+        # noinspection PyProtectedMember
+        effect = decisions._effect(older, replaces=replaces).replace("\n", " ")  # pyright: ignore[reportPrivateUsage]
+        return self._linked(f"Settled in the terminal: Q{answer.question}, {answer.label}.{effect}", question, "Change answer")
+
+    def _why_closed(self, question: Question) -> str:
+        if question["create_uid"] != self["seat_id"]:
+            return "it's another seat's question."
+        if question["current_id"]:
+            return "it already has an answer."
+        return "it was withdrawn." if question["withdrawn"] else ""
+
+    def _keep_as_a_turn(self, text: str) -> Turn:
+        words = {"harness": "claude_code", "session": self.session, "entry": uuid4().hex, "text": text}
+        said = {"text_sha256": sha256(text.encode()).hexdigest(), "said_at": datetime.now(UTC).isoformat()}
+        return records(self.env, Turn).sudo().create([words | said | {"author_id": self._director().id}])
+
+    def _not_counted(self, answer: Answer, question: Question, why: str) -> Markup:
+        if not question:
+            return Markup("<div>%s</div>") % f"{answer.question} didn't count: {why}"
+        # noinspection PyProtectedMember
+        question._log(f"Typed in {self['seat_id']['name']}'s terminal: {answer.label}. It didn't count: {why}")  # pyright: ignore[reportPrivateUsage]
+        return self._linked(f"Q{question.ids[0]} didn't count: {why}", question, "Open the question")
+
+    def _linked(self, told: str, question: Question, name: str) -> Markup:
+        path = self.env.ref("launchplane.action_needs_you").sudo()["path"]
+        return Markup('<div>%s <a href="/odoo/%s/%s" target="_blank">%s</a></div>') % (told, path, question.ids[0], name)
+
+    def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
+        body = before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after
+        # noinspection PyProtectedMember
+        self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
+
+    # What was lost may be the Director's, so their next plain choice may answer something else.
+    def _say_it_was_not_copied(self) -> None:
+        self["just_asked_id"] = False
+        self._show(UNCHECKED)
 
     def _next_message(self, connection: str) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:
@@ -185,7 +293,7 @@ class SessionLine(models.Model):
         note = f"“{start}” didn't reach the session: {event.reason}"
         if event.delivery_unconfirmed:
             note = f"“{start}” may not have reached the session. Look there before you send it again."
-        self._show(self["seat_id"], note)
+        self._show(note)
 
     def _tell(self) -> None:
         bus: Any = self.env["bus.bus"].sudo()
@@ -236,6 +344,7 @@ class SessionChat(models.Model):
         # noinspection PyProtectedMember
         line._wait_for_a_turn()  # pyright: ignore[reportPrivateUsage]
         message = cast(models.BaseModel, parent.message_post(**kwargs))
+        line["just_asked_id"] = False
         records(env, SessionMessage).sudo().create([{"line_id": line.id, "message_id": message.id, "text": text}])
         # noinspection PyProtectedMember
         line._tell()  # pyright: ignore[reportPrivateUsage]
@@ -249,11 +358,14 @@ class SessionChat(models.Model):
         parent._check_can_update_message_content(message)
 
     # Odoo marks a chat as read for whoever posts, so neither of the two posts these lines.
-    def _post_from_session(self, author: models.BaseModel, body: Markup) -> None:
+    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool) -> None:
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
-        parent.message_post(
-            body=body,
-            author_id=author["partner_id"].id,
-            message_type="comment",
-            subtype_xmlid="mail.mt_comment",
+        # noinspection PyProtectedMember
+        director = [("channel_id", "=", self.id), ("partner_id", "=", self._line()._director()["partner_id"].id)]  # pyright: ignore[reportPrivateUsage]
+        reader: Any = self.env["discuss.channel.member"].sudo().search(cast(Any, director))
+        has_read_all = reader["seen_message_id"].id == self.sudo()["message_ids"][:1].id
+        message = parent.message_post(
+            body=body, author_id=seat["partner_id"].id, message_type="comment", subtype_xmlid="mail.mt_comment"
         )
+        if has_read_all and not is_new:
+            reader._mark_as_read(message.id)

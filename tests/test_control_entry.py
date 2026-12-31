@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from functools import partial
 from io import StringIO
 from os import EX_TEMPFAIL
 from pathlib import Path
@@ -13,7 +14,8 @@ from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, W
 from launchplane.control_entry import Publication, check_publication
 from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.down_alert import Door
 from launchplane.instance import InstanceState, RunningInstance, Verdict
 from launchplane.product import Product
 from launchplane.proxy import ProxyError
@@ -148,7 +150,7 @@ def test_wait_writeback_failure_omits_host_error_details(capsys: pytest.CaptureF
     control = Mock(clean=str)
     control.request.side_effect = failure
 
-    control_entry.record_wait(control, "fixture-request", Waiting("The proxy is still checking the route."))
+    control_entry.record_wait(control, Mock(generation="fixture-request"), Waiting("The proxy is still checking the route."))
 
     journal = capsys.readouterr().err
     assert journal
@@ -265,17 +267,35 @@ def test_a_cancel_crossing_writeback_returns_to_the_shared_move_after_an_interru
     ):
         control_entry.resume(control)
     assert cancellation_seen == [False, True]
-    record.assert_called_once_with(control, pending.handoff.generation, lost)
+    record.assert_called_once_with(control, pending.handoff, lost)
 
 
-def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> None:
-    control = Mock(clean=str)
+@pytest.mark.parametrize(
+    ("serving", "failure", "door", "works"),
+    [
+        ("new", None, Door.ANSWERING, True),
+        ("earlier", None, Door.ANSWERING, False),
+        ("new", "HTTP 503", Door.ANSWERING, False),
+        ("new", None, Door.FAILED, False),
+        ("new", ContainerHostError("Docker did not answer."), Door.ANSWERING, False),
+    ],
+)
+def test_a_wait_for_a_person_says_whether_the_new_version_was_just_seen_working(
+    monkeypatch: pytest.MonkeyPatch, serving: str, failure: str | Exception | None, door: Door, *, works: bool
+) -> None:
+    control, handoff = Mock(clean=str), Mock(generation="fixture-request", build="new")
+    control.serving.return_value.build = serving
+    if isinstance(failure, Exception):
+        control.read_lane.side_effect = failure
+    control.read_lane.return_value.web_address_failure = failure
+    control.is_working = partial(control_entry.InstalledControl.is_working, control)
+    monkeypatch.setattr(control_entry, "nginx_door", Mock(return_value=door))
     error = NeedsOperator("The active container differs from the route.")
-    control_entry.record_wait(control, "fixture-request", error)
+    control_entry.record_wait(control, handoff, error)
     control.request.assert_called_once_with(
         control.serving.return_value.container,
         "wait",
-        {"generation": "fixture-request", "reason": str(error), "actor": "Control administrator"},
+        {"generation": "fixture-request", "reason": str(error), "actor": "Control administrator", "works": works},
     )
 
 
