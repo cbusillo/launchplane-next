@@ -20,7 +20,6 @@ COPY_PROBE = Path(__file__).with_name("bed_website_copy.py").read_text()
     "case",
     [
         pytest.param("settings", id="a form arrives or says it failed while a value and the build change"),
-        pytest.param("way back", id="a site returns to its earlier build after a cleanup, with the registry gone"),
         pytest.param("keys", id="both parts of a site with a database change and restore their keys on its own data"),
     ],
 )
@@ -30,6 +29,13 @@ def test_a_website_keeps_serving_with_its_own_private_values(case: str) -> None:
     except CalledProcessError as error:
         pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
     print(proof, end="")  # noqa: T201
+
+
+def test_a_site_returns_to_its_earlier_build_after_a_cleanup_with_the_registry_gone() -> None:
+    try:
+        odoo_exec("worker", "/venv/bin/python", "-", "way back", TAKEOVER_BASE, given=PROBE)
+    except CalledProcessError as error:
+        pytest.fail("\n".join(part for part in (error.stdout, error.stderr) if part), pytrace=False)
 
 
 def test_a_websites_own_database_change_reaches_live_data_only_after_it_worked_on_a_copy() -> None:
