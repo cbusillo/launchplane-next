@@ -8,9 +8,13 @@ ENDS = re.compile(r"$|[\s,;.!]")
 ENOUGH_DIGITS = 3
 
 
+# A short number without its Q may be a point in the seat's own numbered list.
 def question_meant(typed: str, waiting: Collection[int], every: Collection[int], *, in_full: bool) -> int | None:
+    is_short = len(typed) < ENOUGH_DIGITS
+    if is_short and not in_full:
+        return None
     named = {each for each in every if str(each) == typed}
-    if not (in_full and named) and len(typed) >= ENOUGH_DIGITS:
+    if not is_short and not (in_full and named):
         named |= {each for each in waiting if str(each).endswith(typed)}
     return next(iter(named)) if len(named) == 1 and named <= set(waiting) else None
 

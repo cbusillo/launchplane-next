@@ -196,24 +196,39 @@ class TestSeatAnswers(TransactionCase):
     def test_only_a_message_that_is_nothing_but_numbered_answers_settles_anything(self) -> None:
         choices = {1: ["Yes", "No"], 2: ["Ship it", "Wait 2 weeks"], 3: ["Yes, both", "No"], 5: ["-5", "5"]}
         cases: dict[str, dict[int, str]] = {
-            "1 yes 2 wait 2 weeks": {1: "Yes", 2: "Wait 2 weeks"},
-            "1. Yes, and 2: ship it.": {1: "Yes", 2: "Ship it"},
-            "3 yes, both": {3: "Yes, both"},
-            "3 yes": {},
-            "Q1 yes q3 no": {1: "Yes", 3: "No"},
+            "Q1 yes Q2 wait 2 weeks": {1: "Yes", 2: "Wait 2 weeks"},
+            "q1. Yes, and Q2: ship it.": {1: "Yes", 2: "Ship it"},
+            "Q3 yes, both": {3: "Yes, both"},
+            "Q3 yes": {},
             "yes": {},
             "Not yet, right? haha": {},
-            "1 yes?": {},
-            "1 yes 2 not sure": {},
-            "1 yes 2 ship it, wait, swap those": {},
-            "1 yes 1 no": {},
-            "4 yes": {},
-            "5 -5": {5: "-5"},
-            "1 yesterday": {},
+            "Q1 yes?": {},
+            "Q1 yes Q2 not sure": {},
+            "Q1 yes Q2 ship it, wait, swap those": {},
+            "Q1 yes Q1 no": {},
+            "Q4 yes": {},
+            "Q5 -5": {5: "-5"},
+            "Q1 yesterday": {},
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(answers_if_nothing_else(text, choices), expected)
+
+    def test_answering_the_points_of_a_seats_own_list_settles_no_question_with_the_same_small_number(self) -> None:
+        waiting = {number: ["Yes", "No"] for number in (1, 2, 5, 12, 789)}
+        for text in (
+            "1 yes 2 yes",
+            "1 yes 2 can you open them in Finder?",
+            "2 yes",
+            "1 yes",
+            "5. yes",
+            "12 no",
+            "789 yes 5 yes",
+            "Q1 yes 2 yes",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(answers_if_nothing_else(text, waiting), {})
+        self.assertEqual(answers_if_nothing_else("Q5 yes, 789 no", waiting), {5: "Yes", 789: "No"})
 
     def test_the_last_three_digits_are_enough_when_they_name_one_open_question(self) -> None:
         waiting = {1789: ["Yes", "No"], 2789: ["Yes", "No"], 1790: ["Yes", "No"], 1178: ["Yes", "No"]}
