@@ -24,8 +24,8 @@ from .reviews import ReleaseReview
 from .store import NoEarlierAcceptance, RequestStore
 
 _logger = logging.getLogger(__name__)
-# A server with hundreds of images takes several seconds to list them. This connection is the cleanup's own.
-LOOK_SECONDS = 30
+# A server with hundreds of images takes several seconds to list them.
+LIST_SECONDS = 15
 
 
 # An archived site keeps running, so its images are looked after too.
@@ -98,8 +98,11 @@ def is_needed(registry: Registry, build: str) -> bool:
 def remove_from(target: Host, registry: Registry, repositories: set[str], stopped: Event) -> int:
     removed = 0
     with closing(target.connect(process_secrets)) as host:
-        host.client.api.timeout = LOOK_SECONDS
-        for build in host.images.unused(repositories):
+        connection = host.client.api
+        usual, connection.timeout = connection.timeout, LIST_SECONDS
+        unused = host.images.unused(repositories)
+        connection.timeout = usual
+        for build in unused:
             if stopped.is_set():
                 break
             try:

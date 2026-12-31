@@ -7131,7 +7131,8 @@ class TestReleaseReviews(HttpCase):
             self.assertIn("images-fixture stay", told.output[0])
             self.assertIn("No answer.", told.output[0])
         images.remove.assert_called_once()
-        self.assertEqual(set(waits), {image_retention.LOOK_SECONDS}, "A long list needs more time than one container.")
+        self.assertEqual(set(waits), {image_retention.LIST_SECONDS}, "A long list needs more time than one container.")
+        self.assertEqual(connection.timeout, 5, "A move can wait for a removal, so that keeps its short limit.")
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()
