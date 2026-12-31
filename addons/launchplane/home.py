@@ -54,8 +54,11 @@ from .people import has_group, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import (
+    BACKING_UP,
+    EXPECTED_BACKUPS,
     EXPECTED_WORK_SECONDS,
     PREVIEW,
+    AttemptRecord,
     LaneRegistration,
     MoveRequest,
     client_time,
@@ -710,13 +713,17 @@ def managed_check(
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
 
-# A step can fail again and again with nobody named to wait for. A try that has run for a while is work, whatever failed
-# before it.
+# Whether an update that leaves its site closed is stuck with nobody named who could help. Words don't tell: a server can
+# answer differently each time. Three tries in a row that got nowhere do. A try that has run for a while is work.
 def keeps_failing(move: MoveRequest, now: datetime) -> bool:
-    before = now - timedelta(seconds=EXPECTED_WORK_SECONDS)
-    last = move["attempt_ids"][-1:]
-    trying_again = bool(last) and (last["ended"] or last["create_date"] >= before)
-    return bool(not move.waiting_for and move.error and move.waiting_since and move.waiting_since < before and trying_again)
+    if move.waiting_for == "Launchplane":
+        return bool(move.waiting_since and move.waiting_since < now - EXPECTED_BACKUPS[BACKING_UP])
+    tries: AttemptRecord = move.sudo()["attempt_ids"]
+    earlier = [str(each["saved_ended"]) for each in tries if each["saved_ended"]][-3:]
+    if move.waiting_for or len(earlier) < 3 or not all(each in ("unfinished", "interrupted") for each in earlier):
+        return False
+    last = tries[-1:]
+    return bool(last["saved_ended"] or last["create_date"] >= now - 2 * timedelta(seconds=EXPECTED_WORK_SECONDS))
 
 
 def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[int]) -> dict[int, ManagedCheck]:
@@ -753,11 +760,13 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
-    checks = {number: observed.checks.get((number, "production")) for number in lanes}
-    for number in failing - reasons.keys():
-        if (check := checks.get(number)) and check.address and check.address.shows_back_soon_page:
-            reasons[number] = NEEDS_AGENT
-    return {number: managed_check(snapshot, check, number, now, waiting=reasons.get(number, "")) for number, check in checks.items()}
+    result: dict[int, ManagedCheck] = {}
+    for number in lanes:
+        check = observed.checks.get((number, "production"))
+        stuck = number in failing and check and check.address and check.address.shows_back_soon_page
+        reason = reasons.get(number) or (NEEDS_AGENT if stuck else "")
+        result[number] = managed_check(snapshot, check, number, now, waiting=reason)
+    return result
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:
