@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import socket
@@ -63,7 +64,7 @@ from ..hosts import Host, HostRecord
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
-from ..requests import LATE, LaneRegistration, MoveRequest, records
+from ..requests import LATE, SELF_RELEASE, LaneRegistration, MoveRequest, records
 from ..reviews import ReleaseReview
 from ..store import RequestStore
 
@@ -119,7 +120,7 @@ class TestHome(TransactionCase):
         return records(self.env, Product).create({"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
 
     def _move(self, product: Product, **values: str | datetime | bool) -> MoveRequest:
-        return records(self.env, MoveRequest).create(
+        return records(self.env(context={"self_release": SELF_RELEASE}), MoveRequest).create(
             {
                 "product_id": product.id,
                 "product": product.name,
@@ -289,37 +290,47 @@ class TestHome(TransactionCase):
             unavailable = home.lane_surface(None, True, move, home.DataHealth(False, "", ""), move.browse())
             self.assertEqual(unavailable.label, home.UNKNOWN)
 
-    def test_last_look_follows_the_signed_in_person_and_keeps_the_open_views_baseline(self) -> None:
-        product = self._product("released")
-        untouched = self._product("unchanged")
-        admin = self.env.ref("base.user_admin")
-        second = self.env["res.users"].create(
-            {
-                "name": "Other administrator",
-                "login": "other-home-admin",
-                "group_ids": [fields.Command.set(self.env.ref("base.group_system").ids)],
-            }
-        )
-        home_model = records(self.env, home.HomeProduct)
-        dashboard = home_model.with_user(admin)
-        previous = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(hours=1)
-        self._move(product, ended_at=previous + timedelta(minutes=20))
-        self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
-        self._move(untouched, ended_at=previous - timedelta(minutes=1))
-        # One failed check is no news.
-        check = {"product_id": untouched.id, "address": "https://unchanged.example", "health_path": "/", "outcome": "Down"}
-        self.env["launchplane.public.check"].create([check | {"observed": previous + timedelta(minutes=5)}])
-        dashboard.home_seen(previous.replace(tzinfo=UTC).isoformat())
-        seen = dashboard.home_dashboard()
-        self.assertEqual(seen["look"]["releases"], 1)
-        self.assertEqual(seen["look"]["failed"], 1)
-        self.assertEqual({row["id"] for row in seen["rows"] if row["changed"]}, {product.id})
+    def test_the_running_version_says_when_it_went_live_in_eastern_time(self) -> None:
+        product, now = self._product("site"), datetime(2026, 12, 30, 20, 30, tzinfo=UTC)
+        for ended, said in (
+            ((2026, 12, 30, 5, 0), "Updated 12:00 AM"),
+            ((2026, 12, 30, 4, 59), "Updated yesterday"),
+            ((2026, 12, 27, 20, 0), "Updated Dec 27"),
+            ((2025, 12, 27, 20, 0), "Updated Dec 27, 2025"),
+        ):
+            with self.subTest(said=said):
+                move = self._move(product, ended_at=datetime(*ended, tzinfo=UTC).replace(tzinfo=None))
+                keys = self._move(product, ended_at=now.replace(tzinfo=None))
+                keys["settings_source_id"] = move
+                self.assertEqual(home.updated_line(move, now), said)
+                self.assertEqual(home.updated_line(keys, now), said, "New keys are no update.")
 
-        dashboard.home_seen(seen["lookAt"])
-        dashboard.home_seen(seen["look"]["at"])
-        self.assertEqual(dashboard.home_dashboard(seen["look"]["at"])["look"], seen["look"])
-        self.assertEqual(dashboard.home_dashboard()["look"]["releases"], 0)
-        self.assertIsNone(home_model.with_user(second).home_dashboard()["look"])
+    def test_today_counts_each_updated_live_site_once_from_midnight_eastern(self) -> None:
+        now = datetime(2026, 12, 30, 20, 30, tzinfo=UTC)
+        today, before = datetime(2026, 12, 30, 5, 0, tzinfo=UTC), datetime(2026, 12, 30, 4, 59, tzinfo=UTC)
+        twice, earlier, failed, control = (self._product(name) for name in ("twice", "earlier", "failed", PRODUCT))
+        for site, stands, at in (
+            (twice, "done", today),
+            (twice, "done", now),
+            (earlier, "done", before),
+            (failed, "failed", today),
+            (control, "done", now),
+        ):
+            self._move(site, stands=stands, ended_at=at.replace(tzinfo=None))
+        # The lane worker takes this one up again by itself.
+        again = self._move(twice, stands="failed", ended_at=today.replace(tzinfo=None), saved_error=NOT_FINISHED)
+        again["replaced_by_id"] = self._move(twice, stands="waiting")
+        products = records(self.env, Product).browse([site.ids[0] for site in (twice, earlier, failed, control)])
+        self.assertEqual(home.updates_today(products, now), {"sites": 2, "failed": 1})
+        self._move(failed, ended_at=now.replace(tzinfo=None), release_verdict=Verdict.COMMITTED)
+        self.assertEqual(home.updates_today(products, now), {"sites": 3, "failed": 0}, "A later version settled it.")
+
+    def test_a_preview_that_was_taken_away_is_not_listed(self) -> None:
+        product = self._product("site")
+        records(self.env, LaneRegistration).create([{"product_id": product.id, "name": f"preview-{number}"} for number in (7, 8)])
+        self._move(product, lane="preview-7", work=Work.RETIRE)
+        row = next(row for row in self._read_rows() if row["id"] == product.id)
+        self.assertEqual([card["lane"] for card in row["previews"]], ["preview-8"])
 
     def test_home_rereads_the_host_allowance_and_shows_an_unread_report(self) -> None:
         product = self._product(PRODUCT)
@@ -566,40 +577,57 @@ class TestHome(TransactionCase):
             records(self.env, LaneRegistration).create({"product_id": product.id, "name": "testing"})
             self.assertNotIn(product.id, home.public_targets(self.env))
 
-    def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
+    def test_launchplane_is_up_for_whoever_reads_its_home_even_without_inventory(self) -> None:
         product = self._product(PRODUCT)
         product.label = "Control room"
+        self._move(product, ended_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(days=400))
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
             rows = self._read_rows()
         row = next(row for row in rows if row["id"] == product.id)
+        self.assertRegex(row["production"]["updated"], "^Updated ")
         self.assertEqual(row["name"], product.label)
         self.assertEqual(product.name, PRODUCT)
         self.assertEqual(row["kind"], "Odoo")
-        self.assertEqual(row["production"]["label"], "")
-        self.assertIsNone(row["production"]["checked"])
+        self.assertEqual(row["production"]["label"], "Healthy")
+        with patch.object(home, "is_test_copy", return_value=True):
+            self.assertEqual(next(row for row in self._read_rows() if row["id"] == product.id)["production"]["label"], "")
         self.assertFalse(row["previews"])
         self.assertIsNone(row["production"]["request"])
 
-    def test_open_homes_are_told_how_long_the_oldest_change_has_waited(self) -> None:
-        wakes = records(self.env, event_intake.SourceWake)
+    def test_home_tells_of_a_github_change_only_when_launchplane_is_stuck_on_it(self) -> None:
         product = records(self.env, home.HomeProduct).with_user(self.env.ref("base.user_admin"))
-        bus = TestCase.enterContext(cast(TestCase, self), patch.object(type(self.env["bus.bus"]), "_sendone"))
+        now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+        wake = records(self.env, event_intake.SourceWake).create({"repository": "a/b", "repository_number": "1", "version": "1"})
+        failing = "Waiting for a readable host for preview-7."
+        for reason, minutes, stuck in (
+            (False, 29, False),
+            (False, 31, True),
+            (failing, 31, True),
+            (event_intake.SLEEPING_PREVIEW, 600, False),
+            (event_intake.APPROVED_CHANGE, 600, False),
+        ):
+            with self.subTest(reason=reason, minutes=minutes):
+                at = now - timedelta(minutes=minutes)
+                wake.write({"reason": reason, "since": at})
+                self.assertEqual(product.home_dashboard()["stuckWake"], at.replace(tzinfo=UTC).isoformat() if stuck else "")
 
-        def told() -> str:
-            [group, kind, since] = bus.call_args.args
-            self.assertEqual((group, kind), (self.env.ref("base.group_system"), "launchplane.wake"))
-            self.assertEqual(product.home_dashboard()["oldestWake"], since)
-            return since
+        long_ago = now - timedelta(days=3)
+        wake.write({"reason": event_intake.SLEEPING_PREVIEW, "since": long_ago})
+        wake.follow({"reason": failing})
+        self.assertFalse(product.home_dashboard()["stuckWake"], "Its first failure after a long sleep is not stuck.")
+        wake.write({"since": long_ago})
+        wake.follow({"reason": False})
+        wake.follow({"reason": failing})
+        self.assertTrue(product.home_dashboard()["stuckWake"], "Another change in between doesn't hide a lasting failure.")
 
-        first = wakes.create({"repository": "fixture/one", "repository_number": "1", "version": "one"})
-        self.assertTrue(told(), "A new change is told at once.")
-        second = wakes.create({"repository": "fixture/two", "repository_number": "2", "version": "two"})
-        first.write({"create_date": second["create_date"] - timedelta(minutes=2)})
-        self.assertEqual(told(), first["create_date"].replace(tzinfo=UTC).isoformat())
-        first.write({"reason": event_intake.SLEEPING_PREVIEW})
-        self.assertEqual(told(), second["create_date"].replace(tzinfo=UTC).isoformat())
-        second.unlink()
-        self.assertEqual(told(), "")
+    def test_a_site_that_has_not_moved_is_told_apart_from_one_that_runs_here(self) -> None:
+        elsewhere, here = self._product("still-elsewhere"), self._product("runs-here")
+        control = self._product(PRODUCT)
+        elsewhere.public_address = "https://example.com"
+        lanes = records(self.env, LaneRegistration)
+        lanes.create([{"product_id": elsewhere.id, "name": "preview-7"}, {"product_id": here.id, "name": "production"}])
+        rows = {row["id"]: row for row in self._read_rows()}
+        self.assertEqual([rows[each.id]["moved"] for each in (elsewhere, here, control)], [False, True, True])
 
     def test_client_cannot_read_the_dashboard_rpc(self) -> None:
         client = self.env["res.users"].create(
@@ -611,8 +639,6 @@ class TestHome(TransactionCase):
         )
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
-        with cast(TestCase, self).assertRaises(AccessError):
-            records(self.env, home.HomeProduct).with_user(client).home_seen(datetime.now(UTC).isoformat())
 
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")
@@ -742,6 +768,79 @@ class TestHome(TransactionCase):
                 self.assertEqual(sweep(401), Outcome.HEALTHY)
                 self.assertEqual(sweep(401), Outcome.HEALTHY)
                 self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.HEALTHY])
+
+    def test_a_broken_second_name_sends_one_message_and_leaves_the_site_up_before_and_after_a_move(self) -> None:
+        product = self._product("two-names")
+        product.write({"public_address": "https://shop.example.com", "description": {"production_alias": "side.example.com"}})
+        number, host = product.ids[0], self._external_host()
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        broken: list[str] = []
+        no_connection: list[str] = []
+        server = Outcome.HEALTHY
+
+        def visit(url: str, *, allow_redirects: bool) -> MagicMock:
+            self.assertFalse(allow_redirects)
+            if url in no_connection:
+                raise OSError(errno.EMFILE, "Too many open files")
+            page = MagicMock()
+            reply = page.__aenter__.return_value
+            reply.status, reply.headers = 204 if url == REFERENCE else 502 if url in broken else 401, {}
+            return page
+
+        def serving(*_: object) -> dict[int, home.ManagedCheck]:
+            return {number: home.ManagedCheck(server)}
+
+        def sweep(*failing: str, unread: tuple[str, ...] = ()) -> tuple[str, str]:
+            broken[:] = [f"https://{name}.example.com" for name in failing]
+            no_connection[:] = [f"https://{name}.example.com" for name in unread]
+            home.sweep_public_checks(registry, Event())
+            row = home.latest_public_checks(self.env, [number])[number]
+            target = home.production_targets(self.env)[number]
+            return str(row.outcome), home.second_name_problem(row, target, datetime.now(UTC))
+
+        problem = "side.example.com: Site returned HTTP 502"
+        message = f"{product.display_name}'s other address, side.example.com, isn't working. The site is up."
+        history = records(self.env, home.PublicCheck).sudo()
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+            patch.object(home, "read_managed_checks", side_effect=serving),
+            patch.object(ClientSession, "get", side_effect=visit),
+        ):
+            for moved in (False, True):
+                with self.subTest(moved=moved):
+                    if moved:
+                        lane = {"product_id": number, "name": "production", "host_id": host.id}
+                        records(self.env, LaneRegistration).create(lane)
+                    self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
+                    self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+                    post.assert_not_called()
+                    for _ in range(3):
+                        self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+                    self.assertEqual([call.kwargs["message"] for call in post.call_args_list], [message])
+                    self.assertFalse(history.search([("product_id", "=", number), ("outcome", "!=", Outcome.HEALTHY)]))
+                    self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
+                    post.assert_called_once()
+                    post.reset_mock()
+            for server, failing in ((Outcome.HEALTHY, "side"), (Outcome.HEALTHY, "side"), (Outcome.DOWN, "")):  # noqa: B007
+                sweep(failing)
+            server = Outcome.HEALTHY
+            sweep("side")
+            post.assert_called_once()
+            sweep("side")
+            self.assertEqual([call.kwargs["message"] for call in post.call_args_list], [message, message])
+            sweep()
+            post.reset_mock()
+            self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+            self.assertEqual(sweep(unread=("side",)), (Outcome.HEALTHY, ""))
+            self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+            post.assert_not_called()
+            for _ in range(3):
+                self.assertEqual(sweep("shop", "side"), (Outcome.DOWN, ""))
+            self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN])
+            self.assertNotIn("side.example.com", post.call_args.kwargs["message"])
 
     def test_a_lost_server_sends_one_notice_while_its_public_page_still_answers(self) -> None:
         product = self._product("lost-server")
@@ -1185,6 +1284,46 @@ class TestHome(TransactionCase):
             ],
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
+
+    def test_an_own_update_that_could_not_finish_says_so_once_while_the_new_version_works(self) -> None:
+        now = datetime.now(UTC)
+        product = self._product("Own fixture")
+        product.name = failed_releases.CONTROL_PRODUCT
+        waits: dict[str, Any] = {"stands": "working", "waiting_for": "Control administrator", "release_switch_sent": True}
+        as_itself = records(self.env(context={"self_release": requests.SELF_RELEASE}), MoveRequest)
+        row = as_itself.create(
+            {"product": product.name, "product_id": product.id, "lane": "production", "work": "moving", "build": "fixture"}
+        )
+        other = self._product("Other fixture")
+        posted: list[str] = []
+
+        def deliver(*_args: object, message: str, link: str) -> bool:
+            posted.append(message)
+            self.assertIn("/odoo/", link)
+            return posted.count(failed_releases.OWN_UPDATE) > 1 or message != failed_releases.OWN_UPDATE
+
+        with (
+            patch.object(failed_releases, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "read_alert_webhook", return_value=""),
+            patch.object(failed_releases, "post_notice", side_effect=deliver),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://launchplane.example.com"}),
+        ):
+            for unlike in (
+                {"release_switch_sent": False},
+                {"waiting_for": "Launchplane"},
+                {"waiting_for": False},
+                {"stands": "done"},
+            ):
+                row.write(waits | unlike)
+                self._checking_tick(now)
+            self.assertFalse(posted, "The earlier version serves, it goes on by itself, or it has ended.")
+            row.write(waits)
+            long_ago = now.replace(tzinfo=None) - timedelta(hours=1)
+            self._move(other, stands="failed", ended_at=long_ago, release_verdict=Verdict.NONE)
+            for _tick in range(4):
+                self._checking_tick(now)
+        late = f"{other.display_name}'s release failed. {failed_releases.UNKNOWN}"
+        self.assertEqual(posted, [failed_releases.OWN_UPDATE, late, failed_releases.OWN_UPDATE], "It holds up no other message.")
 
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")
@@ -1795,7 +1934,7 @@ class TestHome(TransactionCase):
         records(self.env, LaneRegistration).create({"product_id": outside.id, "name": "testing"})
         working = self._move(products["rolling-out"], stands="working")
         answer.requests.append(requests.with_history(working))
-        original = self._move(products["failed-update"])
+        original = self._move(products["failed-update"], ended_at=now.replace(tzinfo=None))
         failed = self._move(products["failed-update"], stands="failed", release_original="failed-update-web")
         self._move(products["failed-update"], stands="cancelled")
         for name, product in products.items():
@@ -1860,7 +1999,8 @@ class TestHome(TransactionCase):
         card = rows["testing-first"]["production"]
         self.assertEqual((card["label"], card["url"]), ("Healthy", outside.public_address))
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
-        self.assertIn(original["site_title"], rows["failed-update"]["production"]["serving"])
+        self.assertEqual(rows["failed-update"]["production"]["updated"], home.updated_line(original, now.replace(tzinfo=UTC)))
+        self.assertTrue(rows["failed-update"]["production"]["updated"], "The version still up says when it went live.")
         self.assertNotIn(original.display_name, str(rows))
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
         self.assertEqual(rows["failed-update"]["production"]["request"]["id"], failed.id)

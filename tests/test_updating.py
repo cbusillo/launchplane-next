@@ -76,6 +76,7 @@ from tests.pretend_host import (
     EARLIER,
     GENERATION,
     WEB_ADDRESS,
+    WITH_DATA,
     Given,
     LaunchplaneKilled,
     PretendHost,
@@ -4471,14 +4472,21 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(
     assert not any(action.startswith(("clone ", "update ", "start database ")) for action in host.actions)
 
 
+def with_jobs(kind: str) -> Product:
+    if kind == "website":
+        return WITH_DATA
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    return Product.model_validate(facts)
+
+
+@pytest.mark.parametrize("kind", ["Odoo", "website"])
 @pytest.mark.parametrize("failure", ["refusal", "early exit"])
 @pytest.mark.parametrize("follow_up", ["retry", "new build", "rollback"])
 def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
-    monkeypatch: pytest.MonkeyPatch, failure: str, follow_up: str
+    monkeypatch: pytest.MonkeyPatch, kind: str, failure: str, follow_up: str
 ) -> None:
-    facts = TK.model_dump(mode="json")
-    facts["odoo"]["production_jobs"] = {}
-    product = Product.model_validate(facts)
+    product = with_jobs(kind)
     current = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
     target = current.model_copy(update={"build": BUILD_B.build})
     lanes, proxy, old = serving(current, product=product)
@@ -4622,11 +4630,12 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
     assert asked == {odoo.check[2].partition("<<'CHECK'\n")[2]}
 
 
-def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
-    facts = TK.model_dump(mode="json")
-    facts["odoo"]["production_jobs"] = {}
-    product = Product.model_validate(facts)
-    target = BUILD_A.model_copy(update={"lane": "production"})
+@pytest.mark.parametrize("kind", ["Odoo", "website"])
+def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    product = with_jobs(kind)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
     lanes, proxy, old = serving(target, product=product)
     mount_release_overlays(monkeypatch, proxy)
     address = web_address_of(target.product, target.lane)
@@ -4670,6 +4679,31 @@ def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_job
     assert proxy.loaded_to(address) == old
     assert list(proxy.host.background_services) == [old_jobs]
     assert proxy.host.background_services[old_jobs].state is InstanceState.RUNNING
+
+
+def test_a_website_without_a_database_goes_back_with_its_own_job_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    product = WITH_DATA.model_copy(update={"database": None})
+    current = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    lanes, proxy, old = serving(current, product=product)
+    host, public = proxy.host, proxy.why_web_address_fails
+    [old_job] = host.background_services
+
+    def only_the_old_site_answers(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        return public(site, container, port, health_path) if container == old else PageFailure(PageState.DOWN, "fixture failure")
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", only_the_old_site_answers)
+    result = lanes.move_with_backup(
+        current.model_copy(update={"build": BUILD_B.build}),
+        GENERATION,
+        1,
+        first(),
+        backup=(1, Mock()),
+        original=product,
+        original_instance=host.instances[old],
+    )
+    assert result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert proxy.loaded_to(result.web_address) == old
+    assert {name: job.state for name, job in host.background_services.items()} == {old_job: InstanceState.RUNNING}
 
 
 @pytest.mark.parametrize("outage", [False, True])

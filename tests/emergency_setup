@@ -8,8 +8,6 @@ source "$(dirname "$0")/installed_site_setup"
 deploy=/opt/launchplane-odoo/deploy/odoo
 docker tag "launchplane-control:$base" "$registry:installed"
 docker push -q "$registry:installed"
-install -m 0644 "$deploy"/production/launchplane-production-release.{service,timer} /etc/systemd/system/
-systemctl daemon-reload
 install -d "$deploy/offline-backups"
 "$deploy/production/adopt-control"
 
