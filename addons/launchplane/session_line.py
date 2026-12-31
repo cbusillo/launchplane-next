@@ -421,6 +421,12 @@ class SessionChat(models.Model):
         parent: Any = super()
         parent._check_can_update_message_content(message)
 
+    # A finished answer never rings. A question the seat files does.
+    def _notify_thread_by_web_push(self, message: models.BaseModel, recipients_data: object, **kwargs: object) -> None:
+        parent: Any = super()
+        if not self._line():
+            parent._notify_thread_by_web_push(message, recipients_data, **kwargs)
+
     # Odoo marks a chat as read for whoever posts, so neither of the two posts these lines.
     def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool) -> None:
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
