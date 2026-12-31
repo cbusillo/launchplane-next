@@ -700,6 +700,7 @@ class TestApprovedMerges(MergeFixture):
         return pressed_merges.keep_press(env, PRODUCT, CHANGE.number, head, "Seat said it is ready.")
 
     def test_a_change_the_seat_calls_ready_merges_once_its_checks_pass_and_nobody_presses(self) -> None:
+        self.product["merges_finished"] = True
         seat = self._seat(self.product.ids)
         self.now[CHANGE.number] = pending = replace(CHANGE, readiness=MergeReadiness.CHECKS)
         self.assertEqual(self._say_ready(seat).outcome, "updating")
@@ -715,6 +716,7 @@ class TestApprovedMerges(MergeFixture):
         self.assertFalse(self._waiting())
 
     def test_only_the_holding_seat_can_say_ready_and_only_when_the_director_is_the_client(self) -> None:
+        self.product["merges_finished"] = True
         seat, other = self._seat(self.product.ids), self._seat([])
         for who, may in ((seat, True), (other, False)):
             self.assertEqual(pressed_merges.can_say_ready(self.env(user=who.ids[0], su=False), self.product), may)
@@ -725,7 +727,42 @@ class TestApprovedMerges(MergeFixture):
         self.host.submit_merge.assert_not_called()
         self.assertFalse(self._waiting(), "It ends when the product gets a Client of its own.")
 
+    def _offer_update(self) -> None:
+        self.host.open_changes.side_effect = None
+        self.host.open_changes.return_value = [OpenChange(CHANGE.number, CHANGE.title, "", HEAD, merges.RENOVATE)]
+        self.host.signed_messages.return_value = ['Renovate-Updates: [{"depName":"it","updateType":"digest"}]']
+
+    def test_nothing_is_saved_or_merged_by_itself_until_the_products_merges_are_switched_on(self) -> None:
+        seat = self._seat(self.product.ids)
+        self._offer_update()
+        self.assertFalse(pressed_merges.can_say_ready(self.env(user=seat.ids[0], su=False), self.product))
+        self._work()
+        self.assertFalse(pressed_merges.pressed_merges(self.env).search_count([]))
+        self.host.open_changes.assert_not_called()
+        self.product["merges_finished"] = True
+        self.host.checks_running.return_value = True
+        self.now[CHANGE.number] = replace(CHANGE, readiness=MergeReadiness.CHECKS)
+        self._work()
+        self.assertTrue(self._waiting())
+        self.product["merges_finished"] = False
+        self.now[CHANGE.number] = CHANGE
+        self._work()
+        self.assertEqual(pressed_merges.find_press(self.env, self.product, CHANGE.number).ended, "withdrawn")
+        self.host.submit_merge.assert_not_called()
+
+    def test_launchplanes_own_changes_never_merge_by_themselves_even_when_switched_on(self) -> None:
+        own = self.product.copy({"name": merges.CONTROL_PRODUCT, "description": self.product["description"]})
+        own.write({"client_id": self.admin["partner_id"].id, "merges_finished": True})
+        self._offer_update()
+        with patch.object(pressed_merges, "review_host", Mock(return_value=nullcontext(self.host))):
+            pressed_merges.press_updates(own, SOURCE)
+            env = self.env(user=self._seat(own.ids).ids[0], su=False)
+            said = pressed_merges.keep_press(env, merges.CONTROL_PRODUCT, CHANGE.number, HEAD, "Ready.")
+        self.assertEqual((said.outcome, said.status), ("waiting", HTTPStatus.CONFLICT))
+        self.assertFalse(pressed_merges.pressed_merges(self.env).search_count([]))
+
     def test_a_push_or_a_refusal_needs_a_new_ready(self) -> None:
+        self.product["merges_finished"] = True
         seat = self._seat(self.product.ids)
         self._say_ready(seat)
         self.now[CHANGE.number] = replace(CHANGE, head=UPDATED)
@@ -744,6 +781,8 @@ class TestApprovedMerges(MergeFixture):
         self.assertEqual(self.host.submit_merge.call_count, 2)
 
     def test_small_renovate_updates_merge_by_themselves_and_every_other_change_waits(self) -> None:
+        self.product["merges_finished"] = True
+
         def update(kind: str, version: str = "2.1.0") -> str:
             return "Update it\n\nRenovate-Updates: " + json.dumps([{"depName": "it", "updateType": kind, "currentVersion": version}])
 

@@ -272,6 +272,7 @@
                 <field name="preview_address" groups="base.group_system" placeholder="https://preview.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
+                <field name="merges_finished" groups="base.group_system" invisible="name == 'launchplane'"/>
             </group><group string="Placement" groups="base.group_system" invisible="not id">
                 <widget name="launchplane_lane_placement" colspan="2"/>
             </group><group string="Sizes" groups="base.group_system" invisible="not sizing_lines">

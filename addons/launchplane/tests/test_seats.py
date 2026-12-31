@@ -126,7 +126,7 @@ class TestSeats(HttpCase):
         self.env["ir.config_parameter"].create({"key": "launchplane.production_admin", "value": str(admin.ids[0])})
         for product, name in ((self.first, "one"), (self.second, "two")):
             repository = {"repository": f"owner/{name}", "workflow": ".github/workflows/build.yml", "image": f"example.com/{name}"}
-            product.write({"client_id": admin["partner_id"].id, "description": {"publisher": repository}})
+            product.write({"client_id": admin["partner_id"].id, "merges_finished": True, "description": {"publisher": repository}})
         host = Mock(spec=MergeHost, identity=RepositoryIdentity(repository="owner/one", repository_id=7))
         host.change.return_value = Change(7, "Fix", "main", "b" * 40, "a" * 40, "open", MergeReadiness.CHECKS, "", False, "main")
         host.merge_base.return_value = "b" * 40
@@ -150,8 +150,10 @@ class TestSeats(HttpCase):
         self.assertEqual((said.status_code, said.json()["head"]), (HTTPStatus.ACCEPTED, "a" * 40))
         shown = self.url_open("/lanes/sample-one/changes/7/ready", headers=self.headers).json()  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual((shown["did"], shown["next_actor"], shown["head"]), ("Ready", "Launchplane", "a" * 40))
-        self.first["client_id"] = self.env["res.partner"].create({"name": "Client"})
-        self.assertEqual(say("sample-one", self.headers).status_code, HTTPStatus.FORBIDDEN)
+        client = self.env["res.partner"].create({"name": "Client"})
+        for change in ({"merges_finished": False}, {"merges_finished": True, "client_id": client.id}):
+            self.first.write(change)
+            self.assertEqual(say("sample-one", self.headers).status_code, HTTPStatus.FORBIDDEN)
 
     def test_a_live_site_and_a_copy_each_take_one_kind_of_key_and_say_which(self) -> None:
         live, test = ({"Authorization": f"Bearer {api_key(self.seat, scope)}"} for scope in (SEAT_SCOPE, TEST_KEY))

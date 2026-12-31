@@ -38,9 +38,9 @@ from .reports import Product
 from .requests import records
 from .store import RequestStore
 
-ENDED = ("merged", "already_merged", "landed_elsewhere", "closed", "changed", "refused")
+ENDED = ("merged", "already_merged", "landed_elsewhere", "closed", "changed", "refused", "withdrawn")
 UPDATES = re.compile(r"(?m)^Renovate-Updates: (.+)$")
-NOT_YOURS = "Only the seat that holds this product can say a change is ready, and only when the Director is its Client."
+NOT_YOURS = "Only the seat that holds this product can say a change is ready, and only where finished changes merge here."
 
 
 class DependencyUpdate(BaseModel):
@@ -84,10 +84,15 @@ def waiting_presses(env: api.Environment, product: Product) -> PressedMerge:
     return pressed_merges(env).search([("product_id", "=", product.id), ("ended", "=", False)], order="id")
 
 
+# Off until a product's merges have moved here, so installing the merge App alone starts nothing. A seat may not read it.
+def merges_by_itself(product: Product) -> bool:
+    return bool(product.sudo()["merges_finished"]) and is_director_client(product["client_id"])
+
+
 # Launchplane itself says it for small updates. On any other product, only an administrator can start a merge.
 def can_say_ready(env: api.Environment, product: Product) -> bool:
     says = env.su or can_ask_client(env, str(product.name))
-    return manages_changes(env) or (says and is_director_client(product["client_id"]))
+    return manages_changes(env) or (says and merges_by_itself(product))
 
 
 def how_it_ended(result: Result) -> str:
@@ -146,11 +151,11 @@ def merge_pressed(press: PressedMerge) -> Result:
     product, number = cast(Product, press["product_id"]), int(press.change)
     # Once a Client is asked, only their answer counts.
     if not merges_without_client(product) and current_review(press.env, product, number):
-        return Result("refused", "The Client was asked about this change.", "Client")
+        return Result("withdrawn", "The Client was asked about this change.", "Client")
     who = press["actor_id"].id
     actor = press.env(user=who, su=who == SUPERUSER_ID)
     if not can_say_ready(actor, product) or not (actor.su or actor.user["active"]):
-        return Result("refused", "Whoever asked for this merge can't any more.", "Administrator")
+        return Result("withdrawn", "Whoever asked for this merge can't any more.", "Administrator")
     result = merge_change(actor, str(product.name), number, APPROVED_HEAD, str(press.reason or ""), press)
     return replace(result, outcome="closed") if result.reason == NOT_OPEN else result
 
@@ -174,7 +179,7 @@ def is_small(message: str) -> bool:
 
 def press_updates(product: Product, source: Publisher) -> None:
     env = product.env
-    if not is_director_client(product["client_id"]):
+    if not merges_by_itself(product):
         return
     with review_host(source.repository) as host:
         for each in (each for each in host.open_changes() if each.author == RENOVATE):
