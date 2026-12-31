@@ -41,7 +41,7 @@ from launchplane.telling import Witness, told
 from launchplane.updating import MODULE_UPDATE_SUFFIX
 from launchplane.workflow import Publisher
 
-from .. import hosts, inventory, merges, operations, preview_idle, store
+from .. import hosts, inventory, merges, operations, pressed_merges, preview_idle, store
 from ..event_intake import pending_wakes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
@@ -864,9 +864,9 @@ class TestMerges(MergeFixture):
 
     def test_merge_waits_when_the_reread_is_still_unknown(self) -> None:
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
-        result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
-        self.assertEqual((result.outcome, result.next_actor), ("waiting", "Git host"))
-        self.assertEqual(self.host.change.call_count, 2)
+        with patch.object(pressed_merges, "merge_host", return_value=nullcontext(self.host)):
+            result = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, 42, HEAD, "Internal")
+        self.assertEqual((result.outcome, result.next_actor), ("updating", "Launchplane"))
         self.host.submit_merge.assert_not_called()
 
     def test_merge_refuses_if_the_head_changes_during_the_reread(self) -> None:

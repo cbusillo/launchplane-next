@@ -1,10 +1,9 @@
 import { expect, mockDate, test } from "@odoo/hoot";
 import { advanceFrame, advanceTime, click, queryAll, queryAllAttributes, queryOne, waitFor, waitForNone, waitUntil } from "@odoo/hoot-dom";
-import { waitUntilSubscribe } from "@bus/../tests/bus_test_helpers";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { defineModels, fields, MockServer, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
 import "@launchplane/recovery/recovery";
 
@@ -74,61 +73,45 @@ test("an open Home tab stops trusting the backup report when the host reading ex
     expect(reads).toBe(2);
 });
 
-test("a message shows an unread GitHub change at once, and Home never asks for it", async () => {
-    const at = new Date("2026-12-04T18:00:00Z");
-    let clock = 0;
-    let wake = "";
-    let slow;
-    patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_dashboard", async () => {
-        const answer = { at: new Date(at.getTime() + clock).toISOString(), rows: [], questions: null, oldestWake: wake };
-        expect.step("refresh");
-        await slow;
-        return answer;
-    });
-    onRpc(({ model, method }) => { if (model === "launchplane.product" && !["home_dashboard", "get_views", "web_search_read"].includes(method)) { expect.step(method); } });
-    const tell = async (since) => {
-        wake = since;
-        MockServer.env["bus.bus"]._sendone("broadcast", "launchplane.wake", since);
-        await settle(1);
-    };
-    const joined = waitUntilSubscribe();
+test("a stuck GitHub change shows with how long it has waited", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers(at), hosts: [], stuckWake: "2026-12-04T17:15:00Z" }));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
-    await joined;
-    await settle(1);
-    expect(".lp_home_wake").toHaveCount(0);
+    await advanceFrame();
+    expect(".lp_home_wake").toHaveText(/45 min ago/);
+});
 
-    await tell(at.toISOString());
-    await waitFor(".lp_home_wake");
-    expect(".lp_home_wake").toHaveText(/just now/);
-    clock = 10_000;
-    await settle();
-    await expect.waitForSteps(["refresh"]);
+test("each site says in a word what is there, and a site that hasn't moved says so", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    const preview = (number, label) => ({ lane: `preview-${number}`, name: `PR #${number}`, label, observed: at, url: `https://pr-${number}.example.com` });
+    const data = { ...twoServers(at), hosts: [10] };
+    const production = { lane: "production", label: "Healthy", observed: at, checked: at };
+    const testing = { lane: "testing", label: "Checking" };
+    data.rows = [
+        { id: 1, name: "Quick", moved: true, previews: [preview(7, "Healthy"), preview(8, "Healthy")], preview: {}, testing, production },
+        { id: 2, name: "Slow", moved: false, previews: [], preview: {}, testing: {}, production },
+    ];
+    let clock = 0;
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_dashboard", () => data);
+    // Only the server knows which version runs.
+    onRpc("launchplane.product", "home_host", () => reading(1, at, { label: "Healthy", serving: "Dec 4, 9:00 AM" }));
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    await advanceFrame();
+    const said = (name) => ["Preview", "Testing", "Live site"].map((column) => queryOne(
+        `.lp_home_product[data-product="${name}"] [data-column="${column}"] .lp_home_reading`).textContent.trim());
+    expect(said("Quick")).toEqual(["2 previews", "Dec 4, 9:00 AM", "Up"]);
+    expect(said("Slow")).toEqual(["Not moved", "Not moved", "Up"]);
 
-    clock = 61_000;
-    await settle();
-    expect(".lp_home_wake").toHaveText(/1 min ago/);
-    await expect.waitForSteps(["refresh"]);
-
-    // This refresh was asked for before the change was read, and answers after.
-    const answers = Promise.withResolvers();
-    slow = answers.promise;
-    clock = 82_000;
-    await settle(1);
-    await expect.waitForSteps(["refresh"]);
-    await tell("");
-    await waitForNone(".lp_home_wake");
-    answers.resolve();
-    await settle(1);
-    expect(".lp_home_wake").toHaveCount(0);
-
-    // Without a live connection no message comes, and the next refresh shows the change.
-    slow = undefined;
-    wake = at.toISOString();
-    clock = 103_000;
-    await settle(1);
-    await expect.waitForSteps(["refresh"]);
-    await waitFor(".lp_home_wake");
+    // One in trouble is named, and the count gives way to it.
+    data.rows[0].previews[1] = preview(8, "Stuck");
+    clock = 31_000;
+    await advanceTime(1000);
+    await advanceFrame();
+    expect('.lp_home_product[data-product="Quick"] [data-column="Preview"]').toHaveText(/Stuck/);
+    expect(said("Quick")[0]).toBe("PR #8");
 });
 
 test("Home keeps reading fresh checks after removing the Refresh button", async () => {
@@ -161,59 +144,20 @@ test("Home keeps reading fresh checks after removing the Refresh button", async 
     expect('.lp_home_product[data-state="Down"]').toHaveCount(1);
 });
 
-test("Home records another look when a tab is visible again for ten seconds", async () => {
-    let hidden = true;
+test("a tile counts the sites updated today, and gives way to an update that failed", async () => {
+    let today = { sites: 2, failed: 0 };
     let clock = 0;
-    let looks = 0;
-    patch(document, { get hidden() { return hidden; } });
     patch(performance, { now: () => clock });
-    onRpc("launchplane.product", "home_dashboard", () => ({
-        at: "2026-12-04T18:00:00Z",
-        rows: [],
-        questions: null,
-        look: { at: "2026-12-04T08:15:00Z", releases: 3, failed: 1 },
-        lookAt: "2026-12-04T18:00:00Z",
-    }));
-    onRpc("launchplane.product", "home_seen", ({ args }) => {
-        expect(args).toEqual(["2026-12-04T18:00:00Z"]);
-        looks++;
-        // The mock server takes null for no answer and fails the call.
-        return true;
-    });
+    onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers("2026-12-04T18:00:00Z"), hosts: [], today }));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-
-    async function tick(at) {
-        clock = at;
+    for (const [next, said] of [[{ sites: 1, failed: 1 }, /Updated today\s*2 sites/], [{ sites: 0, failed: 0 }, /Updated today\s*1 failed$/], [null, /Updated today\s*None/]]) {
+        expect("[aria-label=Overview]").toHaveText(said);
+        today = next;
+        clock += 31_000;
         await advanceTime(1000);
         await advanceFrame();
     }
-
-    function setHidden(value) {
-        hidden = value;
-        document.dispatchEvent(new Event("visibilitychange"));
-    }
-
-    await tick(11_000);
-    expect(looks).toBe(0);
-    setHidden(false);
-    await tick(17_000);
-    setHidden(true);
-    await tick(28_000);
-    setHidden(false);
-    await tick(37_000);
-    expect(looks).toBe(0);
-    await tick(39_000);
-    await tick(51_000);
-    expect(looks).toBe(1);
-    setHidden(true);
-    await tick(55_000);
-    setHidden(false);
-    await tick(64_000);
-    expect(looks).toBe(1);
-    await tick(66_000);
-    expect(looks).toBe(2);
-    expect("[aria-label=Overview]").toHaveText(/\b3 updates · 1 failed$/);
 });
 
 function twoServers(at) {
@@ -730,7 +674,7 @@ test("a release the form tells about is not told twice, and what else waits lead
     await click(`${siteRow("Quick")} summary`);
     await click(`${siteRow("Slow")} summary`);
     await settle();
-    expect(`${siteRow("Quick")} .o_form_view .lead .lp_home_fact`).toHaveText(/Update failed · It didn't start/);
+    expect(`${siteRow("Quick")} .o_form_view .lead .lp_home_fact`).toHaveText(/Update failed · Still up · It didn't start/);
     expect(`${siteRow("Slow")} .o_form_view .lead .lp_home_fact`).toHaveText(/A question waits for you/);
     expect(`${siteRow("Slow")} .o_form_view`).not.toHaveText(/Update failed/);
     await click(`${siteRow("Quick")} summary`);

@@ -71,6 +71,7 @@ from .merges import (
 )
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import AUTOMATIC
+from .pressed_merges import PressedMerge, find_press
 from .preview_idle import latest_preview_move, preview_link
 from .recovery import open_form
 from .reports import Product
@@ -300,8 +301,16 @@ class SiteChange(models.TransientModel):
             ask = ask.browse() if is_over(ask, review) else ask
             asking = ask.head == row.head and not ask.stopped
             unasked = bool(row.unasked) and not review and not asking
-            row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
-            row.can_merge = not row.wait and (internal or approved or unasked)
+            # A Client's question or answer always shows over a press.
+            press = find_press(self.env, product, number).filtered(lambda _press, shows=internal or unasked: shows)
+            if press:
+                row.status, row.who, waits = row._describe_merging(press, "")
+                row.detail = f"{row._say_unasked()} {waits}".strip() if unasked else waits
+            else:
+                row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
+            # Launchplane updates a change that is only behind, once someone presses Merge.
+            updates = row.wait == BEHIND and (internal or unasked)
+            row.can_merge = (not press or row.who == "You") and (updates or (not row.wait and (internal or approved or unasked)))
             can_ask = not (row.wait or internal or asking or answered)
             row.can_ask, row.can_ask_again = can_ask and not review, can_ask and bool(review)
 
@@ -315,9 +324,9 @@ class SiteChange(models.TransientModel):
         if internal:
             state, who, answer = "ready_to_merge", "You", ""
         elif unasked:
-            state, who, answer = "ready_to_merge", "You", f"{client} isn't asked. The notes say there's nothing to test."
+            state, who, answer = "ready_to_merge", "You", self._say_unasked()
         elif approved and same:
-            return self._describe_approval(review, client)
+            return self._describe_merging(review, f"{client} said it looks right.")
         elif approved and not ask:
             state, who, answer = "ready_to_show", "You", f"{client} said an earlier version looks right."
         elif ask:
@@ -330,25 +339,31 @@ class SiteChange(models.TransientModel):
         else:
             state, who = "ready_to_show", "You"
             answer = f"{client} {'declined' if client_says(review) == Said.DECLINED else 'was asked about'} an earlier version."
-        if not self.wait:
-            return state, who, answer
+        return self._describe_wait(state, who, answer, client, internal=internal) if self.wait else (state, who, answer)
+
+    def _say_unasked(self) -> str:
+        return f"{self['product_id']['client_id'].display_name} isn't asked. The notes say there's nothing to test."
+
+    def _describe_wait(self, state: str, who: str, answer: str, client: str, *, internal: bool) -> tuple[str, str, str]:
+        if self.wait == BEHIND and state == "ready_to_merge":
+            return state, who, f"{answer} Launchplane updates it first.".strip()
         # What stands in the way never hides what the Client was asked or said.
         said = f"{client} was asked." if state == "with_client" else answer
         words, who = REASONS.get(str(self.wait), str(self.wait)), NEXT.get(str(self.next_actor), str(self.next_actor))
         return waiting_state(who), who, words if internal else f"{said} {words}".strip()
 
     # Launchplane merges it and brings it up to date by itself, so only what stops Launchplane waits for someone else.
-    def _describe_approval(self, review: MergeReceipt, client: str) -> tuple[str, str, str]:
+    def _describe_merging(self, kept_by: MergeReceipt | PressedMerge, said: str) -> tuple[str, str, str]:
         reason, actor = str(self.wait or ""), str(self.next_actor or "")
         if reason in ("", BEHIND):
-            kept, keeper = str(review.merge_wait or ""), str(review.merge_next_actor or "Launchplane")
+            kept, keeper = str(kept_by.merge_wait or ""), str(kept_by.merge_next_actor or "Launchplane")
             actor = "Launchplane"
             # Updating a change that is behind comes before anything an administrator was needed for.
             if kept and kept not in READ_AGAIN and not (reason == BEHIND and keeper == "Administrator"):
                 reason, actor = kept, keeper
         who = NEXT.get(actor, actor)
-        detail = f"{client} said it looks right. {REASONS.get(reason, reason)}".strip()
-        return "approved" if who == "Launchplane" else waiting_state(who), who, detail
+        detail = f"{said} {REASONS.get(reason, reason)}".strip()
+        return "approved" if said and who == "Launchplane" else waiting_state(who), who, detail
 
     def _describe_ask(self, ask: ClientAsk, client: str) -> tuple[str, str, str]:
         reason = str(ask.reason) if ask.head == self.head else NEWER_VERSION
@@ -375,7 +390,7 @@ class SiteChange(models.TransientModel):
             row.preview = preview_link(str(site.name), number) if opened and opened.work != Work.RETIRE else False
 
     def _open_window(self, title: str, result: Result) -> dict[str, Any]:
-        ready = result.outcome == "ready"
+        ready = result.outcome == "ready" or (result.outcome == "behind" and bool(self.can_merge))
         self.write(
             {
                 "blocked": False if ready else explain(result),
@@ -420,7 +435,7 @@ class SiteChange(models.TransientModel):
         self.ensure_one()
         result = ask_worker(self.env, str(self["product_id"].name), int(self.number))
         self.merged = result.outcome in LANDED
-        return self._open_window("Merge this change?" if result.outcome == "ready" else "Merge", result)
+        return self._open_window("Merge this change?" if result.outcome in ("ready", "behind") else "Merge", result)
 
     def action_confirm_merge(self) -> dict[str, Any]:
         self.ensure_one()
@@ -433,6 +448,8 @@ class SiteChange(models.TransientModel):
             raise UserError(self.env._("Keep the reason within %s characters.", f"{REASON_LIMIT:,}"))  # pyright: ignore[reportUnknownMemberType]
         result = ask_worker(self.env, str(self["product_id"].name), int(self.number), head, reason)
         self.merged = result.outcome in LANDED
+        if result.outcome == "updating":
+            return notify(result.reason)
         if not self.merged or result.next_actor:
             return self._open_window("Merge", result)
         return notify(result.reason)

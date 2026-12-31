@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,7 +14,7 @@ import docker
 import requests
 from docker.errors import NotFound
 from docker.models.containers import Container
-from docker.types import Mount
+from docker.types import LogConfig, Mount
 from pydantic import TypeAdapter, ValidationError
 
 from launchplane.archive_files import ArchiveFiles
@@ -23,7 +23,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.host_images import HostImages
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import DataSet, data_volume_name, is_generation
-from launchplane.overlay_copy import MOUNT_OPTIONS, FolderRead, Overlay
+from launchplane.overlay_copy import MOUNT_OPTIONS, FolderRead, Overlay, RestoredFiles
 from launchplane.sizing import HEADROOM_PERCENT
 from launchplane.steps import CloneDataSet
 
@@ -52,7 +52,10 @@ READS: Final = frozenset(
 )
 INVENTORY_FOLDERS_PER_READ: Final = 64
 FOLDER_READS: Final = TypeAdapter(list[FolderRead])
+SHARED_FILES: Final = TypeAdapter(dict[str, list[str]])
 ODOO_COPY_VOLUME_COUNT: Final = 2
+# A helper answers through its log. A size limit set on the host would drop the start of a long answer.
+WHOLE_ANSWER: Final = LogConfig(type=LogConfig.types.JSON, config={"max-size": "1g"})
 
 
 @contextmanager
@@ -75,6 +78,7 @@ def storage_helper(
         command,
         labels=labels,
         network_mode="none",
+        log_config=WHOLE_ANSWER,
         read_only=True,
         cap_drop=["ALL"],
         cap_add=["DAC_OVERRIDE"] if reading else ["CHOWN", "FOWNER", "DAC_OVERRIDE", "FSETID", "SETFCAP"],
@@ -99,8 +103,8 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
         command = ["python3", "-c", files("launchplane").joinpath("overlay_copy.py").read_text(), *args[1:]]
         view = data_volume_name(destination, details[0] == "files") if verb == "seal" else None
         labels = {STORAGE_PATHS: ":".join((f"{root}/{source}", f"{root}/{destination}"))}
-        if verb in {"restore-prepare", "restore-finish", "save-preview", "restore-preview"}:
-            labels[SCRUB_PATH] = f"{root}/{destination if verb == 'restore-preview' else source}"
+        if verb in {"restore-prepare", "restore-finish", "save-preview", "restore-preview", "restore-share"}:
+            labels[SCRUB_PATH] = f"{root}/{destination if verb in {'restore-preview', 'restore-share'} else source}"
     with (
         attempting(f"Running {args[0]} on the delegated storage", address),
         storage_helper(client, address, command, directory, reading=args[1] in READS, labels=labels, overlay_view=view) as helper,
@@ -123,18 +127,21 @@ def complete_storage_command(helper: Container, action: str) -> str:
     return output
 
 
-def receive_on(client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes]) -> None:
-    archive = ArchiveFiles(stream)
+def receive_on(
+    client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes], shared: Mapping[str, str]
+) -> None:
+    archive = ArchiveFiles(stream, shared)
     script = files("launchplane").joinpath("overlay_copy.py").read_text()
     command = ["python3", "-c", script, "check-restored-files", str(folder.parent.parent), folder.parent.name, "record"]
     with (
         attempting("Restoring the checked PBS data set", address),
-        storage_helper(client, address, command, folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
+        storage_helper(client, address, command, folder.parent, labels={SCRUB_PATH: str(folder.parent)}) as helper,
     ):
         if not helper.put_archive(str(folder), archive.stream()):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not confirm extraction of the checked data set."
             raise ContainerHostRefused(reason)
-        manifest = tar_of("restore-files.json", json.dumps(archive.contents).encode(), mode=0o600)
+        restored = RestoredFiles(files=archive.contents, placed=archive.placed)
+        manifest = tar_of("restore-files.json", json.dumps(restored).encode(), mode=0o600)
         if not helper.put_archive(str(folder), manifest):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not receive the file list for the restored data set."
             raise ContainerHostRefused(reason)
@@ -185,7 +192,7 @@ def read_snapshot(raw: str) -> Snapshot | None:
 class Storage:
     root: str
     run: Callable[..., str]
-    receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
+    receive: Callable[[PurePosixPath, Iterable[bytes], Mapping[str, str]], None] | None = None
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
@@ -193,7 +200,10 @@ class Storage:
 
     @classmethod
     def for_location(
-        cls, root: str, run: Callable[..., str], receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
+        cls,
+        root: str,
+        run: Callable[..., str],
+        receive: Callable[[PurePosixPath, Iterable[bytes], Mapping[str, str]], None] | None = None,
     ) -> Storage:
         if root != str(DATA):
             raise ContainerHostRefused(f"The product's data must use the delegated folder {DATA}.")
@@ -275,7 +285,17 @@ class Storage:
             raise ContainerHostRefused("The restore does not identify its request.")
         self.overlay("restore-prepare", name, "record", f"{snapshot.facts.product}/{lane}", generation)
 
-    def restore(self, snapshot: Snapshot, lane: str, name: str, stream: Iterable[bytes] | None) -> None:
+    def share_saved_files(self, source: str, name: str, owner: str) -> dict[str, str]:
+        try:
+            found = SHARED_FILES.validate_json(self.overlay("restore-share", source, name, owner))
+        except ValidationError:
+            reason = "The storage did not list the saved files a restore can share."
+            raise ContainerHostRefused(reason) from None
+        return {path: access for access, paths in found.items() for path in paths}
+
+    def restore(
+        self, snapshot: Snapshot, lane: str, name: str, stream: Iterable[bytes] | None, shared: Mapping[str, str] | None = None
+    ) -> None:
         owner = f"{snapshot.facts.product}/{lane}"
         receipt = snapshot_record(snapshot)
         if stream is None:
@@ -283,7 +303,7 @@ class Storage:
         elif self.receive is None:
             raise ContainerHostRefused("The executor does not have a connection that can restore storage.")
         else:
-            self.receive(self.directory(name) / "incoming", stream)
+            self.receive(self.directory(name) / "incoming", stream, shared or {})
         self.overlay("restore-finish", name, "record", owner, receipt, "files" if snapshot.facts.files else "database")
 
     def restored_snapshot(self, data_set: str) -> Snapshot | None:

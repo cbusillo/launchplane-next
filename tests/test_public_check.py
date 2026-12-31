@@ -25,6 +25,7 @@ from launchplane.public_check import (
     Outcome,
     PublicAddressError,
     PublicResolver,
+    Result,
     Target,
     check_products,
     public_preview_host,
@@ -42,12 +43,18 @@ class Page:
     location: str = ""
 
 
-def run_checks(
+def run_two_names(pages: Mapping[str, Page | Exception], path: str = "/") -> tuple[tuple[Outcome, str], tuple[Outcome, str]]:
+    site = sweep(pages, {1: Target(SITE, path, second_name="example.org")})[1]
+    assert site.second is not None
+    return (site.outcome, site.reason), (site.second.outcome, site.second.reason)
+
+
+def sweep(
     pages: Mapping[str, Page | Exception],
     targets: dict[int, Target],
     *,
     later_reference: Page | Exception | None = None,
-) -> dict[int, tuple[Outcome, str]]:
+) -> dict[int, Result]:
     reference_reads = 0
 
     @asynccontextmanager
@@ -72,6 +79,16 @@ def run_checks(
     if later_reference is not None:
         assert sum(call.args == (REFERENCE,) for call in requested.call_args_list) == 2
         assert requested.call_args_list[-1].args == (REFERENCE,)
+    return results
+
+
+def run_checks(
+    pages: Mapping[str, Page | Exception],
+    targets: dict[int, Target],
+    *,
+    later_reference: Page | Exception | None = None,
+) -> dict[int, tuple[Outcome, str]]:
+    results = sweep(pages, targets, later_reference=later_reference)
     return {number: (result.outcome, result.reason) for number, result in results.items()}
 
 
@@ -187,6 +204,30 @@ def test_cross_origin_redirect_is_reported_without_visiting_it(path: str) -> Non
         REFERENCE: Page(204),
     }
     assert run_checks(pages, {1: Target(SITE, "/")}) == {1: (Outcome.DOWN, "Redirected")}
+
+
+@pytest.mark.parametrize("page", [Page(200), Page(401), Page(308, location=f"{SITE}/")])
+def test_a_second_name_may_serve_the_site_or_send_visitors_to_the_first(page: Page) -> None:
+    pages = {SITE: Page(200), f"{SITE}/": Page(200), f"{SITE}/ready": Page(204), OTHER_SITE: page, REFERENCE: Page(204)}
+    assert run_two_names(pages, "/ready") == ((Outcome.HEALTHY, ""), (Outcome.HEALTHY, ""))
+
+
+@pytest.mark.parametrize(
+    ("page", "problem"),
+    [
+        (socket.gaierror(socket.EAI_NONAME, "no address"), SITE_UNREACHABLE),
+        (ClientConnectorCertificateError(MagicMock(), ssl.SSLCertVerificationError()), SITE_UNREACHABLE),
+        (Page(404), "Site returned HTTP 404"),
+        (Page(308, location="https://parked.example.net/"), "Redirected"),
+        (Page(308, location="http://example.com/"), "Redirected"),
+        (Page(308, location=f"{SITE}/gone"), "Site returned HTTP 404"),
+    ],
+)
+def test_a_broken_second_name_never_takes_the_site_down(page: Page | Exception, problem: str) -> None:
+    pages = {SITE: Page(200), f"{SITE}/gone": Page(404), OTHER_SITE: page, REFERENCE: Page(204)}
+    assert run_two_names(pages) == ((Outcome.HEALTHY, ""), (Outcome.DOWN, problem))
+    both = pages | {SITE: Page(502)}
+    assert run_two_names(both)[0] == (Outcome.DOWN, "Site returned HTTP 502")
 
 
 @pytest.mark.parametrize("private", ["127.0.0.1", "::ffff:127.0.0.1", "169.254.169.254", "224.0.0.1"])
