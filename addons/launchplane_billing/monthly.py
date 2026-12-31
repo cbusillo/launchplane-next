@@ -78,7 +78,9 @@ class MonthlyInvoice(models.Model):
             for invoice in copies.filtered(is_monthly):
                 lines = invoice["invoice_line_ids"].filtered_domain([("display_type", "=", "product")])
                 weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
+                if weekly and (left := lines - weekly):
+                    invoice._message_log(body=f"Not carried over: {', '.join(left.mapped('name'))}")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                    left.unlink()
                 if weekly:
-                    (lines - weekly).unlink()
                     weekly["quantity"] = len(mondays_in(invoice["invoice_date"]))
         return copies

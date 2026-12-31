@@ -47,6 +47,8 @@ class TestMonthlyInvoices(BillingCase):
         january.action_post()
         february = self._next(january)
         self.assertEqual(sorted(february.invoice_line_ids.mapped("price_unit")), [50, 120])
+        notes = february.message_ids.filtered_domain([("body", "ilike", "Not carried over: New page")])
+        self.assertTrue(notes.is_internal or notes.subtype_id.internal)
         february.invoice_line_ids.filtered_domain([("price_unit", "=", 120)])["price_unit"] = 130
         february.action_post()
         self.assertEqual(self._next(january).amount_total, 5 * 130 + 5 * 50)
