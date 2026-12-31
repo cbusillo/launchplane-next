@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="launchplane.QuestionsPanel">
+        <ActionPanel close="this.props.close" title.translate="Questions" icon="'help'" minWidth="280" initialWidth="420">
+            <p t-if="!this.list.state.rows.length" class="text-muted text-center my-4">No open questions</p>
+            <section t-foreach="this.list.state.rows" t-as="row" t-key="row.id" class="lp_chat_question px-2 py-3">
+                <h3 class="d-flex gap-2 m-0 fs-6 fw-bold"><span class="text-muted" t-out="'Q' + row.id"/><span t-out="row.subject"/></h3>
+                <p class="mt-2 mb-1" t-out="row.why"/>
+                <div t-if="row.older_note" class="mt-2" t-out="this.markup(row.older_note)"/>
+                <p t-if="row.reading_id" class="mt-2 mb-0">I took that as: <strong t-out="row.reading_id.display_name"/></p>
+                <ChatAnswerBox record="this.list.recordOf(row)" part="'answer'"/>
+                <details class="mt-2">
+                    <summary class="text-muted py-1">Details</summary>
+                    <div class="mt-2" t-out="this.markup(row.brief)"/>
+                </details>
+            </section>
+        </ActionPanel>
+    </t>
+    <t t-name="launchplane.QuestionsBar">
+        <button t-if="this.list.waiting" type="button" class="lp_chat_questions_bar btn btn-primary rounded-0 d-flex align-items-center justify-content-between flex-shrink-0 w-100 px-3" t-on-click="() => this.props.open()">
+            <span t-out="this.label"/><i class="oi" data-icon="chevron_right" aria-hidden="true"/>
+        </button>
+    </t>
+    <t t-inherit="mail.Discuss" t-inherit-mode="extension">
+        <xpath expr="//ResizablePanel" position="attributes">
+            <attribute name="t-if" add="this.store.discuss.showsChatList" separator=" and "/>
+        </xpath>
+    </t>
+    <t t-inherit="mail.DiscussContent" t-inherit-mode="extension">
+        <xpath expr="//Thread/../.." position="attributes">
+            <attribute name="t-if">!hasActivePanel or (!this.ui.isSmall and this.store.discuss.fitsQuestions)</attribute>
+        </xpath>
+        <xpath expr="//Thread/.." position="before">
+            <QuestionsBar t-if="!this.store.discuss.fitsQuestions" channel="this.thread.channel" open="() => this.openQuestions()"/>
+        </xpath>
+        <xpath expr="//div[hasclass('o-mail-DiscussContent-panelContainer')]" position="attributes">
+            <attribute name="t-att-class">{ 'w-100': this.ui.isSmall or !this.store.discuss.fitsQuestions, 'lp_chat_covered': !this.store.discuss.fitsQuestions }</attribute>
+        </xpath>
+    </t>
+    <t t-inherit="mail.ActionPanel.content" t-inherit-mode="extension">
+        <xpath expr="//button" position="attributes">
+            <attribute name="t-if">this.props.close and (this.env.inChatWindow or this.env.hasPreviousActionPanel?.() or (this.env.inDiscussApp and !this.store.discuss.fitsQuestions))</attribute>
+        </xpath>
+    </t>
+    <t t-inherit="mail.ChatWindow" t-inherit-mode="extension">
+        <xpath expr="//Thread" position="before">
+            <QuestionsBar t-if="this.channel.session_seat" channel="this.channel" open="() => this.openQuestions()"/>
+        </xpath>
+    </t>
+</templates>

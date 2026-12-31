@@ -3,6 +3,7 @@ import { isMobileOS } from "@web/core/browser/feature_detection";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
+import { useKeepDraft } from "./keep_draft";
 
 // Odoo's form has no live update, so the page checks for new messages while it is in view.
 const REFRESH_INTERVAL = 5_000;
@@ -14,7 +15,7 @@ const shared = new WeakMap();
 const SMALLEST_TABLET = 700;
 
 // Odoo counts a tablet as a phone, and a narrow window says nothing about the device.
-function isPhone() {
+export function isPhone() {
     return isMobileOS() && Math.min(screen.width, screen.height) < SMALLEST_TABLET;
 }
 
@@ -33,6 +34,8 @@ export class AnswerBox extends Component {
         this.settleTimer = null;
         const resId = this.props.record.resId;
         if (this.props.part !== "answer") {
+            // Paging to another question leaves the first one's words here.
+            useKeepDraft(() => Object.values(this.state.drafts).some((text) => text.trim()));
             return;
         }
         this.newestMessage().then((newest) => (this.state.newest[resId] ??= newest), () => {});

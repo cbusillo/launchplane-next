@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import pytest
 from docker.errors import APIError
 
-from launchplane import control_handoff, refreshing, steps, updating
+from launchplane import act, control_handoff, refreshing, steps, updating
 from launchplane.act import (
     Cancelled,
     HostBackupWaiting,
@@ -27,7 +28,7 @@ from launchplane.act import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
+from launchplane.control_barrier import BarrierReceipt, BarrierUnproven, DoorNotOpen
 from launchplane.control_handoff import ControlHandoff, PendingControlMove
 from launchplane.control_move import ControlBackup, ControlBackupState, ControlResult, move_control_release
 from launchplane.control_move import ControlRelease as HostControlRelease
@@ -76,6 +77,7 @@ from tests.pretend_host import (
     EARLIER,
     GENERATION,
     WEB_ADDRESS,
+    WITH_DATA,
     Given,
     LaunchplaneKilled,
     PretendHost,
@@ -264,6 +266,129 @@ def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(
     assert result.outcome is Outcome.CHECK_FAILED
     assert proxy.gate.verdict(result.web_address, GENERATION).verdict is Verdict.NONE
     assert proxy.loaded_to(result.web_address) == BACK_SOON
+
+
+# Going back takes steps of its own. None of them may make the update forget that it was given up.
+@pytest.mark.parametrize("part", ["create_data_set_network", "create_database", "a server that is made but not started"])
+@pytest.mark.parametrize("answers", [True, False], ids=["Docker says no", "no answer"])
+def test_a_copy_refused_a_part_brings_the_old_version_back(monkeypatch: pytest.MonkeyPatch, part: str, answers: bool) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    mount_release_overlays(monkeypatch, proxy)
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    host, why = proxy.host, "The server has no room for another one."
+    made_only, make = part == "a server that is made but not started", host.create_database
+    refused = Mock(side_effect=ContainerHostRefused(why) if answers else ContainerHostError(why))
+
+    def make_and_refuse(*args: object, **kwargs: object) -> None:
+        make(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        for data in [each for each in host.data_sets.values() if each.copy_of]:
+            stopped = tuple(server.model_copy(update={"state": InstanceState.STOPPED}) for server in data.databases)
+            host.data_sets[data.data_set] = data.model_copy(update={"databases": stopped})
+        refused()
+
+    monkeypatch.setattr(host, "create_database" if made_only else part, make_and_refuse if made_only else refused)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    address = web_address_of(target.product, target.lane)
+    if not answers:
+        with pytest.raises(ContainerHostError, match=why):
+            lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+        assert (refused.call_count, proxy.loaded_to(address)) == (1, BACK_SOON), "It may have done what was asked."
+        return
+    result = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    # A second server can't be made beside the first, so there is nothing left to try.
+    assert (result.outcome, refused.call_count) == (Outcome.NOT_UPDATED, 1 if made_only else 3)
+    assert str(result.error).startswith(f"{updating.COPY_REFUSED} {why}")
+    assert (proxy.loaded_to(address), host.instances[web].state) == (web, InstanceState.RUNNING)
+
+
+class Crash(BaseException):
+    pass
+
+
+# A new attempt doesn't know that the last one gave up. Whatever the old version's server could have saved by then must be
+# in the copy that goes live, also what a scheduled job wrote before the site opened.
+@pytest.mark.parametrize("part", ["create_data_set_network", "create_database"])
+@pytest.mark.parametrize("crash_at", range(8))
+def test_after_a_crash_on_the_way_back_the_site_keeps_everything_written(
+    monkeypatch: pytest.MonkeyPatch, part: str, crash_at: int
+) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    mount_release_overlays(monkeypatch, proxy)
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    host, address = proxy.host, web_address_of(old.product, old.lane)
+    [original] = host.data_sets
+    make, take = getattr(host, part), lanes.take_behind_back_soon
+    refused = Mock(side_effect=ContainerHostRefused("No room."))
+    monkeypatch.setattr(host, part, refused)
+    way_back: list[steps.Action] = []
+    saved = {original: 0}
+
+    def take_and_save(web_address: str, action: steps.Action, witness: Witness, *, with_logs: bool = False) -> steps.Event:
+        if refused.call_count == 3 and getattr(host, part) is refused:
+            if len(way_back) == crash_at:
+                raise Crash
+            way_back.append(action)
+        used = None
+        if isinstance(action, steps.OverlayStep) and action.operation == "merge":
+            used = action.source if action.source != original else action.destination
+        elif isinstance(action, steps.Switch):
+            used = host.instances[action.container].data_set
+        assert used is None or saved[used] == saved[original], "The site goes on without something the old version saved."
+        event = take(web_address, action, witness, with_logs=with_logs)
+        if isinstance(action, steps.CloneDataSet):
+            saved[action.destination] = saved[action.source]
+        if any(server.state is InstanceState.RUNNING for server in host.data_sets[original].databases):
+            saved[original] += 1
+        return event
+
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    monkeypatch.setattr(lanes, "take_behind_back_soon", take_and_save)
+    with pytest.raises(Crash) if crash_at < 7 else nullcontext():
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    if crash_at == 7:
+        assert proxy.loaded_to(address) == web, "The way back has no more steps than these."
+        return
+    monkeypatch.setattr(host, part, make)
+    result = lanes.move_with_backup(target, GENERATION, 2, first(), backup=(1, Mock()), writes=writes)
+    assert result.outcome is Outcome.SWITCHED or proxy.loaded_to(address) == web
+
+
+@pytest.mark.parametrize("whose", ["the version that was serving", "another update", "a switched update"])
+def test_only_the_copy_of_an_undecided_update_is_given_up_on(monkeypatch: pytest.MonkeyPatch, whose: str) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    address, data = web_address_of(old.product, old.lane), next(iter(proxy.host.data_sets))
+    if whose != "the version that was serving":
+        made_by = GENERATION if whose == "a switched update" else LATER
+        copy = proxy.host.data_sets[data].model_copy(update={"data_set": "copy", "copy_of": data, "generation": made_by})
+        proxy.host.data_sets["copy"] = copy
+        data = "copy"
+    if whose == "a switched update":
+        monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.COMMITTED, web)))
+    lanes.begin_maintenance(old.product, old.lane)
+    refused = Mock(side_effect=ContainerHostRefused("No room."))
+    monkeypatch.setattr(proxy.host, "create_data_set_network", refused)
+    step = steps.CreateDataSetNetwork(old.product, old.lane, data, GENERATION)
+    with pytest.raises(Waiting, match="Launchplane will try again"):
+        lanes.take_behind_back_soon(address, step, first())
+    refused.assert_called_once()
+
+
+def test_a_server_without_a_free_network_leaves_the_old_version_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    refused = Mock(side_effect=ContainerHostRefused("The server has no private network left."))
+    monkeypatch.setattr(proxy.host, "create_data_set_volume", refused)
+    with pytest.raises(ContainerHostRefused, match="no private network"):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()))
+    refused.assert_called()
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == web
+    assert proxy.host.instances[web].state == InstanceState.RUNNING
 
 
 def test_a_hold_during_preparation_keeps_the_old_writer_running(live_release: LiveRelease) -> None:
@@ -465,6 +590,10 @@ class ControlRelease:
         self.barrier.arm.side_effect = self.arm
         self.barrier.receipt.side_effect = lambda: self.receipt
         self.barrier.reopen_database.side_effect = self.reopen
+        self.opened: list[bool] = []
+        self.barrier.open_door.side_effect = self.open_door
+        self.barrier.is_open.side_effect = self.is_open
+        self.barrier.await_open.side_effect = self.ask_once
         monkeypatch.setattr(self.proxy, "why_web_address_fails", self.post_switch)
         monkeypatch.setattr(self.lanes, "control_barrier", Mock(return_value=self.barrier))
         self.read_log = Mock(wraps=host.read_log_tail)
@@ -489,6 +618,21 @@ class ControlRelease:
         if not self.proven:
             raise BarrierUnproven("The database opened during the failed switch.")
         self.receipt = self.receipt.model_copy(update={"phase": "returning" if returning else "checked"})
+
+    @staticmethod
+    def ask_once(is_open: Callable[[], bool]) -> bool:
+        return is_open()
+
+    def is_open(self, _database: str) -> bool:
+        return self.receipt is None
+
+    # As the real door, it opens once, and only for a checked site.
+    def open_door(self, *, returned: bool) -> None:
+        if self.receipt is None:
+            return
+        assert self.receipt.phase == ("returning" if returned else "checked")
+        self.receipt = None
+        self.opened.append(returned)
 
     def release(self, attempt: int = 1) -> steps.MoveResult:
         return self.lanes.move_with_backup(
@@ -537,7 +681,99 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if failed else Outcome.SWITCHED)
     assert (result.container_receiving_visitors == old) == failed
     assert result.data_set == earlier.data_set
-    barrier.open_door.assert_called_once_with(returned=failed)
+    assert control.opened == [failed]
+
+
+def left_behind(control: ControlRelease) -> set[str]:
+    host, data = control.proxy.host, control.earlier.data_set
+    return ({control.old} & host.instances.keys()) | {name for name in host.data_sets if name != data}
+
+
+def test_visitors_are_back_before_anything_of_the_earlier_version_is_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    still_there: list[set[str]] = []
+
+    def look(*, returned: bool) -> None:
+        still_there.append(left_behind(control))
+        control.open_door(returned=returned)
+
+    control.barrier.open_door.side_effect = look
+    assert control.release().outcome is Outcome.SWITCHED
+
+    assert control.old in still_there[0] and len(still_there[0]) > 1
+    assert control.opened == [False]
+    assert not left_behind(control)
+
+
+@pytest.mark.parametrize(
+    ("problem", "expected"),
+    [
+        (LaunchplaneKilled(), LaunchplaneKilled),
+        (BarrierUnproven("The control write barrier could not be locked."), NeedsOperator),
+        (DoorNotOpen("NGINX does not yet answer."), NeedsOperator),
+        (ContainerHostError("Docker did not answer."), ContainerHostError),
+    ],
+)
+def test_a_release_cut_off_right_after_it_opened_stays_open_and_the_next_try_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, problem: BaseException, expected: type[BaseException]
+) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    host = control.proxy.host
+
+    def cut_off(*, returned: bool) -> None:
+        control.open_door(returned=returned)
+        raise problem
+
+    control.barrier.open_door.side_effect = cut_off
+    with pytest.raises(expected):
+        control.release()
+    serving, parts = control.serving, dict(host.background_services)
+    assert parts and all(part.state is InstanceState.RUNNING for part in parts.values())
+    assert left_behind(control) and serving not in (BACK_SOON, control.old)
+
+    control.barrier.open_door.side_effect = control.open_door
+    result = control.release(attempt=2)
+
+    assert (result.outcome, control.serving, control.opened) == (Outcome.SWITCHED, serving, [False])
+    assert not left_behind(control)
+    assert host.background_services == parts
+    assert host.instances[str(serving)].state is InstanceState.RUNNING
+
+
+def test_a_new_version_with_a_problem_of_its_own_is_found_before_visitors_come_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    host = control.proxy.host
+
+    def join_a_network_it_must_not_have(database: str, *, returning: bool) -> None:
+        control.reopen(database, returning=returning)
+        serving = str(control.serving)
+        found = host.instances[serving]
+        host.instances[serving] = found.model_copy(update={"networks": (*found.networks, "somebody-elses")})
+
+    control.barrier.reopen_database.side_effect = join_a_network_it_must_not_have
+    with pytest.raises(NeedsOperator, match="somebody-elses"):
+        control.release()
+    assert not control.opened
+
+
+@pytest.mark.parametrize("stays_down", [False, True])
+def test_one_unanswered_check_after_the_site_opened_does_not_stop_the_release(
+    monkeypatch: pytest.MonkeyPatch, *, stays_down: bool
+) -> None:
+    control = ControlRelease(monkeypatch)
+    failures = iter([PageFailure(PageState.DOWN, "HTTP 503")] * (100 if stays_down else 1))
+
+    def check(address: str, container: str, port: int, health: str) -> PageFailure | None:
+        return next(failures, None) if control.opened else control.post_switch(address, container, port, health)
+
+    monkeypatch.setattr(control.proxy, "why_web_address_fails", check)
+    if stays_down:
+        with pytest.raises(NeedsOperator, match="now fails its public check"):
+            control.release()
+    else:
+        assert control.release().outcome is Outcome.SWITCHED
+    assert control.serving not in (BACK_SOON, control.old)
+    assert control.opened == [False]
 
 
 def host_control_fixture(
@@ -682,7 +918,7 @@ def test_control_worker_start_failure_leaves_only_a_closed_site_in_recovery(
 
     refused.side_effect = None
     assert control.release(2).outcome is Outcome.SWITCHED
-    control.barrier.open_door.assert_called_once_with(returned=False)
+    assert control.opened == [False]
 
 
 def test_control_handoff_keeps_the_earlier_release_settings_revision(
@@ -762,8 +998,6 @@ def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypa
     assert recovered.move.data_set == control.earlier.data_set
     assert (recovered.move.container_receiving_visitors == control.old) is broken
     if not broken:
-        control.receipt = None
-        control.barrier.is_open.return_value = True
         guest.release_archive.side_effect = GuestBackupUnavailable("PBS stopped answering after the switch.")
         reread = move_control_release(
             control.lanes,
@@ -951,13 +1185,12 @@ def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypa
 def test_rerunning_a_finished_control_release_does_not_close_the_live_site(monkeypatch: pytest.MonkeyPatch, confirmed: bool) -> None:
     control = ControlRelease(monkeypatch)
     finished = control.release()
-    control.receipt = None
-    control.barrier.is_open.return_value = confirmed
+    monkeypatch.setattr(control.barrier, "is_open", Mock(return_value=confirmed))
 
     if confirmed:
         assert control.release().outcome is Outcome.SWITCHED
     else:
-        with pytest.raises(Waiting, match="Nothing was changed"):
+        with pytest.raises(NeedsOperator, match="Nothing was changed"):
             control.release()
 
     assert control.serving == finished.container_receiving_visitors
@@ -2257,6 +2490,13 @@ def refuse_connections(host: PretendHost, _container: str) -> None:
             host.change_database(database.container, accepts_connections=False)
 
 
+def refuse_a_part_of_the_copy(monkeypatch: pytest.MonkeyPatch, host: PretendHost, how: str) -> None:
+    parts = {"its copy is refused a network": "create_data_set_network", "its copy is refused a database server": "create_database"}
+    if how in parts:
+        monkeypatch.setattr(act.time, "sleep", Mock())
+        monkeypatch.setattr(host, parts[how], Mock(side_effect=ContainerHostRefused("No room.")))
+
+
 def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, removed: bool) -> None:
     answers = iter(['["orders","Order",{"amount":"Amount"}]', '["orders","",{"id":""}]'])
     read = host.run_in
@@ -2271,6 +2511,8 @@ def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, r
     "how",
     [
         "its update would erase saved values",
+        "its copy is refused a network",
+        "its copy is refused a database server",
         "its check fails after the merge",
         "its backup cannot be read",
         "it is cancelled after its backup could not be read",
@@ -2329,6 +2571,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
 
     proxy.while_checking = fail_after_the_merge
     losing_data = how == "its update would erase saved values"
+    refuse_a_part_of_the_copy(monkeypatch, proxy.host, how)
     report_order_fields(monkeypatch, proxy.host, removed=losing_data)
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
 
@@ -4363,14 +4606,21 @@ def test_only_the_committed_web_can_reopen_on_the_database_that_took_a_write(
     assert not any(action.startswith(("clone ", "update ", "start database ")) for action in host.actions)
 
 
+def with_jobs(kind: str) -> Product:
+    if kind == "website":
+        return WITH_DATA
+    facts = TK.model_dump(mode="json")
+    facts["odoo"]["production_jobs"] = {}
+    return Product.model_validate(facts)
+
+
+@pytest.mark.parametrize("kind", ["Odoo", "website"])
 @pytest.mark.parametrize("failure", ["refusal", "early exit"])
 @pytest.mark.parametrize("follow_up", ["retry", "new build", "rollback"])
 def test_a_jobs_failure_keeps_the_site_open_and_leaves_the_next_move_possible(
-    monkeypatch: pytest.MonkeyPatch, failure: str, follow_up: str
+    monkeypatch: pytest.MonkeyPatch, kind: str, failure: str, follow_up: str
 ) -> None:
-    facts = TK.model_dump(mode="json")
-    facts["odoo"]["production_jobs"] = {}
-    product = Product.model_validate(facts)
+    product = with_jobs(kind)
     current = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
     target = current.model_copy(update={"build": BUILD_B.build})
     lanes, proxy, old = serving(current, product=product)
@@ -4514,11 +4764,12 @@ def test_a_takeover_cannot_pass_a_check_weaker_than_its_next_release(monkeypatch
     assert asked == {odoo.check[2].partition("<<'CHECK'\n")[2]}
 
 
-def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
-    facts = TK.model_dump(mode="json")
-    facts["odoo"]["production_jobs"] = {}
-    product = Product.model_validate(facts)
-    target = BUILD_A.model_copy(update={"lane": "production"})
+@pytest.mark.parametrize("kind", ["Odoo", "website"])
+def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_jobs(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    product = with_jobs(kind)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
     lanes, proxy, old = serving(target, product=product)
     mount_release_overlays(monkeypatch, proxy)
     address = web_address_of(target.product, target.lane)
@@ -4562,6 +4813,31 @@ def test_public_failure_cannot_start_candidate_jobs_and_reopens_the_original_job
     assert proxy.loaded_to(address) == old
     assert list(proxy.host.background_services) == [old_jobs]
     assert proxy.host.background_services[old_jobs].state is InstanceState.RUNNING
+
+
+def test_a_website_without_a_database_goes_back_with_its_own_job_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    product = WITH_DATA.model_copy(update={"database": None})
+    current = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    lanes, proxy, old = serving(current, product=product)
+    host, public = proxy.host, proxy.why_web_address_fails
+    [old_job] = host.background_services
+
+    def only_the_old_site_answers(site: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        return public(site, container, port, health_path) if container == old else PageFailure(PageState.DOWN, "fixture failure")
+
+    monkeypatch.setattr(proxy, "why_web_address_fails", only_the_old_site_answers)
+    result = lanes.move_with_backup(
+        current.model_copy(update={"build": BUILD_B.build}),
+        GENERATION,
+        1,
+        first(),
+        backup=(1, Mock()),
+        original=product,
+        original_instance=host.instances[old],
+    )
+    assert result.outcome is Outcome.PUBLIC_CHECK_FAILED
+    assert proxy.loaded_to(result.web_address) == old
+    assert {name: job.state for name, job in host.background_services.items()} == {old_job: InstanceState.RUNNING}
 
 
 @pytest.mark.parametrize("outage", [False, True])

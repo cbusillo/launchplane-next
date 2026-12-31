@@ -112,7 +112,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
         return self.database is not None and (self.odoo is not None or self.database.testing is not None)
 
     def has_production_jobs(self, lane: str) -> bool:
-        return lane == "production" and self.odoo is not None and self.odoo.production_jobs is not None
+        jobs = self.odoo.production_jobs if self.odoo else self.background_service
+        return lane == "production" and jobs is not None
 
     def jobs_for(self, lane: str) -> OdooJobs | None:
         if self.odoo is None:

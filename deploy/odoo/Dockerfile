@@ -1,15 +1,16 @@
-FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:4e551d9097fe399a99fe20a59b285bcdc6a3c9c37d07e19ddfa3dd61417fc324 AS production
+FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:ca6e21da1f300f68d5c1ea6e9cc2015ddcda0d91fa4b89fc5da18b851fbe343f AS production
 USER root
 WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
 RUN uv export --frozen --no-dev --no-emit-project --no-hashes --output-file /tmp/versions.txt >/dev/null \
-    && uv pip install --no-cache --python /venv/bin/python --only-binary :all: -c /tmp/versions.txt \
-       -c /opt/launchplane/base-python-constraints.txt docker aiohttp cryptography 'githubkit[auth-app]' httpx2 markdown-it-py pydantic psycopg 'pyjwt[crypto]' scramp \
+    && { uv pip install --no-cache --python /venv/bin/python --only-binary :all: -c /tmp/versions.txt \
+       -c /opt/launchplane/base-python-constraints.txt docker aiohttp cryptography 'githubkit[auth-app]' httpx2 linkify-it-py markdown-it-py pydantic psycopg 'pyjwt[crypto]' scramp \
+       || { echo "If a package's versions clash above, uv.lock and the base image differ. Run: uv lock --upgrade-package NAME==THE_IMAGES_VERSION" >&2; exit 1; }; } \
     && rm /tmp/versions.txt
 COPY src/launchplane /opt/project/src/launchplane
 COPY --from=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f /usr/bin/gitleaks /usr/local/bin/gitleaks
 COPY addons /opt/project/addons
-COPY --from=authentik /authentik_sso /opt/extra_addons/authentik_sso
+COPY --from=shared /authentik_sso /opt/extra_addons/authentik_sso
 COPY --from=shared /authentik_sso_login /opt/extra_addons/authentik_sso_login
 COPY --from=shared /house_standard /opt/extra_addons/house_standard
 COPY --from=shared /environment_banner /opt/extra_addons/environment_banner

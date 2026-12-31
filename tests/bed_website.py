@@ -5,11 +5,11 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stdout
-from dataclasses import dataclass, field
+from contextlib import closing, contextmanager, redirect_stdout, suppress
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -28,9 +28,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 from docker.models.containers import Container
-from docker.types import EndpointSpec, Mount
+from docker.models.networks import Network
+from docker.types import EndpointSpec, IPAMConfig, IPAMPool, Mount
 
-from launchplane import steps
+from launchplane import proxy_swap, steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope, Stopped
 from launchplane.adoption import (
     SWARM_SERVICE_LABEL,
@@ -40,12 +41,12 @@ from launchplane.adoption import (
     read_old_site,
     source_parts,
 )
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import ContainerHost, HelperContainer
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
-from launchplane.prepare_serving_route import Site, prepare
-from launchplane.product import Database, Product
-from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
+from launchplane.prepare_serving_route import PreparationError, Site, prepare
+from launchplane.product import BackgroundService, Database, Product
+from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, PROXY, PROXY_NAME, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
 from launchplane.storage import DATA, OVERLAY_IMAGE
@@ -110,7 +111,7 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, BUILD)
+        self.answer(200, self.headers.get("X-Forwarded-For", "") if self.path == "/visitor" else BUILD)
 
     def do_POST(self):
         message = self.rfile.read(int(self.headers["Content-Length"]))
@@ -368,6 +369,78 @@ def check_missing_check(move: Callable[[], object]) -> None:
     assert "read-only check for the production destination" in refusal, refusal or "It was released without a check."
 
 
+CLAIMED = "198.51.100.77"
+CALL = """
+import http.client, ssl, sys
+link = http.client.HTTPSConnection(sys.argv[1], timeout=5, context=ssl._create_unverified_context())
+try:
+    link.request("GET", "/visitor", headers={"Host": sys.argv[2], "X-Forwarded-For": sys.argv[3]})
+    answer = link.getresponse()
+    print(answer.status, answer.read().decode())
+except OSError:
+    print("no connection")
+"""
+
+
+# An outside door is on a private network. Anyone else could write any address they like into the same header.
+def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> None:
+    proxy = client.containers.get(PROXY_NAME)
+
+    def called(network: Network, server: str) -> str:
+        command = ["python", "-c", CALL, server, web_address, CLAIMED]
+        seen: bytes = client.containers.run(TAKEOVER_BASE, command, network=network.name, remove=True)
+        return seen.decode().strip()
+
+    with caller_network(client, "10.213.7.0/24") as door:
+        assert called(door, "10.213.7.1") == f"200 {CLAIMED}"
+    with caller_network(client, "203.0.113.0/24") as internet:
+        # Docker hides the address of a caller on the server itself, so this one calls the proxy and not the server.
+        internet.connect(proxy, ipv4_address="203.0.113.9")  # pyright: ignore[reportUnknownMemberType]
+        try:
+            assert called(internet, "203.0.113.9") == "200"
+        finally:
+            internet.disconnect(proxy)  # pyright: ignore[reportUnknownMemberType]
+    with caller_network(client, "2001:db8:15::/64") as internet:
+        assert called(internet, "[2001:db8:15::1]") == "no connection"
+
+
+def updates_its_proxy(site: Website) -> None:
+    def update(wanted: HelperContainer) -> None:
+        with patch.object(proxy_swap, "PROXY", wanted):
+            before = proxy_swap.read_answers(site.proxy, site.lanes)
+            proxy_swap.replace_proxy(site.host, before, lambda: proxy_swap.read_answers(site.proxy, site.lanes))
+
+    def update_and_go_back(wanted: HelperContainer) -> None:
+        try:
+            update(wanted)
+        except proxy_swap.SwapFailed:
+            return
+        raise AssertionError("A proxy that can't work was kept.")
+
+    def with_flag(flag: str) -> HelperContainer:
+        return replace(PROXY, command=[*PROXY.command, flag])
+
+    with site.forms.throughout():
+        away = {
+            "to other settings": site.forms.pause_during(lambda: update(with_flag("--log.level=INFO"))),
+            "to today's": site.forms.pause_during(lambda: update(PROXY)),
+            "back from one that can't start": site.forms.pause_during(lambda: update_and_go_back(with_flag("--no.such.flag=1"))),
+        }
+    print(json.dumps({"seconds away while the proxy was replaced": away}), flush=True)  # noqa: T201
+    assert proxy_swap.runs_as(site.host.client.containers.get(PROXY_NAME), PROXY)
+    assert max(away.values()) < 10, away
+
+
+@contextmanager
+def caller_network(client: docker.DockerClient, subnet: str) -> Generator[Network]:
+    pools = IPAMConfig(pool_configs=[IPAMPool(subnet=subnet)])
+    network = client.networks.create(f"caller-{uuid4().hex[:8]}", ipam=pools, enable_ipv6=":" in subnet)
+    try:
+        yield network
+    finally:
+        network.remove()
+
+
 def exercise_settings(base: str) -> None:
     host = ContainerHost.from_environment()
     origin = public_ingress(host.address, None)
@@ -419,6 +492,8 @@ def exercise_settings(base: str) -> None:
                 moved = site.move(build, saved, rollback=rollback)
                 assert moved.outcome is Outcome.SWITCHED, moved
             site.check_forms(build, "saved")
+        only_a_door_is_believed(host.client, site.forms.address)
+        updates_its_proxy(site)
 
 
 # A website that keeps notes and a job that signs one note a second, each saying which private values its process has.
@@ -667,6 +742,19 @@ class OldTool:
         self.run("rm", f"/old/routes/{name}")
         sleep(3)
 
+    def address(self) -> str:
+        self.front.reload()
+        return str(self.front.attrs["NetworkSettings"]["Networks"][INGRESS]["IPAddress"])
+
+    # A server restart hands out the overlay's addresses again, and this proxy rarely gets its own back.
+    def restart_elsewhere(self) -> None:
+        before, network = self.address(), self.host.client.networks.get(INGRESS)
+        self.front.stop()
+        network.disconnect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        network.connect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        self.front.start()
+        assert self.address() != before
+
 
 @contextmanager
 def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
@@ -704,6 +792,30 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
     finally:
         front.remove(force=True)
         client.swarm.leave(force=True)
+
+
+# Another product's container on the shared network could name any visitor it likes.
+def refuses_a_neighbor(host: ContainerHost, site: Site) -> None:
+    neighbor = host.client.containers.run(TAKEOVER_BASE, ["sleep", "infinity"], name="bakery-web", network=INGRESS, detach=True)
+    try:
+        prepare(host, site, None)
+    except PreparationError as refusal:
+        assert "bakery-web" in str(refusal), refusal
+    else:
+        raise AssertionError("The preparation accepted another product on the shared network.")
+    finally:
+        neighbor.remove(force=True)
+    assert host.find_container("launchplane-proxy") is None
+
+
+def visitor_seen(site: Website) -> str:
+    for _ in range(20):
+        with suppress(requests.RequestException):
+            answer = requests.get(f"{site.forms.origin}/visitor", headers={"Host": ADDRESS}, timeout=5, verify=False)  # noqa: S501
+            if answer.ok and INSTANCE_HEADER in answer.headers:
+                return answer.text
+        sleep(1)
+    raise AssertionError("The site did not answer through both proxies.")
 
 
 def staged_site(site: Website) -> tuple[str, Site]:
@@ -826,6 +938,7 @@ def exercise_takeover(base: str) -> None:
         override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
+            refuses_a_neighbor(host, old)
             staged = io.StringIO()
             with redirect_stdout(staged):
                 prepare(host, old, None)
@@ -862,13 +975,18 @@ def exercise_takeover(base: str) -> None:
                 site.check_forms(build, "operator")
         site.check_forms("one", "operator")
         assert not site.forms.told_failed
+        visitor = visitor_seen(site)
+        assert visitor
+        tool.restart_elsewhere()
+        assert visitor_seen(site) == visitor
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 
+OLD_JOB = f"{OLD}-job"
 DB, PROJECT, VOLUME, LOGIN, PASSWORD = "old-db", "old-site", "old-db-data", "shop_owner", "in$vented/1"
 CLUSTER = "/var/lib/postgresql/18/docker"
 SHOP = """
-import os, signal, threading, time
+import os, signal, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import psycopg2
 
@@ -901,8 +1019,14 @@ class Shop(BaseHTTPRequestHandler):
 while True:
     try:
         run("CREATE TABLE IF NOT EXISTS entries (id bigserial PRIMARY KEY, body text NOT NULL)")
+        run("CREATE TABLE IF NOT EXISTS job_runs (id bigserial PRIMARY KEY, ran_by text NOT NULL)")
         break
-    except psycopg2.OperationalError:
+    except psycopg2.Error:
+        time.sleep(0.2)
+if sys.argv[1:] == ["job"]:
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    while os.environ["PLATFORM_INSTANCE"] == "prod":
+        run("INSERT INTO job_runs (ran_by) VALUES (%s)", socket.gethostname())
         time.sleep(0.2)
 server = ThreadingHTTPServer(("", 80), Shop)
 server.daemon_threads = False
@@ -924,8 +1048,9 @@ CREATE TABLE never_used (id int);
 FINGERPRINTS = r"""
 SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), %L)) FROM %I.%I t',
               schemaname || '.' || tablename, '', schemaname, tablename)
-FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename <> 'entries' ORDER BY 1 \gexec
-SELECT sequencename, last_value FROM pg_sequences WHERE sequencename <> 'entries_id_seq' ORDER BY 1;
+FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename NOT IN ('entries', 'job_runs')
+ORDER BY 1 \gexec
+SELECT sequencename, last_value FROM pg_sequences WHERE sequencename NOT IN ('entries_id_seq', 'job_runs_id_seq') ORDER BY 1;
 """
 
 
@@ -950,7 +1075,8 @@ class Pair:
         return self.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
 
     def run(self, action: str) -> None:
-        subprocess.run([sys.executable, "-", action, OLD, DB], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
+        arguments = (action, OLD, DB, *(["job"] if action == "swap" else []))
+        subprocess.run([sys.executable, "-", *arguments], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
 
 
 def start_swarm_pair(site: Website, postgres: str, script: str) -> Pair:
@@ -988,6 +1114,19 @@ def entries_in(site: Website, container: str, login: str, database: str) -> list
     return entries
 
 
+# Which containers ran the job, in turn. A second scheduler beside the first shows a name twice.
+def turns_at_the_job(container: str, login: str, database: str, expected: str) -> list[str]:
+    turns: list[str] = []
+    for _ in range(60):
+        turns = [name for name, _ in groupby(ask_database(container, login, database, "SELECT ran_by FROM job_runs ORDER BY id;"))]
+        if turns and turns[-1] == expected:
+            break
+        sleep(0.5)
+    assert turns[-1:] == [expected], turns
+    assert len(turns) == len(set(turns)), turns
+    return turns
+
+
 WRITE_PROFILE = """
 import pathlib, sys
 folder = pathlib.Path(sys.argv[1])
@@ -998,7 +1137,12 @@ folder.mkdir(mode=0o700, exist_ok=True)
 
 def rehearse(site: Website, postgres: str) -> Adoption:
     client, host = site.host.client, site.host
-    serving = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
+    serving = {
+        "project": PROJECT,
+        "database": client.containers.get(DB).id,
+        "web": client.containers.get(OLD).id,
+        "jobs": [client.containers.get(OLD_JOB).id],
+    }
     arguments = ["python3", "-c", WRITE_PROFILE, f"/data/adopt-{site.product}", json.dumps({"serving": serving})]
     client.containers.run(OVERLAY_IMAGE, arguments, volumes={str(DATA): {"bind": "/data", "mode": "rw"}}, remove=True)
     lane = site.lanes.read(Scope(lane=(site.product, "production"), storage=False)).lane(site.product, "production")
@@ -1089,7 +1233,7 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
         website(host, proxy, base, gateway, "https://127.0.0.1", ADDRESS, page=SHOP, python=python) as site,
         old_tool(host, Path(folder)) as tool,
     ):
-        site.description = Product(database=Database(image=postgres))
+        site.description = Product(database=Database(image=postgres), background_service=BackgroundService(command=["job"]))
         publish(site)
         pair = start_swarm_pair(site, postgres, script)
         forms, pauses = site.forms, dict[str, float]()
@@ -1128,6 +1272,10 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
             entries_in(site, DB, LOGIN, "shop")
             assert forms.served_by[-1] == OLD
             assert ask_database(DB, LOGIN, "shop", FINGERPRINTS) == before
+            runs = "SELECT count(*) FROM job_runs;"
+            [ran] = ask_database(DB, LOGIN, "shop", runs)
+            sleep(2)
+            assert int(ask_database(DB, LOGIN, "shop", runs)[0]) > int(ran), "The old site came back without its job."
 
             proof = rehearse(site, postgres)
             results: list[MoveResult | None] = []
@@ -1140,15 +1288,20 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
         [database] = lane.databases
         after = ask_database(database.container, "postgres", "app", FINGERPRINTS)
         entries = entries_in(site, database.container, "postgres", "app")
+        [job] = lane.background_services
+        turns = turns_at_the_job(database.container, "postgres", "app", str(client.containers.get(job.container).short_id))
         old_tables, old_entries = read_old_database(client, postgres)
         assert after == old_tables == before
         assert entries[: len(old_entries)] == old_entries
-        assert {client.containers.get(name).status for name in (DB, OLD)} == {"exited"}
+        assert {client.containers.get(name).status for name in (DB, OLD, OLD_JOB)} == {"exited"}
+        assert len(turns) == 3, "The job must run in the first swap, in the second one and at Launchplane."
+        assert turns[1] == client.containers.get(OLD_JOB).short_id
         report = {
             "tables and sequences, the same before and after": after,
             "entries at the pause": len(old_entries),
             "entries now": len(entries),
             "last entry before the pause is in the new database": old_entries[-1] in entries,
+            "containers that ran the job, one after another": turns,
             "seconds no form could be sent": pauses,
             "seconds the practice load took": round(proof.pause_seconds, 1),
         }

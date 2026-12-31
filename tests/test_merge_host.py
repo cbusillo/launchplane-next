@@ -410,6 +410,31 @@ def test_a_branch_update_names_the_exact_head_and_a_refusal_is_told(status: int)
     assert sent == [("PUT", f"{REPOSITORY}/pulls/42/update-branch", {"expected_head_sha": BLOCKED.head})]
 
 
+@pytest.mark.parametrize(
+    ("changed", "counts"),
+    [
+        ({}, True),
+        ({"committer": {"login": "someone"}}, False),
+        ({"author": {"login": "someone"}}, False),
+        ({"author": None}, False),
+        ({"verified": False}, False),
+    ],
+)
+def test_an_update_counts_as_renovates_only_when_github_signed_every_commit_for_it(changed: dict[str, object], counts: bool) -> None:
+    def commit(**facts: object) -> dict[str, object]:
+        real = {"author": {"login": "renovate[bot]"}, "committer": {"login": "web-flow"}, "verified": True} | facts
+        inner = {"message": "Update it", "verification": {"verified": real.pop("verified")}}
+        return {**real, "commit": inner}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == f"{REPOSITORY}/pulls/42/commits"
+        return httpx2.Response(200, json=[commit(), commit(**changed)])
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        messages = MergeHost(client, FIXTURE).signed_messages(42, "renovate[bot]")
+    assert messages == (["Update it"] * 2 if counts else [])
+
+
 def test_only_commits_that_merged_the_default_branch_in_count_as_an_update() -> None:
     reviewed, updated, twice, pushed, other = (letter * 40 for letter in "12345")
     parents = {updated: [reviewed, BASE], twice: [updated, BASE], pushed: [updated], reviewed: [BASE], other: [reviewed, pushed]}
