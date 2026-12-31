@@ -1,6 +1,7 @@
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 from playwright.sync_api import Browser, Page, expect
@@ -62,6 +63,11 @@ def refused_part(site: Site, part: str) -> Generator[None]:
 
 def finished(number: int) -> bool:
     return ask(f"/requests/{number}")[1]["stands"] not in ("waiting", "working")
+
+
+def ends_while_seen(site: Site, number: int, answers: set[str]) -> bool:
+    answers.add(site.answers)
+    return finished(number)
 
 
 def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Site, browser: Browser) -> None:
@@ -153,7 +159,7 @@ def go_back(site: Site, page: Page) -> None:
         with turned_away:
             window.get_by_role("button", name="Start").click()
             refused, answers = begun(site, known), set[str]()
-            watch(lambda: bool(answers.add(site.answers)) or finished(refused), 300)
+            watch(partial(ends_while_seen, site, refused, answers), 300)
         known.add(refused)
         ended = request_ended(refused)
         assert ended["stands"] == "failed", ended
