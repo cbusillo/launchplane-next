@@ -1,5 +1,7 @@
+from docker.errors import NotFound
 from docker.models.containers import Container
 from pydantic import BaseModel, Field
+from requests.exceptions import JSONDecodeError
 
 from launchplane.sizing import MILLICPU, NANO_PER_MILLI, Limit, legacy_use
 
@@ -63,6 +65,25 @@ def charged_for(host: HostCapacity, container: Container) -> tuple[Limit, bool]:
         return Limit(caps.cpu, memory), False
     sample = UsageSample.model_validate(container.stats(stream=False)).with_headroom(host.cpu_count)
     return Limit(caps.cpu or sample.cpu_millis, memory or sample.memory), True
+
+
+def has_ended(container: Container) -> bool:
+    try:
+        container.reload()
+    except NotFound:
+        return True
+    return container.status in ("exited", "removing", "dead")
+
+
+# Asked about a container that is removed meanwhile, Docker answers with nothing at all, or that it knows no such container.
+def charged_while_running(host: HostCapacity, container: Container) -> tuple[Limit, bool] | None:
+    try:
+        return charged_for(host, container)
+    except (NotFound, JSONDecodeError) as error:
+        said_nothing = isinstance(error, NotFound) or not error.doc
+        if said_nothing and has_ended(container):
+            return None
+        raise
 
 
 def observed_limit(caps: ConfiguredLimit, answer: str) -> Limit | None:
