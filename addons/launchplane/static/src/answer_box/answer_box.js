@@ -30,11 +30,12 @@ export class AnswerBox extends Component {
         const model = this.props.record.model;
         shared.set(model, shared.get(model) || proxy({ drafts: {}, changing: {}, newest: {}, busy: false, settling: false }));
         this.state = shared.get(model);
-        useKeepDraft(() => Boolean(this.draft.trim()));
         this.checking = false;
         this.settleTimer = null;
         const resId = this.props.record.resId;
         if (this.props.part !== "answer") {
+            // Paging to another question leaves the first one's words here.
+            useKeepDraft(() => Object.values(this.state.drafts).some((text) => text.trim()));
             return;
         }
         this.newestMessage().then((newest) => (this.state.newest[resId] ??= newest), () => {});
