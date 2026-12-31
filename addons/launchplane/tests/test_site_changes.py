@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from odoo.exceptions import AccessError
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, NoMergeKey, OpenChange
+from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, MovedBase, NoMergeKey, OpenChange
 from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
@@ -177,7 +177,8 @@ class TestSiteChanges(MergeFixture):
         row.reason = "Only agents use this page."
         with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
             told = row.with_context(head=row.ready_head).action_confirm_merge()
-        self.assertEqual(told["params"]["message"], "Launchplane updates the change, then merges it.")
+        self.assertEqual(told["tag"], "display_notification")
+        self.assertTrue(pressed_merges.find_press(self.env, self.product, CHANGE.number))
         self.assertEqual(self._shown(), ("preparing", "Launchplane", False, False))
         self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.CONFLICT)
         self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
@@ -186,6 +187,24 @@ class TestSiteChanges(MergeFixture):
         press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator"})
         self.assertEqual(self._shown(), ("stuck", "You", False, True))
         self.host.submit_merge.assert_not_called()
+
+    def test_the_merge_window_still_works_when_another_change_lands_while_it_opens(self) -> None:
+        row = self._row()
+        self.host.rules.side_effect = MovedBase("The default branch moved.")
+        row.action_merge()
+        self.assertEqual((row.blocked, row.ready_head), (False, HEAD))
+
+    def test_a_client_who_says_no_shows_over_an_earlier_press(self) -> None:
+        client = self._assign_client()
+        late = replace(UNSEEN, readiness=MergeReadiness.BEHIND)
+        self.host.change.return_value = self.host.confirm_change.return_value = late
+        self.host.open_changes.return_value = [replace(OPENED, body=NOTHING)]
+        with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
+            pressed = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, HEAD)
+        self.assertEqual((pressed.outcome, self._shown()[:2]), ("updating", ("preparing", "Launchplane")))
+        self.host.change.return_value = UNSEEN
+        self._decide(client, self._open_review(), approve=False)
+        self.assertEqual(self._shown(), ("declined", "An agent", False, False))
 
     def test_a_change_with_nothing_to_test_says_why_nobody_is_asked_and_merges_without_a_reason(self) -> None:
         client = self._assign_client()

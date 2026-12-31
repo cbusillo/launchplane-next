@@ -66,6 +66,8 @@ def ask_again_after_update(host: MergeHost, review: MergeReceipt, head: str) -> 
 def bring_up_to_date(review: MergeReceipt | PressedMerge, source: Publisher) -> Result:
     try:
         with merge_host(source.repository) as host:
+            if str(host.identity.repository_id) != review.repository:
+                return waiting("The product's repository changed.")
             change = host.change(int(review.change))
             same = matches_review(host, review, change, host.merge_base(change))
             if (change.state, change.target) != ("open", review.target) or not (
@@ -115,14 +117,19 @@ def continue_press(registry: Registry, number: int, source: Publisher, *, update
         press = pressed_merges(api.Environment(cursor, SUPERUSER_ID, {})).browse(number).exists()
         if not press or not press["product_id"]["active"]:
             return None
+        pressed = press.head, press["write_date"]
         result = bring_up_to_date(press, source) if update else merge_pressed(press, source)
     _logger.info("Pressed merge in %s: %s", source.repository, result.reason)
     with registry.cursor() as cursor:
         press = pressed_merges(api.Environment(cursor, SUPERUSER_ID, {})).browse(number).exists()
+        if (press.head, press["write_date"]) != pressed:
+            return result  # Someone pressed again meanwhile, and that press still counts.
         if result.outcome in SETTLED:
             press.unlink()
         else:
-            press.write({"merge_wait": result.reason, "merge_next_actor": "Launchplane" if result.can_retry else result.next_actor})
+            actor = "Launchplane" if result.can_retry else result.next_actor
+            if (press.merge_wait, press.merge_next_actor) != (result.reason, actor):
+                press.write({"merge_wait": result.reason, "merge_next_actor": actor})
     return result
 
 
@@ -168,7 +175,7 @@ def merge_approved_changes(registry: Registry, repository: str, repository_id: i
             env = api.Environment(cursor, SUPERUSER_ID, {})
             match = publisher_for(env, repository)
             reviews = approved_reviews(env, match[0], repository_id).ids if match else []
-            presses = waiting_presses(env, match[0], repository_id).ids if match else []
+            presses = waiting_presses(env, match[0]).ids if match else []
         # A new version checks its worker before it serves, and must not touch a repository then.
         idle = stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
         if not match or not (reviews or presses) or idle:

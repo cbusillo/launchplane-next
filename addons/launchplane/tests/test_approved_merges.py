@@ -6,7 +6,7 @@ from http import HTTPStatus
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 from odoo import fields, models
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -35,6 +35,7 @@ class TestApprovedMerges(MergeFixture):
         super().setUp()
         self.host.checks_running.return_value = False
         self.host.was_only_updated.return_value = False
+        self.host.was_only_updated.side_effect = lambda reviewed, head, _target: True if head == reviewed else DEFAULT
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.now = {CHANGE.number: CHANGE}
         self.host.change.side_effect = self._read_change
@@ -199,9 +200,70 @@ class TestApprovedMerges(MergeFixture):
         self.host.was_only_updated.return_value = False
         self.assertFalse(self._work())
         self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number))
-        self.host.was_only_updated.return_value = True
-        self.assertFalse(self._work())
         self.host.submit_merge.assert_not_called()
+
+    def _assert_press_is_dropped(self, what: str) -> None:
+        self.assertFalse(self._work())
+        self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number), what)
+        self.host.submit_merge.assert_not_called()
+        self.host.update_branch.assert_not_called()
+
+    def test_a_press_counts_only_for_the_content_target_and_repository_it_was_made_on(self) -> None:
+        self.host.was_only_updated.return_value = True
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self.host.same_change.return_value = False
+        self._assert_press_is_dropped("The same version can carry other content once its base moved.")
+        self.host.same_change.return_value = True
+        self._press()
+        self.now[CHANGE.number] = replace(CHANGE, target="next", default_branch="next")
+        self._assert_press_is_dropped("The change now goes somewhere else.")
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self.now[CHANGE.number] = CHANGE
+        self.host.identity = FIXTURE.model_copy(update={"repository_id": 99})
+        self._assert_press_is_dropped("Another repository took over the name.")
+
+    def test_a_press_survives_a_comparison_github_could_not_answer(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self._show_updated(MergeReadiness.READY)
+        self.host.same_change.side_effect = GitHostError("GitHub did not answer.")
+        self.assertTrue(self._work())
+        self.host.submit_merge.assert_not_called()
+        self.host.same_change.side_effect = None
+        self.assertFalse(self._work())
+        self.host.submit_merge.assert_called_once()
+
+    def test_an_older_look_never_ends_a_newer_press(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        newer = replace(BEHIND, head=UPDATED)
+
+        def press_again(*_versions: str) -> bool:
+            self.now[CHANGE.number] = newer
+            merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, UPDATED, "Pressed again.")
+            return False
+
+        self.host.was_only_updated.side_effect = press_again
+        self._work()
+        self.assertEqual(pressed_merges.find_press(self.env, self.product, CHANGE.number).reason, "Pressed again.")
+
+    def test_a_press_on_a_bot_gets_the_regular_look_too(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        with (
+            patch.object(event_intake.RequestStore, "is_bot", return_value=True),
+            patch.object(event_intake.git_host, "has_reader", return_value=True),
+            patch.object(event_intake.git_host, "reader", return_value=nullcontext(None)),
+            patch.object(event_intake.git_host, "repository_id", return_value=FIXTURE.repository_id),
+            patch.object(event_intake, "keep_wake") as wake,
+        ):
+            event_intake.wake_previews(self.env.registry, self.product.ids[0])
+            wake.assert_called_once()
+            pressed_merges.find_press(self.env, self.product, CHANGE.number).unlink()
+            event_intake.wake_previews(self.env.registry, self.product.ids[0])
+            wake.assert_called_once()
 
     def test_a_press_never_stands_in_for_a_client(self) -> None:
         self.now[CHANGE.number] = BEHIND
@@ -225,6 +287,7 @@ class TestApprovedMerges(MergeFixture):
         self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number))
         self.now[CHANGE.number] = BEHIND
         self._press()
+        self.assertTrue(pressed_merges.find_press(self.env, self.product, CHANGE.number))
         self.now[CHANGE.number] = replace(BEHIND, state="closed")
         self.assertFalse(self._work())
         self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number))

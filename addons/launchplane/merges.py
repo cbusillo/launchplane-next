@@ -604,7 +604,10 @@ def ready_change(host: MergeHost, source: Publisher, change: Change) -> CheckedC
         return replace(wait, outcome="running", next_actor="CI") if running else wait
     if host.merge_base(change) != change.base:
         return behind()
-    host.rules(change.base)
+    try:
+        host.rules(change.base)
+    except MovedBase:  # Another change landed while this one was checked.
+        return behind()
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
         return waiting("Waiting for a test merge of the current base and head.", "Git host")
@@ -829,7 +832,11 @@ def evaluate_attempt(
     if not head:
         return Result("ready", "Ready to merge", "Administrator", status=HTTPStatus.OK, review=review.ids[0] if review else None)
     owners = read_owners(env)
-    if wait := check_unasked(host, product, host.confirm_change(change), review):
+    try:
+        confirmed = host.confirm_change(change)
+    except MovedBase:
+        return behind()
+    if wait := check_unasked(host, product, confirmed, review):
         return wait
     reserved = reserve_merge(env, host.identity, owners, product, change, checked.commit.tree, reason, review, source)
     if isinstance(reserved, Result):
@@ -878,7 +885,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
     if head and result.outcome == "behind":
         from .pressed_merges import keep_press
 
-        return keep_press(env, product, number, head, reason, result)
+        return keep_press(env, product, number, head, reason)
     return result
 
 
@@ -896,9 +903,6 @@ def merge_change(env: api.Environment, product: str, number: int, head: str = ""
             if review and (wait := check_approval(row, review)):
                 return wait
         return merge_with_host(env, row, source, number, head, reason, review)
-    # Another change landed while this one was checked.
-    except MovedBase:
-        return behind()
     except MergeRefused as error:
         return waiting(str(error))
     except ProductError as error:

@@ -4,12 +4,13 @@ from typing import cast
 from odoo import api, fields, models
 from psycopg2 import IntegrityError, OperationalError
 
-from launchplane.git_host import GitHostError, MergeRefused, merge_host
+from launchplane.git_host import Change, GitHostError, MergeHost, MergeRefused, merge_host
 from launchplane.workflow import Publisher
 
 from .merges import (
     NEWER_HEAD,
     Result,
+    behind,
     change_source,
     check_unasked,
     current_review,
@@ -56,13 +57,13 @@ def find_press(env: api.Environment, product: Product, change: int) -> PressedMe
     return pressed_merges(env).search([("product_id", "=", product.id), ("change", "=", change)], limit=1)
 
 
-def waiting_presses(env: api.Environment, product: Product, repository: int) -> PressedMerge:
-    return pressed_merges(env).search([("product_id", "=", product.id), ("repository", "=", str(repository))], order="id")
+def waiting_presses(env: api.Environment, product: Product) -> PressedMerge:
+    return pressed_merges(env).search([("product_id", "=", product.id)], order="id")
 
 
-def keep_press(env: api.Environment, name: str, number: int, head: str, reason: str, behind: Result) -> Result:
+def keep_press(env: api.Environment, name: str, number: int, head: str, reason: str) -> Result:
     try:
-        return record_press(env, name, number, head, reason, behind)
+        return record_press(env, name, number, head, reason)
     except MergeRefused as error:
         return waiting(str(error))
     except GitHostError as error:
@@ -71,12 +72,12 @@ def keep_press(env: api.Environment, name: str, number: int, head: str, reason: 
         return unknown("Could not keep this merge. Press Merge again.")
 
 
-def record_press(env: api.Environment, name: str, number: int, head: str, reason: str, behind: Result) -> Result:
+def record_press(env: api.Environment, name: str, number: int, head: str, reason: str) -> Result:
     internal = merges_without_client(RequestStore.registration(env, name))
     product, source = change_source(env, name, internal=internal)
     # What a Client approved is brought up to date without a press.
     if not internal and current_review(env, product, number):
-        return behind
+        return behind()
     with merge_host(source.repository, "inspect") as host:
         change = host.change(number)
         if change.head != head:
@@ -99,23 +100,33 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
         if press := find_press(own, product, number):
             press.write(values)
         else:
-            pressed_merges(own).create({"product_id": product.id, "change": number, **values})
+            pressed_merges(own).create([{"product_id": product.id, "change": number, **values}])
     wake_merge(env, product.ids[0], repository)
     told = "Launchplane updates the change, then merges it."
     return Result("updating", told, "Launchplane", head=head, status=HTTPStatus.ACCEPTED)
 
 
+def still_covers(host: MergeHost, press: PressedMerge, change: Change) -> bool:
+    if press.repository != str(host.identity.repository_id) or press.target != change.target:
+        return False
+    if change.merged:
+        return True
+    updated = host.was_only_updated(str(press.head), change.head, change.target)
+    return updated and matches_review(host, press, change, host.merge_base(change), strict=True)
+
+
 def merge_pressed(press: PressedMerge, source: Publisher) -> Result:
     product, number = cast(Product, press["product_id"]), int(press.change)
+    # Once a Client is asked, only their answer counts.
+    if not merges_without_client(product) and current_review(press.env, product, number):
+        return Result("refused", "The Client was asked about this change.", "Client")
     try:
         with merge_host(source.repository, "inspect") as host:
             change = host.change(number)
             if change.state == "closed" and not change.merged:
                 return Result("closed", "The change was closed.")
-            if change.head != press.head and not change.merged:
-                updated = host.was_only_updated(str(press.head), change.head, str(press.target))
-                if not (updated and matches_review(host, press, change, host.merge_base(change))):
-                    return Result("changed", NEWER_HEAD, "Administrator")
+            if not still_covers(host, press, change):
+                return Result("changed", NEWER_HEAD, "Administrator")
     except MergeRefused as error:
         return waiting(str(error))
     except GitHostError as error:

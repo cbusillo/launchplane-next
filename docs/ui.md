@@ -42,11 +42,11 @@ A hold means: leave this alone until someone ends it. Home says **On hold** in t
 | In progress | An agent, a reviewer or GitHub's checks are still on it. |
 | Stuck | It can't go on until you do something out of the ordinary. |
 | Ready to show | You can ask the Client now, or ask again because it changed. |
-| Preparing | Launchplane is getting its preview ready, then asks the Client. |
+| Preparing | Launchplane is getting its preview ready, then asks the Client. Or someone pressed **Merge**, and Launchplane is updating it first. |
 | With Client | The Client was asked and hasn't answered. |
 | Approved | The Client said it looks right. Launchplane merges it by itself. |
 | Declined | The Client said it isn't right. |
-| Ready to merge | It is finished and needs no Client. |
+| Ready to merge | It is finished and needs no Client. If it is only behind, Launchplane updates it first. |
 
 **Next** and the label always agree: what waits for you is never In progress, and what an agent must act on is never Stuck. A reason without a label of its own follows who acts next. Launchplane never merges its own changes, so on its own site they read In progress, with an agent next and no buttons. The reason itself is inside the opened change.
 

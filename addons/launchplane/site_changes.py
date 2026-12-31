@@ -301,7 +301,9 @@ class SiteChange(models.TransientModel):
             ask = ask.browse() if is_over(ask, review) else ask
             asking = ask.head == row.head and not ask.stopped
             unasked = bool(row.unasked) and not review and not asking
-            if press := find_press(self.env, product, number):
+            # A Client's question or answer always shows over a press.
+            press = find_press(self.env, product, number).filtered(lambda _press, shows=internal or unasked: shows)
+            if press:
                 row.status, row.who, row.detail = row._describe_merging(press, "")
             else:
                 row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
