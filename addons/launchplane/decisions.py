@@ -168,11 +168,12 @@ def whose_turn(
         reply, reading = max(reply, reading), 0
     settled = answered or withdrawn
     if settled:
-        if director > max(settled, reply, reading):
+        latest = max(settled, retracted)
+        if director > max(latest, reply, reading):
             return Turns("seat", director, director)
-        if reading > max(settled, director):
-            return Turns("you", reading, max(settled, director))
-        return Turns("answered" if answered else "withdrawn", settled, max(settled, director))
+        if reading > max(latest, director):
+            return Turns("you", reading, max(latest, director))
+        return Turns("answered" if answered else "withdrawn", settled, max(latest, director))
     # A retracted answer asks him again with the choices, not with a reading from before.
     if director > max(reply, reading, retracted):
         return Turns("seat", director, director)
@@ -730,9 +731,8 @@ class Question(models.Model):
         if not reading:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
-        # Once he has retracted the older answer, a seat no longer says whether a reading replaces it.
-        gone = self["replaces_id"].sudo()["retracted_message_id"].id or 0
-        replaces = bool(reading["replaces"]) or (not self["older_id"] and reading["message_id"].id > gone)
+        # A reading about no older decision stands by itself.
+        replaces = bool(reading["replaces"]) or not reading.sudo()["overturned_id"]
         records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=replaces)  # pyright: ignore[reportPrivateUsage]
         self._tell_the_session(str(reading.reading))
         return True
@@ -779,7 +779,11 @@ class Decision(models.Model):
     predecessor_id = fields.Many2one("launchplane.decision", "Replaces", ondelete="restrict")
     replaces = fields.Boolean(help="On a question that names an older decision: whether his words replace it.")
     overturned_id = fields.Many2one(
-        "launchplane.decision", "Replaces under another question", ondelete="restrict", index="btree_not_null"
+        "launchplane.decision",
+        "Replaces under another question",
+        ondelete="restrict",
+        index="btree_not_null",
+        help="Until it is confirmed: the older decision that a reading is about.",
     )
     message_id = fields.Many2one("mail.message", ondelete="restrict")
 
@@ -810,7 +814,7 @@ class Decision(models.Model):
             # noinspection PyProtectedMember
             line = self.env._("I took that as: %s", reading) + self._effect(older, replaces=values.get("replaces") is True)  # pyright: ignore[reportUnknownMemberType]
             message = question._log(line)  # pyright: ignore[reportPrivateUsage]
-            proposed = values | {"state": "proposed", "message_id": message}
+            proposed = values | {"state": "proposed", "message_id": message, "overturned_id": older.id}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
             question._match_activities()  # pyright: ignore[reportPrivateUsage]
         return rows
@@ -957,7 +961,7 @@ def older_note(question: Question) -> Markup | bool:
     asked = Markup("“%s”, your answer of %s to “%s”") % (older["reading"], _day(older), older["question_id"]["subject"])
     changed = Markup("<strong>What changed:</strong> %s") % inline(str(question["replaces_why"] or ""))
     if answer and not question["reading_id"]:
-        if answer["overturned_id"]:
+        if answer["overturned_id"] == older:
             back = Markup("<strong>Retract answer</strong> brings that one back.")
             return _note(Markup("<strong>This replaced</strong> %s") % asked, changed, back)
         return _note(Markup("<strong>In force:</strong> %s") % asked)

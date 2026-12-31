@@ -704,6 +704,23 @@ class TestDecisions(TransactionCase):
         self._press_seen(last, "action_choose", 0)
         self.assertEqual(self._in_force(), {last["current_id"].id})
 
+    def test_a_withdrawn_question_goes_back_to_withdrawn(self) -> None:
+        self.question.withdraw("It settled itself.")
+        for entry in ("first", "second"):
+            self._reads(self.question, f"The {entry} one.", entry)
+        self._press(self.question, "action_confirm_reading")
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self.question["reading_id"].ids), ("withdrawn", []))
+
+    def test_two_answers_that_stand_side_by_side_do_not_claim_to_replace_each_other(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._press(self.question, "action_retract")
+        self._press_seen(newer, "action_choose", 0)
+        self._press_seen(self.question, "action_choose", 1)
+        self.env.invalidate_all()
+        self.assertIn("In force:", str(newer.with_user(self.director)["older_note"]))
+
     def test_a_reading_that_keeps_the_older_answer_counts_for_nothing_once_that_is_retracted(self) -> None:
         self._press(self.question, "action_choose", 0)
         newer = self._newer(self.question["current_id"])
