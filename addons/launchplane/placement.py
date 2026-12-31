@@ -113,7 +113,7 @@ def placement_blocker(
     env: api.Environment, lane: Lane, destination: HostRecord, target: Host, source: Host, *, unchanged: bool
 ) -> str | None:
     with closing(target.connect(process_secrets, reading=True)) as connection:
-        if not env.is_admin() and agent_host_is_live(env, destination, connection):
+        if not env.is_admin() and host_is_live(env, destination, connection):
             return "An agent cannot assign a lane to a host that serves Live production."
         if unchanged:
             return None
@@ -137,7 +137,7 @@ def occupied_lane(host: ContainerHost, lane: Lane) -> str | None:
     return None
 
 
-def agent_host_is_live(env: api.Environment, destination: HostRecord, host: ContainerHost) -> bool:
+def host_is_live(env: api.Environment, destination: HostRecord, host: ContainerHost) -> bool:
     registrations = records(env(su=True), LaneRegistration)
     if registrations.search_count(
         [("host_id", "=", destination.id), ("name", "=", "production"), ("product_id.production_use", "=", LIVE)],

@@ -466,7 +466,7 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
             with attempting("Reading the proxy's version", host.address):
                 proxy = host.find_container(PROXY_NAME)
-            version = proxy_version(proxy.attrs["Config"]["Image"]) if proxy else ""
+            version = proxy_version(proxy.attrs["Config"]["Image"]) if proxy and proxy.status == "running" else ""
             inventory_time_left(deadline, "preparing the inventory answer")
             registrations = lane_owners(status.reading, owners)
             body = site_inventory(status, registrations, store).model_dump_json().encode()

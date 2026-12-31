@@ -2124,15 +2124,18 @@ class ContainerHost:
             found = self.find_container(container)
             return visible_log_tail(found, lines=lines) if found is not None else ""
 
+    def prepare_helper(self, helper: HelperContainer) -> None:
+        if helper.outside_network is not None:
+            self.ensure_network(helper.outside_network, quiet=False)
+        for network in helper.quiet_networks:
+            self.ensure_network(network, quiet=True)
+        self.images.ensure(helper.image)
+
     def ensure_helper(self, helper: HelperContainer) -> None:
         with attempting(f"Starting Launchplane's own container {helper.container}", self.address):
             found = self.find_container(helper.container)
             if found is None:
-                if helper.outside_network is not None:
-                    self.ensure_network(helper.outside_network, quiet=False)
-                for network in helper.quiet_networks:
-                    self.ensure_network(network, quiet=True)
-                self.images.ensure(helper.image)
+                self.prepare_helper(helper)
                 try:
                     found = self.create(helper_options(helper))
                 except APIError as error:

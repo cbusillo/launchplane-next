@@ -309,7 +309,8 @@ def open_proxy(
     bindings = existing.attrs["HostConfig"]["PortBindings"]
     mounts = {mount["Name"]: mount["Destination"] for mount in existing.attrs["Mounts"] if mount["Type"] == "volume"}
     if (
-        config.get("Cmd") != helper.command
+        config.get("Image") != helper.image
+        or config.get("Cmd") != helper.command
         or bindings != {"443/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(site.origin_port)}]}
         or not set(helper.networks) <= members.keys() <= {*helper.networks, overlay.name}
         or mounts != helper.volumes

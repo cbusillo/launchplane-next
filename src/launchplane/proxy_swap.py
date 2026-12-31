@@ -101,22 +101,23 @@ class Answers:
         return sorted(changed | (self.good - now.good))
 
 
-def bridge_answers(proxy: TraefikProxy) -> bool:
+# Launchplane is no caller the bot knows, so the proxy's refusal is the right answer. Another one means another route.
+def bridge_status(proxy: TraefikProxy) -> int | None:
     address = urlsplit(proxy.attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     connection = HTTPConnection(address or LOOPBACK_ADDRESS, BRIDGE_PORT, timeout=CHECK_REQUEST_SECONDS)
     try:
-        # Its refusal of a caller it doesn't know is an answer too.
         connection.request("GET", "/")
-        connection.getresponse()
+        return connection.getresponse().status
     except OSError, HTTPException:
-        return False
+        return None
     finally:
         connection.close()
-    return True
 
 
 def read_answers(proxy: TraefikProxy, lanes: Lanes) -> Answers:
     seen, deadline = proxy.read(), time.monotonic() + ANSWER_SECONDS
+    if not seen.runs:
+        raise ProxyError("The proxy is not running.")
     routes = dict(seen.enabled_routes())
     others = {route.alias: (route.container, route.port, "/") for route in routes.values() if route.alias}
     # The lanes' own check leaves a lane on Back soon out.
@@ -127,10 +128,13 @@ def read_answers(proxy: TraefikProxy, lanes: Lanes) -> Answers:
     }
     answers = {name: failure is None for name, failure in lanes.web_address_failures(seen, EVERY_LANE, deadline).items()}
     answers |= {name: failure is None for name, failure in proxy.check_web_addresses(others, deadline).items()}
-    if any(route.bridge for route in routes.values()):
-        answers[f"port {BRIDGE_PORT}"] = bridge_answers(proxy)
-    good = frozenset(name for name, answered in answers.items() if answered)
-    return Answers(seen.loaded, good, frozenset(answers) - good)
+    good = {name for name, answered in answers.items() if answered}
+    bad = frozenset(answers) - good
+    # A server may keep Launchplane off the port, or have a proxy from before it. Neither is a reason to wait.
+    bridged = any(route.bridge for route in routes.values())
+    if bridged and (status := bridge_status(proxy) or (proxy.has_bridge_listener() and "open")):
+        good.add(f"port {BRIDGE_PORT} ({status})")
+    return Answers(seen.loaded, frozenset(good), bad)
 
 
 def join_network(host: ContainerHost, network: str, settings: Mapping[str, Any]) -> None:
@@ -145,8 +149,8 @@ def join_network(host: ContainerHost, network: str, settings: Mapping[str, Any])
 
 
 def make_ready(host: ContainerHost, running: Container, helper: HelperContainer) -> None:
-    host.images.ensure(helper.image)
     with attempting("Making the new proxy", host.address):
+        host.prepare_helper(helper)
         for name in (NEXT, FAILED):
             if (earlier := host.find_container(name)) is not None:
                 earlier.remove(force=True)
@@ -167,7 +171,9 @@ def switch(host: ContainerHost) -> None:
 
 def go_back(host: ContainerHost, *, failed: bool) -> None:
     with attempting("Putting the old proxy back", host.address):
-        new, old = host.find_container(PROXY_NAME), host.client.containers.get(BEFORE)
+        new, old = host.find_container(PROXY_NAME), host.find_container(BEFORE)
+        if old is None:
+            return
         if new is not None:
             if failed:
                 new.update(restart_policy=STAYS_OFF_POLICY)  # pyright: ignore[reportUnknownMemberType]
@@ -175,6 +181,8 @@ def go_back(host: ContainerHost, *, failed: bool) -> None:
         old.start()
         if new is not None:
             if failed:
+                if (earlier := host.find_container(NEXT)) is not None:
+                    earlier.remove(force=True)
                 new.rename(NEXT)
             else:
                 new.remove(force=True)
@@ -195,13 +203,14 @@ def await_answers(host: ContainerHost, before: Answers, read: Callable[[], Answe
     deadline = time.monotonic() + ANSWER_SECONDS
     while True:
         try:
-            if not (lost := before.lost(read())):
-                return
+            lost = before.lost(read())
             problem = f"no answer for {', '.join(lost)}"
         except (ContainerHostError, ProxyError) as error:
-            problem = str(error)
+            lost, problem = [PROXY_NAME], str(error)
         if host.restarts(PROXY_NAME):
             raise SwapFailed("it stopped by itself")
+        if not lost:
+            return
         if time.monotonic() >= deadline:
             raise SwapFailed(problem)
         sleep(0.5)
@@ -220,10 +229,13 @@ def return_to_old(host: ContainerHost, *, failed: bool, sleep: Callable[[float],
             sleep(1)
 
 
-def replace_proxy(host: ContainerHost, read: Callable[[], Answers], sleep: Callable[[float], None] = time.sleep) -> None:
-    running = host.client.containers.get(PROXY_NAME)
-    before = read()
-    make_ready(host, running, wanted_proxy(running))
+def replace_proxy(
+    host: ContainerHost, before: Answers, read: Callable[[], Answers], sleep: Callable[[float], None] = time.sleep
+) -> None:
+    with attempting("Reading the proxy", host.address):
+        running = host.client.containers.get(PROXY_NAME)
+        wanted = wanted_proxy(running)
+    make_ready(host, running, wanted)
     try:
         switch(host)
         await_answers(host, before, read, sleep)

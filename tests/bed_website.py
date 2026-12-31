@@ -407,7 +407,8 @@ def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> No
 def updates_its_proxy(site: Website) -> None:
     def update(wanted: HelperContainer) -> None:
         with patch.object(proxy_swap, "PROXY", wanted):
-            proxy_swap.replace_proxy(site.host, lambda: proxy_swap.read_answers(site.proxy, site.lanes))
+            before = proxy_swap.read_answers(site.proxy, site.lanes)
+            proxy_swap.replace_proxy(site.host, before, lambda: proxy_swap.read_answers(site.proxy, site.lanes))
 
     def update_and_go_back(wanted: HelperContainer) -> None:
         try:

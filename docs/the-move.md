@@ -189,11 +189,13 @@ or path policies, the ingress operator must preserve those in the override.
 The proxy is part of the server, and Launchplane keeps it up to date like the server's other security updates ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8243587597)). Between 2:00 and 5:00 AM ET it replaces a proxy whose version or any other setting differs from the one it would make today, one server at a time. Visitors notice a second or two.
 
 1. Servers without a site in use go first.
-2. A live server follows once the same proxy has run on one of those for a day. With no such server, live ones keep their proxy.
-3. A live server's first update waits for the Director's yes under **Needs you**. The yes also covers later small versions there. A new major version asks again.
+2. A live server follows once the same proxy has run for a day on one of those that carries sites. With no such server, live ones keep their proxy.
+3. A live server's first update waits for the Director's yes under **Needs you**. It is asked once for each server.
 4. An update waits while anything works on the server, and on a live server while one of its addresses doesn't answer.
 
-After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. A proxy that can't start is away for about two seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets one message, and no other server gets that proxy until a newer Launchplane brings another or somebody removes `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer.
+A major version of Traefik never gets this far without the Director. Renovate offers it as a draft pull request of its own, to try on a throwaway server and merge after his yes. Small versions go on meanwhile.
+
+After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. A proxy that can't start is away for about two seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets a message, and that server keeps the old proxy until Launchplane brings a different one. To try the same one again, remove `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer.
 
 A server that can't be reached is caught up on a later night. **Hosts** shows the version each server runs.
 

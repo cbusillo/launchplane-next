@@ -3,7 +3,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
-from typing import cast
 from unittest.mock import Mock, patch
 
 from odoo.tests import TransactionCase
@@ -41,7 +40,7 @@ class TestProxyUpdates(TransactionCase):
     @staticmethod
     def _server(name: str, *, live: bool, current: bool = False, age: timedelta = timedelta(days=2), failed: bool = False) -> Server:
         target = Host(1, name, "tcp://192.0.2.1:2396", Path("/none"))
-        return Server(target, Mock(), live, current, NIGHT - age, Mock() if failed else None)
+        return Server(target, Mock(), live, current, NIGHT - age, carries_sites=True, failed=Mock() if failed else None)
 
     def _look(self, *servers: Server, at: datetime = NIGHT) -> list[str]:
         self.updated.clear()
@@ -59,7 +58,8 @@ class TestProxyUpdates(TransactionCase):
         live = self._server("live-one", live=True)
         tested = self._server("test-one", live=False, current=True)
         self.assertEqual(self._look(live), [], "Nothing was tried before.")
-        self.assertEqual(self._look(live, replace(tested, since=NIGHT - timedelta(hours=23))), [])
+        for untried in (replace(tested, since=NIGHT - timedelta(hours=23)), replace(tested, carries_sites=False)):
+            self.assertEqual(self._look(live, untried), [])
         self.assertFalse(self._questions())
 
         self.assertEqual(self._look(live, tested), [])
@@ -74,15 +74,6 @@ class TestProxyUpdates(TransactionCase):
         self.assertEqual(self._look(live, tested), ["live-one"])
         self.assertEqual(self._look(live, tested, at=DAY), [])
 
-    def test_a_yes_covers_small_versions_and_the_next_big_one_asks_again(self) -> None:
-        for image, asked in (("traefik:v3.7.23@sha256:ab", 1), ("traefik:v3.8.3", 1), ("traefik:v4.0.0", 2)):
-            with patch.object(proxy_updates, "TRAEFIK_IMAGE", image):
-                proxy_updates.is_agreed(self.env, "live-one")
-                self.assertEqual(len(self._questions()), asked, image)
-                if image == "traefik:v3.7.23@sha256:ab":
-                    self._say(self._questions(), YES)
-                self.assertEqual(proxy_updates.is_agreed(self.env, "live-one"), asked == 1, image)
-
     def test_one_server_at_a_time_and_a_busy_one_makes_room_for_the_next(self) -> None:
         one, two = (self._server(name, live=False) for name in ("test-one", "test-two"))
         self.assertEqual(self._look(one, two), ["test-one"])
@@ -92,31 +83,17 @@ class TestProxyUpdates(TransactionCase):
         self.assertEqual(self._look(one, two), ["test-one"])
         self.assertEqual(self._look(one, two, at=DAY), [])
 
-    def test_a_failure_anywhere_stops_the_others(self) -> None:
+    def test_a_server_where_it_failed_keeps_the_old_one_and_holds_up_no_other(self) -> None:
         tested = self._server("test-one", live=False, current=True)
-        went_back = self._server("test-two", live=False, failed=True)
-        self.assertEqual(self._look(tested, went_back, self._server("live-one", live=True)), [])
-        self.assertFalse(self._questions())
+        self._look(self._server("live-two", live=True), tested)
+        self._say(self._questions(), YES)
+        went_back = (self._server("test-two", live=False, failed=True), self._server("live-one", live=True, failed=True))
+        self.assertEqual(self._look(*went_back, self._server("live-two", live=True), tested), ["live-two"])
 
-    def test_only_a_server_that_holds_a_site_in_use_is_live(self) -> None:
-        def server(name: str, use: str, lane: str = "production") -> int:
-            host = self.env["launchplane.host"].create({"name": name, "address": f"tcp://{name}:2396"})
-            people = {"client_id": self.env.user["partner_id"].id, "responsible_id": self.env.ref("base.user_admin").id}
-            product = self.env["launchplane.product"].create({"name": f"{name}-site", "production_use": use, **people})
-            self.env["launchplane.lane.registration"].create({"product_id": product.id, "name": lane, "host_id": host.id})
-            product.write({"active": name != "archived"})
-            return host.ids[0]
-
-        with patch.object(Host, "prepared", side_effect=self._prepared):
-            live = {server("in-use", "live"), server("going", "first_live_release"), server("archived", "live")}
-            others = {server("rehearsal", "prelaunch"), server("tests", "live", "testing")}
-        found = proxy_updates.live_servers(self.env)
-        self.assertLessEqual(live, found)
-        self.assertFalse(others & found)
-
-    @staticmethod
-    def _prepared(name: str, _number: int | None = None) -> Host:
-        return Host(None, name, f"tcp://{name}:2396", cast(Path, Mock(is_symlink=Mock(return_value=True))))
+    def test_a_server_that_cannot_be_updated_holds_up_no_other(self) -> None:
+        self.answers["test-one"] = proxy_updates.ContainerHostError("no such image")
+        servers = [self._server(name, live=False) for name in ("test-one", "test-two")]
+        self.assertEqual(self._look(*servers), ["test-one", "test-two"])
 
     def _turn(self, _product: str, _lane: str) -> AbstractContextManager[object]:
         return nullcontext(self.turn)

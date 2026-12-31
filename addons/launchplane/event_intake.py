@@ -513,6 +513,8 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     while not stopped.is_set():
         try:
             now = datetime.now(UTC)
+            # First, because an update that was cut off may have left a server without a proxy.
+            update_proxies(registry, stopped, now, unprepared)
             report_check_gaps(registry, stopped, started, now)
             set_aside_late_releases(registry, now)
             report_failed_releases(registry, stopped, now)
@@ -520,7 +522,6 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)
-            update_proxies(registry, stopped, now, unprepared)
             # These wait for GitHub and the preview's server, so they come after the other chores.
             continue_asks(registry, stopped)
         except OperationalError:

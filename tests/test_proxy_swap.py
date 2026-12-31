@@ -11,8 +11,8 @@ from requests import ConnectionError as NoConnection
 
 from launchplane import proxy_swap
 from launchplane.container_host import ContainerHost, HelperContainer, RunOptions, helper_options
-from launchplane.instance import LoadedRoute, RouteStatus
-from launchplane.proxy import PROXY, PROXY_NAME
+from launchplane.instance import LoadedRoute, ProxySeen, RouteStatus
+from launchplane.proxy import PROXY, PROXY_NAME, ProxyError
 from launchplane.proxy_swap import BEFORE, FAILED, NEXT, Answers, SwapFailed, port_bindings, replace_proxy, runs_as, settle
 
 OLD = replace(PROXY, image="traefik:v3.0.0")
@@ -127,7 +127,7 @@ def host(server: Server, monkeypatch: pytest.MonkeyPatch) -> ContainerHost:
         return Mock()
 
     host = ContainerHost(cast(DockerClient, Mock(containers=server, api=Mock(base_url="https://server:2396", post=join))), "server")
-    monkeypatch.setattr(host.images, "ensure", Mock())
+    monkeypatch.setattr(host, "prepare_helper", Mock())
     monkeypatch.setattr(host, "create", server.create)
     monkeypatch.setattr(host, "restarts", Mock(return_value=0))
     monkeypatch.setattr(proxy_swap, "ANSWER_SECONDS", 0)
@@ -144,7 +144,7 @@ def visitor(server: Server, *, works: bool = True) -> Callable[[], Answers]:
 
 
 def swap(host: ContainerHost, read: Callable[[], Answers]) -> None:
-    replace_proxy(host, read, sleep=Mock())
+    replace_proxy(host, read(), read, sleep=Mock())
 
 
 def test_the_new_proxy_takes_over_and_nothing_else_is_left(server: Server, host: ContainerHost) -> None:
@@ -242,6 +242,27 @@ def test_a_proxy_behind_another_keeps_its_local_port_and_that_network(server: Se
 def test_any_different_setting_makes_a_proxy_due(server: Server, different: HelperContainer) -> None:
     host = cast(Any, server.create(helper_options(different)))
     assert not runs_as(host, PROXY)
+
+
+def test_a_proxy_that_keeps_stopping_is_no_success_on_a_server_without_sites(server: Server, host: ContainerHost) -> None:
+    host.restarts = Mock(return_value=1)
+    with pytest.raises(SwapFailed, match="stopped by itself"):
+        swap(host, lambda: Answers({}, frozenset()))
+    assert server.get(PROXY_NAME).options.image == OLD.image
+
+
+def test_a_stopped_proxy_gives_no_answers() -> None:
+    proxy = Mock(read=Mock(return_value=ProxySeen(runs=False, back_soon_runs=False)))
+    with pytest.raises(ProxyError, match="not running"):
+        proxy_swap.read_answers(proxy, Mock())
+
+
+def test_a_mark_left_by_an_earlier_failure_does_not_stop_the_way_back(server: Server, host: ContainerHost) -> None:
+    server.get(PROXY_NAME).name = BEFORE
+    server.create(helper_options(PROXY)).policy = "no"
+    server.create(replace(helper_options(PROXY), container=NEXT)).policy = "no"
+    settle(host)
+    assert server.names() == {PROXY_NAME: "running", NEXT: "exited"}
 
 
 def test_a_new_try_clears_the_mark_of_an_earlier_failure(server: Server, host: ContainerHost) -> None:
