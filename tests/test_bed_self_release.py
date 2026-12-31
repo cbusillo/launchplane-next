@@ -51,22 +51,28 @@ def ends_by_itself() -> None:
 
 @pytest.mark.isolated_bed(shared_as="self_release")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
+    release("m0")
     said = []
-    names = [f"m{number}" for number in range(11)]
-    release(names[0])
-    said.append(on_control("lscpu | grep 'Model name' | head -1").strip())
-    for number, name in enumerate(names[1:]):
-        driver = "new" if number % 2 == 0 else "old"
-        seen = f"{FIXTURE}/seen-{name}"
+    for number, name in enumerate(("m1", "m2", "m3", "m4")):
+        seen, events = f"{FIXTURE}/seen-{name}", f"{FIXTURE}/events-{name}"
         visit = f"curl -s --cacert {FIXTURE}/ca.pem -m 4 -H \"Accept: text/html\" -o /dev/null -w \"%{{http_code}}\" {SITE}/"
-        on_control(f"systemd-run --unit=visits-{name} sh -c 'while sleep 0.25; do echo $(date +%s.%N) $({visit}); done > {seen}'")
+        on_control(f"systemd-run --unit=visits-{name} sh -c 'while sleep 0.1; do echo $(date +%s.%N) $({visit}); done > {seen}'")
+        on_control(
+            f"systemd-run --unit=events-{name} sh -c \"docker events --filter type=container --filter event=create "
+            "--filter event=start --filter event=die --filter event=destroy "
+            f"--format '{{{{.TimeNano}}}} {{{{.Action}}}} {{{{.Actor.Attributes.name}}}}' > {events}\""
+        )
         release(name)
-        on_control(f"systemctl stop visits-{name}")
+        on_control(f"systemctl stop visits-{name} events-{name}")
         rows = [line.split() for line in on_control(f"cat {seen}").splitlines()]
         closed = [float(at) for at, *code in rows if code != ["303"]]
-        codes = sorted({code[0] if code else "" for _, *code in rows})
-        said.append(f"{name} by {driver} {closed[-1] - closed[0]:.1f} s closed, {codes}")
-    raise RuntimeError("MEASURED " + " | ".join(said))
+        said.append(f"##{name} by {'new' if number % 2 == 0 else 'old'}: closed {closed[-1] - closed[0]:.1f}")
+        for line in on_control(f"cat {events}").splitlines():
+            at, action, *part = line.split()
+            since = int(at) / 1e9 - closed[0]
+            if -3 < since < closed[-1] - closed[0] + 12:
+                said.append(f"{since:.1f} {action} {' '.join(part)}")
+    raise RuntimeError("MEASURED\n" + "\n".join(said))
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
