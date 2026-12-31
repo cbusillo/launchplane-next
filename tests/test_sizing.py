@@ -183,7 +183,13 @@ def test_a_container_that_ends_while_the_room_is_read_uses_none(answer: Exceptio
 
 @pytest.mark.parametrize(
     ("answer", "found"),
-    [(NOTHING, "running"), (NOTHING, "restarting"), (NOTHING, ReadTimeout("no reply")), (ReadTimeout("no reply"), GONE)],
+    [
+        (NOTHING, "running"),
+        (JSONDecodeError("Expecting value", '{"cpu_stats": ', 14), GONE),
+        (NOTHING, "restarting"),
+        (NOTHING, ReadTimeout("no reply")),
+        (ReadTimeout("no reply"), GONE),
+    ],
 )
 def test_the_room_is_never_guessed_for_a_container_that_may_still_run(answer: Exception, found: str | Exception) -> None:
     with pytest.raises(ContainerHostError, match="Reading deployment capacity"):

@@ -79,8 +79,9 @@ def has_ended(container: Container) -> bool:
 def charged_while_running(host: HostCapacity, container: Container) -> tuple[Limit, bool] | None:
     try:
         return charged_for(host, container)
-    except NotFound, JSONDecodeError:
-        if has_ended(container):
+    except (NotFound, JSONDecodeError) as error:
+        said_nothing = isinstance(error, NotFound) or not error.doc
+        if said_nothing and has_ended(container):
             return None
         raise
 
