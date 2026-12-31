@@ -119,7 +119,9 @@ def read_answers(proxy: TraefikProxy, lanes: Lanes) -> Answers:
     if not seen.runs:
         raise ProxyError("The proxy is not running.")
     routes = dict(seen.enabled_routes())
-    others = {route.alias: (route.container, route.port, "/") for route in routes.values() if route.alias}
+    others: dict[str, tuple[str, int, str]] = {
+        route.alias: (route.container, route.port, "/") for route in routes.values() if route.alias
+    }
     # The lanes' own check leaves a lane on Back soon out.
     others |= {
         route.public_host or address: (route.container, route.port, "/")
@@ -131,9 +133,9 @@ def read_answers(proxy: TraefikProxy, lanes: Lanes) -> Answers:
     good = {name for name, answered in answers.items() if answered}
     bad = frozenset(answers) - good
     # A server may keep Launchplane off the port, or have a proxy from before it. Neither is a reason to wait.
-    bridged = any(route.bridge for route in routes.values())
-    if bridged and (status := bridge_status(proxy) or (proxy.has_bridge_listener() and "open")):
-        good.add(f"port {BRIDGE_PORT} ({status})")
+    if any(route.bridge for route in routes.values()):
+        status = bridge_status(proxy) or ("open" if proxy.has_bridge_listener() else None)
+        good |= {f"port {BRIDGE_PORT} ({status})"} if status else set()
     return Answers(seen.loaded, frozenset(good), bad)
 
 
