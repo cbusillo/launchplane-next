@@ -544,19 +544,32 @@ def lane_in_maintenance() -> PretendProxy:
     return proxy
 
 
-def test_a_lane_goes_into_maintenance_route_first_then_background_service_web_part_and_database_last() -> None:
+def test_a_lane_goes_into_maintenance_route_first_then_its_parts_and_database_last() -> None:
     proxy = lane_brought_up_with_a()
     web = proxy.written[WEB_ADDRESS]
     result = lanes_on(proxy).begin_maintenance("site", "testing")
     assert proxy.host.actions == [
         "show back soon",
-        f"stop {background_service_container_of(web)}",
         f"stop {web}",
+        f"stop {background_service_container_of(web)}",
         "stop database database-data-1",
     ]
     assert (result.outcome, result.in_maintenance, result.since) == (MaintenanceOutcome.IN_MAINTENANCE, True, SINCE)
     assert set(proxy.host.instances) == {web}
     assert list(proxy.host.data_sets) == ["data-1"]
+
+
+def test_the_database_stops_only_once_every_part_is_read_as_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = lane_brought_up_with_a()
+    host, web = proxy.host, proxy.written[WEB_ADDRESS]
+    stop_parts = host.stop_parts
+
+    def forget_the_web_part(containers: tuple[str, ...], by: Witness = NOBODY) -> None:
+        stop_parts(tuple(name for name in containers if name != web), by)
+
+    monkeypatch.setattr(host, "stop_parts", forget_the_web_part)
+    lanes_on(proxy).begin_maintenance("site", "testing")
+    assert host.actions[-3:] == [f"stop {background_service_container_of(web)}", f"stop {web}", "stop database database-data-1"]
 
 
 def test_a_database_that_had_to_be_killed_is_answered_so_every_time_and_never_as_in_maintenance_cleanly() -> None:

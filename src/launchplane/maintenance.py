@@ -46,21 +46,20 @@ from launchplane.steps import (
     Stop,
     StopDatabase,
     StopPart,
+    StopParts,
     TooLate,
 )
 
 STARTED_AGAIN: Final = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
 
 
-# What writes stops before the web part, and the database stops last.
+# What still runs is asked to stop together. Asked again after each stop, it goes on to the database only once the lane is read
+# with every part stopped.
 def next_to_stop(lane: LaneReading) -> Action | None:
-    parts = [
-        *sorted(lane.background_services, key=lambda each: each.container),
-        *sorted(lane.instances, key=lambda each: each.container),
-    ]
-    for part in parts:
-        if part.state != InstanceState.STOPPED:
-            return StopPart(part.container)
+    parts = (*lane.background_services, *lane.instances)
+    running = sorted(part.container for part in parts if part.state != InstanceState.STOPPED)
+    if running:
+        return StopParts(tuple(running)) if len(running) > 1 else StopPart(running[0])
     for database in sorted(lane.databases, key=lambda each: each.container):
         if database.state != InstanceState.STOPPED:
             return StopDatabase(database.container)

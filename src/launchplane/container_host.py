@@ -64,6 +64,7 @@ from launchplane.docker_answers import (
     GENERATION_LABEL,
     INSTANCE_LABEL,
     LANE_LABEL,
+    NO_REPLY,
     ODOO_PRIVATE_VOLUME,
     PART_LABEL,
     PRODUCT_LABEL,
@@ -82,6 +83,7 @@ from launchplane.docker_answers import (
     Part,
     RollbackAddonsMissing,
     TornRead,
+    answer_of,
     attempting,
     checked,
     command_by_name,
@@ -2022,6 +2024,27 @@ class ContainerHost:
     def stop_part(self, container: str, by: Witness = NOBODY) -> None:
         self.stop(container, RETIRE_GRACE_SECONDS, by)
 
+    # The record belongs to this thread alone, so every line is written before the first stop and answered after the last.
+    def stop_parts(self, containers: tuple[str, ...], by: Witness = NOBODY) -> None:
+        with attempting(f"Stopping {', '.join(containers)}", self.address):
+            found = {name: part for name in containers if (part := self.find_container(name)) is not None}
+            lines = {name: by.sending("stop", name) for name in found}
+            with ThreadPoolExecutor(max_workers=len(containers)) as together:
+                stops = {name: together.submit(self.stop_found, part) for name, part in found.items()}
+            failures: list[Exception] = []
+            for name, stop in stops.items():
+                try:
+                    with answer_of(lines[name], "stop", name, already=found[name].status in STOPPED):
+                        stop.result()
+                except NO_REPLY as error:
+                    failures.append(error)
+            if failures:
+                raise failures[0]
+
+    @staticmethod
+    def stop_found(found: Container, grace_seconds: int = RETIRE_GRACE_SECONDS) -> None:
+        found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else grace_seconds)
+
     def stop_database(self, container: str) -> None:
         self.stop(container, DATABASE_STOP_GRACE_SECONDS)
 
@@ -2030,7 +2053,7 @@ class ContainerHost:
             found = self.find_container(container)
             if found is not None:
                 with sent(by, "stop", container, already=found.status in STOPPED):
-                    found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else grace_seconds)
+                    self.stop_found(found, grace_seconds)
 
     def await_database(self, container: str) -> None:
         started = self.clock()

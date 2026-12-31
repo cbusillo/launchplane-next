@@ -433,6 +433,10 @@ class PretendHost:
             self.change_part(container, InstanceState.STOPPED)
             self.record(f"stop {container}")
 
+    def stop_parts(self, containers: tuple[str, ...], by: Witness = NOBODY) -> None:
+        for container in containers:
+            self.stop_part(container, by)
+
     def await_database(self, container: str) -> None:
         self.change_database(container, accepts_connections=True, unheld_logins=self.logins_left_in.get(container, ()))
         self.record(f"await {container}")

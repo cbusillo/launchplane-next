@@ -29,7 +29,7 @@ from launchplane.instance import (
 )
 from launchplane.sizing import SIZE_LABEL
 from launchplane.steps import Verb
-from launchplane.telling import Said, Witness
+from launchplane.telling import Answered, Said, Witness
 
 PRODUCT_LABEL: Final = "launchplane.product"
 LANE_LABEL: Final = "launchplane.lane"
@@ -118,9 +118,15 @@ def attempting(action: str, address: str) -> Generator[None]:
 
 
 # One command for one named container: its line is written before it is sent, and answered before anything else is sent.
+# Only stops of parts that run beside each other are sent together: a stop left unanswered is read again and changes nothing.
 @contextmanager
 def sent(by: Witness, verb: Verb, container: str, *, already: bool = False) -> Generator[None]:
-    answered = by.sending(verb, container)
+    with answer_of(by.sending(verb, container), verb, container, already=already):
+        yield
+
+
+@contextmanager
+def answer_of(answered: Answered, verb: Verb, container: str, *, already: bool = False) -> Generator[None]:
     try:
         yield
     except APIError as error:

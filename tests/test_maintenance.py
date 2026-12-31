@@ -29,6 +29,7 @@ from launchplane.steps import (
     Stop,
     StopDatabase,
     StopPart,
+    StopParts,
 )
 from tests.pretend_host import (
     SINCE,
@@ -112,13 +113,13 @@ BEGINS: dict[str, tuple[Lane, object]] = {
         Lane((WEB, BACK_SOON), RUNNING, RUNNING, database(RUNNING)),
         AwaitRoute(WEB_ADDRESS, BACK_SOON),
     ),
-    "killed once the back soon page shows: the background service stops first": (
+    "killed once the back soon page shows: the background service and the web part stop together, the database not yet": (
         Lane(IN_MAINTENANCE, RUNNING, RUNNING, database(RUNNING)),
-        StopPart(BACKGROUND_SERVICE),
+        StopParts((WEB, BACKGROUND_SERVICE)),
     ),
     "a background service that keeps restarting is stopped too": (
         Lane(IN_MAINTENANCE, RUNNING, InstanceState.RESTARTING, database(RUNNING)),
-        StopPart(BACKGROUND_SERVICE),
+        StopParts((WEB, BACKGROUND_SERVICE)),
     ),
     "killed after the background service stopped: the web part stops next": (
         Lane(IN_MAINTENANCE, RUNNING, STOPPED, database(RUNNING)),
@@ -258,10 +259,10 @@ ENDS: dict[str, tuple[Lane, tuple[Event, ...], object]] = {
         (START_REFUSED,),
         StopDatabase(DATABASE),
     ),
-    "a background service that did not stay up has itself stopped first, then the rest": (
+    "a background service that did not stay up is stopped with the web part, then the rest": (
         Lane(IN_MAINTENANCE, RUNNING, InstanceState.RESTARTING, STARTED_DATABASE),
         (CHECKED, STARTED_BACKGROUND_SERVICE, WATCH_REFUSED),
-        StopPart(BACKGROUND_SERVICE),
+        StopParts((WEB, BACKGROUND_SERVICE)),
     ),
     "a background service that did not stay up is answered as failed, and the lane is still in maintenance": (
         Lane(IN_MAINTENANCE),

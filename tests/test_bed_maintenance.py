@@ -253,7 +253,7 @@ def test_beginning_maintenance_killed_at_this_point_is_finished_by_asking_again(
     if part == "route":
         hook, target = "after.proxy.edit", address
     elif part == "background_services":
-        hook, target = "after.host.stop_part", ledger.background_services[0]["container"]
+        hook, target = "after.host.stop_parts", ledger.background_services[0]["container"]
     else:
         hook, target = "before.host.stop_database", database_of(ledger.data_sets[0])
     with launchplane_held():

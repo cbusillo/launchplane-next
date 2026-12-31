@@ -441,6 +441,11 @@ class StopPart:
 
 
 @dataclass(frozen=True)
+class StopParts:
+    containers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SetAside:
     data_set: str
     generation: str | None
@@ -624,6 +629,7 @@ type Action = (
     | Initialize
     | AwaitBackgroundService
     | StopPart
+    | StopParts
     | StopDatabase
     | SetAside
     | StartStopped

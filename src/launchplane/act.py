@@ -164,6 +164,7 @@ class InstanceHost(Protocol):
     def await_database(self, container: str) -> None: ...
     def start_part(self, container: str, by: Witness) -> None: ...
     def stop_part(self, container: str, by: Witness) -> None: ...
+    def stop_parts(self, containers: tuple[str, ...], by: Witness) -> None: ...
     def stop_database(self, container: str) -> None: ...
     def open_guest_backup(self) -> GuestBackup | None: ...
 
@@ -468,6 +469,7 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.Retire: lambda host, _proxy, step, by: host.retire_instance(step.container, by),
     steps.Abandon: lambda _host, proxy, step, _by: proxy.gate.abandon(step.web_address, step.generation),
     steps.StopPart: lambda host, _proxy, step, by: host.stop_part(step.container, by),
+    steps.StopParts: lambda host, _proxy, step, by: host.stop_parts(step.containers, by),
     steps.StopDatabase: lambda host, _proxy, step, _by: host.stop_database(step.container),
     steps.GiveUp: lambda _host, _proxy, _step, _by: None,
     steps.CloneDataSet: lambda host, _proxy, step, _by: host.clone_data_set(step),
@@ -2219,6 +2221,8 @@ class Lanes:
     def refuse_to_take_from_visitors(self, action: Action) -> None:
         if isinstance(action, steps.Retire | steps.StopPart | steps.StopDatabase):
             containers = {action.container}
+        elif isinstance(action, steps.StopParts):
+            containers = set(action.containers)
         elif isinstance(action, steps.DeleteDataSet):
             containers = {database.container for database in action.found.databases}
         else:

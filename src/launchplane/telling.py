@@ -139,6 +139,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     ),
     steps.AwaitBackgroundService: lambda step: f"{WATCH_JOBS_LINE}{step.container} stay up",
     steps.StopPart: lambda step: f"stop {step.container}",
+    steps.StopParts: lambda step: f"stop {', '.join(step.containers)}",
     steps.SetAside: lambda step: f"set aside the retired production data set {step.data_set}",
     steps.StopDatabase: lambda step: f"stop the database {step.container}",
     steps.StartStopped: lambda step: f"start {step.container}",
@@ -154,6 +155,7 @@ OF_A_PART: Final = (
     steps.Retire,
     steps.Discard,
     steps.StopPart,
+    steps.StopParts,
     steps.StartStopped,
     steps.RemoveLogins,
 )

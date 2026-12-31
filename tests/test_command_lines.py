@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass, field
+from threading import Barrier
 
 import pytest
 from docker.errors import APIError
@@ -73,6 +74,32 @@ def test_a_command_docker_does_not_answer_keeps_the_real_error_on_its_line_and_i
         host.stop_part(WEB, told.witness())
     assert not isinstance(failed.value, ContainerHostRefused)
     assert (told.lines, told.errors, told.credited) == ([(f"stop {WEB}", None)], {f"stop {WEB}": "no answer within 30 s"}, [])
+
+
+def test_parts_stop_beside_each_other_with_a_line_of_their_own_written_before_any_is_sent() -> None:
+    told = Told()
+    host, web = a_part_running(told)
+    host.start_instance(TARGET, "worker", None)
+    worker = told.docker.containers.by_name["worker"]
+    both_asked = Barrier(2, timeout=5)
+    written: list[list[str]] = []
+
+    # Stopped one after the other, the first would wait here for the second until the barrier breaks.
+    def stop_with_the_other(timeout: int) -> None:
+        assert timeout > 0
+        written.append([did for did, _ in told.lines])
+        both_asked.wait()
+
+    def refuse(timeout: int) -> None:
+        stop_with_the_other(timeout)
+        raise APIError("409 Conflict: cannot stop worker")
+
+    web.stop, worker.stop = stop_with_the_other, refuse
+    with pytest.raises(ContainerHostRefused, match="cannot stop worker"):
+        host.stop_parts((WEB, "worker"), told.witness())
+    assert written == [[f"stop {WEB}", "stop worker"]] * 2
+    assert told.lines == [(f"stop {WEB}", Said.CHANGED), ("stop worker", Said.REFUSED)]
+    assert told.credited == [Command(verb="stop", container=WEB)]
 
 
 # Docker's client makes a container and then reads it back, and gives its caller the error of whichever failed.

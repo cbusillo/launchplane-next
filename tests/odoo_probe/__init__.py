@@ -224,7 +224,7 @@ def install() -> None:
                 host,
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
-                "stop_part stop_database "
+                "stop_part stop_parts stop_database "
                 "create_data_set_network create_data_set_volume create_database delete_data_set restore_data_set scrub_odoo_files "
                 "remove_unheld_logins run_in run_once start_database retire_container read read_for_move read_once",
             ),

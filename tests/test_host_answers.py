@@ -137,6 +137,7 @@ CHANGING = (
     steps.Retire("a"),
     steps.RemoveLogins("database"),
     steps.StopPart("a"),
+    steps.StopParts(("a", "b")),
     steps.StopDatabase("database"),
     steps.StartStopped("a"),
     steps.Switch(WEB_ADDRESS, "a", GENERATION, 1),
