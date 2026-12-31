@@ -396,7 +396,7 @@ def read_own_answers(proxy: TraefikProxy) -> Answers:
         reason = "The proxy is not running."
         raise ProxyError(reason)
     route = dict(seen.enabled_routes()).get(ADDRESS)
-    names = frozenset({ADDRESS, (route and route.public_host) or ADDRESS})
+    names = frozenset({ADDRESS, *((route.public_host,) if route and route.public_host else ())})
     good = frozenset(name for name in names if route and proxy.why_control_health_fails(name, route.container) is None)
     return Answers(seen.loaded, good, names - good)
 
@@ -429,11 +429,11 @@ def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
         before = read_own_answers(proxy)
         if not before.bad:
             replace_proxy(host, before, partial(read_own_answers, proxy))
-    except SwapFailed as failure:
-        sys.stderr.write(f"The proxy update went back: {cleaned(str(failure), host.secrets_seen())}\n")
+    except SwapFailed:
+        sys.stderr.write("The new proxy did not work, so the old one is back.\n")
         await_own_proxy(host, proxy)
-    except (ContainerHostError, ProxyError) as error:
-        sys.stderr.write(f"The proxy could not be updated this time: {cleaned(str(error), host.secrets_seen())}\n")
+    except ContainerHostError, ProxyError:
+        sys.stderr.write("The host did not answer during the proxy update, so it is undone or finished now.\n")
         await_own_proxy(host, proxy)
 
 
