@@ -289,7 +289,7 @@ def resume(control: InstalledControl) -> int:
                 reason = "The control gate has not confirmed the cancellation."
                 raise Waiting(reason)
     except REQUEST_UNANSWERED as error:
-        record_wait(control, handoff.generation, error)
+        record_wait(control, handoff, error)
         raise
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
@@ -315,11 +315,18 @@ def next_action(error: Exception) -> tuple[bool, str]:
     return retry, "Launchplane" if retry else "Control administrator"
 
 
-def record_wait(control: InstalledControl, generation: str, error: Exception) -> None:
+# Only a site that is open can record it, so a switched release that waits for a person serves visitors meanwhile.
+def record_wait(control: InstalledControl, handoff: ControlHandoff, error: Exception) -> None:
     try:
         serving = control.serving()
         _, actor = next_action(error)
-        control.request(serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": actor})
+        waits: dict[str, JsonValue] = {
+            "generation": handoff.generation,
+            "reason": control.clean(str(error)),
+            "actor": actor,
+            "switched": serving.container != handoff.original.container,
+        }
+        control.request(serving.container, "wait", waits)
     except REQUEST_UNANSWERED:
         sys.stderr.write("Could not record the control wait in Odoo. The host still has the saved release.\n")
 

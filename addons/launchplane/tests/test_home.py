@@ -1186,6 +1186,42 @@ class TestHome(TransactionCase):
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
 
+    def test_an_own_update_that_could_not_finish_says_so_once_while_the_new_version_works(self) -> None:
+        now = datetime.now(UTC)
+        product = self._product("Own fixture")
+        product.name = failed_releases.CONTROL_PRODUCT
+        waits: dict[str, Any] = {"stands": "working", "waiting_for": "Control administrator", "release_switch_sent": True}
+        as_itself = records(self.env(context={"self_release": requests.SELF_RELEASE}), MoveRequest)
+        row = as_itself.create(
+            {"product": product.name, "product_id": product.id, "lane": "production", "work": "moving", "build": "fixture"}
+        )
+        posted: list[str] = []
+
+        def deliver(*_args: object, message: str, link: str) -> bool:
+            posted.append(message)
+            self.assertIn("/odoo/", link)
+            return len(posted) > 1
+
+        with (
+            patch.object(failed_releases, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "read_alert_webhook", return_value=""),
+            patch.object(failed_releases, "post_notice", side_effect=deliver),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://launchplane.example.com"}),
+        ):
+            for unlike in (
+                {"release_switch_sent": False},
+                {"waiting_for": "Launchplane"},
+                {"waiting_for": False},
+                {"stands": "done"},
+            ):
+                row.write(waits | unlike)
+                self._checking_tick(now)
+            self.assertFalse(posted, "The earlier version serves, it goes on by itself, or it has ended.")
+            row.write(waits)
+            for _tick in range(4):
+                self._checking_tick(now)
+        self.assertEqual(posted, [failed_releases.OWN_UPDATE] * 2, "It tries again until Discord takes it, and then stops.")
+
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")
         product.public_address = "https://example.com"

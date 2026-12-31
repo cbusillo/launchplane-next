@@ -224,6 +224,9 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
         lock_requests(row)
         if row.stands not in ENDED:
             row.write({"error": store.gate.clean(data["reason"]), "waiting_for": data["actor"]})
+            # The release is driven by the build before it, which may not say this yet.
+            if data.get("switched") is True:
+                row.release_switch_sent = True
         return {"request": row.ids[0]}
     if action == "finish":
         result = TypeAdapter(ControlResult).validate_python(data["result"])

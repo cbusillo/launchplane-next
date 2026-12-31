@@ -148,7 +148,7 @@ def test_wait_writeback_failure_omits_host_error_details(capsys: pytest.CaptureF
     control = Mock(clean=str)
     control.request.side_effect = failure
 
-    control_entry.record_wait(control, "fixture-request", Waiting("The proxy is still checking the route."))
+    control_entry.record_wait(control, Mock(generation="fixture-request"), Waiting("The proxy is still checking the route."))
 
     journal = capsys.readouterr().err
     assert journal
@@ -265,17 +265,20 @@ def test_a_cancel_crossing_writeback_returns_to_the_shared_move_after_an_interru
     ):
         control_entry.resume(control)
     assert cancellation_seen == [False, True]
-    record.assert_called_once_with(control, pending.handoff.generation, lost)
+    record.assert_called_once_with(control, pending.handoff, lost)
 
 
-def test_control_wait_on_an_operator_names_the_same_actor_on_the_request() -> None:
-    control = Mock(clean=str)
+@pytest.mark.parametrize("switched", [False, True])
+def test_control_wait_on_an_operator_names_the_same_actor_on_the_request_and_says_which_version_serves(*, switched: bool) -> None:
+    control, handoff = Mock(clean=str), Mock(generation="fixture-request")
+    control.serving.return_value.container = "new" if switched else "earlier"
+    handoff.original.container = "earlier"
     error = NeedsOperator("The active container differs from the route.")
-    control_entry.record_wait(control, "fixture-request", error)
+    control_entry.record_wait(control, handoff, error)
     control.request.assert_called_once_with(
         control.serving.return_value.container,
         "wait",
-        {"generation": "fixture-request", "reason": str(error), "actor": "Control administrator"},
+        {"generation": "fixture-request", "reason": str(error), "actor": "Control administrator", "switched": switched},
     )
 
 
