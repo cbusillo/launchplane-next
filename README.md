@@ -457,7 +457,7 @@ odoo launchplane_seat chat example-seat -c /etc/odoo.conf
 odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
 ```
 
-This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. The live site's front door doesn't pass that address on yet, so from outside it works only on a copy without that door.
+This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. From outside, the live site takes only a seat's own key there, and a copy only a test key.
 
 - What is typed in the terminal, and each finished answer, shows in the chat. A typed line comes from the seat and starts with "Typed in the terminal:", so the Director's name stands only on what they wrote signed in. A message from another session isn't shown.
 - The Director answers the seat's open questions in its terminal, and it counts at once. The choice alone is enough, such as `yes`, for the question the seat asked last, when that question starts with its Q number, such as `Q2001: Should it ship?` or `Q2001: Keep a month of backups.`. It stays asked through later answers that ask nothing, messages from other sessions and scheduled checks. It ends when the seat asks anything else, in the same answer or a later one, when the session waits for something in the terminal, or when the Director writes. Otherwise the line is nothing but numbers and choices, such as `Q2001 yes` or `2001 yes, 2002 keep 14 days`. A number below 100 needs its Q, because `5 yes` may answer a point in the seat's own list.
@@ -517,6 +517,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, and `read` or `search_read` every answer. |
