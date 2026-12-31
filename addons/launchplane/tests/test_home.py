@@ -871,6 +871,31 @@ class TestHome(TransactionCase):
             self.assertEqual(paused.reason, home.PAUSED_CHECK)
             self.assertFalse(home.check_unread(paused.reason))
 
+    def test_a_live_site_that_a_failing_step_keeps_on_back_soon_is_told_of(self) -> None:
+        product, now = self._product("stuck"), datetime.now(UTC)
+        host = self._external_host()
+        closed, saved = now - timedelta(minutes=10), now.replace(tzinfo=None)
+        move = self._move(product, stands="working", error="No room.", waiting_since=closed.replace(tzinfo=None), retry_at=saved)
+        lane = MagicMock(a_move_is_at_work=True, in_maintenance=True, in_maintenance_since=closed)
+        page = MagicMock(answers=False, shows_back_soon_page=True)
+        number = product.ids[0]
+        seen = home.Observed(checks={(number, "production"): home.LaneCheck(lane, page, None, now, serving=False, paused=False)})
+
+        def read() -> home.ManagedCheck:
+            with (
+                patch.object(home, "host_connection"),
+                patch.object(home, "observe", return_value=seen),
+                patch.object(inventory, "read_inventory"),
+            ):
+                return home.read_managed_checks(self.env, host.ids[0], [number])[number]
+
+        self.assertEqual((read().reason, read().back_soon_since), (home.NEEDS_AGENT, closed))
+        self.assertTrue(home.check_unread(home.NEEDS_AGENT))
+        lane.in_maintenance = False
+        self.assertEqual(read().reason, home.WORK_UNDER_WAY, "It is open.")
+        lane.in_maintenance, move["waiting_since"] = True, saved
+        self.assertEqual(read().reason, home.WORK_UNDER_WAY, "It only just began to fail.")
+
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
         bot.write(

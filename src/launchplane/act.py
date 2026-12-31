@@ -107,6 +107,8 @@ from launchplane.website_copy import refuse_what_was_left
 
 HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
+MOST_REFUSALS_OF_A_COPY: Final = 3
+SECONDS_BETWEEN_REFUSALS: Final = 5.0
 PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
 DATA_UPDATE_EXIT: Final = "The update of the data, run in "
@@ -2228,10 +2230,23 @@ class Lanes:
         result = TAKE[type(action)](self.host, self.proxy, action, witness)
         return result if isinstance(result, steps.Refused | steps.ReadOdooUpdate) else action
 
-    # Behind the back soon page Docker's no ends nothing: a copy refused is given up, and any other step is tried again
-    # from a later reading until the lane is back. While the routes file sends visitors elsewhere, a refusal fails the
-    # request as any does.
-    def take_behind_back_soon(self, web_address: str, action: Action, witness: Witness, *, with_logs: bool = False) -> Event:
+    # Whether a step makes something for the copy of the update at work, before its switch is decided. The way back makes
+    # the same kinds of parts for the version that was serving, and after a switch the site itself runs on such a copy.
+    def makes_an_undecided_copy(self, web_address: str, action: Action, witness: Witness) -> bool:
+        if not isinstance(action, steps.CreateDataSetNetwork | steps.CreateDatabase) or not witness.generation:
+            return False
+        lane = self.read(Scope(lane=(action.product, action.lane), storage=False)).lane(action.product, action.lane)
+        copy = lane.data_set(action.data_set)
+        if copy is None or copy.copy_of is None or copy.generation != witness.generation:
+            return False
+        return self.gate(witness).verdict(web_address, witness.generation).verdict is Verdict.NONE
+
+    # Behind the back soon page Docker's no ends nothing: a copy refused is given up, as is one whose network or database
+    # server is refused three times, and any other step is tried again from a later reading until the lane is back. While
+    # the routes file sends visitors elsewhere, a refusal fails the request as any does.
+    def take_behind_back_soon(
+        self, web_address: str, action: Action, witness: Witness, *, with_logs: bool = False, refusals: int = 1
+    ) -> Event:
         try:
             return self.take(action, witness, behind_back_soon=not with_logs)
         except ContainerHostError as error:
@@ -2246,6 +2261,11 @@ class Lanes:
                 return steps.GiveUp(str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise
+            if self.makes_an_undecided_copy(web_address, action, witness):
+                if refusals == MOST_REFUSALS_OF_A_COPY:
+                    return steps.GiveUp(str(error))
+                time.sleep(SECONDS_BETWEEN_REFUSALS)
+                return self.take_behind_back_soon(web_address, action, witness, with_logs=with_logs, refusals=refusals + 1)
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
     def connect_live(self, lane: Lane | None, container: str, *, private: bool = False) -> str | None:

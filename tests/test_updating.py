@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import pytest
 from docker.errors import APIError
 
-from launchplane import control_handoff, refreshing, steps, updating
+from launchplane import act, control_handoff, refreshing, steps, updating
 from launchplane.act import (
     Cancelled,
     HostBackupWaiting,
@@ -265,6 +265,51 @@ def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(
     assert result.outcome is Outcome.CHECK_FAILED
     assert proxy.gate.verdict(result.web_address, GENERATION).verdict is Verdict.NONE
     assert proxy.loaded_to(result.web_address) == BACK_SOON
+
+
+@pytest.mark.parametrize("part", ["create_data_set_network", "create_database"])
+@pytest.mark.parametrize("answers", [True, False], ids=["Docker says no", "no answer"])
+def test_a_copy_refused_three_times_brings_the_old_version_back(monkeypatch: pytest.MonkeyPatch, part: str, answers: bool) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    mount_release_overlays(monkeypatch, proxy)
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    why = "The server has no room for another one."
+    refused = Mock(side_effect=ContainerHostRefused(why) if answers else ContainerHostError(why))
+    monkeypatch.setattr(proxy.host, part, refused)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    address = web_address_of(target.product, target.lane)
+    if not answers:
+        with pytest.raises(ContainerHostError, match=why):
+            lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+        assert (refused.call_count, proxy.loaded_to(address)) == (1, BACK_SOON), "It may have done what was asked."
+        return
+    result = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    assert (result.outcome, refused.call_count) == (Outcome.NOT_UPDATED, 3)
+    assert why in str(result.error)
+    assert (proxy.loaded_to(address), proxy.host.instances[web].state) == (web, InstanceState.RUNNING)
+
+
+@pytest.mark.parametrize("whose", ["the version that was serving", "another update", "a switched update"])
+def test_only_the_copy_of_an_undecided_update_is_given_up_on(monkeypatch: pytest.MonkeyPatch, whose: str) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    address, data = web_address_of(old.product, old.lane), next(iter(proxy.host.data_sets))
+    if whose != "the version that was serving":
+        made_by = GENERATION if whose == "a switched update" else LATER
+        copy = proxy.host.data_sets[data].model_copy(update={"data_set": "copy", "copy_of": data, "generation": made_by})
+        proxy.host.data_sets["copy"] = copy
+        data = "copy"
+    if whose == "a switched update":
+        monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.COMMITTED, web)))
+    lanes.begin_maintenance(old.product, old.lane)
+    refused = Mock(side_effect=ContainerHostRefused("No room."))
+    monkeypatch.setattr(proxy.host, "create_data_set_network", refused)
+    step = steps.CreateDataSetNetwork(old.product, old.lane, data, GENERATION)
+    with pytest.raises(Waiting, match="Launchplane will try again"):
+        lanes.take_behind_back_soon(address, step, first())
+    refused.assert_called_once()
 
 
 def test_a_hold_during_preparation_keeps_the_old_writer_running(live_release: LiveRelease) -> None:
@@ -2258,6 +2303,13 @@ def refuse_connections(host: PretendHost, _container: str) -> None:
             host.change_database(database.container, accepts_connections=False)
 
 
+def refuse_a_part_of_the_copy(monkeypatch: pytest.MonkeyPatch, host: PretendHost, how: str) -> None:
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    parts = {"its copy is refused a network": "create_data_set_network", "its copy is refused a database server": "create_database"}
+    if how in parts:
+        monkeypatch.setattr(host, parts[how], Mock(side_effect=ContainerHostRefused("No room.")))
+
+
 def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, removed: bool) -> None:
     answers = iter(['["orders","Order",{"amount":"Amount"}]', '["orders","",{"id":""}]'])
     read = host.run_in
@@ -2272,6 +2324,8 @@ def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, r
     "how",
     [
         "its update would erase saved values",
+        "its copy is refused a network",
+        "its copy is refused a database server",
         "its check fails after the merge",
         "its backup cannot be read",
         "it is cancelled after its backup could not be read",
@@ -2330,6 +2384,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
 
     proxy.while_checking = fail_after_the_merge
     losing_data = how == "its update would erase saved values"
+    refuse_a_part_of_the_copy(monkeypatch, proxy.host, how)
     report_order_fields(monkeypatch, proxy.host, removed=losing_data)
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
 
