@@ -20,6 +20,7 @@ from .decisions import Decision, Question, Turn, is_director_session, refuse_sec
 from .people import production_id, seat_scope
 from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
+from .session_markdown import formatted
 
 _logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
@@ -193,8 +194,10 @@ class SessionLine(models.Model):
     def _copy(self, event: Event) -> None:
         if event.type == "user_message":
             self._copy_what_was_typed(event)
-        elif text := event.assistant_message if event.type == "turn_complete" else event.message:
-            self._show(without_secrets(text))
+        elif event.type == "turn_complete" and event.assistant_message:
+            self._show_body(formatted(without_secrets(event.assistant_message)))
+        elif event.type != "turn_complete" and event.message:
+            self._show(without_secrets(event.message))
         if event.type == "notice":
             self["just_asked_id"] = False
         elif event.type == "turn_complete":
@@ -298,7 +301,9 @@ class SessionLine(models.Model):
         return Markup('<div>%s <a href="/odoo/%s/%s" target="_blank">%s</a></div>') % (told, path, question.ids[0], name)
 
     def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
-        body = before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after
+        self._show_body(before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after, is_new=is_new)
+
+    def _show_body(self, body: Markup, *, is_new: bool = True) -> None:
         # noinspection PyProtectedMember
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
 
