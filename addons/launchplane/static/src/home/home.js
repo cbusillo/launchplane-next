@@ -500,7 +500,24 @@ class HomeRows extends KanbanRenderer {
         }));
     }
 
+    // Open questions about no site have no row to show them.
+    get questionsAboutNoSite() {
+        const { total, by_product: bySite } = this.home.questions || { by_product: {} };
+        return (total || 0) - Object.values(bySite).reduce((sum, { count }) => sum + count, 0);
+    }
+
+    get needsYou() {
+        return this.rows().reduce((sum, { asks }) => sum + asks, this.questionsAboutNoSite);
+    }
+
+    openQuestions() {
+        return this.env.services.action.doAction("launchplane.action_needs_you");
+    }
+
     showMine() {
+        if (!this.home.onlyMine && this.needsYou && this.needsYou === this.questionsAboutNoSite) {
+            return this.openQuestions();
+        }
         this.home.onlyMine = !this.home.onlyMine;
         opened.clear();
         if (this.home.onlyMine) {

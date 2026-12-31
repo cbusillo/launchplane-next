@@ -3,7 +3,7 @@ import { advanceFrame, advanceTime, click, queryAll, queryAllAttributes, queryOn
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, mockService, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
 import "@launchplane/recovery/recovery";
 
@@ -585,6 +585,30 @@ test("Needs you opens only the sites that wait for you, and pressing it again br
     await settle();
     expect(order()).toEqual(["Slow", "Quick"]);
     expect(".o_form_view").toHaveCount(0);
+});
+
+test("questions about no site count under Needs you, and pressing it leads to them", async () => {
+    let bySite = {};
+    await openHome((data) => { data.questions = { total: 3, by_product: bySite }; });
+    const opens = [];
+    mockService("action", { doAction: (action) => opens.push(action) });
+    await settle();
+    expect("[aria-label=Overview] button").toHaveText(/3$/);
+    await click("[aria-label=Overview] button");
+    await settle();
+    expect(opens).toEqual(["launchplane.action_needs_you"]);
+    expect(order()).toHaveLength(2);
+    bySite = { 2: { count: 1, first: 7 } };
+    await settle(21);
+    expect("[aria-label=Overview] button").toHaveText(/3$/);
+    await click("[aria-label=Overview] button");
+    await settle();
+    expect(order()).toEqual(["Slow"]);
+    await click("button:contains(Questions)");
+    expect(opens).toHaveLength(2);
+    await click("[aria-label=Overview] button");
+    await settle();
+    expect(order()).toHaveLength(2);
 });
 
 test("a closed row reads no form, and one that can't be read says so and leaves the rest working", async () => {
