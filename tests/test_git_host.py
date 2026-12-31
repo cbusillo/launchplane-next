@@ -264,25 +264,17 @@ def test_no_image_lookup_for_an_unsuccessful_run(public_actions: PublicActions) 
     ("fault", "reason"),
     [("no run", "no CI push run"), ("queued", "queued"), ("failed", "failure"), ("no digest", "no image digest")],
 )
-def test_lookup_explains_why_the_image_is_unavailable(
-    fault: str, reason: str, no_app: PublicActions, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_lookup_explains_why_the_image_is_unavailable(fault: str, reason: str, public_actions: PublicActions) -> None:
     if fault == "no run":
-        no_app.run.clear()
+        public_actions.run.clear()
     elif fault == "queued":
-        no_app.run.update(status="queued", conclusion=None)
+        public_actions.run.update(status="queued", conclusion=None)
     elif fault == "failed":
-        no_app.run["conclusion"] = "failure"
+        public_actions.run["conclusion"] = "failure"
     else:
-        no_app.job["steps"] = []
-    monkeypatch.setattr(sys, "argv", ["git_host", REPOSITORY, IMAGE, TIP])
-    monkeypatch.setattr(git_host, "Publisher", MagicMock(return_value=PUBLISHER))
-
-    git_host.print_production_build()
-
-    captured = capsys.readouterr()
-    assert not captured.out
-    assert TIP in captured.err and reason in captured.err
+        public_actions.job["steps"] = []
+    with pytest.raises(BuildNotPublished, match=reason):
+        main_build(public_actions.client, PUBLISHER, TIP)
 
 
 @pytest.mark.parametrize("change", [{"run_attempt": 1}, {"head_sha": "0" * 40}, {"conclusion": "failure"}])

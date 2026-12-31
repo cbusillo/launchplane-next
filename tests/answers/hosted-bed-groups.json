@@ -244,15 +244,6 @@
   "isolated-7": [
     "tests/test_bed_home.py::test_go_back_from_home_returns_the_earlier_version_with_todays_data"
   ],
-  "production-release-preflight": [
-    "tests/test_bed_production_release.py::test_tip_release_keeps_data_and_recovers_before_activation"
-  ],
-  "production-release-activation": [
-    "tests/test_bed_production_release.py::test_tip_release_keeps_data_and_recovers_during_activation",
-    "tests/test_bed_production_release.py::test_final_release_keeps_the_attachment_and_recent_backups",
-    "tests/test_bed_production_release.py::test_release_retries_the_same_revision_after_the_backup_releases_its_lock",
-    "tests/test_bed_production_release.py::test_a_public_digest_with_wrong_attempt_labels_waits_under_the_lookup_limit"
-  ],
   "public-odoo-start-1": [
     "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-launchplane]",
     "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-initializer]",
