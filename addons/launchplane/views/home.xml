@@ -13,7 +13,6 @@
                             <summary>
                                 <div class="lp_home_grid row g-0 align-items-center p-2">
                                     <div class="lp_home_name col-md-3">
-                                        <span t-if="site and site.changed" class="lp_home_dot lp_home_changed bg-primary" role="img" t-att-title="site.changed" t-att-aria-label="site.changed"/>
                                         <a t-attf-href="/odoo/launchplane-home/launchplane-products/{{record.id.raw_value}}" class="h5 m-0 text-truncate" t-out="site ? site.name : record.display_name.value"/>
                                         <span t-if="site" class="small text-muted"><span class="lp_home_about" t-out="site.stage"/><span class="lp_home_about"><t t-out="site.about"/></span><span t-out="site.client"/></span>
                                     </div>
@@ -28,6 +27,7 @@
                                                 <span class="lp_home_reason" t-att-title="cell.why" t-out="cell.why"/>
                                                 <span class="lp_home_age text-muted" t-out="cell.age"/>
                                             </span>
+                                            <span t-if="cell.updated" class="lp_home_updated small text-muted" t-out="cell.updated"/>
                                             <svg t-if="cell.column === 'Live site' and site.week" t-attf-class="lp_home_week d-none d-md-block text-{{cell.tone === 'danger' ? 'danger' : ['healthy', 'warning', 'info'].includes(cell.tone) ? 'success' : 'secondary'}}" width="72" height="26" viewBox="0 0 72 26" role="img" t-att-aria-label="site.week.label">
                                                 <title t-out="site.week.label"/>
                                                 <path t-att-d="site.week.line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
