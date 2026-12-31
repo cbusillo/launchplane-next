@@ -188,7 +188,7 @@ def test_the_retired_control_command_cannot_start_a_separate_production_lookup(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def lookup() -> None:
-        pytest.fail("The retired selector contacted the git host without the timer's bed pass.")
+        pytest.fail("The retired selector contacted the git host without a bed pass.")
 
     monkeypatch.setattr("launchplane.git_host.public_reader", lookup)
     command = Path(__file__).resolve().parents[1] / "src/launchplane/control_release.py"
