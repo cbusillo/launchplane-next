@@ -46,7 +46,7 @@ def has_group(env: api.Environment, name: str) -> bool:
     return env.user.has_group(name)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
 
-# On a copy, an agent signs in with the Director's roles and can do what the Director can there.
+# On a copy, an agent signs in with the Director's roles and can do what the Director can there, except billing.
 def is_director(env: api.Environment) -> bool:
     if not has_group(env, "base.group_system") or not env.user["active"]:
         return False

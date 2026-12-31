@@ -7,7 +7,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 
-from odoo import api, models
+from odoo import api, fields, models
 from odoo.addons.authentik_sso.tests.fixtures.id_tokens import AuthentikSigner, application_claims
 from odoo.exceptions import AccessDenied, AccessError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -248,6 +248,30 @@ class TestClientSignin(TransactionCase):
             self.assertTrue(is_director(self.env(user=account.ids[0], su=False)))
         self.assertTrue(is_director(self.env(user=director.ids[0], su=False)))
         self.assertFalse(is_director(self.env(user=account.ids[0], su=False)))
+
+    def test_a_test_agent_gets_no_billing_role_of_the_directors(self) -> None:
+        self._production()
+        groups = self.env["res.groups"]
+        billing = groups.browse()
+        for name in signin.BILLING_ROLES:
+            role = self.env.ref(name, raise_if_not_found=False)
+            if not role:
+                module, _, label = name.partition(".")
+                role = groups.create([{"name": label}])
+                self.env["ir.model.data"].create([{"module": module, "name": label, "model": "res.groups", "res_id": role.ids[0]}])
+            billing |= role
+        manager = groups.create([{"name": "Billing manager", "implied_ids": [fields.Command.link(billing.ids[0])]}])
+        director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups="base.group_system"))  # pyright: ignore[reportUnknownArgumentType]
+        kept = director["group_ids"] | self.env.ref("launchplane.group_director")
+        director.write({"group_ids": [fields.Command.set((kept | billing | manager).ids)]})
+        parameters: Any = self.env["ir.config_parameter"]
+        parameters.set_int("launchplane.production_admin", director.ids[0])
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
+            self._signin(sub="agent", preferred_username="test-agent", groups=[signin.TEST_AGENTS])
+        account = self.env["res.users"].search([("login", "=", "test-agent")])
+        self.assertEqual(account["group_ids"], kept)
+        self.assertFalse(account["all_group_ids"] & (billing | manager))
+        self.assertEqual(director["group_ids"], kept | billing | manager)
 
     def test_production_refuses_another_provider_before_lookup(self) -> None:
         alternate = self.env["auth.oauth.provider"].create(

@@ -24,8 +24,10 @@ from .reports import ARCHIVED_TOO
 HOME = "/odoo/launchplane-home"
 # Where Odoo opens when nobody asked for a page.
 STARTS = (HOME, "/odoo", "/web")
-# The Authentik group whose account a copy lets in with the Director's roles, and production refuses.
+# The Authentik group whose account a copy lets in with the Director's roles except billing, and production refuses.
 TEST_AGENTS = "Launchplane Watch Viewers"
+# An agent's picture of a copy can end up on a public pull request, so it gets no role that opens billing papers.
+BILLING_ROLES = ("account.group_account_invoice", "account.group_account_readonly", "sales_team.group_sale_salesman")
 
 
 class SignInRequest(Protocol):
@@ -165,10 +167,14 @@ class Users(models.Model):
             return
         linked.write({"oauth_uid": False})
         linked.flush_recordset()
-        roles = {"group_ids": [fields.Command.set(director["group_ids"].ids)], "action_id": director["action_id"].id}
+        roles = {"group_ids": [fields.Command.set(self._roles_without_billing(director).ids)], "action_id": director["action_id"].id}
         users.create(identity | roles | {"name": claims["name"], "login": claims["preferred_username"]})
         # Left for later, the new account's picture would be saved as nobody, which fails.
         users.env.flush_all()
+
+    def _roles_without_billing(self, director: models.BaseModel) -> models.BaseModel:
+        billing = [role.ids[0] for name in BILLING_ROLES if (role := self.env.ref(name, raise_if_not_found=False))]
+        return director["group_ids"] - director["group_ids"].search([("all_implied_ids", "in", billing)])
 
     def _normalize_authentik_validation(self, validation: dict[str, Any]) -> dict[str, Any]:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast

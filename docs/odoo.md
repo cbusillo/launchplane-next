@@ -276,6 +276,10 @@ Launchplane is the product `launchplane`. Its Testing and previews are ordinary 
 
 **What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home shows every site as it was when the copy was taken, in its usual colors, and one line says when that was. Versions, Testing and daily backups come from the servers, so a copy leaves them out. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
 
+**Billing on a copy.** Agreements, invoices, payments and bank lines stay on Testing and in previews, so a new version is tried on real billing. The agent account there gets no Invoicing or Sales role, so a page it opens and pictures shows none of them. This prevents accidents. It is not a lock: the account is an administrator and could give itself the role. What Odoo shows without those roles, it still sees: a file kept on a contact, and a product's price or a payment plan's name to someone who looks them up. With developer mode on, Settings also lists bank account numbers and any billing email that is waiting or failed, with its amounts. Keep prices on the agreement's lines, and file statements on the invoice.
+
+An agent with root on a server can read the whole database there, on the live site and on every copy. No role in Odoo changes that.
+
 ## Known and not fixed
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
