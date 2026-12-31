@@ -54,7 +54,7 @@ jobs:
       - run: ./scripts/check-types
         if: matrix.group == 'serial' || matrix.group == 'types'
       - run: uv run playwright install chromium --only-shell
-        if: matrix.group == 'serial' || matrix.group == 'odoo-browser'
+        if: matrix.group == 'serial' || matrix.group == 'odoo-browser' || matrix.group == 'pytest'
       - run: uv run pytest --ignore=tests/test_bed_dns.py
         if: matrix.group == 'serial' || matrix.group == 'pytest'
       - name: Test the bed DNS wrapper
