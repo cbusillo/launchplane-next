@@ -2,7 +2,8 @@ import json
 import re
 import sys
 from ast import literal_eval
-from contextlib import AbstractContextManager, redirect_stdout
+from collections.abc import Generator
+from contextlib import AbstractContextManager, contextmanager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
@@ -33,6 +34,7 @@ from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
 from .. import decisions
+from ..brief import LIMITS, TEXTS
 from ..requests import records
 
 CHOICES: list[dict[str, str | bool]] = [
@@ -113,10 +115,18 @@ class TestDecisions(TransactionCase):
         asked = self.questions.create([self._question_values(), self._question_values(subject="Second?")])
         rings = self._rings()
         self.assertEqual(
-            [ring["options"]["data"] for ring in rings], [{"model": "launchplane.question", "res_id": asked.ids[0]}] * 2
+            [ring["options"]["data"] for ring in rings],
+            [{"model": "launchplane.question", "res_id": asked.ids[0], "waiting": 3}] * 2,
         )
         self.assertEqual(rings[0]["title"], "decisions-test-agent asks")
         self.assertEqual(rings[0]["options"]["body"], asked[0]["subject"])
+
+    def test_a_device_is_registered_only_for_the_person_it_rings(self) -> None:
+        endpoint = self._device()["endpoint"]
+        devices: Any = self.env["mail.push.device"]
+        self.assertTrue(devices.with_user(self.director).is_registered(endpoint))
+        self.assertFalse(devices.with_user(self.agent).is_registered(endpoint))
+        self.assertFalse(devices.with_user(self.director).is_registered(f"{endpoint}-new"))
 
     def test_a_question_launchplane_files_itself_rings_in_its_own_name(self) -> None:
         self._device()
@@ -137,6 +147,47 @@ class TestDecisions(TransactionCase):
         self.question.message_post(body="Here is more.", message_type="comment")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         self.question.withdraw("It settled itself.")
         self.assertEqual(self._rings(), [])
+
+    def _on_the_clock(self) -> list[int]:
+        director: Any = self.director.with_user(self.director)
+        # noinspection PyProtectedMember
+        groups = [group for group in director._get_activity_groups() if group["model"] == "launchplane.question"]
+        activities: Any = self.env["mail.activity"].browse([row for group in groups for row in group["activity_ids"]])
+        self.assertEqual(sum(group["total_count"] for group in groups), len(activities))
+        return sorted(activities.mapped("res_id"))
+
+    def test_the_directors_clock_counts_exactly_the_questions_that_wait_for_him(self) -> None:
+        self._device()
+        answered, withdrawn, talked = self.questions.create([self._question_values() for _ in range(3)])
+        first = self.question.ids[0]
+        self.assertEqual(self._on_the_clock(), [first, *answered.ids, *withdrawn.ids, *talked.ids])
+        self._press(answered, "action_choose", 0)
+        self.assertEqual(self._on_the_clock(), [first, *withdrawn.ids, *talked.ids])
+        withdrawn.withdraw("It settled itself.")
+        self._write(talked, "What does it cost?")
+        self.assertEqual(self._on_the_clock(), [first])
+        self._write(talked, "Nothing.", self.agent)
+        self.assertEqual(self._on_the_clock(), [first, *talked.ids])
+        self.assertEqual(self.env["mail.mail"].search_count([("model", "=", "launchplane.question")]), 0)
+
+    def test_an_answer_that_replaces_another_ones_decision_takes_that_question_off_the_clock(self) -> None:
+        self._device()
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        turn, _known = self._capture("Take the long one.")
+        self.decisions.create([{"question_id": self.question.ids[0], "reading": "The long one.", "turn_id": turn.id}])
+        self.assertEqual(self._on_the_clock(), self.question.ids)
+        newer = self._newer(older)
+        self._press_seen(newer, "action_choose", 0)
+        self.assertEqual(self._on_the_clock(), [])
+
+    def test_a_question_counts_at_once_though_it_is_already_tomorrow_for_the_seat(self) -> None:
+        self._device()
+        self.agent.write({"tz": "Etc/GMT-14"})
+        self.director.write({"tz": "Etc/GMT+12"})
+        ahead: Any = self.questions.with_context({"tz": "Etc/GMT-14"})  # pyright: ignore[reportUnknownMemberType]
+        asked = ahead.create(self._question_values())
+        self.assertIn(asked.ids[0], self._on_the_clock())
 
     def _user(self, role: str, *groups: str) -> models.BaseModel:
         login = f"decisions-test-{role}"
@@ -536,6 +587,12 @@ class TestDecisions(TransactionCase):
         described = self.questions.fields_get(["subject", "why", "choices", "senior", "you_do", "due", "checked"], ["help"])
         self.assertTrue(all(field["help"] for field in described.values()))
 
+    def test_a_seat_reads_every_limit_before_it_can_run_into_it(self) -> None:
+        described = self.questions.fields_get([*TEXTS, "choices"], ["help"])
+        for name, limit in LIMITS.items():
+            with self.subTest(name=name):
+                self.assertIn(str(limit), described[name if name in TEXTS else "choices"]["help"])
+
     def test_the_brief_puts_the_recommended_choice_first_and_hides_empty_parts(self) -> None:
         choices = [
             {"label": "Keep both", "outcome": "Both names stay."},
@@ -546,6 +603,37 @@ class TestDecisions(TransactionCase):
         self.assertLess(brief.index("Recommended: Use the short name."), brief.index("Other ways:"))
         self.assertNotIn("You do:", brief)
         self.assertNotIn("By when:", brief)
+
+    def test_addresses_in_a_question_are_links_and_its_words_stay_as_written(self) -> None:
+        site = "https://forms.example.test/new?a=1&b=2"
+        choices = [
+            {"label": "Post it", "outcome": f"It is at {site}.", "recommended": True, "reason": "Run `make post`."},
+            {"label": "Keep it", "outcome": "<b>Nothing</b> happens."},
+        ]
+        asked = self._question_values(
+            choices=choices, why="1. First\n2. Then", you_do=f"Open {site} and press [Send](https://send.example.test)."
+        )
+        question = self.questions.create(asked)
+        brief = etree.HTML(str(question["brief"]))
+        self.assertEqual(brief.xpath("//a/@href"), [site, site, "https://send.example.test"])
+        self.assertEqual(brief.xpath("//code/text()"), ["make post"])
+        self.assertIn("<b>Nothing</b> happens.", brief.xpath("string()"))
+        self.assertEqual(etree.HTML(str(question["reason"])).xpath("//text()"), ["1. First\n2. Then"])
+        buttons = etree.HTML(str(question["to_do"])).xpath("//a[contains(@class, 'btn')]")
+        self.assertEqual(
+            [(button.text, button.get("href")) for button in buttons],
+            [("Open forms.example.test", site), ("Send (send.example.test)", "https://send.example.test")],
+        )
+
+    def test_a_question_with_nothing_left_to_do_says_nothing_of_it(self) -> None:
+        self.assertFalse(self.question["to_do"])
+
+    def test_only_what_a_seat_writes_is_read_for_links(self) -> None:
+        self._write(self.question, "See https://mine.example.test and `this`.")
+        self._write(self.question, "See https://seats.example.test\nand `that`.", self.agent)
+        talk = etree.HTML(str(self.question.with_user(self.director)["conversation"]))
+        self.assertEqual(talk.xpath("//a/@href"), ["https://seats.example.test"])
+        self.assertEqual(talk.xpath("//code/text()"), ["that"])
 
     def test_a_button_answer_reads_back_through_the_seats_api(self) -> None:
         self.assertEqual(self._waiting_on(self.question), "you")
@@ -936,7 +1024,8 @@ class TestDecisions(TransactionCase):
 
 
 class TestAnswerRace(TransactionCase):
-    def test_a_withdrawal_that_started_before_an_answer_committed_is_retried(self) -> None:
+    @contextmanager
+    def _saved_question(self) -> Generator[tuple[sql_db.Connection, int, int, int]]:
         connection = sql_db.db_connect(self.env.cr.dbname)
         with connection.cursor() as cr:
             env = api.Environment(cr, api.SUPERUSER_ID, {"no_reset_password": True})
@@ -949,18 +1038,7 @@ class TestAnswerRace(TransactionCase):
             values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
             number = env["launchplane.question"].with_user(seat).create(values).ids[0]
         try:
-            with connection.cursor() as slow, connection.cursor() as quick:
-                late = records(api.Environment(slow, seat, {}), decisions.Question).browse(number)
-                self.assertEqual(late["waiting_on"], "you")
-                context = {"current_id": False, "reading_id": False}
-                question = records(api.Environment(quick, director, context), decisions.Question).browse(number)
-                with TestDecisions._session(director):  # pyright: ignore[reportPrivateUsage]
-                    question.action_choose(0)
-                quick.commit()
-                with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
-                    late.withdraw("Settled in chat.")
-                    late.env.flush_all()
-                slow.rollback()
+            yield connection, number, seat, director
         finally:
             with connection.cursor() as cr:
                 env = api.Environment(cr, api.SUPERUSER_ID, {})
@@ -970,6 +1048,38 @@ class TestAnswerRace(TransactionCase):
                 partners = users["partner_id"]
                 users.unlink()
                 partners.unlink()
+
+    def test_a_withdrawal_that_started_before_an_answer_committed_is_retried(self) -> None:
+        with (
+            self._saved_question() as (connection, number, seat, director),
+            connection.cursor() as slow,
+            connection.cursor() as quick,
+        ):
+            late = records(api.Environment(slow, seat, {}), decisions.Question).browse(number)
+            self.assertEqual(late["waiting_on"], "you")
+            context = {"current_id": False, "reading_id": False}
+            question = records(api.Environment(quick, director, context), decisions.Question).browse(number)
+            with TestDecisions._session(director):  # pyright: ignore[reportPrivateUsage]
+                question.action_choose(0)
+            quick.commit()
+            with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
+                late.withdraw("Settled in chat.")
+                late.env.flush_all()
+            slow.rollback()
+
+    def test_of_two_replies_at_the_same_moment_the_second_starts_again(self) -> None:
+        with (
+            self._saved_question() as (connection, number, seat, _director),
+            connection.cursor() as slow,
+            connection.cursor() as quick,
+        ):
+            first, second = (records(api.Environment(cr, seat, {}), decisions.Question).browse(number) for cr in (quick, slow))
+            self.assertEqual(second["waiting_on"], "you")
+            first.message_post(body="One.", message_type="comment")
+            quick.commit()
+            with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
+                second.message_post(body="Two.", message_type="comment")
+            slow.rollback()
 
 
 class TestSeatApi(HttpCase):

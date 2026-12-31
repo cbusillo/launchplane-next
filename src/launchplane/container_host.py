@@ -955,7 +955,8 @@ class ContainerHost:
         if LANE_NETWORK in options.networks:
             self.ensure_network(LANE_NETWORK, quiet=True)
         ready = options if use is None else on_data_set(options, use, login_on(use))
-        self.client.images.get(ready.image)
+        # The build was fetched before the site closed, and a site must not stay closed because its image has gone since.
+        self.images.ensure(ready.image, published=target is not None and target.published)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
             environment = mounted.environment | site_environment(mounted.labels[LANE_LABEL])
             made = self.create(replace(mounted, environment=environment))
@@ -1486,6 +1487,7 @@ class ContainerHost:
         options = self.instance_options(step.target, name, use, found.first_start_generation, "initializer")
         once = replace(options, networks={use.network: []}, command=list(step.command), restart=RUNS_ONCE)
         try:
+            self.images.ensure(step.target.build, published=step.target.published)
             writer = self.run_part(once, use, lambda on: self.logins.make(name, on, by), by)
         except AccessRulesMismatch:
             return None

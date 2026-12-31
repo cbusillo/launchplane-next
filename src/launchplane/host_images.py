@@ -5,18 +5,38 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Collection
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from threading import Event, Lock
 from typing import Final
 
 from docker import DockerClient
 from docker.auth import resolve_repository_name
 from docker.errors import ImageNotFound
 
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
+from launchplane.docker_answers import (
+    DOCKER_IMAGE_FETCH,
+    DOCKER_IMAGE_LIST,
+    ContainerHostError,
+    ContainerHostRefused,
+    attempting,
+    checked,
+    container_summaries,
+)
 from launchplane.host_secrets import HostSecrets
 from launchplane.pull import NOT_OFFERED
 from launchplane.secret_boundary import cleaned
 
 PULL_SECONDS: Final = 180.0
+# A step can fetch an image before anything on record names it.
+JUST_FETCHED: Final = timedelta(hours=1)
+# The images that may go, by server: None while the records are read, an event once Docker is asked. A request is on record
+# before its image is looked for, so the records show it or the look finds the image here. Then the look takes it back, or
+# waits for Docker when it is too late for that. A look for any other image never waits.
+LEAVING: Final[dict[tuple[str, str], Event | None]] = {}
+MARKING: Final = Lock()
+LONGEST_WAIT: Final = 10.0
 
 
 class ImageUnreachable(ContainerHostRefused):
@@ -37,12 +57,49 @@ class HostImages:
             secrets.note([self.login["password"]])
 
     def has_image(self, image: str) -> bool:
+        with MARKING:
+            going = LEAVING.get((self.address, image))
+            if going is None:
+                LEAVING.pop((self.address, image), None)
+        if going is not None:
+            going.wait(LONGEST_WAIT)
         with attempting(f"Looking up image {image}", self.address):
             try:
                 self.client.images.get(image)
             except ImageNotFound:
                 return False
         return True
+
+    def unused(self, repositories: Collection[str]) -> list[str]:
+        with attempting("Looking for images no container uses", self.address):
+            images = checked(DOCKER_IMAGE_LIST, self.client.api.images(), "image list")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            used = {each.image_id for each in container_summaries(self.client.api.containers(all=True))}  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        names = [name for image in images if image.id not in used for name in image.digests or ()]
+        return [name for name in names if name.partition("@")[0] in repositories]
+
+    def remove(self, image: str, is_needed: Callable[[], bool]) -> bool:
+        removed = False
+        with attempting(f"Removing image {image}", self.address), suppress(ImageNotFound):
+            found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
+            if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
+                return False
+            place, gone = (self.address, image), Event()
+            with MARKING:
+                LEAVING[place] = None
+            try:
+                if is_needed():
+                    return False
+                with MARKING:
+                    if place not in LEAVING:
+                        return False
+                    LEAVING[place] = gone
+                self.client.images.remove(image)
+                removed = True
+            finally:
+                with MARKING:
+                    LEAVING.pop(place, None)
+                gone.set()
+        return removed
 
     def ensure(self, image: str, *, published: bool = False) -> None:
         if self.has_image(image):

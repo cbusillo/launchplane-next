@@ -41,6 +41,7 @@
                 <field name="replaced_by_id" invisible="1"/>
                 <field name="choices" invisible="1"/>
                 <field name="withdrawn" invisible="1"/>
+                <field name="to_do" invisible="1"/>
                 <sheet>
                     <div class="lp_question">
                         <div class="lp_question_side">
@@ -106,5 +107,6 @@
         <field name="path">launchplane-answered</field>
         <field name="context">{"search_default_answered": True, "search_default_withdrawn": True}</field>
     </record>
+    <function model="launchplane.question" name="_match_activities"/>
     <menuitem id="menu_questions" name="Questions" parent="menu_launchplane" action="action_needs_you" groups="group_director" sequence="2"/>
 </odoo>

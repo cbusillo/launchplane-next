@@ -17,11 +17,12 @@ from launchplane.instance import is_test_copy
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
-from .brief import brief_html, brief_problems, choices_of, tidy, words_of
+from .brief import at_most, brief_html, brief_problems, choices_of, tidy, to_do_html, words_of
 from .controllers import RoutedRequest, bearer_get, json_response
 from .people import can_work_on, has_group, is_seat, production_id
 from .reports import product_named
 from .requests import records
+from .session_markdown import inline
 
 DIRECTOR = "launchplane.group_director"
 AGENT = "launchplane.group_agent"
@@ -200,7 +201,7 @@ SELECT q.id,
 """
 
 
-def _line(text: str, meta: str, kind: str, *, mine: bool) -> Markup:
+def _line(text: str | Markup, meta: str, kind: str, *, mine: bool) -> Markup:
     if kind != "comment":
         style = "white-space: pre-wrap; overflow-wrap: anywhere"
         return Markup('<div class="text-center text-muted small my-3" style="%s">%s\n%s</div>') % (style, text, meta)
@@ -236,29 +237,36 @@ def refuse_secrets(env: api.Environment, *texts: str) -> None:
 
 class Question(models.Model):
     _name = "launchplane.question"
-    _inherit = "mail.thread"
-    _description = "Question for the Director"
+    _inherit = ("mail.thread", "mail.activity.mixin")
+    _description = "Question"
     _rec_name = "subject"
     _mail_post_access = "read"
 
     subject = fields.Char(
-        "Question", required=True, help="The decision in one plain sentence. No commit, issue or question numbers."
+        "Question",
+        required=True,
+        help=f"The decision in one plain sentence. No commit, issue or question numbers. {at_most('subject')}",
     )
-    why = fields.Text("Why it matters", required=True, help="Two or three sentences on why this needs deciding.")
+    why = fields.Text("Why it matters", required=True, help=f"Two or three sentences on why this needs deciding. {at_most('why')}")
     choices = fields.Json(
         required=True,
         help='Two to four choices, each {"label": short button name, "outcome": what happens if he picks it, '
         'including any lasting cost, "recommended": true on exactly one, "reason": why, on the recommended one}. '
-        'With replaces_id, add "keeps": true to each choice that leaves the older decision as it is.',
+        'With replaces_id, add "keeps": true to each choice that leaves the older decision as it is. '
+        f"label: {at_most('label')} outcome: {at_most('outcome')} reason: {at_most('reason')}",
     )
     senior = fields.Text(
         "A senior developer would say",
         required=True,
-        help="The catch, the risk or what they would do differently. It must add something.",
+        help=f"The catch, the risk or what they would do differently. It must add something. {at_most('senior')}",
     )
-    you_do = fields.Text("You do", help="Only when there is more for him to do than answer.")
+    you_do = fields.Text(
+        "You do",
+        help="Only when there is more for him to do than answer. He sees it again under his answer, whichever he picks, "
+        f"so say which choice it goes with. {at_most('you_do')}",
+    )
     due = fields.Date("By when", help="Only when there is a real date.")
-    checked = fields.Char("What I checked", help="One line on what the seat checked. Links are allowed.")
+    checked = fields.Char("What I checked", help=f"One line on what the seat checked. Links are allowed. {at_most('checked')}")
     product_id = fields.Many2one("launchplane.product", ondelete="restrict", help="A seat can send the product's name.")
     step = fields.Char(
         help="Only when no product fits: a short name for the piece of work this belongs to. Send a product or a step, never both."
@@ -269,7 +277,8 @@ class Question(models.Model):
         help="Only when an answer here would replace a decision made under another question: its id from GET /decisions.",
     )
     replaces_why = fields.Text(
-        "What changed", help="With replaces_id: what changed since the older decision, and what replacing it costs."
+        "What changed",
+        help=f"With replaces_id: what changed since the older decision, and what replacing it costs. {at_most('replaces_why')}",
     )
     older_id = fields.Many2one("launchplane.decision", compute="_compute_older", ondelete="restrict")
     replaced_by_id = fields.Many2one("launchplane.decision", compute="_compute_older", ondelete="restrict")
@@ -285,6 +294,8 @@ class Question(models.Model):
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
     conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=f"{DIRECTOR},{AGENT}")
     brief = fields.Html(compute="_compute_brief", sanitize=False)
+    reason = fields.Html("Why, with its links", compute="_compute_brief", sanitize=False)
+    to_do = fields.Html("What is left to do", compute="_compute_brief", sanitize=False)
     source = fields.Char(compute="_compute_source")
     mine = fields.Boolean(compute="_compute_mine", search="_search_mine", help="Whether the seat that reads this asked it.")
 
@@ -400,6 +411,8 @@ class Question(models.Model):
         for question in self:
             parts = [str(question[name] or "") for name in ("why", "senior", "you_do")]
             choices = choices_of(question["choices"])
+            question.reason = inline(parts[0])
+            question.to_do = to_do_html(parts[2]) if parts[2] else False
             question.brief = brief_html(
                 parts[0], choices, parts[1], parts[2], question["due"] or None, str(question["checked"] or "")
             )
@@ -434,7 +447,8 @@ class Question(models.Model):
             who = str(message["author_id"]["name"]) if is_seat(self.env) or not mine else self.env._("You")  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyStringConversionWithoutDunderMethod
             when = format_datetime(self.env, message["date"], tz=str(self.env.tz), dt_format="MMM d, h:mm a")
-            lines.append(_line(text, f"{who} · {when}", message["message_type"], mine=mine))
+            is_from_seat = not mine and message["message_type"] == "comment"
+            lines.append(_line(inline(text) if is_from_seat else text, f"{who} · {when}", message["message_type"], mine=mine))
         return lines
 
     @api.model_create_multi
@@ -457,6 +471,7 @@ class Question(models.Model):
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         questions = super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+        questions._match_activities()  # pyright: ignore[reportPrivateUsage]
         questions._refresh_the_chat()  # pyright: ignore[reportPrivateUsage]
         questions._ring()  # pyright: ignore[reportPrivateUsage]
         return questions
@@ -475,6 +490,9 @@ class Question(models.Model):
         self.env.cr.execute("UPDATE mail_push_device SET write_date = write_date WHERE id = %s", (devices.ids[0],))  # pyright: ignore[reportUnknownMemberType]
         first = asked[0]
         first.rang_at = now
+        clock: Any = director.with_user(director)
+        # noinspection PyProtectedMember
+        waiting = sum(group["total_count"] for group in clock._get_activity_groups())
         asker = "Launchplane" if first.create_uid.id == api.SUPERUSER_ID else first.create_uid.name
         # noinspection PyProtectedMember
         payload = first._web_push_truncate_payload(
@@ -483,14 +501,33 @@ class Question(models.Model):
                 "options": {
                     "body": first.subject,
                     "icon": "/launchplane/app/icon-192.png",
-                    "data": {"model": "launchplane.question", "res_id": first.id},
+                    "silent": True,
+                    "data": {"model": "launchplane.question", "res_id": first.id, "waiting": waiting},
                 },
             }
         )
-        waiting = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
-        self.env["mail.push"].sudo().create(waiting)
+        pushes = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
+        self.env["mail.push"].sudo().create(pushes)
         sender: Any = self.env.ref("mail.ir_cron_web_push_notification").sudo()
         sender._trigger()
+
+    # Every question that waits for the Director is an activity of his, so Odoo's clock counts it on every page.
+    @api.model
+    def _match_activities(self) -> None:
+        # Of two changes to one question at the same moment, the second starts again and sees the first one's activity.
+        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = ANY(%s)", (self.ids,))  # pyright: ignore[reportUnknownMemberType]
+        director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin")).exists()
+        waiting: Any = self.sudo().search([("waiting_on", "=", "you")]) if director else self.sudo().browse()
+        kept: Any = self.env["mail.activity"].sudo().search([("res_model", "=", "launchplane.question"), ("automated", "=", True)])
+        right = [("user_id", "=", director.id), ("res_id", "in", waiting.ids)]
+        current = kept.filtered_domain(right)
+        (kept - current).unlink()
+        missing = waiting.browse(set(waiting.ids) - set(current.mapped("res_id")))
+        # His own day: late in the evening it's already tomorrow for a seat, and the clock leaves out tomorrow.
+        today = fields.Date.context_today(director.with_context(tz=director.tz)) if director else None  # pyright: ignore[reportUnknownMemberType]
+        missing.with_context(mail_activity_quick_update=True).activity_schedule(
+            "mail.mail_activity_data_todo", today, user_id=director.id
+        )
 
     def _check_replaces(self, number: object) -> None:
         decisions = records(self.env, Decision).sudo()
@@ -548,6 +585,7 @@ class Question(models.Model):
         post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         # noinspection PyUnnecessaryCast
         message = cast(models.BaseModel, post(**kwargs))
+        self._match_activities()
         self._refresh_the_chat()
         return message
 
@@ -605,6 +643,7 @@ class Question(models.Model):
         # noinspection PyProtectedMember
         message = self._log(self.env._("Withdrawn: %s", text))  # pyright: ignore[reportUnknownMemberType]
         self.sudo().write({"withdrawn": text, "withdrawn_message_id": message})
+        self._match_activities()
         return True
 
     def _notify_thread(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, object]]:
@@ -736,6 +775,7 @@ class Decision(models.Model):
             message = question._log(line)  # pyright: ignore[reportPrivateUsage]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
+            question._match_activities()  # pyright: ignore[reportPrivateUsage]
         return rows
 
     def _question_read(self, values: dict[str, Any]) -> Question:
@@ -787,9 +827,12 @@ class Decision(models.Model):
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
-            return proposal
-        values |= {"message_id": answered, "turn_id": typed and typed.id}
-        return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
+            decision = proposal
+        else:
+            values |= {"message_id": answered, "turn_id": typed and typed.id, "question_id": question.ids[0]}
+            decision = super(Decision, self.sudo().with_context({})).create(values)  # pyright: ignore[reportUnknownMemberType]
+        question._match_activities()  # pyright: ignore[reportPrivateUsage]
+        return decision
 
     # The latest answer to another question that replaced this decision. Changing that answer to one that keeps this
     # decision puts it back in force.
@@ -852,7 +895,7 @@ def older_note(question: Question) -> Markup | bool:
     if not older or (question["withdrawn"] and not answer):
         return False
     asked = Markup("“%s”, your answer of %s to “%s”") % (older["reading"], _day(older), older["question_id"]["subject"])
-    changed = Markup("<strong>What changed:</strong> %s") % question["replaces_why"]
+    changed = Markup("<strong>What changed:</strong> %s") % inline(str(question["replaces_why"] or ""))
     if answer and not question["reading_id"]:
         if answer["overturned_id"]:
             return _note(Markup("<strong>This replaced</strong> %s") % asked, changed)
@@ -860,7 +903,7 @@ def older_note(question: Question) -> Markup | bool:
     lines = [Markup("<strong>This would replace</strong> %s") % asked]
     if words := older["turn_id"]["text"]:
         lines.append(Markup("<strong>Your words then:</strong> %s") % words)
-    lines.append(Markup("<strong>Why it was asked:</strong> %s") % older["question_id"]["why"])
+    lines.append(Markup("<strong>Why it was asked:</strong> %s") % inline(str(older["question_id"]["why"])))
     lines.append(changed)
     if reading := question["reading_id"]:
         lines.append(
