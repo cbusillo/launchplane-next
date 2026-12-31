@@ -16,6 +16,9 @@
         }
     }
 
+    // In dark mode the theme would paint the open app in its own blue.
+    .mk_apps_sidebar_panel .mk_apps_sidebar .mk_apps_sidebar_menu > li.active > a { background: var(--lp-brand); }
+
     @media screen {
         .o_list_view .o_content > .o_list_renderer,
         .o_form_view .o_form_sheet,
