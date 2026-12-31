@@ -1,6 +1,7 @@
 import sys
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -166,19 +167,21 @@ note("job finished")
 """
 
 
-def ended_at(container: str) -> tuple[str, str]:
+def ended_at(container: str) -> tuple[str, datetime]:
     code, at = on_scratch(f"docker inspect --format '{{{{.State.ExitCode}}}} {{{{.State.FinishedAt}}}}' {container}").split()
-    return code, at
+    return code, datetime.fromisoformat(at)
 
 
 @pytest.fixture
 def ledger_with_a_job() -> Iterator[LaneView]:
     retire_lane_and_its_data(LANE)
     describe_bed_product(PRODUCT, DESCRIPTION | {"background_service": {"command": ["python", "-c", JOB]}})
-    move(BUILD_A)
-    yield lane_view()
-    retire_lane_and_its_data(LANE)
-    describe_bed_product(PRODUCT, DESCRIPTION)
+    try:
+        move(BUILD_A)
+        yield lane_view()
+        retire_lane_and_its_data(LANE)
+    finally:
+        describe_bed_product(PRODUCT, DESCRIPTION)
 
 
 def test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_before_its_web_part_stops(
