@@ -20,6 +20,8 @@ from pydantic import TypeAdapter, ValidationError
 from launchplane.archive_files import ArchiveFiles
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name, tar_of
+from launchplane.host_images import HostImages
+from launchplane.host_secrets import HostSecrets
 from launchplane.instance import DataSet, data_volume_name, is_generation
 from launchplane.overlay_copy import MOUNT_OPTIONS, FolderRead, Overlay
 from launchplane.sizing import HEADROOM_PERCENT
@@ -54,6 +56,7 @@ ODOO_COPY_VOLUME_COUNT: Final = 2
 @contextmanager
 def storage_helper(
     client: docker.DockerClient,
+    address: str,
     command: list[str],
     directory: PurePosixPath,
     *,
@@ -64,6 +67,7 @@ def storage_helper(
     mounts = [Mount(str(directory), str(directory), type="bind", read_only=reading)]
     if overlay_view:
         mounts.append(Mount("/release-view", overlay_view, type="volume", read_only=True, no_copy=True))
+    HostImages(client, address, HostSecrets()).ensure(OVERLAY_IMAGE)
     helper = client.containers.create(
         OVERLAY_IMAGE,
         command,
@@ -97,7 +101,7 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
             labels[SCRUB_PATH] = f"{root}/{destination if verb == 'restore-preview' else source}"
     with (
         attempting(f"Running {args[0]} on the delegated storage", address),
-        storage_helper(client, command, directory, reading=args[1] in READS, labels=labels, overlay_view=view) as helper,
+        storage_helper(client, address, command, directory, reading=args[1] in READS, labels=labels, overlay_view=view) as helper,
     ):
         return complete_storage_command(helper, args[0])
 
@@ -123,7 +127,7 @@ def receive_on(client: docker.DockerClient, address: str, folder: PurePosixPath,
     command = ["python3", "-c", script, "check-restored-files", str(folder.parent.parent), folder.parent.name, "record"]
     with (
         attempting("Restoring the checked PBS data set", address),
-        storage_helper(client, command, folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
+        storage_helper(client, address, command, folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
     ):
         if not helper.put_archive(str(folder), archive.stream()):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not confirm extraction of the checked data set."

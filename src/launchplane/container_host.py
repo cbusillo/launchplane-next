@@ -1017,6 +1017,9 @@ class ContainerHost:
     def prepare_build(self, target: LaneBuild) -> None:
         try:
             self.images.ensure(target.build, published=target.published)
+            # The move needs these once the old version has stopped, when a slow download would keep the site closed.
+            for image in (*([OVERLAY_IMAGE] if self.storage else []), TRAEFIK_IMAGE):
+                self.images.ensure(image)
         except ImageUnreachable as error:
             raise ContainerHostError(str(error)) from None
         if target.run.files == BOT_STATE:
@@ -1207,6 +1210,7 @@ class ContainerHost:
             reader.remove()
 
     def run_on_bot_state(self, volume: str, command: list[str]) -> int:
+        self.images.ensure(TRAEFIK_IMAGE)
         with attempting(f"Preparing the bot state {volume}", self.address):
             helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
@@ -1734,13 +1738,11 @@ class ContainerHost:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
                 holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
-                if holds_parent and path == DATA and container.image == OVERLAY_IMAGE:
-                    scopes = container.labels.get(STORAGE_PATHS)
-                    if scopes:
-                        holds_parent = any(
-                            directory.is_relative_to(scope) or scope.is_relative_to(directory)
-                            for scope in map(PurePosixPath, scopes.split(":"))
-                        )
+                if holds_parent and path == DATA and (scopes := container.labels.get(STORAGE_PATHS)):
+                    holds_parent = any(
+                        directory.is_relative_to(scope) or scope.is_relative_to(directory)
+                        for scope in map(PurePosixPath, scopes.split(":"))
+                    )
                 if mount.name in volumes or path.is_relative_to(directory) or holds_parent:
                     raise ContainerHostRefused(
                         f"{container.name} holds a mount on data set {data_set}; its storage is still in use."
@@ -1885,9 +1887,8 @@ class ContainerHost:
         filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
         with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
             for helper in self.client.containers.list(all=True, filters=filters):
-                if helper.attrs.get("Config", {}).get("Image") == OVERLAY_IMAGE:
-                    with suppress(NotFound):
-                        helper.remove(force=True)
+                with suppress(NotFound):
+                    helper.remove(force=True)
 
     def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
         from launchplane.odoo import SCRUB_FILES
