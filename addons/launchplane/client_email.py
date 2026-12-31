@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from os import environ
@@ -16,19 +17,24 @@ from .release_start import is_unchanged
 from .requests import records
 from .reviews import ReleaseReview, uses_standing_acceptance, was_emailed
 
-# This key sends the release email and nothing else. Launchplane has no mail server, so Odoo's other mail stays off.
+# This key sends the release email and nothing else. Launchplane has no mail server, so Odoo's other mail stays off. Each
+# kind of email has its own key file beside this one, so putting one there never starts another kind.
 MAIL_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/resend-key")
 RESEND: Final = {"smtp_server": "smtp.resend.com", "smtp_port": 587, "smtp_user": "resend", "smtp_encryption": "starttls_strict"}
 _logger = logging.getLogger(__name__)
 
 
-def read_mail_key() -> str:
+# An addon with a kind of its own adds its sender here.
+OTHER_SENDERS: Final[list[Callable[[Registry, Event], None]]] = []
+
+
+def read_mail_key(file: Path | None = None) -> str:
     try:
-        return MAIL_KEY_FILE.read_text().strip()
+        return (file or MAIL_KEY_FILE).read_text().strip()
     except FileNotFoundError:
         return ""
     except OSError, UnicodeError:
-        _logger.warning("Could not read the key for release emails.")
+        _logger.warning("Could not read a key for sending emails.")
         return ""
 
 
@@ -37,22 +43,30 @@ def is_due(review: ReleaseReview) -> bool:
     return asked and review["client_id"] == review["product_id"]["client_id"] and not was_emailed(review)
 
 
-def send_release_email(review: ReleaseReview, address: str, key: str) -> None:
-    env = review.env
-    shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
-    body = env["ir.qweb"]._render("launchplane.release_email", shown)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+def is_private_check() -> bool:
+    return environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
+
+
+def hand_to_resend(env: api.Environment, address: str, subject: str, body: str, key: str, **more: Any) -> None:  # noqa: ANN401 Odoo's own options
     sender = env.company["email_formatted"]
     if not sender:
         problem = "Launchplane's company has no email address to send from."
         raise ValueError(problem)
     server = cast(Any, env["ir.mail_server"])
-    subject = f"New version ready for {review['product_id'].display_name}"
-    message = server._build_email__(sender, [address], subject, body, subtype="html")
+    message = server._build_email__(sender, [address], subject, body, subtype="html", **more)
     server.send_email(message, smtp_password=key, **RESEND)
 
 
+def send_release_email(review: ReleaseReview, address: str, key: str) -> None:
+    env = review.env
+    shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
+    body = env["ir.qweb"]._render("launchplane.release_email", shown)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+    subject = f"New version ready for {review['product_id'].display_name}"
+    hand_to_resend(env, address, subject, str(body), key)  # pyright: ignore[reportUnknownArgumentType]
+
+
 def send_waiting_emails(registry: Registry, stopped: Event) -> None:
-    if environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (key := read_mail_key()):
+    if is_private_check() or not (key := read_mail_key()):
         return
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})

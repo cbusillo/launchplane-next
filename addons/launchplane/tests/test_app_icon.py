@@ -2,10 +2,13 @@ import os
 import re
 import struct
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import file_path
+from odoo.tools.binary import BinaryBytes
+from odoo.tools.image import image_data_uri
 from requests import Response
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -53,6 +56,16 @@ class TestAppIcon(HttpCase):
         self.assertIn(ours, worker)
         for replaced in re.findall(r"^(\w+) = ", ours, re.MULTILINE):
             self.assertRegex(worker, rf"(?m)^(async )?function {replaced}\(")
+
+    def test_screens_show_our_logo_and_papers_show_the_companys(self) -> None:
+        company = self.env.ref("base.main_company")
+        company["logo"] = BinaryBytes(Path(file_path("web/static/img/logo.png")).read_bytes())
+        ours = self._get("/launchplane/app/icon-192.png").content
+        for address in ("/web/binary/company_logo", f"/logo.png?company={company.id}"):
+            self.assertEqual(self._get(address).content, ours, address)
+        pages: Any = self.env["ir.qweb"]
+        header = pages._render("web.external_layout_standard", {"company": company, "o": company})
+        self.assertIn(image_data_uri(company["logo"]), str(header))
 
     def test_a_copy_never_looks_like_the_live_site(self) -> None:
         seen: set[tuple[str, bytes]] = set()
