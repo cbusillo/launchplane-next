@@ -1818,7 +1818,7 @@ class TestHome(TransactionCase):
         records(self.env, LaneRegistration).create({"product_id": outside.id, "name": "testing"})
         working = self._move(products["rolling-out"], stands="working")
         answer.requests.append(requests.with_history(working))
-        original = self._move(products["failed-update"])
+        original = self._move(products["failed-update"], ended_at=now.replace(tzinfo=None))
         failed = self._move(products["failed-update"], stands="failed", release_original="failed-update-web")
         self._move(products["failed-update"], stands="cancelled")
         for name, product in products.items():
@@ -1883,7 +1883,8 @@ class TestHome(TransactionCase):
         card = rows["testing-first"]["production"]
         self.assertEqual((card["label"], card["url"]), ("Healthy", outside.public_address))
         self.assertEqual(rows["failed-update"]["production"]["label"], "Release failed")
-        self.assertIn(original["site_title"], rows["failed-update"]["production"]["serving"])
+        self.assertEqual(rows["failed-update"]["production"]["updated"], home.updated_line(original, now.replace(tzinfo=UTC)))
+        self.assertTrue(rows["failed-update"]["production"]["updated"], "The version still up says when it went live.")
         self.assertNotIn(original.display_name, str(rows))
         self.assertEqual(rows["failed-update"]["production"]["url"], public_lane_url(web_address_of("failed-update", "production")))
         self.assertEqual(rows["failed-update"]["production"]["request"]["id"], failed.id)

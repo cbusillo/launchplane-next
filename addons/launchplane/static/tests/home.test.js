@@ -1,10 +1,9 @@
 import { expect, mockDate, test } from "@odoo/hoot";
 import { advanceFrame, advanceTime, click, queryAll, queryAllAttributes, queryOne, waitFor, waitForNone, waitUntil } from "@odoo/hoot-dom";
-import { waitUntilSubscribe } from "@bus/../tests/bus_test_helpers";
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
 import { registry } from "@web/core/registry";
 import { patch } from "@web/core/utils/patch";
-import { defineModels, fields, MockServer, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
+import { defineModels, fields, models, mountWithCleanup, onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/home/home";
 import "@launchplane/recovery/recovery";
 
@@ -675,7 +674,7 @@ test("a release the form tells about is not told twice, and what else waits lead
     await click(`${siteRow("Quick")} summary`);
     await click(`${siteRow("Slow")} summary`);
     await settle();
-    expect(`${siteRow("Quick")} .o_form_view .lead .lp_home_fact`).toHaveText(/Update failed · It didn't start/);
+    expect(`${siteRow("Quick")} .o_form_view .lead .lp_home_fact`).toHaveText(/Update failed · Still up · It didn't start/);
     expect(`${siteRow("Slow")} .o_form_view .lead .lp_home_fact`).toHaveText(/A question waits for you/);
     expect(`${siteRow("Slow")} .o_form_view`).not.toHaveText(/Update failed/);
     await click(`${siteRow("Quick")} summary`);

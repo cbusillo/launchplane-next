@@ -396,9 +396,9 @@ def notified_outcomes(row: PublicCheck) -> set[str]:
 
 # Names the version that runs, not the step back or key change that put it there.
 def serving_name(move: MoveRequest) -> str:
-    from .recovery import first_release
+    from .recovery import day_and_time, version_source, went_live
 
-    return str(first_release(move)["site_title"])
+    return day_and_time(went_live(version_source(move)))[1]
 
 
 def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
@@ -952,6 +952,20 @@ def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
     }
 
 
+# Whoever reads this got it from Launchplane, and no server answers for it.
+def own_live_card(product: Product, card: dict[str, Any]) -> dict[str, Any]:
+    if product.name != CONTROL_PRODUCT or is_test_copy() or card["label"] not in ("", CHECKING):
+        return card
+    now = datetime.now(UTC)
+    running = records(product.env, MoveRequest).search(
+        [("product_id", "=", product.ids[0]), ("lane", "=", "production"), ("work", "=", Work.MOVE.value), ("stands", "=", "done")],
+        order="ended_at desc",
+        limit=1,
+    )
+    seen = now.isoformat()
+    return card | {"label": Outcome.HEALTHY.value, "checked": seen, "observed": seen, "updated": updated_line(running, now)}
+
+
 def product_row(
     product: Product,
     observed: Observed,
@@ -987,9 +1001,10 @@ def product_row(
             else lane_surface(check, unread, move, lane_data, failed)
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
-        cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
-        if name == "production" and product.production_use == LIVE:
-            cards[name]["updated"] = updated_line(serving, datetime.now(UTC)) if serving else ""
+        if serving and check and check.serving and name == "testing":
+            cards[name]["serving"] = serving_name(serving)
+        if serving and name == "production" and product.production_use == LIVE:
+            cards[name]["updated"] = updated_line(serving, datetime.now(UTC))
 
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
@@ -1011,16 +1026,7 @@ def product_row(
     if production["label"] == Outcome.DOWN and public and check_surface(public).label == Outcome.DOWN and public.previous_observed:
         # When it went down says more than when it was last looked at.
         production |= {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
-    if product.name == CONTROL_PRODUCT and not is_test_copy() and production["label"] in ("", CHECKING):
-        # Whoever reads this got it from there, and no server answers for it.
-        now = datetime.now(UTC)
-        running = fallback.search(
-            [("product_id", "=", product_id), ("lane", "=", "production"), ("work", "=", Work.MOVE.value), ("stands", "=", "done")],
-            order="ended_at desc",
-            limit=1,
-        )
-        production |= {"label": Outcome.HEALTHY.value, "checked": now.isoformat(), "observed": now.isoformat()}
-        production["updated"] = updated_line(running, now)
+    production = own_live_card(product, production)
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING

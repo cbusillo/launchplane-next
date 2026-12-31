@@ -121,7 +121,8 @@ seat = env["res.users"].create({
     "group_ids": [Command.set([env.ref("launchplane.group_agent").id])],
 })
 now = datetime.now().replace(microsecond=0)
-preview = env["launchplane.lane.registration"].create({"product_id": products[2].id, "name": "preview-12"})
+runs(products[2], "preview-12")
+preview = env["launchplane.lane.registration"].search([("product_id", "=", products[2].id), ("name", "=", "preview-12")])
 ring = env["launchplane.assistant.ring"].create({"lane_id": preview.id, "rung_at": now, "looked_at": now})
 env["launchplane.assistant.wait"].create({
     "ring_id": ring.id, "chat": 4, "message": 40, "who": "Pat Example", "since": now - timedelta(minutes=8),

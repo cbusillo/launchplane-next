@@ -397,7 +397,7 @@ class HomeRows extends KanbanRenderer {
         const reason = stale ? `Checked ${this.ago(value["observed"])}` : value.reason;
         const off = ["Not live", "Paused"].includes(label);
         const old = label === "Healthy" && !(value["observed"] && this.age(value["observed"]) < MINUTE);
-        const serving = value.serving && (column === "Testing" ? value.serving : label === "Release failed" && `Still up on ${value.serving}`);
+        const said = { Preview: value.name, Testing: value.serving, [LIVE]: label === "Release failed" && "Still up" }[column];
         return {
             ...value,
             column,
@@ -406,7 +406,7 @@ class HomeRows extends KanbanRenderer {
             tone: tone && (old || this.home.failed) ? (chip ? "secondary" : "idle") : tone,
             chip,
             off,
-            what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text),
+            what: said || (reason || chip || off ? "" : text),
             why: reason === text ? "" : reason,
             age: value.checked && !stale && !off ? this.checked(value, label) : "",
         };
@@ -424,15 +424,11 @@ class HomeRows extends KanbanRenderer {
         const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
         // A copy knows which previews there were, not how they are. Elsewhere one without a state has no build yet.
         const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview")).filter(({ label }) => label || this.home.copied);
-        const first = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-        const trouble = ["danger", "warning"].includes(first.tone) || first.label === "Unknown";
-        const preview = previews.length > 1 && !trouble ? { ...first, chip: false, off: false, what: `${previews.length} previews`, why: "", age: "" } : first;
+        const trouble = previews.filter((cell) => rank(cell) < 2 || cell.label === "Unknown");
+        const first = previews.length ? worst(trouble.length ? trouble : previews) : this.cell(row.preview, "Preview");
+        const preview = previews.length > 1 && !trouble.length ? { ...first, chip: false, off: false, what: `${previews.length} previews`, why: "", age: "" } : first;
         const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(this.ownBackup(row.id) || { ...row, ...row.production }) } : row.production;
         const production = this.cell(live, LIVE);
-        if (production.label === "Release failed") {
-            // "Still up on Dec 26" already says it.
-            production.updated = "";
-        }
         const testing = this.cell(row.testing, "Testing");
         for (const cell of row.moved === false ? [preview, testing] : []) {
             cell.what ||= cell.label ? "" : "Not moved";

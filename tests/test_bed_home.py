@@ -107,7 +107,7 @@ def go_back(site: Site, page: Page) -> None:
     expect(window.get_by_text("Today's data stays.")).to_be_visible(timeout=60_000)
     window.get_by_role("button", name="Go back").click()
     back = begun(site, {update})
-    said = watch(lambda: finished(back), 400) | watch(lambda: is_up() and "first version" in running(), 120)
+    said = watch(lambda: finished(back), 400) | watch(lambda: is_up() and "Went back" in running(), 120)
     assert not [line for line in said if "No earlier version" in line], said
     assert request_ended(back)["stands"] == "done"
     assert site.answers == SAYS[OLD]

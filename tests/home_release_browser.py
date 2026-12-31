@@ -46,7 +46,7 @@ failed = env["launchplane.request"].create(request | {
 })
 env["launchplane.lane.registration"].create({"product_id": product.id, "name": key[1], "host_id": host.id})
 env.cr.commit()
-details = {"serving": serving["site_title"], "failed": failed.id, "product": product.id}
+details = {"failed": failed.id, "product": product.id}
 """
 
 
@@ -70,7 +70,8 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         expect(row.locator(".lp_home_cell").first).to_be_in_viewport()
         reason = row.locator(".o_form_view .lp_home_fact").filter(has_text=REASON).get_by_role("link")
         expect(row.get_by_text("Update failed", exact=True)).to_be_visible()
-        expect(row.get_by_text(f"Still up on {fixture['serving']}")).to_be_visible()
+        expect(row.get_by_text("Still up")).to_be_visible()
+        expect(row.get_by_text("Updated ", exact=False).first).to_be_visible()
         row.locator("summary").click()
         expect(row.locator(".o_form_view .lp_home_fact").get_by_text("Needs", exact=False).first).to_be_visible()
         expect(reason).to_have_attribute("href", f"/odoo/launchplane-requests/{fixture['failed']}")
