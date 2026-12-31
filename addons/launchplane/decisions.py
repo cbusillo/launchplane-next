@@ -504,10 +504,11 @@ class Question(models.Model):
         self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = ANY(%s)", (self.ids,))  # pyright: ignore[reportUnknownMemberType]
         director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin")).exists()
         waiting: Any = self.sudo().search([("waiting_on", "=", "you")]) if director else self.sudo().browse()
-        kept: Any = self.env["mail.activity"].sudo().search([("res_model", "=", self._name), ("automated", "=", True)])
-        current = kept.filtered(lambda activity: activity.user_id == director and activity.res_id in waiting.ids)
+        kept: Any = self.env["mail.activity"].sudo().search([("res_model", "=", "launchplane.question"), ("automated", "=", True)])
+        right = [("user_id", "=", director.id), ("res_id", "in", waiting.ids)]
+        current = kept.filtered_domain(right)
         (kept - current).unlink()
-        missing = waiting.filtered(lambda question: question.id not in current.mapped("res_id"))
+        missing = waiting.browse(set(waiting.ids) - set(current.mapped("res_id")))
         # His own day: late in the evening it's already tomorrow for a seat, and the clock leaves out tomorrow.
         today = fields.Date.context_today(director.with_context(tz=director.tz)) if director else None  # pyright: ignore[reportUnknownMemberType]
         missing.with_context(mail_activity_quick_update=True).activity_schedule(

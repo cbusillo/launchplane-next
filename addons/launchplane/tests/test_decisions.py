@@ -2,7 +2,7 @@ import json
 import re
 import sys
 from ast import literal_eval
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -20,7 +20,6 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
-from freezegun import freeze_time
 from lxml import etree
 from markupsafe import Markup
 from odoo import api, fields, models, sql_db
@@ -145,7 +144,7 @@ class TestDecisions(TransactionCase):
         director: Any = self.director.with_user(self.director)
         # noinspection PyProtectedMember
         groups = [group for group in director._get_activity_groups() if group["model"] == "launchplane.question"]
-        activities = self.env["mail.activity"].browse([row for group in groups for row in group["activity_ids"]])
+        activities: Any = self.env["mail.activity"].browse([row for group in groups for row in group["activity_ids"]])
         self.assertEqual(sum(group["total_count"] for group in groups), len(activities))
         return sorted(activities.mapped("res_id"))
 
@@ -174,12 +173,13 @@ class TestDecisions(TransactionCase):
         self._press_seen(newer, "action_choose", 0)
         self.assertEqual(self._on_the_clock(), [])
 
-    def test_a_question_asked_late_in_the_directors_evening_counts_the_same_evening(self) -> None:
+    def test_a_question_counts_at_once_though_it_is_already_tomorrow_for_the_seat(self) -> None:
         self._device()
-        self.director.write({"tz": "America/New_York"})
-        with freeze_time("2027-01-05 03:00:00"):
-            asked = self.questions.create(self._question_values())
-            self.assertIn(asked.ids[0], self._on_the_clock())
+        self.agent.write({"tz": "Etc/GMT-14"})
+        self.director.write({"tz": "Etc/GMT+12"})
+        ahead: Any = self.questions.with_context({"tz": "Etc/GMT-14"})  # pyright: ignore[reportUnknownMemberType]
+        asked = ahead.create(self._question_values())
+        self.assertIn(asked.ids[0], self._on_the_clock())
 
     def _user(self, role: str, *groups: str) -> models.BaseModel:
         login = f"decisions-test-{role}"
@@ -980,7 +980,7 @@ class TestDecisions(TransactionCase):
 
 class TestAnswerRace(TransactionCase):
     @contextmanager
-    def _saved_question(self) -> Iterator[tuple[sql_db.Connection, int, int, int]]:
+    def _saved_question(self) -> Generator[tuple[sql_db.Connection, int, int, int]]:
         connection = sql_db.db_connect(self.env.cr.dbname)
         with connection.cursor() as cr:
             env = api.Environment(cr, api.SUPERUSER_ID, {"no_reset_password": True})
