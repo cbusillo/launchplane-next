@@ -1,13 +1,14 @@
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, cast
 
 from odoo import api, fields, models
 from odoo.addons.launchplane.people import production_id
 from odoo.tools import format_date
 
 from .billing import WEEKS
+from .emails import context_of
 
-REMINDER = "mail.mail_activity_data_todo"
+REMINDER = "launchplane_billing.send_invoice"
 
 
 # A week belongs to the month its Monday is in.
@@ -23,14 +24,16 @@ def is_monthly(move: models.BaseModel) -> bool:
 class WeeklyLine(models.Model):
     _inherit = "account.move.line"
 
-    launchplane_weeks = fields.Char(string="Weeks", compute="_compute_launchplane_weeks", store=True, readonly=False, copy=False)
+    launchplane_weeks = fields.Char(string="Weeks", compute="_compute_launchplane_weeks")
 
-    @api.depends("product_uom_id", "quantity", "move_id.invoice_date")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends("product_uom_id", "quantity", "move_id.invoice_date", "move_id.move_type")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_launchplane_weeks(self) -> None:
         for line in self:
             line["launchplane_weeks"] = False
             month = line["move_id"]["invoice_date"]
-            if month and line["product_uom_id"] == self.env.ref(WEEKS):
+            # A credit note's own date says nothing about the weeks it takes back.
+            invoiced = line["move_id"]["move_type"] == "out_invoice"
+            if month and invoiced and line["product_uom_id"] == self.env.ref(WEEKS):
                 *others, last = [str(day.day) for day in mondays_in(month)]
                 dates = f"Weeks of {month:%B} {', '.join(others)} and {last}"
                 some = f"{line['quantity']:g} week{'' if line['quantity'] == 1 else 's'} in {month:%B}"
@@ -43,15 +46,18 @@ class MonthlyInvoice(models.Model):
     auto_post = fields.Selection(string="Repeat", help="Confirming this invoice makes the next draft.")
     auto_post_until = fields.Date(string="Repeat until", help="No draft is made for a later date.")
 
-    # A Client can read an invoice once it's confirmed, so only a person confirms one. Odoo's nightly job calls this.
-    def _autopost_draft_entries(self, batch_size: int = 100) -> None:
-        return
+    # A Client can read an invoice once it's confirmed, so only a person confirms one. Odoo's jobs still post other entries.
+    def _post(self, soft: bool = True) -> models.BaseModel:
+        by_a_job = "cron_id" in context_of(self)
+        ready = self.filtered(lambda move: not (by_a_job and move["move_type"] in ("out_invoice", "out_refund")))
+        odoo: Any = super(MonthlyInvoice, ready)
+        return cast(models.BaseModel, odoo._post(soft))
 
     def _get_alerts(self) -> dict[str, Any]:
         odoo: Any = super()
         alerts: dict[str, Any] = odoo._get_alerts()
         for name in ("account_auto_post_at_date", "account_auto_post_on_period"):
-            if name in alerts:
+            if name in alerts and self["move_type"] in ("out_invoice", "out_refund"):
                 day = format_date(self.env, self["date"])
                 alerts[name]["message"] = f"You can confirm this from {day}. Nothing confirms it by itself."
         return alerts
@@ -60,7 +66,8 @@ class MonthlyInvoice(models.Model):
     def _copy_recurring_entries(self) -> None:
         last = self.filtered(
             lambda move: (
-                not move["auto_post_origin_id"]
+                not is_monthly(move)
+                or not move["auto_post_origin_id"]
                 or not self.search_count(
                     [("auto_post_origin_id", "=", move["auto_post_origin_id"].id), ("date", ">", move["date"])], limit=1
                 )

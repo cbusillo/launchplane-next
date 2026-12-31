@@ -199,12 +199,32 @@ class TestMonthlyInvoices(BillingCase):
         march = self._next(january)
         self.assertEqual((self._clock(director), march.activity_ids.date_deadline), (1, date(2027, 3, 31)))
 
-    def test_nothing_confirms_an_invoice_by_itself(self) -> None:
-        january = self._invoice()
+    def test_odoos_nightly_job_confirms_other_entries_and_never_an_invoice(self) -> None:
+        january, credit = self._invoice(), self._invoice(move_type="out_refund", auto_post="at_date")
+        accounts = self.env["account.account"].search([("account_type", "=", "asset_current")], limit=1)
+        both = [Command.create({"account_id": accounts.id, "debit": debit, "credit": 5 - debit}) for debit in (5, 0)]
+        entry = self.env["account.move"].create(
+            [{"move_type": "entry", "date": date(2027, 1, 31), "auto_post": "at_date", "line_ids": both}]
+        )
         self.env.ref("account.ir_cron_auto_post_draft_entry").method_direct_trigger()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        self.assertEqual(january.state, "draft")
+        self.assertEqual((january.state, credit.state, entry["state"]), ("draft", "draft", "posted"))
         (alert,) = january._get_alerts().values()
         self.assertIn("Nothing confirms it by itself", alert["message"])
+
+    def test_sending_ends_only_our_own_reminder(self) -> None:
+        director = self._with_a_director()
+        january = self._invoice()
+        january.action_post()
+        february = self._next(january)
+        february.activity_schedule("mail.mail_activity_data_todo", date(2027, 2, 28), "Ask about the shop", user_id=director.id)
+        february.button_cancel()
+        self.assertEqual(february.activity_ids.mapped("summary"), ["Ask about the shop"])
+
+    def test_a_credit_note_names_no_weeks(self) -> None:
+        january = self._invoice()
+        january.action_post()
+        credit = january._reverse_moves([{"invoice_date": date(2027, 2, 1)}])
+        self.assertEqual((credit.invoice_line_ids.quantity, credit.invoice_line_ids.launchplane_weeks), (4, False))
 
     def test_a_repeat_stops_when_it_is_turned_off(self) -> None:
         january = self._invoice()
