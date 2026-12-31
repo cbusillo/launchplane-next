@@ -391,6 +391,15 @@ class TestTypedAnswers(SessionLineCase):
         self.assertIsNone(self._next())
         self.assertEqual((self._answers_to(paint), self._ticked()), (["Yes"], words))
 
+    def test_a_line_the_client_says_nobody_typed_answers_nothing_and_leaves_the_question_asked(self) -> None:
+        paint = self._asks("Paint it?")
+        self._hears("turn_complete", assistant_message=f"Q{paint}: Shall I paint it?")
+        for prompt in (f"Q{paint} yes", "yes"):
+            self._hears("user_message", message=prompt, typed_by="unknown")
+        self.assertEqual(self._answers_to(paint), [None])
+        self._hears("user_message", message="yes", typed_by="human")
+        self.assertEqual(self._answers_to(paint), ["Yes"])
+
     def test_nothing_typed_in_an_agents_own_trial_settles_anything(self) -> None:
         paint = self._asks("Paint it?")
         self._hears("session_end")

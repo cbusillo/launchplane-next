@@ -209,7 +209,9 @@ class SessionLine(models.Model):
         text = event.message or ""
         if not text.strip() or text.lstrip().startswith(FROM_ANOTHER_SESSION):
             return
-        told = self._settle_what_was_typed(text)
+        # A client that says who wrote a line can also say that nobody typed it. Then it answers nothing.
+        is_a_persons = event.typed_by in (None, "human")
+        told = self._settle_what_was_typed(text) if is_a_persons else NOTHING
         if self._is_the_directors_own(event):
             # noinspection PyProtectedMember
             self["chat_id"]._post_what_was_typed(self, without_secrets(text))
@@ -219,7 +221,8 @@ class SessionLine(models.Model):
             # noinspection PyProtectedMember
             body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
             self._show(without_secrets(text), before=body, after=told, is_new=False)
-        self["just_asked_id"] = False
+        if is_a_persons:
+            self["just_asked_id"] = False
 
     # Notices, scheduled prompts and messages from other sessions start a turn like a typed line does. Only what the harness
     # recorded as a person's gets his name. Everything else, a kind nobody knows yet included, stays the seat's.
