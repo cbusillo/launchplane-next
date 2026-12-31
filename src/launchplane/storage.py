@@ -50,7 +50,7 @@ FOLDER_READS: Final = TypeAdapter(list[FolderRead])
 SHARED_FILES: Final = TypeAdapter(dict[str, list[str]])
 ODOO_COPY_VOLUME_COUNT: Final = 2
 # A helper answers through its log. A size limit set on the host would drop the start of a long answer.
-WHOLE_ANSWER: Final = LogConfig(type=LogConfig.types.JSON, config={"max-size": "-1"})
+WHOLE_ANSWER: Final = LogConfig(type=LogConfig.types.JSON, config={"max-size": "1g"})
 
 
 @contextmanager
@@ -128,7 +128,7 @@ def receive_on(
     command = ["python3", "-c", script, "check-restored-files", str(folder.parent.parent), folder.parent.name, "record"]
     with (
         attempting("Restoring the checked PBS data set", address),
-        storage_helper(client, command, folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
+        storage_helper(client, command, folder.parent, labels={SCRUB_PATH: str(folder.parent)}) as helper,
     ):
         if not helper.put_archive(str(folder), archive.stream()):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not confirm extraction of the checked data set."

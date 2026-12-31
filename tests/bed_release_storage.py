@@ -201,6 +201,8 @@ def refresh_again(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, s
         assert not restored, "A backup that stopped half way was restored."
         receive(host, guest, action, payload, serving)
         assert stored_names(host, action.data_set) == sorted(map(stored, (KEPT, NEW)))
+        written = f"stat -c %Y /{stored(KEPT)}"
+        assert in_pair(host, action.data_set, written) == in_pair(host, serving, written), "The unchanged file was written again."
     finally:
         host.discard_restores(facts.product, "testing", action.generation)
 

@@ -504,6 +504,7 @@ def prepare_restore(folder: Path, owner: str, generation: str) -> None:
             pending.rename(folder)
     incoming = folder / "incoming"
     overlay_path(incoming)
+    remove(folder / "shared")
     remove(incoming)
     incoming.mkdir(mode=0o700)
 
@@ -567,8 +568,8 @@ def check_restored_files(folder: Path) -> None:
     for name, saved in restored["placed"].items():
         path = folder / "plain" / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        os.link(folder / "shared" / saved, path)
-    remove(folder / "shared")
+        os.link(folder.parent / "shared" / saved, path)
+    remove(folder.parent / "shared")
     check_file_contents(folder / "plain", ((name, (kind, value)) for name, (kind, value) in restored["files"].items()))
     manifest.unlink()
 
@@ -595,7 +596,7 @@ def share_folder(saved: Path, target: Path) -> list[tuple[str, Path]]:
 def share_saved_files(source: Path, folder: Path, owner: str) -> dict[str, list[str]]:
     require_owner(source, owner)
     require_owner(folder, owner)
-    saved, staged = source / "preview" / "plain", folder / "incoming" / "shared"
+    saved, staged = source / "preview" / "plain", folder / "shared"
     folders = sorted((saved / "files" / "filestore").glob("*/[0-9a-f][0-9a-f]"))
     shared: dict[str, list[str]] = {}
     with ThreadPoolExecutor(SHARING_AT_ONCE) as copies:

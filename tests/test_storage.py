@@ -20,6 +20,7 @@ from launchplane.archive_files import ArchiveFiles
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.guest_backup import GuestArchiveDamaged
 from launchplane.odoo import SCRUB_FILES
 from launchplane.steps import CloneDataSet, RestoreDataSet
 
@@ -398,7 +399,7 @@ def test_a_shared_file_changed_before_the_restore_finishes_stops_it(
 ) -> None:
     live, _ = live_and_saved
     changed = store_file(live, b"unchanged " * 60_000)
-    staged = Path(copy_storage.root) / "target" / "incoming" / "shared"
+    staged = Path(copy_storage.root) / "target" / "shared"
     executor = receiving(copy_storage, monkeypatch, lambda _: break_copy(staged / changed, fault))
     executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
     shared = executor.share_saved_files("serving", "target", "shop/testing")
@@ -432,14 +433,30 @@ def test_a_hard_link_to_a_shared_file_is_restored(
     assert (Path(executor.root) / "target" / "plain" / "files" / "zz-linked").read_bytes() == linked.read_bytes()
 
 
-def test_a_saved_copy_that_cannot_be_used_never_stops_the_refresh() -> None:
-    storage = MagicMock()
-    storage.share_saved_files.side_effect = ContainerHostRefused("The saved files could not be read.")
+@pytest.mark.parametrize("refused", ["share_saved_files", "restore"])
+def test_a_refresh_that_cannot_share_starts_over_with_the_whole_backup(refused: str) -> None:
+    storage, guest = MagicMock(), MagicMock()
+    storage.share_saved_files.return_value = {"saved": "0:0:644"}
+    getattr(storage, refused).side_effect = [ContainerHostRefused("No space left on the server."), None]
     host = ContainerHost(MagicMock(), "scratch")
     host.storage = storage
     restore = RestoreDataSet(PRODUCTION, "shop", "testing", "target", GENERATION, scrub_odoo_files=True)
-    assert host.share_saved_files(restore, "serving") == {}
+    host.restore_production(restore, guest, "serving")
     storage.prepare_restore.assert_called_once_with(PRODUCTION, "testing", "target", GENERATION)
+    archive = guest.restore_data.return_value.__enter__.return_value
+    assert storage.restore.call_args.args == (PRODUCTION, "testing", "target", archive)
+
+
+def test_a_damaged_backup_is_not_read_twice() -> None:
+    storage, guest = MagicMock(), MagicMock()
+    storage.restore.side_effect = GuestArchiveDamaged("The backed-up data set ends early.")
+    guest.restore_data.return_value.__exit__.return_value = False
+    host = ContainerHost(MagicMock(), "scratch")
+    host.storage = storage
+    restore = RestoreDataSet(PRODUCTION, "shop", "testing", "target", GENERATION, scrub_odoo_files=True)
+    with pytest.raises(GuestArchiveDamaged):
+        host.restore_production(restore, guest, "serving")
+    storage.restore.assert_called_once()
 
 
 @pytest.mark.parametrize("layout", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])

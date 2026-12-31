@@ -1804,9 +1804,7 @@ class ContainerHost:
             elif restore.snapshot.facts.lane == "production":
                 if guest is None:
                     raise ContainerHostRefused("The restore needs the production LXC's existing PBS connection.")
-                shared = self.share_saved_files(restore, sharing) if sharing and restore.snapshot.facts.files else {}
-                with guest.restore_data(restore.snapshot) as archive:
-                    storage.restore(restore.snapshot, restore.lane, restore.data_set, archive, shared)
+                self.restore_production(restore, guest, sharing if restore.snapshot.facts.files else None)
             else:
                 storage.restore(restore.snapshot, restore.lane, restore.data_set, None)
             if restore.scrub_odoo_files and restore.snapshot.facts.files:
@@ -1817,14 +1815,18 @@ class ContainerHost:
             self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
             raise
 
-    # Sharing only saves room. The backup holds every file, so a saved copy that cannot be used must not stop its replacement.
-    def share_saved_files(self, restore: RestoreDataSet, source: str) -> dict[str, str]:
-        storage = self.lane_storage()
-        try:
-            return storage.share_saved_files(source, restore.data_set, f"{restore.product}/{restore.lane}")
-        except ContainerHostRefused:
-            storage.prepare_restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
-            return {}
+    # Sharing only saves room. The backup holds every file, so whatever sharing runs into must not stop the restore.
+    def restore_production(self, restore: RestoreDataSet, guest: GuestBackup, sharing: str | None) -> None:
+        storage, snapshot, lane, name = self.lane_storage(), restore.snapshot, restore.lane, restore.data_set
+        if sharing is not None:
+            try:
+                shared = storage.share_saved_files(sharing, name, f"{restore.product}/{lane}")
+                with guest.restore_data(snapshot) as archive:
+                    return storage.restore(snapshot, lane, name, archive, shared)
+            except ContainerHostRefused:
+                storage.prepare_restore(snapshot, lane, name, restore.generation)
+        with guest.restore_data(snapshot) as archive:
+            storage.restore(snapshot, lane, name, archive)
 
     @staticmethod
     def check_restore_source(restore: RestoreDataSet, has_legacy_stream: bool) -> None:
