@@ -276,6 +276,14 @@ Launchplane is the product `launchplane`. Its Testing and previews are ordinary 
 
 **What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home shows every site as it was when the copy was taken, in its usual colors, and one line says when that was. Versions, Testing and daily backups come from the servers, so a copy leaves them out. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
 
+## Billing
+
+The Director bills Clients with Odoo's own Sales and Invoicing. They install with Launchplane.
+
+**A Client signs in to see a paper.** Odoo's emails lead to the sign-in and then to that agreement or invoice, also on a Client's first visit. Only the Client it is addressed to can open or sign it ([Chris, December 31, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8255061920)). A link that is passed on opens nothing for anyone else. The email itself still shows the amount, and an invoice email carries the PDF. A Client finds the rest at `/my/quotes`, `/my/orders` and `/my/invoices`. A Client needs their sign-in before they can sign a first agreement: they must be recorded on a product and be in the `Launchplane Clients` group.
+
+**Where to put things.** File a statement on the invoice, as a PDF. A Client can't open plain text or a zip file sent in an invoice's messages. Every Client can look up the names of all payment plans, so keep names and amounts out of them.
+
 ## Known and not fixed
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.

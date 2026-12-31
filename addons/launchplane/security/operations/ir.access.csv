@@ -44,3 +44,11 @@ access_client_questions,Client reads what they are asked,launchplane.client.ques
 access_admin_urgent_questions,Administrator reads an urgent fix they are asked about,launchplane.client.question,base.group_system,r,"[('client_id', '=', user.partner_id.id), ('kind', '=', 'urgent')]"
 access_client_answers,Client answers a question,launchplane.client.answer,launchplane.group_client,cru,"[('create_uid', '=', user.id)]"
 access_admin_answers,Administrator answers an urgent fix,launchplane.client.answer,base.group_system,cru,"[('create_uid', '=', user.id)]"
+access_client_agreements,Client reads own agreements,sale.order,launchplane.group_client,r,"[('partner_id', 'child_of', [user.partner_id.commercial_partner_id.id])]"
+access_client_agreement_lines,Client reads own agreement lines,sale.order.line,launchplane.group_client,r,"[('order_id', 'access', 'read')]"
+access_client_invoices,Client reads own invoices,account.move,launchplane.group_client,r,"[('state', 'not in', ('cancel', 'draft')), ('move_type', 'in', ('out_invoice', 'out_refund')), ('partner_id', 'child_of', [user.partner_id.commercial_partner_id.id])]"
+access_client_invoice_lines,Client reads own invoice lines,account.move.line,launchplane.group_client,r,"[('move_id', 'access', 'read')]"
+access_client_billing_files,Client opens files on own billing papers,ir.attachment,launchplane.group_client,r,"[('res_field', '=', False), ('res_model', 'in', ('sale.order', 'account.move')), ('res_access_read', '=', True)]"
+access_client_payment_terms,Client reads payment plan names,account.payment.term,launchplane.group_client,r,
+access_client_currencies,Client reads currencies,res.currency,launchplane.group_client,r,
+access_client_countries,Client reads countries,res.country,launchplane.group_client,r,
