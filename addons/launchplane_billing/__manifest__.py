@@ -12,6 +12,7 @@
         "security/ir.access.csv",
         "data/billing.xml",
         "data/weeks.xml",
+        "views/agreement.xml",
         "views/emails.xml",
         "views/weeks.xml",
     ],

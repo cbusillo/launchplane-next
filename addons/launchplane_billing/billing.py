@@ -4,8 +4,9 @@ from odoo import api, fields, http, models
 from odoo.addons.launchplane.client import client_address, is_client
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
-from odoo.tools import config
+from odoo.tools import config, format_amount  # pyright: ignore[reportUnknownVariableType]
 
+WEEKS = "launchplane_billing.uom_weeks"
 BILLING_PAPERS = ("sale.order", "account.move")
 BILLING_ROLES = "sales_team.group_sale_salesman,account.group_account_invoice"
 SENT = [("is_internal", "=", False), ("subtype_id", "!=", False), ("subtype_id.internal", "=", False)]
@@ -55,6 +56,25 @@ class Agreement(models.Model):
 
     margin = fields.Monetary(groups=BILLING_ROLES)
     margin_percent = fields.Float(groups=BILLING_ROLES)
+    launchplane_price = fields.Char(compute="_compute_launchplane_price")
+
+    # The total of an agreement for weekly work is one week, which reads as the whole price.
+    @api.depends("currency_id", "order_line.price_total", "order_line.product_uom_id", "order_line.product_uom_qty")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_launchplane_price(self) -> None:
+        for order in self:
+            lines = order["order_line"].filtered_domain([("product_uom_qty", "!=", 0)])
+            weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
+            once = sum((lines - weekly).mapped("price_total"))
+            prices = [format_amount(self.env, once, order["currency_id"])] if once or not weekly else []
+            if weekly:
+                week = sum(line["price_total"] / line["product_uom_qty"] for line in weekly)
+                prices.append(f"{format_amount(self.env, week, order['currency_id'])} a week, billed once a month")
+            order["launchplane_price"] = " once, and ".join(prices)
+
+    def _find_mail_template(self) -> models.BaseModel:
+        if self["state"] == "sale":
+            return cast(models.BaseModel, super()._find_mail_template())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return self.env.ref("launchplane_billing.agreement_email_text")
 
     def action_quotation_send(self) -> dict[str, Any]:
         require_a_reader(self)

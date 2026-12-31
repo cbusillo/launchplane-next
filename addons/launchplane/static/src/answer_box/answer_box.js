@@ -1,4 +1,4 @@
-import { Component, onWillDestroy, proxy, t, useProps } from "@odoo/owl";
+import { Component, markup, onWillDestroy, proxy, signal, t, useProps } from "@odoo/owl";
 import { isMobileOS } from "@web/core/browser/feature_detection";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
@@ -23,6 +23,7 @@ export function isPhone() {
 // without storing a status, and it saves the record before a button runs, which the Director cannot do.
 export class AnswerBox extends Component {
     static template = "launchplane.AnswerBox";
+    toDoRef = signal.ref();
     props = useProps({ ...standardWidgetProps, part: t.string() });
 
     setup() {
@@ -124,19 +125,25 @@ export class AnswerBox extends Component {
         this.state.newest[resId] = await this.newestMessage(resId);
     }
 
+    get toDo() {
+        return !this.data.replaced_by_id && this.data.to_do && markup(String(this.data.to_do));
+    }
+
     get choices() {
         const choices = (this.data.choices || []).map((choice, position) => ({ ...choice, position }));
         return choices.sort((first, second) => Number(second.recommended === true) - Number(first.recommended === true));
     }
 
-    choose(method, kwargs = {}) {
+    async choose(method, kwargs = {}) {
         const context = {
             current_id: this.data.current_id?.id || false,
             reading_id: this.data.reading_id?.id || false,
             older_id: this.data.older_id?.id || false,
             changing: this.changing,
         };
-        return this.run(method, { ...kwargs, context });
+        await this.run(method, { ...kwargs, context });
+        await new Promise(requestAnimationFrame);
+        this.toDoRef()?.scrollIntoView({ block: "nearest" });
     }
 
     async send() {

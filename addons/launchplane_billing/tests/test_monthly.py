@@ -4,7 +4,7 @@ from typing import Any
 from freezegun import freeze_time  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.fields import Command
 
-from ..monthly import WEEKS
+from ..billing import WEEKS
 from .cases import BillingCase
 
 

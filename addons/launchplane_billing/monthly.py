@@ -4,7 +4,7 @@ from typing import Any
 from odoo import api, fields, models
 from odoo.tools import format_date
 
-WEEKS = "launchplane_billing.uom_weeks"
+from .billing import WEEKS
 
 
 # A week belongs to the month its Monday is in.
