@@ -160,8 +160,10 @@ def whose_turn(
     answered: int | None,
     withdrawn: int | None,
     replaced: bool = False,
+    retracted: int | None = None,
 ) -> Turns:
-    director, reply, reading = director or 0, reply or 0, reading or 0
+    # A retracted answer asks him again, as a new reading does.
+    director, reply, reading = director or 0, reply or 0, max(reading or 0, retracted or 0)
     if replaced:
         # He can't confirm a reading here any more, but the seat did respond.
         reply, reading = max(reply, reading), 0
@@ -177,8 +179,8 @@ def whose_turn(
     return Turns("you", max(reply, reading), director)
 
 
-# Message ids order the conversation: a decision and a seat's reading each log a line. The last column says whether the
-# answer to another question replaces this one.
+# Message ids order the conversation: a decision and a seat's reading each log a line. The last columns say
+# whether the answer to another question replaces this one, and when he last retracted an answer.
 LATEST_MESSAGES = """
 SELECT q.id,
        (SELECT max(m.id) FROM mail_message m
@@ -193,8 +195,9 @@ SELECT q.id,
        EXISTS (
            SELECT FROM launchplane_decision older
              JOIN launchplane_decision newer ON newer.overturned_id = older.id AND newer.state = 'decided'
-            WHERE older.question_id = q.id AND NOT EXISTS (
-                SELECT FROM launchplane_decision later WHERE later.predecessor_id = newer.id AND later.state = 'decided'))
+            WHERE older.question_id = q.id AND older.state = 'decided' AND NOT EXISTS (
+                SELECT FROM launchplane_decision later WHERE later.predecessor_id = newer.id AND later.state = 'decided')),
+       (SELECT max(d.retracted_message_id) FROM launchplane_decision d WHERE d.question_id = q.id)
   FROM launchplane_question q
   JOIN res_users u ON u.id = q.create_uid
  WHERE %s IS NULL OR q.id = ANY(%s)
@@ -334,7 +337,7 @@ class Question(models.Model):
         query = SQL(LATEST_MESSAGES, ids, ids)
         # noinspection PyUnnecessaryCast
         rows = cast(
-            list[tuple[int, int | None, int | None, int | None, int | None, int | None, bool]],
+            list[tuple[int, int | None, int | None, int | None, int | None, int | None, bool, int | None]],
             self.env.execute_query(query),  # pyright: ignore[reportUnknownMemberType]
         )
         return {row[0]: whose_turn(*row[1:]) for row in rows}
@@ -547,7 +550,7 @@ class Question(models.Model):
         decisions = records(self.env, Decision).sudo()
         older = decisions.browse(number if type(number) is int else []).exists()
         product = older["question_id"]["product_id"]
-        if older["state"] != "decided" or (product and not can_work_on(self.env, product.id)):
+        if older["state"] not in ("decided", "retracted") or (product and not can_work_on(self.env, product.id)):
             # noinspection PyProtectedMember
             raise AccessError(self.env._("This account cannot access the requested Launchplane record."))  # pyright: ignore[reportUnknownMemberType]
         if older not in decisions._in_force():  # pyright: ignore[reportPrivateUsage]
@@ -727,12 +730,25 @@ class Question(models.Model):
         if not reading:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
-        records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=bool(reading["replaces"]))  # pyright: ignore[reportPrivateUsage]
+        replaces = bool(reading["replaces"]) or not self["older_id"]
+        records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=replaces)  # pyright: ignore[reportPrivateUsage]
         self._tell_the_session(str(reading.reading))
         return True
 
     def action_write_back(self, text: object) -> bool:
         self.message_post(body=text, message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
+        return True
+
+    def action_retract(self) -> bool:
+        self._lock_for_answer()
+        if not (answer := self["current_id"]):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+        reading = str(answer["reading"])
+        records(self.env, Decision)._retract(self)  # pyright: ignore[reportPrivateUsage]
+        # noinspection PyProtectedMember
+        told = self.env._("I take back “%s”. Don't act on it. If you already have, tell me what you did.", reading)  # pyright: ignore[reportUnknownMemberType]
+        self._tell_the_session(told)
         return True
 
     def action_not_quite(self) -> bool:
@@ -750,7 +766,12 @@ class Decision(models.Model):
     question_id = fields.Many2one("launchplane.question", required=True, ondelete="restrict")
     reading = fields.Text("Answer", required=True)
     turn_id = fields.Many2one("launchplane.turn", "His words", groups=f"{DIRECTOR},{AGENT}", ondelete="restrict")
-    state = fields.Selection([("proposed", "Proposed"), ("decided", "Decided")], required=True, default="proposed")  # pyright: ignore[reportArgumentType]
+    state = fields.Selection(
+        [("proposed", "Proposed"), ("decided", "Decided"), ("retracted", "Retracted")],  # pyright: ignore[reportArgumentType]
+        required=True,
+        default="proposed",
+    )
+    retracted_message_id = fields.Many2one("mail.message", ondelete="restrict", help="The line that says he took it back, and when.")
     confirmed_by = fields.Many2one("res.users", ondelete="restrict")
     confirmed_at = fields.Datetime()
     predecessor_id = fields.Many2one("launchplane.decision", "Replaces", ondelete="restrict")
@@ -804,6 +825,14 @@ class Decision(models.Model):
             raise AccessError(self.env._("Only the seat that asked can send a reading."))  # pyright: ignore[reportUnknownMemberType]
         return question
 
+    # A changed answer goes back whole. Otherwise the one before it would count again without a word from him.
+    def _retract(self, question: Question) -> None:
+        # noinspection PyProtectedMember
+        line = question._log(self.env._("Retracted: %s", question["current_id"]["reading"]))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+        answers = self.sudo().search([("question_id", "=", question.ids[0]), ("state", "=", "decided")])
+        super(Decision, answers).write({"state": "retracted", "retracted_message_id": line})
+        question._match_activities()  # pyright: ignore[reportPrivateUsage]
+
     def _effect(self, older: models.BaseModel, *, replaces: bool) -> str:
         if not older:
             return ""
@@ -821,11 +850,13 @@ class Decision(models.Model):
         typed: Turn | None = None,
     ) -> Self:
         older = question["older_id"].sudo()
+        # He may have retracted the older answer meanwhile. Then this one stands by itself.
+        overturned = older or question.sudo()["replaces_id"]
         values: dict[str, object] = {
             "state": "decided",
             "reading": reading,
             "predecessor_id": question["current_id"].id or False,
-            "overturned_id": older.id if replaces else False,
+            "overturned_id": overturned.id if replaces else False,
             "confirmed_by": self.env.uid,
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
@@ -901,18 +932,28 @@ def _day(decision: models.BaseModel) -> str:
     return format_datetime(decision.env, decision["confirmed_at"], tz=str(decision.env.tz), dt_format="MMM d, yyyy")
 
 
+def _retracted_note(older: models.BaseModel) -> Markup | bool:
+    if older["state"] != "retracted":
+        return False
+    asked = Markup("“%s”, your answer of %s to “%s”") % (older["reading"], _day(older), older["question_id"]["subject"])
+    return _note(Markup("<strong>You retracted</strong> %s. So there is nothing left to replace or keep.") % asked)
+
+
 def older_note(question: Question) -> Markup | bool:
     newer, older, answer = (question[name].sudo() for name in ("replaced_by_id", "older_id", "current_id"))
     if newer:
         link = Markup('<a href="/odoo/launchplane-needs-you/%s">%s</a>') % (newer["question_id"].id, newer["question_id"]["subject"])
         return _note(Markup("<strong>Replaced</strong> on %s by “%s”, your answer to %s") % (_day(newer), newer["reading"], link))
-    if not older or (question["withdrawn"] and not answer):
+    if question["withdrawn"] and not answer:
         return False
+    if not older:
+        return _retracted_note(question["replaces_id"].sudo())
     asked = Markup("“%s”, your answer of %s to “%s”") % (older["reading"], _day(older), older["question_id"]["subject"])
     changed = Markup("<strong>What changed:</strong> %s") % inline(str(question["replaces_why"] or ""))
     if answer and not question["reading_id"]:
         if answer["overturned_id"]:
-            return _note(Markup("<strong>This replaced</strong> %s") % asked, changed)
+            back = Markup("<strong>Retract answer</strong> brings that one back.")
+            return _note(Markup("<strong>This replaced</strong> %s") % asked, changed, back)
         return _note(Markup("<strong>In force:</strong> %s") % asked)
     lines = [Markup("<strong>This would replace</strong> %s") % asked]
     if words := older["turn_id"]["text"]:
