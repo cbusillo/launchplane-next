@@ -3,6 +3,7 @@ import { isMobileOS } from "@web/core/browser/feature_detection";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
+import { useKeepDraft } from "./keep_draft";
 
 // Odoo's form has no live update, so the page checks for new messages while it is in view.
 const REFRESH_INTERVAL = 5_000;
@@ -29,6 +30,7 @@ export class AnswerBox extends Component {
         const model = this.props.record.model;
         shared.set(model, shared.get(model) || proxy({ drafts: {}, changing: {}, newest: {}, busy: false, settling: false }));
         this.state = shared.get(model);
+        useKeepDraft(() => Boolean(this.draft.trim()));
         this.checking = false;
         this.settleTimer = null;
         const resId = this.props.record.resId;

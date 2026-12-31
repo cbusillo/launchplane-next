@@ -34,10 +34,13 @@ class TestAppIcon(HttpCase):
     def test_the_iphone_icon_named_in_the_page_has_no_see_through_part(self) -> None:
         new_test_user(self.env, login="app-icon-user", groups="base.group_user")
         self.authenticate("app-icon-user", "app-icon-user")  # pyright: ignore[reportUnknownMemberType]
-        page = self._get("/odoo").text
-        self.assertNotIn("odoo-icon", page)
-        address = page.partition('rel="apple-touch-icon" href="')[2].partition('"')[0]
-        self.assertEqual(self._png(address)[2], OPAQUE)
+        for lane in ("prod", "testing"):
+            with self.subTest(lane=lane), patch.dict(os.environ, {SITE_LANE_VARIABLE: lane}):
+                page = self._get("/odoo").text
+                self.assertNotIn("odoo-icon", page)
+                address = page.partition('rel="apple-touch-icon" href="')[2].partition('"')[0]
+                self.assertEqual(address, "/launchplane/app/icon-180.png", "The front door lets out only our own icons.")
+                self.assertEqual(self._png(address)[2], OPAQUE)
 
     def test_a_copy_never_looks_like_the_live_site(self) -> None:
         seen: set[tuple[str, bytes]] = set()
