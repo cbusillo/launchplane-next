@@ -184,6 +184,23 @@ or path policies, the ingress operator must preserve those in the override.
    the legacy path from outside. Once takeover starts, leave the override in
    place and use Launchplane's release recovery.
 
+### Proxy updates
+
+The proxy is part of the server, and Launchplane keeps it up to date like the server's other security updates ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8243587597)). Between 2:00 and 5:00 AM ET it replaces a proxy whose version or any other setting differs from the one it would make today, one server at a time. Visitors notice a second or two.
+
+1. Servers without a site in use go first.
+2. A live server follows once the same proxy has run on one of those for a day. With no such server, live ones keep their proxy.
+3. A live server's first update waits for the Director's yes under **Needs you**. The yes also covers later small versions there. A new major version asks again.
+4. An update waits while anything works on the server, and on a live server while one of its addresses doesn't answer.
+
+After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. A proxy that can't start is away for about two seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets one message, and no other server gets that proxy until a newer Launchplane brings another or somebody removes `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer.
+
+A server that can't be reached is caught up on a later night. **Hosts** shows the version each server runs.
+
+A proxy that another one passes visitors to keeps its local port and its shared network. If the server or Launchplane stops halfway, the old proxy serves again and the update is tried another time. If only the connection between them breaks in the second between stopping one and starting the other, the sites there stay away until it is back.
+
+Launchplane isn't connected to its own server, so this doesn't update the proxy there.
+
 ### Take over a plain website
 
 A website with its own database [moves with its data](copying.md#take-over-a-website-with-its-own-database).

@@ -18,11 +18,12 @@ from psycopg2 import OperationalError
 from pydantic import BaseModel, ValidationError
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
-from launchplane.docker_answers import ContainerHostError, inventory_time_left
+from launchplane.docker_answers import ContainerHostError, attempting, inventory_time_left
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
 from launchplane.instance import TEST_COPY_ONLY, InstanceState, LaneReading, OnHost, Reading, Unread, is_test_copy
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
-from launchplane.proxy import ProxyError, TraefikProxy
+from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
+from launchplane.proxy_swap import proxy_version
 from launchplane.record import Gate, RecordError
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
@@ -63,6 +64,7 @@ class TestingObservation(BaseModel):
     data_sets: dict[str, str | Unread]
     owners: dict[str, int]
     proxy_runs: bool
+    proxy_version: str = ""
 
 
 class LaneInventory(BaseModel):
@@ -117,6 +119,7 @@ class Card:
     expiry: str
     problem: str
     issuer_expiry: str = "Unavailable"
+    proxy: str = ""
 
 
 @dataclass(frozen=True)
@@ -215,7 +218,8 @@ def summarize_host(snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry:
         for check in answer["web_addresses"]
     )
     condition = "Down" if inactive else "Stuck" if problems else "Healthy"
-    return Card(products, condition, checked, expiry, "\n".join(problems), issuer_expiry)
+    versions = [f"Traefik {seen.proxy_version}" for seen in snapshot.testing.values() if seen.proxy_version]
+    return Card(products, condition, checked, expiry, "\n".join(problems), issuer_expiry, ", ".join(versions))
 
 
 def card_problems(lane: dict[str, Any]) -> list[str]:
@@ -460,6 +464,9 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
                 read_cancels=store.recent_cancels,
             )
             status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
+            with attempting("Reading the proxy's version", host.address):
+                proxy = host.find_container(PROXY_NAME)
+            version = proxy_version(proxy.attrs["Config"]["Image"]) if proxy else ""
             inventory_time_left(deadline, "preparing the inventory answer")
             registrations = lane_owners(status.reading, owners)
             body = site_inventory(status, registrations, store).model_dump_json().encode()
@@ -491,6 +498,7 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
                     data_sets=testing_data_sets,
                     owners=testing_owners,
                     proxy_runs=status.reading.proxy.runs,
+                    proxy_version=version,
                 )
             }
             if target.id is not None

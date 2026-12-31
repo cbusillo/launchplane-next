@@ -502,11 +502,13 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .home import report_check_gaps
     from .late_releases import set_aside_late_releases
     from .preview_idle import CommentReceipts, refresh_idle_previews
+    from .proxy_updates import update_proxies
     from .release_reviews import clear_recovered_rejections
     from .snapshot_retention import prune_snapshots
 
     finished: dict[int, str] = {}
     published: CommentReceipts = {}
+    unprepared: set[int] = set()
     started = datetime.now(UTC)
     while not stopped.is_set():
         try:
@@ -518,6 +520,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)
+            update_proxies(registry, stopped, now, unprepared)
             # These wait for GitHub and the preview's server, so they come after the other chores.
             continue_asks(registry, stopped)
         except OperationalError:

@@ -1,0 +1,251 @@
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Any, cast
+from unittest.mock import Mock
+
+import pytest
+from docker import DockerClient
+from docker.errors import APIError, NotFound
+from requests import ConnectionError as NoConnection
+
+from launchplane import proxy_swap
+from launchplane.container_host import ContainerHost, HelperContainer, RunOptions, helper_options
+from launchplane.instance import LoadedRoute, RouteStatus
+from launchplane.proxy import PROXY, PROXY_NAME
+from launchplane.proxy_swap import BEFORE, FAILED, NEXT, Answers, SwapFailed, port_bindings, replace_proxy, runs_as, settle
+
+OLD = replace(PROXY, image="traefik:v3.0.0")
+SITE = {"production.site.test": LoadedRoute("web", RouteStatus.ENABLED)}
+
+
+class PowerCut(BaseException):
+    pass
+
+
+# One name each, one owner of a port, and what is told to stay on comes back after a power cut if it ever ran.
+@dataclass
+class Server:
+    made: list[Proxy] = field(default_factory=list["Proxy"])
+    steps: int = 0
+    fails_at: int = 0
+    failure: Callable[[], BaseException] = PowerCut
+    joined: list[tuple[str, object]] = field(default_factory=list[tuple[str, object]])
+
+    def step(self) -> None:
+        self.steps += 1
+        if self.steps == self.fails_at:
+            raise self.failure()
+
+    def get(self, name: str) -> Proxy:
+        if found := next((each for each in self.made if each.name == name), None):
+            return found
+        raise NotFound(name)
+
+    def create(self, options: RunOptions) -> Proxy:
+        made = Proxy(self, options)
+        self.made.append(made)
+        return made
+
+    def serving(self) -> list[Proxy]:
+        return [each for each in self.made if each.status == "running"]
+
+    def names(self) -> dict[str, str]:
+        return {each.name: each.status for each in self.made}
+
+    def lose_power(self) -> None:
+        self.fails_at = 0
+        for each in self.made:
+            each.status = "exited"
+        for each in self.made:
+            if each.policy == "always" and each.ran and not self.serving():
+                each.status = "running"
+
+
+@dataclass
+class Proxy:
+    server: Server
+    options: RunOptions
+    status: str = "created"
+    ran: bool = False
+    policy: str = "always"
+    extra: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+
+    def __post_init__(self) -> None:
+        self.name = self.options.container
+
+    @property
+    def attrs(self) -> dict[str, Any]:
+        helper = HelperContainer("", "", [], [], ports=self.options.ports)
+        return {
+            "Config": {"Image": self.options.image, "Cmd": self.options.command},
+            "HostConfig": {"PortBindings": port_bindings(helper), "RestartPolicy": {"Name": self.policy}},
+            "NetworkSettings": {"Networks": {name: {} for name in self.options.networks} | self.extra},
+            "Mounts": [{"Type": "volume", "Name": name, "Destination": path} for name, path in self.options.volumes.items()],
+        }
+
+    def rename(self, name: str) -> None:
+        assert name not in self.server.names()
+        self.name = name
+        self.server.step()
+
+    def start(self) -> None:
+        if self.status != "running":
+            if self.server.serving():
+                raise APIError("port is already allocated")
+            self.status, self.ran = "running", True
+        self.server.step()
+
+    def stop(self, timeout: int) -> None:
+        assert timeout
+        self.status = "exited"
+        self.server.step()
+
+    def update(self, restart_policy: dict[str, str]) -> None:
+        self.policy = restart_policy["Name"]
+        self.server.step()
+
+    def remove(self, *, force: bool) -> None:
+        assert force
+        self.server.made.remove(self)
+        self.server.step()
+
+
+@pytest.fixture
+def server() -> Server:
+    server = Server()
+    server.create(helper_options(OLD)).start()
+    server.steps = 0
+    return server
+
+
+@pytest.fixture
+def host(server: Server, monkeypatch: pytest.MonkeyPatch) -> ContainerHost:
+    def join(url: str, *, json: object, timeout: object) -> Mock:
+        assert timeout
+        server.joined.append((url, json))
+        return Mock()
+
+    host = ContainerHost(cast(DockerClient, Mock(containers=server, api=Mock(base_url="https://server:2396", post=join))), "server")
+    monkeypatch.setattr(host.images, "ensure", Mock())
+    monkeypatch.setattr(host, "create", server.create)
+    monkeypatch.setattr(host, "restarts", Mock(return_value=0))
+    monkeypatch.setattr(proxy_swap, "ANSWER_SECONDS", 0)
+    return host
+
+
+# The site answers through any proxy, or only through the old one.
+def visitor(server: Server, *, works: bool = True) -> Callable[[], Answers]:
+    def read() -> Answers:
+        good = works or server.get(PROXY_NAME).options.image == OLD.image
+        return Answers(SITE, frozenset(["site.example"] if good else []))
+
+    return read
+
+
+def swap(host: ContainerHost, read: Callable[[], Answers]) -> None:
+    replace_proxy(host, read, sleep=Mock())
+
+
+def test_the_new_proxy_takes_over_and_nothing_else_is_left(server: Server, host: ContainerHost) -> None:
+    swap(host, visitor(server))
+    assert server.names() == {PROXY_NAME: "running"}
+    assert runs_as(host.client.containers.get(PROXY_NAME), PROXY)
+
+
+def test_an_address_that_stops_answering_brings_the_old_proxy_back(server: Server, host: ContainerHost) -> None:
+    with pytest.raises(SwapFailed, match=r"site\.example"):
+        swap(host, visitor(server, works=False))
+    assert server.names() == {PROXY_NAME: "running", NEXT: "exited"}
+    assert server.get(PROXY_NAME).options.image == OLD.image
+    assert proxy_swap.failed_proxy(host) is server.get(NEXT)
+    server.lose_power()
+    assert [each.name for each in server.serving()] == [PROXY_NAME]
+
+
+def test_a_route_the_new_proxy_does_not_load_counts_as_lost() -> None:
+    assert Answers(SITE, frozenset()).lost(Answers({}, frozenset())) == list(SITE)
+    # One that was already failing is no reason to go back.
+    assert not Answers(SITE, frozenset()).lost(Answers(SITE, frozenset(["another.example"])))
+
+
+def test_a_proxy_that_cannot_start_goes_back(server: Server, host: ContainerHost) -> None:
+    server.fails_at, server.failure = 4, partial(APIError, "cannot start")
+    with pytest.raises(SwapFailed, match="cannot start"):
+        swap(host, visitor(server))
+    assert server.names() == {PROXY_NAME: "running", NEXT: "exited"}
+
+
+@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("power", [True, False], ids=["power cut", "Launchplane stopped"])
+def test_an_update_cut_off_after_any_step_ends_with_one_working_proxy(
+    server: Server, host: ContainerHost, *, works: bool, power: bool
+) -> None:
+    for step in range(1, 20):
+        server.made.clear()
+        server.create(helper_options(OLD)).start()
+        server.steps, server.fails_at = 0, step
+        try:
+            swap(host, visitor(server, works=works))
+        except PowerCut:
+            pass
+        except SwapFailed:
+            break
+        else:
+            break
+        server.fails_at = 0
+        if power:
+            server.lose_power()
+            assert server.serving(), f"The site stayed away after step {step}."
+        settle(host)
+        settle(host)
+        names = server.names()
+        assert names.pop(PROXY_NAME) == "running", step
+        # A proxy that failed stays as the mark that it did. One that was only cut off leaves nothing.
+        assert names in ({}, {NEXT: "exited"}), step
+        assert not works or not names, step
+    else:
+        pytest.fail("The update never ended.")
+    assert server.steps > 4
+
+
+def test_a_server_that_stops_answering_halfway_gets_its_old_proxy_back_and_no_failure(server: Server, host: ContainerHost) -> None:
+    server.fails_at, server.failure = 3, NoConnection
+    with pytest.raises(proxy_swap.ContainerHostError):
+        swap(host, visitor(server))
+    assert server.names() == {PROXY_NAME: "running"}
+
+
+def test_a_proxy_behind_another_keeps_its_local_port_and_that_network(server: Server, host: ContainerHost) -> None:
+    server.made.clear()
+    behind = server.create(helper_options(replace(OLD, ports={443: ("127.0.0.1", 14443)})))
+    behind.extra["front"] = {"GwPriority": -1}
+    behind.start()
+    swap(host, visitor(server))
+    assert server.get(PROXY_NAME).options.ports == {443: ("127.0.0.1", 14443)}
+    [(url, asked)] = server.joined
+    assert url.endswith("/networks/front/connect")
+    assert asked == {"Container": NEXT, "EndpointConfig": {"GwPriority": -1, "Aliases": [PROXY_NAME]}}
+
+
+@pytest.mark.parametrize(
+    "different",
+    [
+        replace(PROXY, image="traefik:v0"),
+        replace(PROXY, command=[*PROXY.command, "--new=1"]),
+        replace(PROXY, ports={443: 443}),
+        replace(PROXY, volumes={}),
+        replace(PROXY, quiet_networks=[]),
+    ],
+    ids=["image", "command", "ports", "volumes", "networks"],
+)
+def test_any_different_setting_makes_a_proxy_due(server: Server, different: HelperContainer) -> None:
+    host = cast(Any, server.create(helper_options(different)))
+    assert not runs_as(host, PROXY)
+
+
+def test_a_new_try_clears_the_mark_of_an_earlier_failure(server: Server, host: ContainerHost) -> None:
+    server.create(replace(helper_options(OLD), container=FAILED))
+    swap(host, visitor(server))
+    assert BEFORE not in server.names()
+    assert server.names() == {PROXY_NAME: "running"}

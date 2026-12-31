@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager, redirect_stdout, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from itertools import pairwise
@@ -31,7 +31,7 @@ from docker.models.containers import Container
 from docker.models.networks import Network
 from docker.types import EndpointSpec, IPAMConfig, IPAMPool, Mount
 
-from launchplane import steps
+from launchplane import proxy_swap, steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope, Stopped
 from launchplane.adoption import (
     SWARM_SERVICE_LABEL,
@@ -41,12 +41,12 @@ from launchplane.adoption import (
     read_old_site,
     source_parts,
 )
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import ContainerHost, HelperContainer
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
 from launchplane.prepare_serving_route import PreparationError, Site, prepare
 from launchplane.product import Database, Product
-from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, PROXY_NAME, TRAEFIK_IMAGE, TraefikProxy, public_ingress
+from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, PROXY, PROXY_NAME, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
 from launchplane.storage import DATA, OVERLAY_IMAGE
@@ -404,6 +404,32 @@ def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> No
         assert called(internet, "[2001:db8:15::1]") == "no connection"
 
 
+def updates_its_proxy(site: Website) -> None:
+    def update(wanted: HelperContainer) -> None:
+        with patch.object(proxy_swap, "PROXY", wanted):
+            proxy_swap.replace_proxy(site.host, lambda: proxy_swap.read_answers(site.proxy, site.lanes))
+
+    def update_and_go_back(wanted: HelperContainer) -> None:
+        try:
+            update(wanted)
+        except proxy_swap.SwapFailed:
+            return
+        raise AssertionError("A proxy that can't work was kept.")
+
+    def with_flag(flag: str) -> HelperContainer:
+        return replace(PROXY, command=[*PROXY.command, flag])
+
+    with site.forms.throughout():
+        away = {
+            "to other settings": site.forms.pause_during(lambda: update(with_flag("--log.level=INFO"))),
+            "to today's": site.forms.pause_during(lambda: update(PROXY)),
+            "back from one that can't start": site.forms.pause_during(lambda: update_and_go_back(with_flag("--no.such.flag=1"))),
+        }
+    print(json.dumps({"seconds away while the proxy was replaced": away}), flush=True)  # noqa: T201
+    assert proxy_swap.runs_as(site.host.client.containers.get(PROXY_NAME), PROXY)
+    assert max(away.values()) < 10, away
+
+
 @contextmanager
 def caller_network(client: docker.DockerClient, subnet: str) -> Generator[Network]:
     pools = IPAMConfig(pool_configs=[IPAMPool(subnet=subnet)])
@@ -466,6 +492,7 @@ def exercise_settings(base: str) -> None:
                 assert moved.outcome is Outcome.SWITCHED, moved
             site.check_forms(build, "saved")
         only_a_door_is_believed(host.client, site.forms.address)
+        updates_its_proxy(site)
 
 
 # A website that keeps notes and a job that signs one note a second, each saying which private values its process has.
