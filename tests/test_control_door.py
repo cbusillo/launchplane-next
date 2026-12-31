@@ -289,6 +289,7 @@ def test_the_site_gets_the_address_the_front_proxy_wrote_and_never_the_one_a_cal
             ("GET", "/authentik/login", ""),
             ("GET", "/launchplane/release-status?revision=1", ""),
             ("GET", "/decisions", "seat-key"),
+            ("GET", "/agent-session/connect", "seat-key"),
         )
     ]
     # The one page open to everyone, asked by someone who did not come through the front proxy.
