@@ -210,15 +210,17 @@ class TestApprovedMerges(MergeFixture):
     def test_a_press_counts_only_for_the_content_target_and_repository_it_was_made_on(self) -> None:
         self.host.was_only_updated.return_value = True
         self.now[CHANGE.number] = BEHIND
-        self._press()
+        self.assertEqual(self._press().outcome, "updating")
+        self.host.merge_base.return_value = TREE
         self.host.same_change.return_value = False
         self._assert_press_is_dropped("The same version can carry other content once its base moved.")
+        self.host.same_change.assert_called_with(BASE, HEAD, TREE, HEAD, strict=True)
         self.host.same_change.return_value = True
-        self._press()
+        self.assertEqual(self._press().outcome, "updating")
         self.now[CHANGE.number] = replace(CHANGE, target="next", default_branch="next")
         self._assert_press_is_dropped("The change now goes somewhere else.")
         self.now[CHANGE.number] = BEHIND
-        self._press()
+        self.assertEqual(self._press().outcome, "updating")
         self.now[CHANGE.number] = CHANGE
         self.host.identity = FIXTURE.model_copy(update={"repository_id": 99})
         self._assert_press_is_dropped("Another repository took over the name.")
@@ -285,11 +287,22 @@ class TestApprovedMerges(MergeFixture):
     def test_asking_the_client_ends_an_earlier_press(self) -> None:
         self.now[CHANGE.number] = BEHIND
         self._press()
-        self._approved()
-        with patch.object(merges, "manages_changes", return_value=True):
-            self._work()
+        self._assign_client()
+        self._open_review()
+        self.now[CHANGE.number] = CHANGE
+        self._work()
         self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number))
-        self.assertFalse(self.receipts.search_count([("reason", "=", "Only agents see it.")]))
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_press_is_kept_while_github_works_out_again_whether_the_change_can_merge(self) -> None:
+        self.now[CHANGE.number] = replace(CHANGE, readiness=MergeReadiness.UNKNOWN)
+        with patch.object(merges, "MERGEABILITY_RECHECK_DELAY", 0):
+            self.assertEqual(self._press().outcome, "updating")
+            self.assertTrue(self._work())
+        self.host.submit_merge.assert_not_called()
+        self.now[CHANGE.number] = CHANGE
+        self._work()
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_a_press_ends_with_the_right_to_merge_and_with_the_change(self) -> None:
         self.now[CHANGE.number] = BEHIND

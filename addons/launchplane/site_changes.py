@@ -304,7 +304,8 @@ class SiteChange(models.TransientModel):
             # A Client's question or answer always shows over a press.
             press = find_press(self.env, product, number).filtered(lambda _press, shows=internal or unasked: shows)
             if press:
-                row.status, row.who, row.detail = row._describe_merging(press, "")
+                row.status, row.who, waits = row._describe_merging(press, "")
+                row.detail = f"{row._say_unasked()} {waits}".strip() if unasked else waits
             else:
                 row.status, row.who, row.detail = row._describe(review, ask, internal=internal, approved=approved, unasked=unasked)
             # Launchplane updates a change that is only behind, once someone presses Merge.
@@ -323,7 +324,7 @@ class SiteChange(models.TransientModel):
         if internal:
             state, who, answer = "ready_to_merge", "You", ""
         elif unasked:
-            state, who, answer = "ready_to_merge", "You", f"{client} isn't asked. The notes say there's nothing to test."
+            state, who, answer = "ready_to_merge", "You", self._say_unasked()
         elif approved and same:
             return self._describe_merging(review, f"{client} said it looks right.")
         elif approved and not ask:
@@ -339,6 +340,9 @@ class SiteChange(models.TransientModel):
             state, who = "ready_to_show", "You"
             answer = f"{client} {'declined' if client_says(review) == Said.DECLINED else 'was asked about'} an earlier version."
         return self._describe_wait(state, who, answer, client, internal=internal) if self.wait else (state, who, answer)
+
+    def _say_unasked(self) -> str:
+        return f"{self['product_id']['client_id'].display_name} isn't asked. The notes say there's nothing to test."
 
     def _describe_wait(self, state: str, who: str, answer: str, client: str, *, internal: bool) -> tuple[str, str, str]:
         if self.wait == BEHIND and state == "ready_to_merge":

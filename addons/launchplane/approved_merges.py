@@ -69,7 +69,7 @@ def bring_up_to_date(review: MergeReceipt | PressedMerge, source: Publisher) -> 
             if str(host.identity.repository_id) != review.repository:
                 return waiting("The product's repository changed.")
             change = host.change(int(review.change))
-            same = matches_review(host, review, change, host.merge_base(change))
+            same = matches_review(host, review, change, host.merge_base(change), strict=True)
             if (change.state, change.target) != ("open", review.target) or not (
                 same or host.was_only_updated(str(review.head), change.head, change.target)
             ):

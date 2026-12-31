@@ -202,6 +202,7 @@ class TestSiteChanges(MergeFixture):
         with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
             pressed = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, HEAD)
         self.assertEqual((pressed.outcome, self._shown()[:2]), ("updating", ("preparing", "Launchplane")))
+        self.assertIn(self.product["client_id"].display_name, self._row().detail)
         self.host.change.return_value = UNSEEN
         self._decide(client, self._open_review(), approve=False)
         self.assertEqual(self._shown(), ("declined", "An agent", False, False))

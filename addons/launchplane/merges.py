@@ -901,7 +901,8 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
     if not manages_changes(env):
         return Result("refused", "Only a signed-in administrator can merge a change.", status=HTTPStatus.FORBIDDEN)
     result = merge_change(env, product, number, head, reason)
-    if head and result.outcome == "behind":
+    # GitHub works out again whether a change can merge each time another one lands.
+    if head and (result.outcome == "behind" or result.reason == HOST_CHECKING):
         from .pressed_merges import keep_press
 
         return keep_press(env, product, number, head, reason)

@@ -12,7 +12,7 @@ from .merges import (
     NEWER_HEAD,
     NOT_OPEN,
     Result,
-    behind,
+    approved,
     change_source,
     check_unasked,
     current_review,
@@ -77,8 +77,8 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
     internal = merges_without_client(RequestStore.registration(env, name))
     product, source = change_source(env, name, internal=internal)
     # What a Client approved is brought up to date without a press.
-    if not internal and current_review(env, product, number):
-        return behind()
+    if not internal and (review := current_review(env, product, number)):
+        return approved(review)
     with merge_host(source.repository, "inspect") as host:
         change = host.change(number)
         if change.head != head:
@@ -103,7 +103,7 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
         else:
             pressed_merges(own).create([{"product_id": product.id, "change": number, **values}])
     wake_merge(env, product.ids[0], repository)
-    told = "Launchplane updates the change, then merges it."
+    told = "Launchplane merges it once it is up to date and its checks pass."
     return Result("updating", told, "Launchplane", head=head, status=HTTPStatus.ACCEPTED)
 
 
