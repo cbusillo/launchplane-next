@@ -286,6 +286,12 @@ class Question(models.Model):
     source = fields.Char(compute="_compute_source")
     mine = fields.Boolean(compute="_compute_mine", search="_search_mine", help="Whether the seat that reads this asked it.")
 
+    def init(self) -> None:
+        # Decisions recorded on GitHub use the numbers below, and each number means one question.
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "SELECT setval('launchplane_question_id_seq', 2000) FROM launchplane_question_id_seq WHERE last_value < 2000"
+        )  # pyright: ignore[reportUnknownMemberType]
+
     @api.model
     def production_secret_reminders(self) -> dict[str, object]:
         from .operations import OperationsUnavailable, call_operation

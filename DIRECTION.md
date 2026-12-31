@@ -43,9 +43,9 @@ of product (Odoo and plain websites), each through one code path:
    the same chat. Never on a live site. It starts no agent by itself.
 10. **Talk:** carry the Director's conversations with his seats and the
     sessions he starts himself, so he can read and answer them from anywhere.
-    Sessions that agents start never appear. A message decides something only
-    when it plainly answers a numbered question. Only the Director can send
-    one, signed in or typed in the session's own window.
+    Sessions that agents start never appear. Only the Director's plain answer
+    to a numbered question decides something. It counts at once, signed in to
+    Launchplane or typed in that session's own terminal.
 
 A product is live when its Client uses production for real business. The
 release review says plainly that accepting sends this exact build to
@@ -97,7 +97,7 @@ journey is the next piece of work.
 - guessing who must approve: change-impact routing, product-owner policy
   records, and manager, delegate and waiver roles
 - a GitHub approval standing in for a Client's decision
-- billing and collections inside Launchplane
+- a billing system of our own; Odoo's standard apps do the Director's billing
 
 ## Milestones
 

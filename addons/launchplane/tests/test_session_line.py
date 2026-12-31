@@ -16,7 +16,7 @@ from launchplane.secret_scan import SecretScanUnavailable
 from .. import session_line
 from ..decisions import Decision, Question, Turn
 from ..requests import records
-from ..seat_answers import answers_if_nothing_else
+from ..seat_answers import answers_in
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
@@ -193,62 +193,44 @@ class TestSessionLine(SessionLineCase):
 
 
 class TestSeatAnswers(TransactionCase):
-    def test_only_a_message_that_is_nothing_but_numbered_answers_settles_anything(self) -> None:
-        choices = {1: ["Yes", "No"], 2: ["Ship it", "Wait 2 weeks"], 3: ["Yes, both", "No"], 5: ["-5", "5"]}
-        cases: dict[str, dict[int, str]] = {
-            "Q1 yes Q2 wait 2 weeks": {1: "Yes", 2: "Wait 2 weeks"},
-            "q1. Yes, and Q2: ship it.": {1: "Yes", 2: "Ship it"},
-            "Q3 yes, both": {3: "Yes, both"},
-            "Q3 yes": {},
-            "yes": {},
-            "Not yet, right? haha": {},
-            "Q1 yes?": {},
-            "Q1 yes Q2 not sure": {},
-            "Q1 yes Q2 ship it, wait, swap those": {},
-            "Q1 yes Q1 no": {},
-            "Q4 yes": {},
-            "Q5 -5": {5: "-5"},
-            "Q1 yesterday": {},
+    def _reads(self, text: str, choices: dict[int, list[str]], counted: dict[int, str], problems: dict[int, str]) -> None:
+        with self.subTest(text=text):
+            answers = answers_in(text, choices)
+            self.assertEqual({each.question: each.label for each in answers if not each.problem}, counted)
+            self.assertEqual({each.question: each.problem for each in answers if each.problem}, problems)
+
+    def test_numbered_answers_count_and_other_words_beside_them_stop_the_whole_line(self) -> None:
+        choices = {1: ["Yes", "No"], 2: ["Ship it", "Wait 2 weeks"], 3: ["Yes, both", "No"], 5: ["-5", "5"], 2001: ["Yes", "No"]}
+        cases: dict[str, tuple[dict[int, str], dict[int, str]]] = {
+            "Q1 yes Q2 wait 2 weeks": ({1: "Yes", 2: "Wait 2 weeks"}, {}),
+            "q1. Yes, and Q2: ship it.": ({1: "Yes", 2: "Ship it"}, {}),
+            "Q3 yes, both": ({3: "Yes, both"}, {}),
+            "Q5 -5": ({5: "-5"}, {}),
+            "2001 no": ({2001: "No"}, {}),
+            "Q1 yes Q4 yes": ({1: "Yes"}, {4: "unknown"}),
+            "Q1 yes Q1 no Q2 ship it": ({2: "Ship it"}, {1: "twice"}),
+            "Q1 yes Q2 not sure": ({}, {1: "unclear"}),
+            "Q1 yes Q2 ship it, wait, swap those": ({}, {1: "unclear", 2: "unclear"}),
+            "Q1 yes, but only for a week": ({}, {1: "unclear"}),
+            "Q3 yes": ({}, {}),
+            "yes": ({}, {}),
+            "Not yet, right? haha": ({}, {}),
+            "Q1 yes?": ({}, {}),
+            "Q1 yesterday": ({}, {}),
         }
-        for text, expected in cases.items():
-            with self.subTest(text=text):
-                self.assertEqual(answers_if_nothing_else(text, choices), expected)
+        for text, (counted, problems) in cases.items():
+            self._reads(text, choices, counted, problems)
 
     def test_answering_the_points_of_a_seats_own_list_settles_no_question_with_the_same_small_number(self) -> None:
-        waiting = {number: ["Yes", "No"] for number in (1, 2, 5, 12, 789)}
-        for text in (
-            "1 yes 2 yes",
-            "1 yes 2 can you open them in Finder?",
-            "2 yes",
-            "1 yes",
-            "5. yes",
-            "12 no",
-            "789 yes 5 yes",
-            "Q1 yes 2 yes",
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(answers_if_nothing_else(text, waiting), {})
-        self.assertEqual(answers_if_nothing_else("Q5 yes, 789 no", waiting), {5: "Yes", 789: "No"})
+        choices = {number: ["Yes", "No"] for number in (1, 2, 5, 12, 2001)}
+        for text in ("1 yes 2 yes", "1 yes 2 can you open them in Finder?", "2 yes", "1 yes", "5. yes", "12 no"):
+            self._reads(text, choices, {}, {})
+        self._reads("2001 yes 5 yes", choices, {2001: "Yes"}, {5: "short"})
+        self._reads("Q5 yes, 2001 no", choices, {5: "Yes", 2001: "No"}, {})
 
-    def test_the_last_three_digits_are_enough_when_they_name_one_open_question(self) -> None:
-        waiting = {1789: ["Yes", "No"], 2789: ["Yes", "No"], 1790: ["Yes", "No"], 1178: ["Yes", "No"]}
-        cases: dict[str, dict[int, str]] = {
-            "790 yes": {1790: "Yes"},
-            "q790 yes Q1789 no": {1790: "Yes", 1789: "No"},
-            "789 yes": {},
-            "90 yes": {},
-            "1 yes": {},
-            "178 yes": {},
-        }
-        for text, expected in cases.items():
-            with self.subTest(text=text):
-                self.assertEqual(answers_if_nothing_else(text, waiting, [*waiting, 178]), expected)
-
-    def test_short_digits_that_are_also_a_whole_number_settle_only_with_the_q(self) -> None:
-        waiting = {7: ["Yes"], 789: ["Yes"], 1789: ["Yes"], 1007: ["Yes"]}
-        for text, expected in {"789 yes": {}, "Q789 yes": {789: "Yes"}, "1789 yes": {1789: "Yes"}, "007 yes": {1007: "Yes"}}.items():
-            with self.subTest(text=text):
-                self.assertEqual(answers_if_nothing_else(text, waiting), expected)
+    def test_a_number_never_means_a_question_it_only_ends(self) -> None:
+        for text in ("Q789 yes", "789 yes"):
+            self._reads(text, {1789: ["Yes", "No"]}, {}, {789: "unknown"})
 
 
 class TestTypedAnswers(SessionLineCase):
@@ -313,16 +295,73 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("user_message", message=f"Q{paint} yes")
         self.assertEqual((self._answers_to(paint), self._shown()), ([None], [("seat", f"Typed in the terminal:\nQ{paint} yes")]))
 
-    def test_another_seats_question_stays_open_and_replacing_a_decision_needs_its_button(self) -> None:
-        other = self._asks("Paint it?", person(self.env, "other", "launchplane.group_agent"))
-        self._hears("user_message", message=f"Q{other} yes")
-        older = self._asks("Sell it?")
-        self._hears("user_message", message=f"Q{older} yes")
-        decided = records(self.env, Question).browse(older)["current_id"].id
+    def test_an_answer_that_cannot_count_says_why_there_and_on_its_question_and_the_others_count(self) -> None:
+        paint, sell, move = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Move it?")
+        other = self._asks("Keep it?", person(self.env, "other", "launchplane.group_agent"))
+        self._hears("user_message", message=f"Q{sell} yes")
+        records(self.env, Question).browse(move).with_user(self.seat).withdraw("It moved by itself.")
+        self._hears("user_message", message=f"Q{paint} yes, Q{sell} no, Q{move} yes, Q{other} yes")
+        self.assertEqual(self._answers_to(paint, sell, move, other), ["Yes", "Yes", None, None])
+        told = self._shown()[-1][1]
+        reasons = {sell: "it already has an answer", move: "it was withdrawn", other: "it's another seat's question"}
+        for number, why in reasons.items():
+            with self.subTest(why=why):
+                self.assertIn(f"Q{number} didn't count: {why}.", told)
+                question = records(self.env, Question).browse(number).with_user(self.director)
+                self.assertIn(f"It didn't count: {why}.", session_line.words_typed_in(question["conversation"]))
+
+    def test_a_typed_answer_replaces_an_older_decision_unless_its_choice_keeps_it(self) -> None:
         choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
-        newer = self._asks("Sell it after all?", choices=choices, replaces_id=decided, replaces_why="The buyer left.")
-        self._hears("user_message", message=f"Q{newer} yes")
-        self.assertEqual(self._answers_to(other, older, newer), [None, "Yes", None])
+        for typed, effect, in_force in (("yes", "It replaces “Yes”.", False), ("no", "“Yes” stays.", True)):
+            with self.subTest(typed=typed):
+                older = self._asks("Sell it?")
+                self._hears("user_message", message=f"Q{older} yes")
+                decided = records(self.env, Question).browse(older)["current_id"]
+                newer = self._asks("Sell it after all?", choices=choices, replaces_id=decided.id, replaces_why="The buyer left.")
+                self._hears("user_message", message=f"Q{newer} {typed}")
+                self.assertIn(effect, self._shown()[-1][1])
+                self.assertEqual(not records(self.env, Question).browse(older)["replaced_by_id"], in_force)
+
+    def test_a_plain_choice_answers_the_one_question_the_last_answer_named(self) -> None:
+        paint = self._asks("Paint it?")
+        self._hears("turn_complete", assistant_message=f"Should I paint it? That's Q{paint}. I recommend yes.")
+        self._hears("user_message", message="Yes.")
+        self.assertEqual(self._answers_to(paint), ["Yes"])
+        self.assertIn(f"Settled in the terminal: Q{paint}, Yes.", self._shown()[-1][1])
+
+    def test_a_plain_choice_settles_nothing_when_it_could_mean_something_else(self) -> None:
+        paint, sell = self._asks("Paint it?"), self._asks("Sell it?")
+        asks = ("turn_complete", {"assistant_message": f"Q{paint} waits for you."})
+        both = ("turn_complete", {"assistant_message": f"Q{paint} and Q{sell} wait for you."})
+        no_number = ("turn_complete", {"assistant_message": "Shall I go on?"})
+        typed = ("user_message", {"message": "Wait a moment."})
+        told = ("user_message", {"message": '<cross-session-message from="x">\nHello\n</cross-session-message>'})
+        notice = ("notice", {"message": "Waiting for permission."})
+        for name, events, words in (
+            ("two questions", [both], "yes"),
+            ("no number", [asks, no_number], "yes"),
+            ("another line", [asks, typed], "yes"),
+            ("another session", [asks, told], "yes"),
+            ("a notice", [asks, notice], "yes"),
+            ("more words", [asks], "yes, but wait"),
+            ("a question", [asks], "yes?"),
+        ):
+            with self.subTest(between=name):
+                for kind, more in events:
+                    self._hears(kind, **more)
+                self._hears("user_message", message=words)
+                self.assertEqual(self._answers_to(paint, sell), [None, None])
+        self._hears(asks[0], **asks[1])
+        self._writes("And the fence?")
+        self._answers()
+        self._hears("user_message", message="yes")
+        self.assertEqual(self._answers_to(paint), [None])
+
+    def test_a_question_never_gets_the_number_of_a_decision_on_github_or_of_an_earlier_question(self) -> None:
+        first = self._asks("Paint it?")
+        records(self.env, Question).init()
+        self.assertGreater(self._asks("Sell it?"), first)
+        self.assertGreater(first, 2000)
 
     def test_what_the_director_just_typed_is_not_unread_to_them(self) -> None:
         member: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
