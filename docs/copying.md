@@ -245,7 +245,7 @@ meets, so setting one back to 1 copy starts nothing. A new deploy from the old t
 goes first. Two PostgreSQL servers on one volume damage it.
 
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
-`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then let the old tool back in. Never run it while a takeover is under way or after one has finished.
+`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then [let the old tool back in](the-move.md#shut-the-old-tool-out). Never run it while a takeover is under way or after one has finished.
 
 #### When going back stops being free
 
