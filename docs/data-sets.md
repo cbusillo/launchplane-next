@@ -21,7 +21,7 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 | `database.testing` | For a website that isn't Odoo: the `clean` and `check` commands that let Testing use [a copy of its live data](#clean-a-copy-of-live-data). |
 | `production_settings` | For a website that isn't Odoo: the environment variables its web part gets, each naming [its private file](../README.md#move-production-settings). |
 | `production_destinations` | For a website that isn't Odoo: each private file that leads to an outside service, with [the check that confirms it](../README.md#move-production-settings). |
-| `background_service` | The `command` that runs the product's background service, from the same build as its web part. For a website that isn't Odoo, its own `production_settings` name what this part gets. Leave it out for a product with none. |
+| `background_service` | The `command` that runs the product's background service, from the same build as its web part. For a website that isn't Odoo, its own `production_settings` name what this part gets. Leave it out for a product with none. [Testing and previews start it too](#work-that-must-run-only-on-the-live-site). |
 
 The web part and the background service reach their database through libpq's own variables: `PGHOST=database`, `PGPORT=5432`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`. The login is the instance's own: see [logins](#logins).
 
@@ -32,6 +32,18 @@ A website that isn't Odoo has to apply its own database changes when it starts. 
 The check gives the site 20 s to answer `health_path` steadily and serve its front page. A database change that keeps the site from answering for longer is refused.
 
 Going back starts the earlier version on a copy of today's data. Launchplane refuses if `health_path` or the front page fails its check. It checks no other page. If both hide a database error, going back can succeed while other pages fail. Make `health_path` fail when the site can't read the tables it needs.
+
+## Work that must run only on the live site
+
+Every lane starts the background service, previews included. The command decides what to do there:
+
+- Do work for real people, such as billing, only when `PLATFORM_INSTANCE` is `prod`. Anywhere else, stay running and do nothing. A website's Testing and previews have no way out to the internet either. A Prelaunch site is `prod` too.
+- Save in the database when a scheduled job last ran, and read it at every start. A release, a rollback and a restart each start the command again, so counting from the start would run a job twice or late.
+- Finish the current run on `SIGTERM`. After 30 seconds Docker ends it.
+
+Only one runs at a time. It never runs on the copy a release checks. The new one starts after the public address answers from the new version.
+
+It can't call the web part by a fixed name, because each release makes a new container. A website whose job is a web request can serve its own copy of the site inside the background service, on `127.0.0.1`.
 
 ## Clean a copy of live data
 
