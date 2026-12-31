@@ -678,6 +678,24 @@ class TestDecisions(TransactionCase):
         self.assertEqual(talk.xpath("//a/@href"), ["https://seats.example.test"])
         self.assertEqual(talk.xpath("//code/text()"), ["that"])
 
+    def test_a_question_that_is_not_saved_yet_can_be_shown(self) -> None:
+        draft = self.questions.with_user(self.director).new(self._question_values())
+        shown = [draft[name] for name in ("number", "source", "waiting_on", "conversation", "brief", "older_note")]
+        self.assertEqual((shown[0], shown[2]), (False, "you"))
+
+    def test_a_question_is_found_by_its_number_and_sorted_by_it(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "SELECT setval('launchplane_question_id_seq', GREATEST(last_value, 9999)) FROM launchplane_question_id_seq"
+        )
+        late = self.questions.create(self._question_values())
+        number = f"Q{late.ids[0]}"
+        self.assertEqual(late["number"], number)
+        for typed in (number, number.lower(), number[1:]):
+            self.assertEqual(self.questions.search([("number", "=ilike", typed if typed[0] in "Qq" else f"%{typed}")]), late)
+        self.assertEqual(
+            self.questions.search([("id", "in", (self.question | late).ids)], order="number desc"), late | self.question
+        )
+
     def test_a_button_answer_reads_back_through_the_seats_api(self) -> None:
         self.assertEqual(self._waiting_on(self.question), "you")
         self.assertEqual(self.question["source"].split(", ")[:2], ["decisions-test-agent", f"Q{self.question.id}"])

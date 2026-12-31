@@ -122,7 +122,7 @@ An image stays while any of these is true:
 - A refresh, a check or a preview of its product is being made. That work first starts the build that wrote the data it copies.
 - It was fetched in the last hour. Launchplane's own release fetches its image before a request names it.
 
-Only images from the repository a product's description names are removed, archived products included. PostgreSQL, Traefik and anything Launchplane doesn't know stay. A cleanup never holds up other work: a move that needs an image takes it back, and waits only if Docker is already removing that same one. If Docker refuses to remove one, the worker's log says so and the next look tries again. The log also says how many went. A build that was removed is fetched again when a move asks for it.
+Only images from the repository a product's description names are removed, archived products included. PostgreSQL, Traefik and anything Launchplane doesn't know stay. A cleanup never holds up other work: a move that needs an image takes it back, and waits only if Docker is already removing that same one. If Docker refuses to remove one, the worker's log says so and the next look tries again. The log also says how many went. When a server can't be looked at, it says why, and that server's images stay until a later look. A build that was removed is fetched again when a move asks for it.
 
 Launchplane [isn't connected to its own server](odoo.md#launchplanes-own-testing-and-previews), so nothing removes old images there.
 
