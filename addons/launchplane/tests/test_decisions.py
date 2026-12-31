@@ -2,7 +2,8 @@ import json
 import re
 import sys
 from ast import literal_eval
-from contextlib import AbstractContextManager, redirect_stdout
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
@@ -978,7 +979,8 @@ class TestDecisions(TransactionCase):
 
 
 class TestAnswerRace(TransactionCase):
-    def test_a_withdrawal_that_started_before_an_answer_committed_is_retried(self) -> None:
+    @contextmanager
+    def _saved_question(self) -> Iterator[tuple[sql_db.Connection, int, int, int]]:
         connection = sql_db.db_connect(self.env.cr.dbname)
         with connection.cursor() as cr:
             env = api.Environment(cr, api.SUPERUSER_ID, {"no_reset_password": True})
@@ -991,18 +993,7 @@ class TestAnswerRace(TransactionCase):
             values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
             number = env["launchplane.question"].with_user(seat).create(values).ids[0]
         try:
-            with connection.cursor() as slow, connection.cursor() as quick:
-                late = records(api.Environment(slow, seat, {}), decisions.Question).browse(number)
-                self.assertEqual(late["waiting_on"], "you")
-                context = {"current_id": False, "reading_id": False}
-                question = records(api.Environment(quick, director, context), decisions.Question).browse(number)
-                with TestDecisions._session(director):  # pyright: ignore[reportPrivateUsage]
-                    question.action_choose(0)
-                quick.commit()
-                with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
-                    late.withdraw("Settled in chat.")
-                    late.env.flush_all()
-                slow.rollback()
+            yield connection, number, seat, director
         finally:
             with connection.cursor() as cr:
                 env = api.Environment(cr, api.SUPERUSER_ID, {})
@@ -1012,6 +1003,38 @@ class TestAnswerRace(TransactionCase):
                 partners = users["partner_id"]
                 users.unlink()
                 partners.unlink()
+
+    def test_a_withdrawal_that_started_before_an_answer_committed_is_retried(self) -> None:
+        with (
+            self._saved_question() as (connection, number, seat, director),
+            connection.cursor() as slow,
+            connection.cursor() as quick,
+        ):
+            late = records(api.Environment(slow, seat, {}), decisions.Question).browse(number)
+            self.assertEqual(late["waiting_on"], "you")
+            context = {"current_id": False, "reading_id": False}
+            question = records(api.Environment(quick, director, context), decisions.Question).browse(number)
+            with TestDecisions._session(director):  # pyright: ignore[reportPrivateUsage]
+                question.action_choose(0)
+            quick.commit()
+            with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
+                late.withdraw("Settled in chat.")
+                late.env.flush_all()
+            slow.rollback()
+
+    def test_of_two_replies_at_the_same_moment_the_second_starts_again(self) -> None:
+        with (
+            self._saved_question() as (connection, number, seat, _director),
+            connection.cursor() as slow,
+            connection.cursor() as quick,
+        ):
+            first, second = (records(api.Environment(cr, seat, {}), decisions.Question).browse(number) for cr in (quick, slow))
+            self.assertEqual(second["waiting_on"], "you")
+            first.message_post(body="One.", message_type="comment")
+            quick.commit()
+            with TestCase.assertRaises(self, errors.lookup(errorcodes.SERIALIZATION_FAILURE)):
+                second.message_post(body="Two.", message_type="comment")
+            slow.rollback()
 
 
 class TestSeatApi(HttpCase):

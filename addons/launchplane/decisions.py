@@ -500,6 +500,8 @@ class Question(models.Model):
     # Every question that waits for the Director is an activity of his, so Odoo's clock counts it on every page.
     @api.model
     def _match_activities(self) -> None:
+        # Of two changes to one question at the same moment, the second starts again and sees the first one's activity.
+        self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = ANY(%s)", (self.ids,))  # pyright: ignore[reportUnknownMemberType]
         director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin")).exists()
         waiting: Any = self.sudo().search([("waiting_on", "=", "you")]) if director else self.sudo().browse()
         kept: Any = self.env["mail.activity"].sudo().search([("res_model", "=", self._name), ("automated", "=", True)])
