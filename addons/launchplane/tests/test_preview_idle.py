@@ -154,7 +154,7 @@ class TestPreviewIdle(TransactionCase):
 
     def test_a_new_preview_waits_while_the_server_has_no_networks_to_spare_and_a_sleeping_one_still_wakes(self) -> None:
         host, proxy = self._server(10000, testing=0)
-        host.network_room.side_effect = ContainerHostRefused("The server has no private network left for the next version.")
+        host.network_room.side_effect = ContainerHostRefused("The server has no private network left.")
         self.assertFalse(self._has_room(host, proxy))
         self.assertTrue(self._has_room(host, proxy, work=Work.END_MAINTENANCE), "It kept its networks.")
 

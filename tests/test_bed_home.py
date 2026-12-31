@@ -88,13 +88,8 @@ def go_back(site: Site, page: Page) -> None:
     open_row()
     row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
     window.get_by_role("textbox").fill("Fix the checkout.")
-    with no_free_networks():
-        window.get_by_role("button", name="Start").click()
-        update = begun(site, set())
-        watch(lambda: "no private network" in str(ask(f"/requests/{update}")[1].get("error")), 300)
-        until = time.monotonic() + 45
-        watch(lambda: site.answers != SAYS[OLD] or time.monotonic() > until, 60)
-        assert site.answers == SAYS[OLD], "A site whose server has no network left stays open."
+    window.get_by_role("button", name="Start").click()
+    update = begun(site, set())
     watch(lambda: finished(update), 400)
     ended = request_ended(update)
     assert (ended["stands"], site.answers) == ("done", SAYS[NEW]), ended
@@ -123,4 +118,17 @@ def go_back(site: Site, page: Page) -> None:
     assert request_ended(back)["stands"] == "done"
     assert site.answers == SAYS[OLD]
     assert in_database(running_database(site), "SELECT string_agg(word, ' ' ORDER BY word) FROM kept") == "after before"
+
+    # A server without a free network turns the next update away while the site is still open.
+    open_row()
+    row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
+    window.get_by_role("textbox").fill("Fix the checkout again.")
+    with no_free_networks():
+        window.get_by_role("button", name="Start").click()
+        refused, answers = begun(site, {update, back}), set[str]()
+        watch(lambda: bool(answers.add(site.answers)) or finished(refused), 300)
+        assert answers == {SAYS[OLD]}, "The site stayed open all the time."
+    ended = request_ended(refused)
+    assert ended["stands"] == "failed", ended
+    assert "no private network left" in ended["error"], ended
     assert not loads, "Home had to be loaded again."

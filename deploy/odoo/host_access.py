@@ -857,18 +857,16 @@ def initialize_server(name: str, days: int, address: str, control: str) -> None:
         ensure_exchange_image(DOCKER)
         if not (SERVER_TLS / "current").is_symlink():
             generation_link(SERVER_TLS, server_generation(uuid4().hex, days))
-    warn_of_small_pool()
+    warn_of_small_pool(name)
     sys.stdout.buffer.write((SERVER_TLS / "current" / "issuer.pem").read_bytes())
 
 
 # Docker names its pools only where someone set them. Its own hold about 30 networks, and a preview keeps two.
-def warn_of_small_pool() -> None:
-    pools = checked(
-        *DOCKER, "info", "--format", "{{json .DefaultAddressPools}}", why="Docker did not say which address pools it has."
-    )
-    if pools.strip() == b"null":
+def warn_of_small_pool(name: str) -> None:
+    answer = run(*DOCKER, "info", "--format", "{{json .DefaultAddressPools}}")
+    if answer.stdout.strip() == b"null":
         sys.stderr.write(
-            "This server has only Docker's own address pools, enough for about 30 networks. "
+            f"{name} has only Docker's own address pools, enough for about 30 networks. "
             "Set default-address-pools in its daemon.json and restart Docker before sites run on it.\n"
         )
 

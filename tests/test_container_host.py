@@ -766,12 +766,12 @@ def test_a_look_for_free_networks_says_plainly_when_there_is_none_and_leaves_non
         create_network(name, **options)
 
     docker.networks.create = create_one
-    with pytest.raises(ContainerHostRefused, match=r"^The server has no private network left for the next version\.$"):
-        host.network_room()
+    with pytest.raises(ContainerHostRefused, match=r"^The server has no private network left\.$"):
+        host.network_room(2)
     assert [*docker.networks.made] == ["launchplane-data-d1"]
     docker.networks.create = Mock(side_effect=refused_network("invalid option"))
     with pytest.raises(ContainerHostRefused, match="invalid option"):
-        host.network_room()
+        host.network_room(2)
 
 
 def test_looks_that_are_cut_off_or_cannot_clean_up_never_fill_the_pool_themselves(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -779,14 +779,44 @@ def test_looks_that_are_cut_off_or_cannot_clean_up_never_fill_the_pool_themselve
     host = ContainerHost(docker.as_client(), "test")
     with monkeypatch.context() as broken:
         broken.setattr(RecordingNetwork, "remove", Mock(side_effect=refused_network("the network is busy")))
-        host.network_room()
+        host.network_room(2)
         left = [*docker.networks.made]
         for _ in range(3):
             with pytest.raises(ContainerHostRefused, match="busy"):
-                host.network_room()
+                host.network_room(2)
         assert [*docker.networks.made] == left, "Nothing is added to what could not be removed."
-    host.network_room()
+    host.network_room(2)
     assert not docker.networks.made, "The next look on the server clears them, whichever site it is for."
+
+
+def test_a_copy_holds_a_network_from_before_its_site_closes_until_its_own_takes_the_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+
+    def volume(_name: str, *, driver_opts: object, labels: object, **_options: object) -> Mock:
+        return Mock(attrs={"Options": driver_opts, "Labels": labels})
+
+    monkeypatch.setattr(docker, "volumes", Mock(create=volume), raising=False)
+    host = ContainerHost(docker.as_client(), "test")
+    host.storage = Mock(volume_options=Mock(return_value={}))
+    create_network, room = docker.networks.create, 1
+
+    def create(name: str, **options: object) -> None:
+        if len(docker.networks.made) == room:
+            raise refused_network("all predefined address pools have been fully subnetted")
+        create_network(name, **options)
+
+    docker.networks.create = create
+    for files in (False, True):
+        host.create_data_set_volume("shop", "production", "copy", files, "live", GENERATION)
+    assert [*docker.networks.made] == ["launchplane-held-copy"]
+    with pytest.raises(ContainerHostRefused, match="no private network left"):
+        host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION)
+    host.create_data_set_network("shop", "production", "copy", GENERATION)
+    assert [*docker.networks.made] == ["launchplane-data-copy"], "The last one on the server was kept for it."
+    room = 2
+    host.create_data_set_volume("shop", "testing", "other", False, "source", GENERATION)
+    host.delete_data_set(DataSet.model_construct(data_set="other", networks=(), databases=(), volumes=(), files=()))
+    assert [*docker.networks.made] == ["launchplane-data-copy"], "A copy that is deleted gives its place back."
 
 
 def test_two_executors_that_find_the_proxy_missing_both_finish_on_the_helpers_docker_created() -> None:

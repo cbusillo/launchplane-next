@@ -120,8 +120,6 @@ type Lane = tuple[str, str]
 
 class InstanceHost(Protocol):
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None: ...
-
-    def network_room(self) -> None: ...
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read_odoo_update(self, action: steps.ReadOdooUpdate) -> steps.ReadOdooUpdate: ...
     def run_in(self, container: str, command: list[str], /) -> CommandResult: ...
@@ -1751,29 +1749,26 @@ class Lanes:
         protected: bool = False,
         public_host: str | None = None,
     ) -> None:
-        if by.cancel_asked():
-            return
-        found = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
-        if by.generation and found.route.installed_by.partition(" ")[0] == by.generation:
-            return
-        size, active = description.sizing, found.active
-        if active and build is not None:
-            same_name = (found.route.public_host, found.route.alias) == (public_host, self.proxy.production_alias)
-            same_settings = active.settings_revision == description.settings_revision_for(lane)
-            if active.build == build and same_name and same_settings and active.size_mark == (size and size.mark):
-                return
-        # A site that closes and then finds no network stays closed.
-        self.host.network_room()
-        if size is None:
+        size = description.sizing
+        if size is None or by.cancel_asked():
             return
         checked = f"{CAPACITY_CHECK}{size.label} ({size.mark})"
         if protected:
             checked += " with a database copy"
         if checked in by.capacity_checks:
             return
+        found = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
+        if by.generation and found.route.installed_by.partition(" ")[0] == by.generation:
+            return
+        active = found.active
         app, database = size.parts(database=description.database is not None)
-        if active and build is not None and active.data_set and not protected:
-            database = None
+        if active and build is not None:
+            same_name = (found.route.public_host, found.route.alias) == (public_host, self.proxy.production_alias)
+            same_build = active.build == build and same_name
+            if same_build and active.settings_revision == description.settings_revision_for(lane) and active.size_mark == size.mark:
+                return
+            if active.data_set and not protected:
+                database = None
         demand = app if database is None else Limit(app.cpu_millis + database.cpu_millis, app.memory + database.memory)
         # The checked copy starts only after the serving web has stopped. Both databases still need room.
         if (

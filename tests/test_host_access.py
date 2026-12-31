@@ -211,6 +211,6 @@ def test_server_waits_for_control_and_can_switch_after_a_missed_window(
 def test_preparing_a_server_names_a_missing_address_pool(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pools: bytes, warned: bool
 ) -> None:
-    monkeypatch.setattr(host_access, "checked", Mock(return_value=pools))
-    host_access.warn_of_small_pool()
-    assert ("default-address-pools" in capsys.readouterr().err) is warned
+    monkeypatch.setattr(host_access, "run", Mock(return_value=Mock(stdout=pools)))
+    host_access.warn_of_small_pool("shop-server")
+    assert capsys.readouterr().err.startswith("shop-server has only") is warned
