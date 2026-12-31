@@ -1,5 +1,5 @@
 <odoo>
     <record id="uom_weeks" model="uom.uom">
-        <field name="name">Weeks</field>
+        <field name="name">Week(s)</field>
     </record>
 </odoo>
