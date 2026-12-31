@@ -209,8 +209,14 @@ class TestBillingEmails(BillingCase):
         self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
     def test_the_director_can_receive_a_paper_and_other_staff_can_not(self) -> None:
-        for group, goes in (("launchplane.group_director", True), ("launchplane.group_staff", False)):
+        for group, goes in (
+            ("launchplane.group_director,base.group_system", True),
+            ("launchplane.group_staff,account.group_account_invoice", False),
+        ):
             person = cast(Any, new_test_user(self.env, login=f"{group}-paper", groups=group, email="person@example.test"))
+            if goes:
+                parameters: Any = self.env["ir.config_parameter"]
+                parameters.set_int("launchplane.production_admin", person.id)
             paper = self.invoice.copy({"partner_id": person.partner_id.id})
             paper.action_post()
             with self.subTest(group=group):

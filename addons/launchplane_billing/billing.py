@@ -2,6 +2,7 @@ from typing import Any, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.launchplane.client import client_address, is_client
+from odoo.addons.launchplane.people import is_director_client
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
 from odoo.tools import config, email_normalize, format_amount  # pyright: ignore[reportUnknownVariableType]
@@ -25,10 +26,8 @@ def is_billing_file(attachment: models.BaseModel) -> bool:
 
 # The Director can open every paper, so a first real email can go to the Director's own contact.
 def reader_address(contact: models.BaseModel) -> str:
-    users: Any = contact["user_ids"]
-    bills = any(user.active and user.has_groups(BILLING_ROLES) for user in users)
     address = cast(object, email_normalize(contact["email"]))
-    return client_address(contact) or (address if bills and isinstance(address, str) else "")
+    return client_address(contact) or (address if is_director_client(contact) and isinstance(address, str) else "")
 
 
 def require_a_reader(papers: models.BaseModel) -> None:
@@ -60,22 +59,26 @@ class PortalPaper(models.AbstractModel):
 
 
 # A Client signs these words, so a discount names the full price and what is left to pay.
-def price_words(lines: models.BaseModel, each: str, billed: str = "") -> str:
-    full = left = 0.0
-    for line in lines:
-        count = line["product_uom_qty"] if billed else 1
-        taxed = line["price_total"] / line["price_subtotal"] if line["price_subtotal"] else 1
-        full += line["price_unit"] * line["product_uom_qty"] * taxed / count
-        left += line["price_total"] / count
+def price_words(priced: models.BaseModel, each: str, billed: str = "") -> str:
+    lines: Any = priced
     currency: Any = lines["currency_id"]
-    whole, rest = (format_amount(lines.env, amount, currency) for amount in (full, left))
-    if not lines or currency.compare_amounts(left, full) >= 0:
-        return f"{rest}{each}{billed}"
-    if currency.is_zero(left):
+    due: float = sum(lines.mapped("price_total"))
+    counts: set[float] = set(lines.mapped("product_uom_qty")) if billed else {1}
+    if len(counts) > 1:
+        return f"{format_amount(lines.env, due, currency)} in all{billed}"
+    count = counts.pop()
+    left = format_amount(lines.env, due / count, currency)
+    if not any(lines.mapped("discount")):
+        return f"{left}{each}{billed}"
+    full: float = sum(
+        line["tax_ids"].compute_all(line["price_unit"], currency, line["product_uom_qty"])["total_included"] for line in lines
+    )
+    whole = format_amount(lines.env, full / count, currency)
+    if currency.is_zero(due):
         return f"{whole}{each}, free of charge"
     shares = set(lines.mapped("discount"))
     off = f"{shares.pop():g}% off" if len(shares) == 1 else "less discounts"
-    return f"{whole}{each}, {off}: {rest}{billed}"
+    return f"{whole}{each}, {off}: {left}{billed}"
 
 
 # Odoo shows these to everyone it counts as internal, and a Client is one of them.
