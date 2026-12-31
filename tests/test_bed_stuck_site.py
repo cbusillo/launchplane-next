@@ -311,7 +311,7 @@ def go_through(site: Site, pages: SitePage, database: str, notices: str) -> None
         on_scratch("docker unpause launchplane-folder-reader")
 
     # Held right after its switch, the second try serves visitors and hasn't ended.
-    held = f"before.host.retire_instance?only={site.name}-production"
+    held = f"before.host.retire_instance?only={old}"
     hold(held)
     try:
         press_again(pages.open())
