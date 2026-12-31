@@ -1,5 +1,6 @@
 import os
 import re
+from collections import ChainMap
 from datetime import date
 from html import unescape
 from typing import Any, cast
@@ -8,9 +9,13 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from odoo import fields, models
+from odoo.addons.base_report_wkhtmltox.models.ir_actions_report import IrActionsReport  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.addons.mail.tests.common import MockEmail  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import config
+
+from .. import billing
 
 SIGNATURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 SITE = re.compile(r'href="([^"]*/mail/view[^"]*)"')
@@ -265,6 +270,16 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
         director = cast(models.BaseModel, new_test_user(self.env, login="billing-director", groups="launchplane.group_director"))
         for paper in self.papers["first"].values():
             self.assertTrue(paper.with_user(director).has_access("write"))
+
+    def test_a_pdf_never_waits_on_the_only_web_worker(self) -> None:
+        reports: Any = self.env["ir.actions.report"]
+        options: Any = config.options  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        for workers, part in ((1, "gevent_port"), (5, "http_port")):
+            chosen: dict[str, Any] = {"workers": workers}
+            with self.subTest(workers=workers), patch.object(billing, "config", ChainMap[str, Any](chosen, options)):
+                self.assertEqual(reports._get_report_url(), f"http://127.0.0.1:{config[part]}")
+        with patch.object(IrActionsReport, "get_pdf_engine_state", return_value="workers"):
+            self.assertEqual(reports.get_pdf_engine_state("wkhtmltopdf"), "ok")
 
     def test_a_new_line_starts_without_the_sample_tax(self) -> None:
         company = self.env["res.company"].create([{"name": "Fresh books", "country_id": self.env.ref("base.us").ids[0]}])

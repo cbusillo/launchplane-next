@@ -118,7 +118,12 @@ class PaperPdf(models.Model):
 
     # The PDF maker runs beside the web part. At the public address the sign-in door would refuse it the styles.
     def _get_report_url(self, layout: models.BaseModel | None = None) -> str:
-        return f"http://127.0.0.1:{config['http_port']}"
+        return f"http://127.0.0.1:{config['gevent_port' if config['workers'] == 1 else 'http_port']}"
+
+    # A single web worker waits for the PDF, so the live chat's own process hands over the styles.
+    def get_pdf_engine_state(self, engine_name: str) -> str:
+        state = cast(str, super().get_pdf_engine_state(engine_name))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return "ok" if state == "workers" else state
 
 
 class SendSeveral(models.TransientModel):
