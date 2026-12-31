@@ -172,12 +172,10 @@ or path policies, the ingress operator must preserve those in the override.
 3. Run `uv run python -m launchplane.prepare_serving_route check site.json --worker-origin https://ASSIGNED-HOST`
    before handing off. Use the worker's actual HTTPS origin on port 443. The
    check requires the Launchplane instance header there and at the visitor
-   address. Recheck the ingress source if it restarts.
+   address.
 4. Before takeover, remove the same override file to undo the cut and check
-   the legacy path from outside. If the ingress address changed, recreate
-   only the Launchplane proxy, keeping its routes and gate volume. Rerun
-   preparation, the cut and both checks. Once takeover starts, leave the
-   override in place and use Launchplane's release recovery.
+   the legacy path from outside. Once takeover starts, leave the override in
+   place and use Launchplane's release recovery.
 
 ### Take over a plain website
 

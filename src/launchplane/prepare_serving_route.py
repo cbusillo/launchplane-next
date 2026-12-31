@@ -275,7 +275,6 @@ def open_proxy(
     host: ContainerHost,
     site: Site,
     overlay: Network,
-    ingress_ip: IPv4Address,
     *,
     cut: bool,
 ) -> TraefikProxy:
@@ -287,7 +286,9 @@ def open_proxy(
         host.client.networks.get(PROXY_UPLINK)
     helper = proxy.helper()
     trust = "--entrypoints.web.forwardedheaders.trustedips="
-    command = [f"{flag},{ingress_ip}" if flag.startswith(trust) else flag for flag in helper.command]
+    # Docker gives the ingress another address when the server restarts, so trust the network it stays on.
+    addresses = ",".join(row["Subnet"] for row in overlay.attrs["IPAM"]["Config"])
+    command = [f"{flag},{addresses}" if flag.startswith(trust) else flag for flag in helper.command]
     helper = replace(helper, command=[*command, "--entrypoints.web.forwardedheaders.notappendxforwardedfor=true"])
     if existing is None:
         host.ensure_helper(helper)
@@ -416,13 +417,14 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
         refuse("Use a health path on the site.")
     cut = worker is not None
     overlay, web, ingress = read_site(host, site)
-    web_at, ingress_at = web.attrs["State"]["StartedAt"], overlay_ip(ingress, overlay)
+    web_at = web.attrs["State"]["StartedAt"]
+    overlay_ip(ingress, overlay)
     rule = ingress_rule(host, site, overlay_ip(web, overlay), cut=cut)
     if not cut:
         current = host.read_once(None, storage=False)
         if current.instances or current.background_services or current.data_sets:
             refuse("This host already has a managed lane or data set.")
-    proxy = open_proxy(host, site, overlay, ingress_at, cut=cut)
+    proxy = open_proxy(host, site, overlay, cut=cut)
     stage_route(proxy, site, datetime.fromisoformat(web_at), cut=cut)
     check_page(proxy, site, "Private origin")
     if site.events:
@@ -434,9 +436,8 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
     if serving_container(host, site.web).id != web.id:
         refuse("The legacy web container was replaced during preparation.")
     web.reload()
-    ingress.reload()
-    if web.attrs["State"]["StartedAt"] != web_at or overlay_ip(ingress, overlay) != ingress_at:
-        refuse("The web container restarted or the ingress address changed during the checks.")
+    if web.attrs["State"]["StartedAt"] != web_at:
+        refuse("The web container restarted during the checks.")
     if cut:
         sys.stdout.write("Private, worker and outside checks identify the same legacy web container.\n")
     else:
