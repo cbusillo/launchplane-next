@@ -15,6 +15,13 @@ HOME = "/odoo/launchplane-home"
 NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
 pytestmark = pytest.mark.skipif(not URL, reason="needs the assigned HTTPS control guest and test identity provider")
 
+APP_FILES = [
+    "/web/manifest.webmanifest",
+    *(f"/launchplane/app/icon-{name}.png" for name in ("180", "192", "512", "mask")),
+    "/apple-touch-icon.png",
+    "/favicon.ico",
+]
+
 
 @pytest.fixture
 def browser() -> Iterator[requests.Session]:
@@ -39,6 +46,8 @@ def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None
     for method, path in routes:
         if method == "GET" and path in ("/authentik/login", "/auth_oauth/signin"):
             continue
+        if method == "GET" and path in APP_FILES:
+            continue
         if (path == "/client-bar" and method in ("GET", "OPTIONS")) or (method, path) == ("POST", "/house-assistant"):
             continue
         for headers in ({}, NAVIGATION) if method == "GET" else ({},):
@@ -50,6 +59,13 @@ def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None
                 continue
             assert result.status_code in (401, 403, 404, 405), (method, path, result.status_code)
     assert browser.get(URL + "/running", headers={"Authorization": "Bearer invalid"}, timeout=10).status_code == 401
+
+
+def test_a_phone_gets_the_app_files_and_no_new_sign_in(browser: requests.Session) -> None:
+    for path in APP_FILES:
+        answer = browser.get(URL + path, allow_redirects=False, timeout=10)
+        assert (answer.status_code, answer.headers.get("Set-Cookie")) == (200, None), path
+    assert browser.get(URL + APP_FILES[0], timeout=10).json()["shortcuts"] == []
 
 
 def test_the_release_bar_says_nothing_without_a_pass_and_opens_nothing_else(browser: requests.Session) -> None:

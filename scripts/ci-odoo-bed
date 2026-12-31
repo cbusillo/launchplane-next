@@ -132,7 +132,14 @@ fi
     --report-log "$out/reports.jsonl" "${plugins[@]}" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
 if ((status == 0)); then
-    uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \
-        "$out/reports.args" || status=$?
+    uv run python - "$out/reports.args" <<'PY' || status=$?
+import os
+import sys
+from pathlib import Path
+from tests.nightly_results import shard_results
+skipped = [case for case, reason in shard_results(Path(sys.argv[1])).items() if reason is not None]
+if skipped and os.environ.get("NOTHING_SKIPS"):
+    raise SystemExit(f"These must run here, not skip: {skipped}")
+PY
 fi
 ((status == 0))

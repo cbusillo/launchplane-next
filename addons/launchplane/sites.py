@@ -23,6 +23,8 @@ from .decisions import is_director_session
 from .description import product_description
 from .holds import product_holds
 from .home import (
+    NEEDS_YOU,
+    SHOWS_BACK_SOON,
     HomeProduct,
     copied_at,
     describe_backup,
@@ -231,7 +233,8 @@ class Site(models.Model):
         restarted = self._last_restart().ended_at
         if isinstance(restarted, datetime) and row.observed < restarted:
             return "Checking…"
-        state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome), "Can't tell")
+        known = {SHOWS_BACK_SOON: "Back soon", NEEDS_YOU: "Needs you"}
+        state = {Outcome.HEALTHY: "Up", Outcome.DOWN: "Down"}.get(Outcome(row.outcome)) or known.get(str(row.reason), "Can't tell")
         return f"{state} · Checked {at}"
 
     # Only for sites with a server of their own. The main server's report comes with the site's other facts.
