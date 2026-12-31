@@ -1,10 +1,11 @@
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Literal, NamedTuple
 
-NUMBER = re.compile(r"([q#]?)(\d{1,9})[\s.:)]+")
+NUMBER = re.compile(r"\b(q?)(\d{1,9})[\s.:)]+")
 NAMED = re.compile(r"\bq(\d{1,9})\b")
-BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+(?=[q#]?\d))?")
+BETWEEN = re.compile(r"[\s,;.!]*(?:and\s+(?=q?\d))?")
 ENDS = re.compile(r"$|[\s,;.!]")
 
 NEEDS_ITS_Q_BELOW = 100
@@ -38,22 +39,26 @@ def only_label_in(text: str, labels: Sequence[str]) -> str | None:
     return said[0] if said and not said[1] else None
 
 
+def answer_at(number: re.Match[str], choices: Mapping[int, Sequence[str]]) -> tuple[Answer, str] | None:
+    asked, words = int(number[2]), number.string[number.end() :]
+    # A short number without its Q may be a point in the seat's own numbered list.
+    is_short = not number[1] and asked < NEEDS_ITS_Q_BELOW
+    is_known = asked in choices and not is_short
+    said = label_at_the_start(words, choices[asked] if is_known else ("Yes", "No"))
+    return said and (Answer(asked, said[0], "short" if is_short else "" if is_known else "unknown"), said[1])
+
+
 # Words that are no choice may change the answers beside them, so then none of them counts.
 def answers_in(text: str, choices: Mapping[int, Sequence[str]]) -> list[Answer]:
-    rest = " ".join(text.casefold().split())
+    line = rest = " ".join(text.casefold().split())
     found: list[Answer] = []
-    while rest and (number := NUMBER.match(rest)):
-        asked = int(number[2])
-        # A short number without its Q may be a point in the seat's own numbered list.
-        is_short = not number[1] and asked < NEEDS_ITS_Q_BELOW
-        labels = choices.get(asked) if not is_short else None
-        said = label_at_the_start(rest[number.end() :], labels or [label for each in choices.values() for label in each])
-        if said is None:
-            break
-        label, rest = said
-        found.append(Answer(asked, label, "short" if is_short else "" if labels else "unknown"))
-    named = [answer for answer in found if answer.problem != "short"]
-    if not named or rest:
-        return [answer._replace(problem="unclear") for answer in named]
-    asked_twice = {answer.question for answer in named if [each.question for each in named].count(answer.question) > 1}
-    return [answer._replace(problem="twice") if answer.question in asked_twice else answer for answer in found]
+    while (number := NUMBER.match(rest)) and (read := answer_at(number, choices)):
+        found.append(read[0])
+        rest = read[1]
+    if rest:
+        reads = [read[0] for number in NUMBER.finditer(line) if (read := answer_at(number, choices))]
+        return list({answer.question: answer._replace(problem="unclear") for answer in reads if not answer.problem}.values())
+    if all(answer.problem == "short" for answer in found):
+        return []
+    times = Counter(answer.question for answer in found if not answer.problem)
+    return [answer._replace(problem="twice") if times[answer.question] > 1 else answer for answer in found]

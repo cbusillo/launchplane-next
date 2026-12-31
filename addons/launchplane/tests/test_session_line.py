@@ -212,6 +212,9 @@ class TestSeatAnswers(TransactionCase):
             "Q1 yes Q2 not sure": ({}, {1: "unclear"}),
             "Q1 yes Q2 ship it, wait, swap those": ({}, {1: "unclear", 2: "unclear"}),
             "Q1 yes, but only for a week": ({}, {1: "unclear"}),
+            "Q1 maybe, Q2 ship it": ({}, {2: "unclear"}),
+            "Q1 yes, Q4 yes, wait": ({}, {1: "unclear"}),
+            "Q4 yes Q4 no": ({}, {4: "unknown"}),
             "Q3 yes": ({}, {}),
             "yes": ({}, {}),
             "Not yet, right? haha": ({}, {}),
@@ -223,7 +226,7 @@ class TestSeatAnswers(TransactionCase):
 
     def test_answering_the_points_of_a_seats_own_list_settles_no_question_with_the_same_small_number(self) -> None:
         choices = {number: ["Yes", "No"] for number in (1, 2, 5, 12, 2001)}
-        for text in ("1 yes 2 yes", "1 yes 2 can you open them in Finder?", "2 yes", "1 yes", "5. yes", "12 no"):
+        for text in ("1 yes 2 yes", "1 yes 2 can you open them in Finder?", "2 yes", "1 yes", "5. yes", "12 no", "#5 yes"):
             self._reads(text, choices, {}, {})
         self._reads("2001 yes 5 yes", choices, {2001: "Yes"}, {5: "short"})
         self._reads("Q5 yes, 2001 no", choices, {5: "Yes", 2001: "No"}, {})
@@ -353,7 +356,6 @@ class TestTypedAnswers(SessionLineCase):
                 self.assertEqual(self._answers_to(paint, sell), [None, None])
         self._hears(asks[0], **asks[1])
         self._writes("And the fence?")
-        self._answers()
         self._hears("user_message", message="yes")
         self.assertEqual(self._answers_to(paint), [None])
 

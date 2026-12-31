@@ -184,7 +184,7 @@ class SessionLine(models.Model):
             return [Answer(asked.ids[0], label)]
         if not (numbers := numbers_answered_in(text)):
             return []
-        named = questions.search(["|", ("create_uid", "=", self["seat_id"].id), ("id", "in", numbers)])
+        named = questions.search([("id", "in", numbers)])
         return answers_in(text, {row.ids[0]: self._labels(row) for row in named})
 
     @staticmethod
@@ -243,6 +243,7 @@ class SessionLine(models.Model):
         return Markup('<div>%s <a href="/odoo/%s/%s" target="_blank">%s</a></div>') % (told, path, question.ids[0], name)
 
     def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
+        self["just_asked_id"] = False
         body = before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after
         # noinspection PyProtectedMember
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
@@ -272,7 +273,6 @@ class SessionLine(models.Model):
         given = (self.connection, self.session, self.epoch, f"{COMMAND}{waiting.id}")
         if given != (connection, event.session_id, event.session_epoch, event.command_id):
             return
-        self["just_asked_id"] = False
         if event.type == "command_ack":
             waiting.show_as_reached()
         else:
@@ -335,6 +335,7 @@ class SessionChat(models.Model):
         # noinspection PyProtectedMember
         line._wait_for_a_turn()  # pyright: ignore[reportPrivateUsage]
         message = cast(models.BaseModel, parent.message_post(**kwargs))
+        line["just_asked_id"] = False
         records(env, SessionMessage).sudo().create([{"line_id": line.id, "message_id": message.id, "text": text}])
         # noinspection PyProtectedMember
         line._tell()  # pyright: ignore[reportPrivateUsage]
