@@ -11,9 +11,10 @@ from threading import Event
 from time import monotonic
 from typing import Any, cast
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 from odoo import api, fields, models
-from odoo.exceptions import AccessError, MissingError, ValidationError
+from odoo.exceptions import AccessError, MissingError
 from odoo.http import request
 from odoo.http.retrying import retrying
 from odoo.orm.registry import Registry
@@ -24,7 +25,7 @@ from psycopg2.errors import QueryCanceled
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
-from launchplane.down_alert import confirm_outcome, eastern_time, post_notice, production_notice
+from launchplane.down_alert import EASTERN, confirm_outcome, eastern_time, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, background_service_container_of, is_test_copy, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
@@ -44,7 +45,7 @@ from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
-from .event_intake import unread_since
+from .event_intake import stuck_since
 from .executor import executor_running
 from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
@@ -89,7 +90,6 @@ REQUEST_NUMBER = re.compile(r"(?i)\brequest #?\d+")
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
-WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
@@ -423,10 +423,9 @@ def notified_outcomes(row: PublicCheck) -> set[str]:
 
 # Names the version that runs, not the step back or key change that put it there.
 def serving_name(move: MoveRequest) -> str:
-    from .recovery import first_release
+    from .recovery import day_and_time, version_source, went_live
 
-    version = first_release(move)
-    return version["site_note"] or f"the {version['site_title']} version"
+    return day_and_time(went_live(version_source(move)))[1]
 
 
 def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
@@ -1000,6 +999,20 @@ def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
     }
 
 
+# Whoever reads this got it from Launchplane, and no server answers for it.
+def own_live_card(product: Product, card: dict[str, Any]) -> dict[str, Any]:
+    if product.name != CONTROL_PRODUCT or is_test_copy() or card["label"] not in ("", CHECKING):
+        return card
+    now = datetime.now(UTC)
+    running = records(product.env, MoveRequest).search(
+        [("product_id", "=", product.ids[0]), ("lane", "=", "production"), ("work", "=", Work.MOVE.value), ("stands", "=", "done")],
+        order="ended_at desc",
+        limit=1,
+    )
+    seen = now.isoformat()
+    return card | {"label": Outcome.HEALTHY.value, "checked": seen, "observed": seen, "updated": updated_line(running, now)}
+
+
 def product_row(
     product: Product,
     observed: Observed,
@@ -1035,7 +1048,10 @@ def product_row(
             else lane_surface(check, unread, move, lane_data, failed)
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
-        cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
+        if serving and check and check.serving and name == "testing":
+            cards[name]["serving"] = serving_name(serving)
+        if serving and name == "production" and product.production_use == LIVE:
+            cards[name]["updated"] = updated_line(serving, datetime.now(UTC))
 
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
@@ -1057,6 +1073,7 @@ def product_row(
     if production["label"] == Outcome.DOWN and public and check_surface(public).label == Outcome.DOWN and public.previous_observed:
         # When it went down says more than when it was last looked at.
         production |= {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
+    production = own_live_card(product, production)
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING
@@ -1086,6 +1103,7 @@ def product_row(
         "kind": "Bot" if description.single_instance else kind,
         "stage": "" if product.production_use == LIVE else dict(PRODUCTION_USES).get(str(product.production_use), ""),
         "client": product["client_id"].name or "",
+        "moved": product.production_use != LIVE or product.name == CONTROL_PRODUCT or "production" in {*registered, *checks},
         "testing": testing,
         "production": production,
         "previews": list(cards.values()),
@@ -1097,6 +1115,8 @@ def product_row(
 def home_rows(
     products: Product, snapshot: inventory.Snapshot | None, observed: Observed, here: Mapping[int, set[str]] | None = None
 ) -> list[dict[str, Any]]:
+    from .store import reserved_previews
+
     env = products.env
     signed_in = not request or current_request.session.uid == env.uid
     public = latest_public_checks(env, products.ids) if signed_in else {}
@@ -1104,8 +1124,11 @@ def home_rows(
     backups = data_health(products, snapshot)
     default_host = default_host_record(env).name or ""
     registered: dict[int, dict[str, str]] = defaultdict(dict)
+    previews = {product.ids[0]: reserved_previews(env, product.ids[0]) for product in products}
     for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
-        registered[lane["product_id"].id][str(lane.name)] = lane["host_id"].name or default_host
+        owner, name = lane["product_id"].id, str(lane.name)
+        if name in ("testing", "production") or name in previews[owner]:
+            registered[owner][name] = lane["host_id"].name or default_host
     requests = records(env, MoveRequest)
     current = requests.search([("product_id", "in", products.ids), ("stands", "in", ["working", "waiting"])], order="id")
     if here is not None:
@@ -1195,56 +1218,46 @@ def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[
     return incidents
 
 
-class HomeUser(models.Model):
-    _inherit = "res.users"
-
-    launchplane_home_seen_at = fields.Datetime(copy=False, groups=fields.NO_ACCESS)
+def day_began(now: datetime) -> datetime:
+    return now.astimezone(ZoneInfo(EASTERN)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _since(last_look: str | bool | None, env: api.Environment) -> datetime | None:
-    if last_look is False:
-        return None
-    if last_look is None:
-        saved = env.user.sudo()["launchplane_home_seen_at"]
-        return saved if isinstance(saved, datetime) else None
-    return _look_time(last_look, env)
+# When the version that runs went live. New keys on the same version are no update.
+def updated_line(move: MoveRequest, now: datetime) -> str:
+    while move["settings_source_id"]:
+        move = move["settings_source_id"]
+    if not isinstance(move.ended_at, datetime):
+        return ""
+    at = move.ended_at.replace(tzinfo=UTC)
+    today, local = day_began(now), at.astimezone(ZoneInfo(EASTERN))
+    if local >= today:
+        return f"Updated {eastern_time(at, now).removesuffix(' ET')}"
+    if local.date() == (today - timedelta(days=1)).date():
+        return "Updated yesterday"
+    return f"Updated {eastern_time(at, now, show_date=True).partition(' at ')[0]}"
 
 
-def _look_time(value: str | bool, env: api.Environment) -> datetime:
-    try:
-        return datetime.fromisoformat(str(value)).astimezone(UTC).replace(tzinfo=None, microsecond=0)
-    except ValueError:
-        # noinspection PyProtectedMember,PyUnresolvedReferences
-        raise ValidationError(env._("Home could not read the time of the previous look.")) from None  # pyright: ignore[reportUnknownMemberType]
+def updates_today(products: Product, now: datetime) -> dict[str, int]:
+    from .failed_releases import goes_on_by_itself, went_live_since
 
-
-def _changes_since(env: api.Environment, products: list[int], since: datetime | None) -> tuple[dict[str, Any] | None, set[int]]:
-    if since is None:
-        return None, set()
-    domain = fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
-        [
-            fields.Domain("product_id", "in", products),
-            fields.Domain("work", "=", Work.MOVE.value),
-            fields.Domain("stands", "in", [Stands.DONE.value, Stands.FAILED.value]),
-            fields.Domain("ended_at", ">=", since),
-            fields.Domain("attempt_ids", "!=", False),
-        ]
+    live = products.filtered(lambda product: product["production_use"] == LIVE)
+    ended = (
+        records(products.env, MoveRequest)
+        .sudo()
+        .search(
+            [
+                ("product_id", "in", live.ids),
+                ("lane", "=", "production"),
+                ("work", "=", Work.MOVE.value),
+                ("settings_source_id", "=", False),
+                ("stands", "in", [Stands.DONE.value, Stands.FAILED.value]),
+                ("ended_at", ">=", day_began(now).astimezone(UTC).replace(tzinfo=None)),
+            ]
+        )
     )
-    moves = cast(
-        list[tuple[int, str, str, int]],
-        records(env, MoveRequest).read_group(  # pyright: ignore[reportUnknownMemberType]
-            domain,
-            groupby=["product_id", "lane", "stands"],
-            aggregates=["__count"],
-        ),
-    )
-    production = [(stands, count) for _, lane, stands, count in moves if lane == "production"]
-    look = {
-        "at": since.replace(tzinfo=UTC).isoformat(),
-        "releases": sum(count for stands, count in production if stands == Stands.DONE),
-        "failed": sum(count for stands, count in production if stands == Stands.FAILED),
-    }
-    return look, {product_id for product_id, _, _, _ in moves}
+    done = ended.filtered(lambda row: row.stands == Stands.DONE)
+    failed = (ended - done).filtered(lambda row: not goes_on_by_itself(row) and not went_live_since(row))
+    return {"sites": len(done["product_id"]), "failed": len(failed["product_id"])}
 
 
 class HomeProduct(models.Model):
@@ -1259,13 +1272,6 @@ class HomeProduct(models.Model):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
 
-    def _can_record_look(self) -> bool:
-        return (
-            environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN
-            and has_group(self.env, "base.group_system")
-            and (not request or current_request.session.uid == self.env.uid)
-        )
-
     def action_questions(self) -> dict[str, Any]:
         # noinspection PyProtectedMember,PyUnresolvedReferences
         action = cast(Any, self.env["ir.actions.actions"])._for_xml_id("launchplane.action_needs_you")
@@ -1273,13 +1279,10 @@ class HomeProduct(models.Model):
 
     @api.model
     @api.readonly
-    def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
+    def home_dashboard(self) -> dict[str, Any]:
         self._check_home_access()
         read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
-        can_record_look = self._can_record_look()
-        since = _since(last_look, self.env) if can_record_look else None
-        look, changed = _changes_since(self.env, products.ids, since)
         incidents = open_incidents(self.env, products.ids)
         holds = product_holds(products)
         waits = product_waits(products) if is_director_session(self.env) else {}
@@ -1296,7 +1299,6 @@ class HomeProduct(models.Model):
             "rows": [
                 row
                 | {
-                    "changed": row["id"] in changed,
                     "incidents": incidents.get(row["id"], []),
                     "holds": holds[row["id"]],
                     "waits": waits.get(row["id"], {}),
@@ -1304,11 +1306,10 @@ class HomeProduct(models.Model):
                 for row in shown["rows"]
             ],
             "canEndHolds": is_director_session(self.env),
-            "look": look,
-            "lookAt": read_started.isoformat() if can_record_look else None,
+            "today": updates_today(products, copied or read_started),
             "at": (copied or read_started).isoformat(),
             "questions": _open_questions(self.env, products.ids),
-            "oldestWake": unread_since(self.env),
+            "stuckWake": stuck_since(self.env),
         }
 
     @api.model
@@ -1333,15 +1334,3 @@ class HomeProduct(models.Model):
             "warning": inventory.certificate_warning(self.env, host),
             "rows": host_rows(records(self.env, Product).search([]), host, snapshot),
         }
-
-    @api.model
-    def home_seen(self, shown_at: str) -> None:
-        if not self._can_record_look():
-            # noinspection PyProtectedMember,PyUnresolvedReferences
-            raise AccessError(self.env._("Only a signed-in administrator can record a look at Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
-        user = self.env.user.sudo()
-        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
-        seen = min(_look_time(shown_at, self.env), now)
-        previous = user["launchplane_home_seen_at"]
-        if not previous or previous < seen:
-            user.write({"launchplane_home_seen_at": seen})

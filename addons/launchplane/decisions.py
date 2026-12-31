@@ -286,6 +286,12 @@ class Question(models.Model):
     source = fields.Char(compute="_compute_source")
     mine = fields.Boolean(compute="_compute_mine", search="_search_mine", help="Whether the seat that reads this asked it.")
 
+    def init(self) -> None:
+        # Decisions recorded on GitHub use the numbers below, and each number means one question.
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "SELECT setval('launchplane_question_id_seq', 2000) FROM launchplane_question_id_seq WHERE last_value < 2000"
+        )  # pyright: ignore[reportUnknownMemberType]
+
     @api.model
     def production_secret_reminders(self) -> dict[str, object]:
         from .operations import OperationsUnavailable, call_operation
@@ -567,15 +573,18 @@ class Question(models.Model):
         value: object = self.env.context.get(key)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         return value if isinstance(value, int) else False
 
-    def _lock_for_answer(self) -> None:
-        _director_session(self.env)
-        self.ensure_one()
-        self.check_access("read")
+    def _make_a_withdrawal_retry(self) -> None:
         # Writing the row, not only locking it, makes a withdrawal that started earlier retry and see the answer.
         # The older decision's question is written too, so nobody changes or replaces that decision meanwhile.
         rows = [self.ids[0], *self["older_id"].sudo()["question_id"].ids]
         self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = ANY(%s)", (rows,))  # pyright: ignore[reportUnknownMemberType]
         self.invalidate_recordset()
+
+    def _lock_for_answer(self) -> None:
+        _director_session(self.env)
+        self.ensure_one()
+        self.check_access("read")
+        self._make_a_withdrawal_retry()
         self._refuse_replaced()
         if (self["older_id"].id or False) != self._from_page("older_id"):
             # noinspection PyProtectedMember
@@ -700,7 +709,15 @@ class Decision(models.Model):
         told = self.env._("It replaces “%s”.") if replaces else self.env._("“%s” stays.")  # pyright: ignore[reportUnknownMemberType]
         return "\n" + told % older["reading"]
 
-    def _decide(self, question: Question, reading: str, proposal: Self | None = None, *, replaces: bool = False) -> Self:
+    def _decide(
+        self,
+        question: Question,
+        reading: str,
+        proposal: Self | None = None,
+        *,
+        replaces: bool = False,
+        typed: Turn | None = None,
+    ) -> Self:
         older = question["older_id"].sudo()
         values: dict[str, object] = {
             "state": "decided",
@@ -711,13 +728,14 @@ class Decision(models.Model):
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        line = self.env._("Answered: %s", reading) + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
+        told = self.env._("Answered in the terminal: %s", reading) if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        line = told + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
             return proposal
-        values["message_id"] = answered
+        values |= {"message_id": answered, "turn_id": typed and typed.id}
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
     # The latest answer to another question that replaced this decision. Changing that answer to one that keeps this
