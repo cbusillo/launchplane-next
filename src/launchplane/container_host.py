@@ -1823,9 +1823,10 @@ class ContainerHost:
                 shared = storage.share_saved_files(sharing, name, f"{restore.product}/{lane}")
                 with guest.restore_data(snapshot) as archive:
                     storage.restore(snapshot, lane, name, archive, shared)
-                return
             except ContainerHostRefused:
                 storage.prepare_restore(snapshot, lane, name, restore.generation)
+            else:
+                return
         with guest.restore_data(snapshot) as archive:
             storage.restore(snapshot, lane, name, archive)
 
