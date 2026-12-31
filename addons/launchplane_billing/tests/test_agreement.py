@@ -20,6 +20,7 @@ class TestAgreementWords(BillingCase):
     def test_the_price_says_what_is_weekly_and_what_is_paid_once(self) -> None:
         page = {"name": "New page", "price_unit": 300, "product_uom_id": self.env.ref("uom.product_uom_unit").id}
         once = "$\N{NO-BREAK SPACE}300.00"
+        full, part = "$\N{NO-BREAK SPACE}120.00", "$\N{NO-BREAK SPACE}90.00"
         cases: list[tuple[list[dict[str, Any]], str]] = [
             ([{}], WEEKLY),
             ([{"product_uom_qty": 4}], WEEKLY),
@@ -27,6 +28,12 @@ class TestAgreementWords(BillingCase):
             ([page], once),
             ([page, {"product_uom_qty": 0}], once),
             ([{"price_unit": 0.1}, {"price_unit": 0.2}], WEEKLY.replace("120.00", "0.30")),
+            ([{"discount": 100}], f"{full} a week, free of charge"),
+            ([{"discount": 25}], f"{full} a week, 25% off: {part}, billed once a month"),
+            ([{"discount": 25, "product_uom_qty": 4}], f"{full} a week, 25% off: {part}, billed once a month"),
+            ([{"discount": 100}, {}], f"{full.replace('120', '240')} a week, less discounts: {full}, billed once a month"),
+            ([page | {"discount": 100}, {}], f"{once} once, free of charge, and {WEEKLY}"),
+            ([page | {"discount": 10}], f"{once}, 10% off: {once.replace('300', '270')}"),
         ]
         for lines, words in cases:
             with self.subTest(words=words):
