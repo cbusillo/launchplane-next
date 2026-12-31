@@ -146,6 +146,8 @@ CLOSED_CALLS = [
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),
+    ("GET", "/agent-session/connect"),
+    ("POST", "/agent-session/line"),
 ]
 
 

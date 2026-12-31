@@ -162,8 +162,7 @@ On an existing allocated bed, setup updates the paired scratch attachment to the
 
 When setup runs a test command, a required skip fails the run. The ordinary split allows these skips when their dedicated fixtures are absent:
 
-- Four production-release cases need a production-shaped install with an isolated publisher and registry.
-- The emergency-tool cases need a Launchplane site that has moved to its own release, on a server they can break.
+- The emergency-tool and self-update cases need a Launchplane site that has moved to its own release, on a server they can break.
 - One case each needs a pre-upgrade bed and staged image, a cold-fetch control and scratch, a fresh host attachment, a second physical scratch guest, the assigned scratch reboot command, or a provider source bundle.
 
 Use `--public-fixtures` for a selection that can run without TK's private images. A selection that needs those images fails if it cannot fetch them. Export mode preserves supplied fixture settings such as `LAUNCHPLANE_UPGRADE_IMAGE`, `LAUNCHPLANE_COLD_FETCH_PROOF` and `LAUNCHPLANE_SIZE_WATCH`.
