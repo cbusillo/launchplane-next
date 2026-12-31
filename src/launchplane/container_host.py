@@ -15,7 +15,7 @@ from math import ceil
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Any, Final, Literal, NamedTuple
-from uuid import NAMESPACE_OID, uuid5
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
@@ -127,6 +127,7 @@ from launchplane.instance import (
     bot_testing_volume,
     data_network_name,
     data_volume_name,
+    held_network,
     is_routine_lane,
     live_network,
     new_password,
@@ -376,6 +377,7 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
 # Docker's own name for being on no network at all.
 NO_NETWORK: Final = "none"
+ROOM_LABEL: Final = "launchplane.room"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -841,11 +843,33 @@ class ContainerHost:
             return None
 
     def create_network(self, name: str, labels: dict[str, str] | None, *, quiet: bool) -> None:
-        if quiet:
-            options = {GATEWAY_MODE_OPTION: QUIET_GATEWAY_MODE}
-            self.client.networks.create(name, driver="bridge", internal=True, options=options, labels=labels)
-        else:
-            self.client.networks.create(name, driver="bridge", labels=labels)
+        options = {GATEWAY_MODE_OPTION: QUIET_GATEWAY_MODE} if quiet else None
+        try:
+            self.client.networks.create(name, driver="bridge", internal=quiet, options=options, labels=labels)
+        except APIError as error:
+            if "address pool" not in str(error):
+                raise
+            raise ContainerHostRefused("The server has no private network left.") from error
+
+    # Only Docker knows what its address pools still hold, so these are made and taken away again.
+    def network_room(self, count: int) -> None:
+        with attempting("Looking for free private networks", self.address):
+            # What a cut-off look left goes first. Where that fails, no more are made.
+            self.clear_room_networks()
+            try:
+                for _ in range(count):
+                    self.create_network(f"launchplane-room-{uuid4().hex}", {ROOM_LABEL: ""}, quiet=True)
+            finally:
+                self.clear_room_networks()
+
+    def remove_network(self, name: str) -> None:
+        with suppress(NotFound):
+            self.client.networks.get(name).remove()
+
+    def clear_room_networks(self) -> None:
+        for network in self.client.networks.list(filters={"label": ROOM_LABEL}):  # pyright: ignore[reportUnknownMemberType]
+            with suppress(NotFound):
+                network.remove()
 
     def ensure_network(self, name: str, *, quiet: bool) -> None:
         try:
@@ -1668,6 +1692,7 @@ class ContainerHost:
     def create_data_set_network(self, product: str, lane: str, data_set: str, generation: str | None = None) -> None:
         with attempting(f"Making the network of the data set {data_set}", self.address):
             labels = data_set_labels(product, lane, data_set) | stamp_of(generation)
+            self.remove_network(held_network(data_set))
             self.create_network(data_network_name(data_set), labels, quiet=True)
 
     def open_guest_backup(self) -> GuestBackup | None:
@@ -1719,6 +1744,10 @@ class ContainerHost:
             volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
             if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
                 raise ContainerHostRefused(f"The existing volume {name} has another owner or backing directory.")
+            # A copy's own network says that its data is there, so it comes later, when the site is closed. A server can be
+            # out of networks by then, so one is held for a release's copy from here, while the site is still open.
+            if release_copy:
+                self.ensure_network(held_network(data_set), quiet=True)
 
     def require_idle_storage(
         self, data_set: str, volumes: tuple[str, ...], *, stopped_too: bool = False, files_only: bool = False
@@ -1785,7 +1814,12 @@ class ContainerHost:
             raise ContainerHostRefused(str(error)) from error
 
     def restore_data_set(
-        self, restore: RestoreDataSet, guest: GuestBackup | None = None, *, legacy: Iterable[bytes] | None = None
+        self,
+        restore: RestoreDataSet,
+        guest: GuestBackup | None = None,
+        *,
+        legacy: Iterable[bytes] | None = None,
+        sharing: str | None = None,
     ) -> None:
         self.check_restore_source(restore, legacy is not None)
         self.discard_restores(restore.product, restore.lane, restore.generation)
@@ -1799,8 +1833,7 @@ class ContainerHost:
             elif restore.snapshot.facts.lane == "production":
                 if guest is None:
                     raise ContainerHostRefused("The restore needs the production LXC's existing PBS connection.")
-                with guest.restore_data(restore.snapshot) as archive:
-                    storage.restore(restore.snapshot, restore.lane, restore.data_set, archive)
+                self.restore_production(restore, guest, sharing if restore.snapshot.facts.files else None)
             else:
                 storage.restore(restore.snapshot, restore.lane, restore.data_set, None)
             if restore.scrub_odoo_files and restore.snapshot.facts.files:
@@ -1810,6 +1843,21 @@ class ContainerHost:
         except Exception:
             self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
             raise
+
+    # Sharing only saves room. The backup holds every file, so whatever sharing runs into must not stop the restore.
+    def restore_production(self, restore: RestoreDataSet, guest: GuestBackup, sharing: str | None) -> None:
+        storage, snapshot, lane, name = self.lane_storage(), restore.snapshot, restore.lane, restore.data_set
+        if sharing is not None:
+            try:
+                shared = storage.share_saved_files(sharing, name, f"{restore.product}/{lane}")
+                with guest.restore_data(snapshot) as archive:
+                    storage.restore(snapshot, lane, name, archive, shared)
+            except ContainerHostRefused:
+                storage.prepare_restore(snapshot, lane, name, restore.generation)
+            else:
+                return
+        with guest.restore_data(snapshot) as archive:
+            storage.restore(snapshot, lane, name, archive)
 
     @staticmethod
     def check_restore_source(restore: RestoreDataSet, has_legacy_stream: bool) -> None:
@@ -2050,9 +2098,8 @@ class ContainerHost:
                 self.retire_container(found.initializer)
             for part in found.databases:
                 self.retire_container(part.container)
-            for network in found.networks:
-                with suppress(NotFound):
-                    self.client.networks.get(network.name).remove()
+            for name in (held_network(found.data_set), *(network.name for network in found.networks)):
+                self.remove_network(name)
             if self.storage is not None:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
                 self.storage.remove(found)

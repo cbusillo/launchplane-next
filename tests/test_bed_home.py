@@ -1,5 +1,6 @@
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 
 import pytest
 from playwright.sync_api import Browser, Page, expect
@@ -28,6 +29,15 @@ print(json.dumps(name))
 def running_database(site: Site) -> str:
     [name] = on_scratch(f"docker ps --filter name=^/{site.name}-production-database- --format '{{{{.Names}}}}'").split()
     return name
+
+
+@contextmanager
+def no_free_networks() -> Generator[None]:
+    on_scratch("n=0; while docker network create full-$n >/dev/null 2>&1; do n=$((n+1)); done")
+    try:
+        yield
+    finally:
+        on_scratch("docker network ls --quiet --filter name=^full- | xargs -r docker network rm")
 
 
 def finished(number: int) -> bool:
@@ -71,6 +81,10 @@ def go_back(site: Site, page: Page) -> None:
     def is_up() -> bool:
         return live.locator(".bg-success").count() == 1
 
+    # The opened row names the version that runs.
+    def running() -> str:
+        return " ".join(row.locator(".o_kanban_record").filter(has_text="Running now").all_inner_texts())
+
     def open_row() -> None:
         if row.get_attribute("open") is None:
             row.locator("summary").click(position={"x": 150, "y": 50})
@@ -83,7 +97,7 @@ def go_back(site: Site, page: Page) -> None:
     watch(lambda: finished(update), 400)
     ended = request_ended(update)
     assert (ended["stands"], site.answers) == ("done", SAYS[NEW]), ended
-    watch(lambda: is_up() and "first version" not in live.inner_text(), 120)
+    watch(lambda: is_up() and running() != "" and "first version" not in running(), 120)
     # Nothing else could have backed it up since.
     expect(row.get_by_text("Backed up ")).to_be_visible(timeout=90_000)
     in_database(running_database(site), "INSERT INTO kept VALUES ('after')")
@@ -103,9 +117,22 @@ def go_back(site: Site, page: Page) -> None:
     expect(window.get_by_text("Today's data stays.")).to_be_visible(timeout=60_000)
     window.get_by_role("button", name="Go back").click()
     back = begun(site, {update})
-    said = watch(lambda: finished(back), 400) | watch(lambda: is_up() and "first version" in live.inner_text(), 120)
+    said = watch(lambda: finished(back), 400) | watch(lambda: is_up() and "Went back" in running(), 120)
     assert not [line for line in said if "No earlier version" in line], said
     assert request_ended(back)["stands"] == "done"
     assert site.answers == SAYS[OLD]
     assert in_database(running_database(site), "SELECT string_agg(word, ' ' ORDER BY word) FROM kept") == "after before"
+
+    # A server without a free network turns the next update away while the site is still open.
+    open_row()
+    row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
+    window.get_by_role("textbox").fill("Fix the checkout again.")
+    with no_free_networks():
+        window.get_by_role("button", name="Start").click()
+        refused, answers = begun(site, {update, back}), set[str]()
+        watch(lambda: bool(answers.add(site.answers)) or finished(refused), 300)
+        assert answers == {SAYS[OLD]}, "The site stayed open all the time."
+    ended = request_ended(refused)
+    assert ended["stands"] == "failed", ended
+    assert "no private network left" in ended["error"], ended
     assert not loads, "Home had to be loaded again."

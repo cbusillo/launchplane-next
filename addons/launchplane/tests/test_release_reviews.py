@@ -4923,6 +4923,7 @@ class TestReleaseReviews(HttpCase):
             with (
                 patch.object(self_move.ProductionStorage, "for_product", return_value=source),
                 patch.object(lanes, "require_separate_production"),
+                patch.object(lanes, "serving_testing_data", return_value=None),
                 patch.object(lanes.scratch, "restore_data_set", side_effect=error),
                 patch.object(self.store, "checked_replica") as marked,
                 cast(TestCase, self).assertRaises(raised),
@@ -4937,6 +4938,22 @@ class TestReleaseReviews(HttpCase):
             self.store.record_replica(registration, copy)
         self.assertEqual(self.store.eligible_replica(registration, [self.snapshot, healthy]), healthy)
         self.assertIsNone(self.store.replica_to_recheck(registration, [self.snapshot], datetime.now(UTC) + timedelta(minutes=1)))
+
+    def test_a_refresh_shares_saved_files_only_from_the_testing_data_that_serves(self) -> None:
+        row = self._testing_request(BUILD, refresh=True)
+        request = requests.as_request(row)
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        action = RestoreDataSet(self.snapshot, str(self.product.name), "testing", "copy", str(row.generation), scrub_odoo_files=True)
+        guest = Mock()
+        for serving, sharing in (("serving-data", "serving-data"), (None, None), (instance.Unread(asked="", why="no route"), None)):
+            with (
+                patch.object(lanes, "read"),
+                patch.object(self_move, "serving_data_set", return_value=serving),
+                patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
+                patch.object(lanes.scratch, "restore_data_set") as restore,
+            ):
+                lanes.restore_refresh_data(request, self.snapshot, action)
+            restore.assert_called_once_with(action, guest, sharing=sharing)
 
     def test_testing_copies_launchplanes_own_data_only_while_no_release_of_it_runs(self) -> None:
         original = self._serving_control()
