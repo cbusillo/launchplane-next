@@ -5,7 +5,7 @@
     },
     "test": {
       "local": "./scripts/test-odoo \"${ODOO_TEST_TAGS:?Set ODOO_TEST_TAGS to the Odoo tests to run}\"",
-      "ci": "./scripts/test-odoo /launchplane,/helpdesk_mgmt_team_portal_scope,/authentik_sso:TestAuthentikSignin"
+      "ci": "./scripts/test-odoo /launchplane,/launchplane_billing,/helpdesk_mgmt_team_portal_scope,/authentik_sso:TestAuthentikSignin"
     }
   }
 }

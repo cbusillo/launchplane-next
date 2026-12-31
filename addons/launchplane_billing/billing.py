@@ -1,11 +1,10 @@
 from typing import Any, cast
 
 from odoo import api, fields, http, models
+from odoo.addons.launchplane.client import client_address, is_client
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
 from odoo.tools import config
-
-from .client import client_address, is_client
 
 BILLING_PAPERS = ("sale.order", "account.move")
 BILLING_ROLES = "sales_team.group_sale_salesman,account.group_account_invoice"
@@ -101,6 +100,19 @@ class PaperFile(models.Model):
         return allowed | fields.Domain("id", "in", sent["attachment_ids"].ids)
 
 
+class PaperBinary(models.AbstractModel):
+    _inherit = "ir.binary"
+
+    # Odoo also takes keys to single files. For these the reader must be allowed the file itself.
+    def _find_record(self, *args: Any, **options: Any) -> models.BaseModel:  # noqa: ANN401 Odoo's own options
+        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
+        record = cast(models.BaseModel, super()._find_record(*args, **options))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if isinstance(record, PaperFile) and is_billing_file(record):
+            record = record.sudo(False)
+            record.check_access("read")
+        return record
+
+
 class PaperPdf(models.Model):
     _inherit = "ir.actions.report"
 
@@ -115,6 +127,19 @@ class SendSeveral(models.TransientModel):
     # The scheduled job Odoo hands these to has no web part beside it, so its PDFs would lose their styles.
     def action_send_and_print(self, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
         return super().action_send_and_print(**options | {"force_synchronous": True})  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+
+
+class SampleBooks(models.AbstractModel):
+    _inherit = "account.chart.template"
+
+    # Odoo's starting books put a sample 15% tax on every new line.
+    def _load(self, template_code: str, company: models.BaseModel, *args: Any, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
+        first = not company["chart_template"]
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        loaded = super()._load(template_code, company, *args, **options)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        if first and template_code == "generic_coa":
+            company.write({"account_sale_tax_id": False, "account_purchase_tax_id": False})
+        return loaded  # pyright: ignore[reportUnknownVariableType]
 
 
 class FilePreview(AttachmentController):  # pyright: ignore[reportUntypedBaseClass]

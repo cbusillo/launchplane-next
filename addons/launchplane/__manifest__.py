@@ -2,7 +2,7 @@
 {  # pyright: ignore[reportUnusedExpression]
     "name": "Launchplane",
     "summary": "Operate lanes and discuss product issues with Clients",
-    "version": "20.0.1.37.0",
+    "version": "20.0.1.38.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
     "depends": [
@@ -15,8 +15,6 @@
         "helpdesk_mgmt_team_portal_scope",
         "external_ids",
         "launchplane_readonly",
-        "sale_management",
-        "sale_margin",
         "web",
         "rpc",
     ],
@@ -43,7 +41,6 @@
         "security/people.xml",
         "security/ir.access.csv",
         "data/launchplane.xml",
-        "data/billing.xml",
         "views/app_icon.xml",
         "views/running.xml",
         "views/reports.xml",

@@ -266,6 +266,16 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
         for paper in self.papers["first"].values():
             self.assertTrue(paper.with_user(director).has_access("write"))
 
+    def test_a_new_line_starts_without_the_sample_tax(self) -> None:
+        company = self.env["res.company"].create([{"name": "Fresh books", "country_id": self.env.ref("base.us").ids[0]}])
+        chart: Any = self.env["account.chart.template"].with_company(company.ids[0])  # pyright: ignore[reportUnknownMemberType]
+        chart.try_loading("generic_coa", company, install_demo=False)
+        self.assertFalse(company["account_sale_tax_id"] | company["account_purchase_tax_id"])
+        tax = self.env["account.tax"].search([("company_id", "=", company.ids[0]), ("type_tax_use", "=", "sale")], limit=1)
+        company.write({"account_sale_tax_id": tax.ids[0]})
+        chart.try_loading("generic_coa", company, install_demo=False)
+        self.assertEqual(company["account_sale_tax_id"], tax, "A tax set later must stay.")
+
     def test_a_seats_key_opens_no_billing_paper(self) -> None:
         seat = self.env["res.users"].create(
             [
