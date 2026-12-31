@@ -105,6 +105,25 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
     assert words == "Back soon" or "Back soon" not in body
 
 
+@pytest.mark.parametrize(
+    ("mode", "destination", "path", "answer"),
+    [
+        ("navigate", "document", "/odoo/a-page", "200"),
+        # The app's background program passes a page on this way.
+        ("navigate", "empty", "/odoo/a-page", "200"),
+        ("cors", "empty", "/odoo/a-page", "401"),
+        ("same-origin", "empty", "/odoo/a-page", "401"),
+        ("navigate", "empty", "/web/dataset/call_kw", "401"),
+    ],
+)
+def test_a_signed_out_page_gets_the_sign_in_and_a_scripts_call_does_not(
+    tmp_path: Path, mode: str, destination: str, path: str, answer: str
+) -> None:
+    headers = f"-H 'Sec-Fetch-Mode: {mode}' -H 'Sec-Fetch-Dest: {destination}' -H 'Accept: text/html'"
+    ask = f"curl -s -H 'Host: {SITE}' {headers} -o /dev/null -w '%{{http_code}}' http://127.0.0.1:8780{path}"
+    assert ask_door(tmp_path, ROUTE % SITES["signed out"], ask).stdout == answer
+
+
 SEAT_ROUTE = """
 server {
     listen 127.0.0.1:9000;
