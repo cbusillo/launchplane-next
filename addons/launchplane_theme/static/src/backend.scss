@@ -9,7 +9,7 @@
         .o_menu_brand { font-family: $lp-heading-font; }
 
         @include media-breakpoint-down(md) {
-            .o_menu_systray .o-mail-MessagingMenuInDropdown-counter {
+            .o_menu_systray :is(.o-mail-MessagingMenuInDropdown-counter, .o-mail-ActivityMenu-counter) {
                 margin-inline: .25rem 0;
                 transform: none;
             }

@@ -31,6 +31,7 @@
             "launchplane/static/src/recovery/*",
             "launchplane/static/src/registration/*",
             "launchplane/static/src/seat_chat/*",
+            "launchplane/static/src/waiting_count/*",
         ],
         "web.assets_frontend": [
             "launchplane/static/src/preview_entry.scss",
