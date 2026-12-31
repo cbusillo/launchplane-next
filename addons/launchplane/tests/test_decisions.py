@@ -636,11 +636,14 @@ class TestDecisions(TransactionCase):
         self.assertEqual(talk.xpath("//code/text()"), ["that"])
 
     def test_a_question_is_found_by_its_number_and_sorted_by_it(self) -> None:
-        self.env.cr.execute("SELECT setval('launchplane_question_id_seq', 9999)")  # pyright: ignore[reportUnknownMemberType]
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "SELECT setval('launchplane_question_id_seq', GREATEST(last_value, 9999)) FROM launchplane_question_id_seq"
+        )
         late = self.questions.create(self._question_values())
-        self.assertEqual(late["number"], "Q10000")
-        for typed in ("Q10000", "q10000", "10000"):
-            self.assertEqual(self.questions.search([("number", "ilike", typed)]), late)
+        number = f"Q{late.ids[0]}"
+        self.assertEqual(late["number"], number)
+        for typed in (number, number.lower(), number[1:]):
+            self.assertEqual(self.questions.search([("number", "=ilike", typed if typed[0] in "Qq" else f"%{typed}")]), late)
         self.assertEqual(
             self.questions.search([("id", "in", (self.question | late).ids)], order="number desc"), late | self.question
         )
