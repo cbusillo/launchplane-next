@@ -27,7 +27,7 @@ fi
 sudo mkdir -p "$fixture/source.git"
 git archive HEAD | sudo tar -xf - -C "$fixture/source.git"
 setup=production_release_setup
-if grep -q '^tests/test_bed_emergency' "$out/reports.args"; then setup=emergency_setup; fi
+if grep -qE '^tests/test_bed_(emergency|self_release)' "$out/reports.args"; then setup=emergency_setup; fi
 sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted bash "$fixture/source.git/tests/$setup" |
     tee "$out/setup.log"
 printf 'Production setup seconds: %d\n' "$((SECONDS - start))" > "$out/timing.txt"
