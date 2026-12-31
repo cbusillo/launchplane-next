@@ -15,18 +15,20 @@ patch(WebClient.prototype, {
         let allowed = notifications.permission === "granted";
         // Safari doesn't say when someone allows notifications: https://bugs.webkit.org/show_bug.cgi?id=285457
         useEffect(() => {
-            if (notifications.permission === "granted" && !allowed) {
-                allowed = true;
+            const wasAllowed = allowed;
+            allowed = notifications.permission === "granted";
+            if (allowed && !wasAllowed) {
                 this._subscribePush();
             }
         });
     },
     _subscribePush(attempt = 1) {
+        const register = () => super._subscribePush(attempt).then(() => this._checkRegistration());
         if (attempt > 1) {
-            return super._subscribePush(attempt);
+            return register();
         }
         // Other browsers do say it, and two registrations at once would collide.
-        this.registering ??= super._subscribePush(attempt).then(() => this._checkRegistration()).finally(() => (this.registering = null));
+        this.registering ??= register().finally(() => (this.registering = null));
         return this.registering;
     },
     async _unsubscribePush() {
@@ -36,7 +38,8 @@ patch(WebClient.prototype, {
     // Odoo keeps a failed registration to itself, so this asks whether the device really is on the list.
     async _checkRegistration() {
         const subscription = await (await this.pushManager())?.getSubscription();
-        registered.set(Boolean(subscription) && (await this.orm.call("mail.push.device", "is_registered", [subscription.endpoint])));
+        const isOnTheList = () => this.orm.silent.call("mail.push.device", "is_registered", [subscription.endpoint]).catch(() => false);
+        registered.set(Boolean(subscription) && (await isOnTheList()));
     },
 });
 

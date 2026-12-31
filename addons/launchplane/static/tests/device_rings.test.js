@@ -7,7 +7,7 @@ import "@launchplane/device_rings/device_rings";
 
 defineMailModels();
 const ENDPOINT = "https://push.example.test/this-device";
-const LINE = "div[role='status']:text('This device gets notifications.')";
+const LINE = "div[role='status']:text('This device is registered for notifications.')";
 
 // Allows notifications the way Safari does: the answer comes, but no event.
 async function allowOnSafari({ listed }) {
@@ -43,7 +43,7 @@ test("a device registers as soon as someone allows it, and says so", async () =>
     await contains(LINE);
 });
 
-test("a device that isn't on the list doesn't claim to get notifications", async () => {
+test("a device that isn't on the list isn't shown as registered", async () => {
     await allowOnSafari({ listed: false });
     await contains(".o-mail-NotificationItem:contains(Turn on notifications)", { count: 0 });
     await contains(LINE, { count: 0 });
