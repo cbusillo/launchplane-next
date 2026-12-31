@@ -7,6 +7,7 @@
     "license": "LGPL-3",
     "depends": [
         "mail",
+        "partner_autocomplete",
         "portal",
         "resource",
         "auth_oauth",
@@ -24,6 +25,7 @@
             "launchplane/static/src/home/*",
             "launchplane/static/src/answer_box/*",
             "launchplane/static/src/client_ticket/*",
+            "launchplane/static/src/device_rings/*",
             "launchplane/static/src/key_reminders/*",
             "launchplane/static/src/lane_placement/*",
             "launchplane/static/src/recovery/*",

@@ -27,6 +27,16 @@ class TestProductionRoot(HttpCase):
             response = self.url_open("/", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, HTTPStatus.UNAUTHORIZED)
 
+    def test_the_live_start_address_sends_each_person_to_their_own_page_under_odoo(self) -> None:
+        starts = {"launchplane.group_director": "/odoo/launchplane-home", "launchplane.group_client": "/odoo/launchplane-products"}
+        for number, (group, page) in enumerate(starts.items()):
+            login = f"starts-{number}"
+            new_test_user(self.env, login=login, password=f"{login}-password", groups=group)
+            self.authenticate(login, f"{login}-password")  # pyright: ignore[reportUnknownMemberType]
+            with patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}):
+                answer = self.url_open("/", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual((answer.status_code, answer.headers.get("Location")), (HTTPStatus.SEE_OTHER, page))
+
     def test_release_status_reads_the_revision_from_the_serving_build(self) -> None:
         with TemporaryDirectory() as fixture:
             revision = Path(fixture) / "revision"

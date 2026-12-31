@@ -481,6 +481,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .client_email import send_waiting_emails
     from .failed_releases import report_failed_releases
     from .home import report_check_gaps
+    from .image_retention import remove_old_images
     from .late_releases import set_aside_late_releases
     from .preview_idle import CommentReceipts, refresh_idle_previews
     from .proxy_updates import update_proxies
@@ -505,6 +506,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
             clear_recovered_rejections(registry, stopped)
             # These wait for GitHub and the preview's server, so they come after the other chores.
             continue_asks(registry, stopped)
+            remove_old_images(registry, stopped)
         except OperationalError:
             _logger.warning("Could not read housekeeping records. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)
