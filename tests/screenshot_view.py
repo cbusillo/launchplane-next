@@ -21,6 +21,8 @@ FIXTURE_LOGIN = "screenshot-fixture"
 VIEWPORTS: dict[str, ViewportSize] = {
     "desktop": {"width": 1440, "height": 1000},
     "phone": {"width": 390, "height": 844},
+    "ipad": {"width": 834, "height": 1194},
+    "ipad-wide": {"width": 1194, "height": 834},
     "dark": {"width": 1440, "height": 1000},
 }
 
@@ -259,7 +261,8 @@ def fixture(directory: Path, password: str, lane: str) -> Generator[str]:
 
 def context_for(browser: Browser, origin: str, variant: str) -> BrowserContext:
     dark = variant == "dark"
-    context = browser.new_context(viewport=VIEWPORTS[variant], color_scheme="dark" if dark else "light")
+    touch = variant in ("phone", "ipad", "ipad-wide")
+    context = browser.new_context(viewport=VIEWPORTS[variant], has_touch=touch, color_scheme="dark" if dark else "light")
     context.add_cookies([{"name": "color_scheme", "value": "dark" if dark else "light", "url": origin}])
     return context
 
