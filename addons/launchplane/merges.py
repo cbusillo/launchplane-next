@@ -222,8 +222,9 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
     return row, source
 
 
+# A seat may not read the stage itself.
 def merges_without_client(product: Product) -> bool:
-    return product.production_use == PRELAUNCH or is_director_client(product["client_id"])
+    return product.sudo().production_use == PRELAUNCH or is_director_client(product["client_id"])
 
 
 @dataclass(frozen=True)
@@ -805,8 +806,11 @@ def check_change(
     review: MergeReceipt,
     press: PressedMerge | None = None,
 ) -> CheckedChange | Result:
-    if press and change.state == "open" and not matches_review(host, press, change, host.merge_base(change), strict=True):
-        return Result("changed", NEWER_HEAD, "Administrator")
+    if press and change.state == "open":
+        # Anyone's push ends it, even one with the same content. Only Launchplane's own update from the default branch doesn't.
+        updated = host.was_only_updated(str(press.head), change.head, change.target)
+        if not (updated and matches_review(host, press, change, host.merge_base(change), strict=True)):
+            return Result("changed", NEWER_HEAD, "Change author")
     checked = ready_change(host, source, change)
     if isinstance(checked, Result):
         return checked
@@ -856,7 +860,7 @@ def evaluate_attempt(
     except MergeRefused as error:
         with env.registry.cursor() as cursor:
             finish(merge_receipts(env(cr=cursor)).browse(reserved))
-        return waiting(str(error))
+        return Result("refused", str(error), "Administrator")
     observed = host.change(change.number)
     with env.registry.cursor() as cursor:
         receipt = merge_receipts(env(cr=cursor)).browse(reserved)
