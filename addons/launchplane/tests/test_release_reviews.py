@@ -629,6 +629,11 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(row.error, reason)
         self.assertEqual(row.waiting_for, "Launchplane")
+        self.assertFalse(row.release_switch_sent)
+        waits: dict[str, JsonValue] = {"generation": request.generation, "reason": reason, "actor": "Control administrator"}
+        for works in (False, True, False):
+            control_request.host_request(self.env, "wait", waits | {"works": works})
+            self.assertEqual(row.release_switch_sent, works)
 
     def test_control_move_reads_the_saved_hold_before_contacting_storage(self) -> None:
         original = self._serving_control()
