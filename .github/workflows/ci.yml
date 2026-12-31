@@ -11,14 +11,18 @@ permissions:
 jobs:
   # A pull request must pass this one. On main the hosted bed trial runs every practice, these two included.
   checks:
-    needs: [tests, pages]
+    needs: [odoo-browser, pytest, types, pages]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - env:
-          TESTS: ${{ needs.tests.result }}
+          ODOO_BROWSER: ${{ needs.odoo-browser.result }}
+          PYTEST: ${{ needs.pytest.result }}
+          TYPES: ${{ needs.types.result }}
           PAGES: ${{ needs.pages.result }}
-        run: echo "tests $TESTS, pages $PAGES" && [[ $TESTS == success && $PAGES == success ]]
+        run: |
+          echo "odoo-browser $ODOO_BROWSER, pytest $PYTEST, types $TYPES, pages $PAGES"
+          [[ $ODOO_BROWSER == success && $PYTEST == success && $TYPES == success && $PAGES == success ]]
 
   pages:
     if: github.event_name == 'pull_request'
@@ -26,7 +30,7 @@ jobs:
     with:
       practices: tests/test_bed_home.py tests/test_bed_stuck_site.py
 
-  tests:
+  odoo-browser:
     runs-on: ubuntu-latest
     env:
       COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -34,8 +38,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked --python 3.14
-      - run: uv run ruff check
-      - run: uv run ruff format --check
       - name: Install and test the addon on the house Odoo
         run: |
           command=$(jq -er '.qualityGate.test.ci | strings | select(test("\\S"))' .github/github.json)
@@ -46,7 +48,19 @@ jobs:
           docker compose up -d odoo
           curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
           test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
-      - run: ./scripts/check-types
+      - run: uv run playwright install chromium --only-shell
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
+      - name: Open a failed release and run the screens' browser tests
+        run: uv run python -m tests.home_release_browser
+
+  pytest:
+    # Release qualification reads the DNS report by this job name.
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
       - run: uv run playwright install chromium --only-shell
       - run: uv run pytest --ignore=tests/test_bed_dns.py
       - name: Test the bed DNS wrapper
@@ -62,15 +76,22 @@ jobs:
       - name: Bed report ${{ steps.bed-report.outputs.artifact-id }}
         if: ${{ !cancelled() && steps.bed-report.outputs.artifact-id != '' }}
         run: ':'
-      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
-      - name: Open a failed release and run the screens' browser tests
-        run: uv run python -m tests.home_release_browser
+
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: ./scripts/check-types
 
   publish:
     # Launchplane's own release finds the main build by this name.
     name: ${{ github.event_name == 'push' && 'publish-production' || 'publish-preview' }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: tests
+    needs: [odoo-browser, pytest, types]
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -1,6 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>cbusillo/.github//renovate/default"],
+  "extends": [
+    "github>cbusillo/.github//renovate/default",
+    "github>cbusillo/odoo-devkit//renovate/devkit-pin"
+  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -10,6 +13,28 @@
       "depNameTemplate": "cbusillo/agent-catalog",
       "packageNameTemplate": "https://github.com/cbusillo/agent-catalog",
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "description": "Every build reads the shared add-ons' commit from the Compose file, so it is pinned there. The devkit preset sets its pace.",
+      "customType": "jsonata",
+      "fileFormat": "yaml",
+      "managerFilePatterns": ["/^deploy\\/odoo\\/compose\\.yaml$/"],
+      "matchStrings": ["services.odoo.build.additional_contexts.{'depName': 'cbusillo/odoo-shared-addons', 'currentDigest': $substringAfter(shared, '#')}"],
+      "currentValueTemplate": "main",
+      "packageNameTemplate": "https://github.com/{{{depName}}}",
+      "datasourceTemplate": "git-refs"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "The base image comes with the dev kit as soon as it is there, as for the tenants. The weekly window can pass without a run.",
+      "matchManagers": ["dockerfile"],
+      "matchDepNames": ["ghcr.io/cbusillo/odoo-docker"],
+      "matchUpdateTypes": ["digest"],
+      "groupName": "Odoo devkit and base images",
+      "groupSlug": "cbusillo-odoo-devkit-digest",
+      "groupSingleUpdates": true,
+      "schedule": []
     }
   ]
 }

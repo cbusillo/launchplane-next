@@ -64,7 +64,7 @@ class TestReports(HttpCase):
     def test_bed_session_keeps_the_environment_banner(self) -> None:
         self._sign_in(self.staff)
         session = self._json("/web/session/get_session_info", {})
-        self.assertTrue(session["result"]["show_environment_banner"])
+        self.assertTrue(session["result"]["environment_banner"])
 
     def test_control_notice_link_finds_the_form_under_the_viewers_product_access(self) -> None:
         products = self.env["launchplane.product"]

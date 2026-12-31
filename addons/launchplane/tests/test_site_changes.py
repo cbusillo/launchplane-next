@@ -175,7 +175,7 @@ class TestSiteChanges(MergeFixture):
         row.action_merge()
         self.assertEqual((row.blocked, row.asks_reason, row.ready_head), (False, True, HEAD))
         row.reason = "Only agents use this page."
-        with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
+        with patch.object(pressed_merges, "review_host", Mock(return_value=nullcontext(self.host))):
             told = row.with_context(head=row.ready_head).action_confirm_merge()
         self.assertEqual(told["tag"], "display_notification")
         self.assertTrue(pressed_merges.find_press(self.env, self.product, CHANGE.number))
@@ -184,8 +184,10 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
         self.host.change.return_value = CHANGE
         press = pressed_merges.find_press(self.env, self.product, CHANGE.number)
-        press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator"})
+        press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator", "ended": "refused"})
         self.assertEqual(self._shown(), ("stuck", "You", False, True))
+        press.write({"ended": "withdrawn"})
+        self.assertEqual(self._shown(), ("ready_to_merge", "You", False, True), "One that was withdrawn leaves nothing on the page.")
         self.host.submit_merge.assert_not_called()
 
     def test_the_merge_window_still_works_when_another_change_lands_while_it_opens(self) -> None:
@@ -199,7 +201,7 @@ class TestSiteChanges(MergeFixture):
         late = replace(UNSEEN, readiness=MergeReadiness.BEHIND)
         self.host.change.return_value = self.host.confirm_change.return_value = late
         self.host.open_changes.return_value = [replace(OPENED, body=NOTHING)]
-        with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
+        with patch.object(pressed_merges, "review_host", Mock(return_value=nullcontext(self.host))):
             pressed = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, HEAD)
         self.assertEqual((pressed.outcome, self._shown()[:2]), ("updating", ("preparing", "Launchplane")))
         self.assertIn(self.product["client_id"].display_name, self._row().detail)
