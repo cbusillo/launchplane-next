@@ -34,16 +34,56 @@ def finished(number: int) -> bool:
     return ask(f"/requests/{number}")[1]["stands"] not in ("waiting", "working")
 
 
-def test_go_back_from_home_returns_the_earlier_version_with_todays_data(site: Site, browser: Browser) -> None:
-    servers = f"{odoo_directory()}/tls/hosts"
-    on_control(f"cp -a {servers}/paired-scratch {servers}/shop-server")
-    in_worker(OWN_SERVER, "shop-server")
-    in_database(running_database(site), "CREATE TABLE kept (word text); INSERT INTO kept VALUES ('before')")
-    status, tested = move_lane(site.name, "testing", NEW)
-    assert status == 200, tested
-    pages = SitePage(browser, site)
-    with pages.explained():
-        go_back(site, pages.open(shows=SHOP))
+def test_go_back_from_home_returns_the_earlier_version_with_todays_data() -> None:
+    from tests.bed import odoo_shell
+
+    folder = odoo_directory()
+    said: list[str] = []
+
+    def run(command: str) -> str:
+        return on_control(f"cd {folder} && {command}", timeout=900)
+
+    def write(words: str) -> None:
+        odoo_shell(
+            f"""env["ir.config_parameter"].set_str("launchplane.drill", {words!r})
+env["ir.attachment"].search([("name", "=", "drill")]).unlink()
+env["ir.attachment"].create({{"name": "drill", "raw": {words!r}.encode()}})
+env.cr.commit()"""
+        )
+
+    def read() -> list[str]:
+        shown = odoo_shell(
+            """print("READ", env["ir.config_parameter"].get_str("launchplane.drill"),
+bytes(env["ir.attachment"].search([("name", "=", "drill")]).raw).decode(), sep="|")"""
+        )
+        return shown.rpartition("READ|")[2].strip().split("|")
+
+    def images() -> list[str]:
+        return run("docker compose ps -q odoo worker | xargs docker inspect --format '{{.Image}}'").split()
+
+    def upgrade(argument: str) -> str:
+        return run(f"out=$(./upgrade-offline {argument} 2>&1); code=$?; printf '%s\\n' \"$out\" | tail -n 7; echo exit=$code; ls offline-backups")
+
+    run(f"docker tag {images()[0]} drill-base:1")
+    build = "docker build -q - <<'FILE'\nFROM drill-base:1" + "\nUSER root\nRUN {}\nUSER ubuntu\nFILE"
+    good = run(build.format("touch /opt/good")).strip()
+    addon = "/opt/project/addons/launchplane"
+    broken = run(
+        build.format(
+            f"mkdir -p {addon}/upgrades/20.0.99.0.0 && sed -i 's/\"version\": .*/\"version\": \"20.0.99.0.0\",/' {addon}/__manifest__.py && "
+            "printf 'def migrate(cr, version):\\n    cr.execute(\"DELETE FROM ir_attachment\")\\n    cr.commit()\\n    raise SystemExit(1)\\n'"
+            f" > {addon}/upgrades/20.0.99.0.0/post-drill.py"
+        )
+    ).strip()
+    write("before the good upgrade")
+    said.append(upgrade(f"--new {good}"))
+    said.append(f"good: {images() == [good] * 2} {read()}")
+    write("before the broken upgrade")
+    said.append(upgrade(f"--new {broken}"))
+    said.append(upgrade(f"--new {good}"))
+    said.append(upgrade("--restore"))
+    said.append(f"restored: {images() == [good] * 2} {read()}")
+    raise RuntimeError("PROOF\n" + "\n".join(said))
 
 
 # One Home tab from beginning to end, as someone leaves it open.
