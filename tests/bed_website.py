@@ -43,7 +43,7 @@ from launchplane.adoption import (
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
-from launchplane.prepare_serving_route import Site, prepare
+from launchplane.prepare_serving_route import PreparationError, Site, prepare
 from launchplane.product import Database, Product
 from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
@@ -719,6 +719,20 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
         client.swarm.leave(force=True)
 
 
+# Another product's container on the shared network could name any visitor it likes.
+def refuses_a_neighbor(host: ContainerHost, site: Site) -> None:
+    neighbor = host.client.containers.run(TAKEOVER_BASE, ["sleep", "infinity"], name="bakery-web", network=INGRESS, detach=True)
+    try:
+        prepare(host, site, None)
+    except PreparationError as refusal:
+        assert "bakery-web" in str(refusal), refusal
+    else:
+        raise AssertionError("The preparation accepted another product on the shared network.")
+    finally:
+        neighbor.remove(force=True)
+    assert host.find_container("launchplane-proxy") is None
+
+
 def visitor_seen(site: Website) -> str:
     for _ in range(20):
         with suppress(requests.RequestException):
@@ -849,6 +863,7 @@ def exercise_takeover(base: str) -> None:
         override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
+            refuses_a_neighbor(host, old)
             staged = io.StringIO()
             with redirect_stdout(staged):
                 prepare(host, old, None)

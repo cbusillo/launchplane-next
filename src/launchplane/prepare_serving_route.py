@@ -19,7 +19,7 @@ from docker.models.containers import Container
 from docker.models.networks import Network
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from launchplane.adoption import serving_container
+from launchplane.adoption import COMPOSE_PROJECT_LABEL, SWARM_SERVICE_LABEL, serving_container
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import PRODUCT_LABEL, ContainerHostError
 from launchplane.gate import LOST
@@ -153,6 +153,19 @@ def read_site(host: ContainerHost, site: Site) -> tuple[Network, Container, Cont
     ):
         refuse("The source must be the old web container and a separate ingress on an attachable overlay.")
     return network, web, ingress
+
+
+# The proxy believes what anything on this network says about a visitor's address.
+def refuse_neighbors(host: ContainerHost, overlay: Network, web: Container, ingress: Container) -> None:
+    ours = {(label, web.labels[label]) for label in (COMPOSE_PROJECT_LABEL, SWARM_SERVICE_LABEL) if web.labels.get(label)}
+    known = {web.id, ingress.id}
+    others = sorted(
+        str(each.name)
+        for each in host.client.containers.list(filters={"network": str(overlay.id)})
+        if each.id not in known and each.name != PROXY_NAME and not ours & each.labels.items()
+    )
+    if others:
+        refuse(f"The network {overlay.name} must hold only this site. It also has {', '.join(others)}.")
 
 
 def ingress_rule(host: ContainerHost, site: Site, web_ip: IPv4Address, *, cut: bool) -> dict[str, object]:
@@ -419,6 +432,7 @@ def prepare(host: ContainerHost, site: Site, worker: str | None) -> None:
     overlay, web, ingress = read_site(host, site)
     web_at = web.attrs["State"]["StartedAt"]
     overlay_ip(ingress, overlay)
+    refuse_neighbors(host, overlay, web, ingress)
     rule = ingress_rule(host, site, overlay_ip(web, overlay), cut=cut)
     if not cut:
         current = host.read_once(None, storage=False)

@@ -144,7 +144,10 @@ Rehearse on a disposable host. A Live cut needs the Director's window. The
 host operator runs the preparation with the current Docker ID, the registered
 production address and the names read from the host. For a Swarm service give the service's
 name as `web`, not the name of its container, which changes. The ingress and the
-web container must already share an attachable overlay. Give every rule name
+web container must already share an attachable overlay. Only this site's
+containers and the ingress may run on it, because Launchplane's proxy takes a
+visitor's address from anything there. `stage` and `check` refuse and name any
+other. Give every rule name
 shown for this site by the ingress's existing Traefik API, including its events rule if
 it has a separate WebSocket listener. Set `"events": false` if the web listener
 handles all paths. If the old rules have different TLS settings, middleware
