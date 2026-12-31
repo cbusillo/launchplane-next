@@ -415,7 +415,10 @@ def route_for(name: str, first_line: str, hostname: str) -> str:
     service = first_line.removeprefix("# ").partition(" ")[0]
     host = f"(Host(`{ADDRESS}`) || Host(`{hostname}`))"
     web = {"rule": host, "entryPoints": ["web"], "service": service, "middlewares": [ADDRESS]}
-    events = web | {"rule": f"{host} && PathPrefix(`/websocket`)", "service": f"{service}-events"}
+    events = web | {
+        "rule": f"{host} && (PathPrefix(`/websocket`) || Path(`/agent-session/connect`))",
+        "service": f"{service}-events",
+    }
     servers: dict[str, int] = {service: PORT, f"{service}-events": EVENTS_PORT}
     http = {
         "routers": {ADDRESS: web, f"{ADDRESS}-events": events},

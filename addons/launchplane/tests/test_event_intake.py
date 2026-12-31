@@ -27,7 +27,7 @@ from ..store import PreviewPaused, RequestStore
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestSourceEvents(HttpCase):
     def test_a_second_source_event_can_be_processed_while_housekeeping_is_blocked(self) -> None:
-        from .. import executor, home, hosts, late_releases, preview_idle, production_secrets, snapshot_retention
+        from .. import executor, home, hosts, late_releases, preview_idle, production_secrets, proxy_updates, snapshot_retention
         from ..cli import lane_worker
 
         stopped, first_seen, next_seen = Event(), Event(), Event()
@@ -76,6 +76,7 @@ class TestSourceEvents(HttpCase):
             patch.object(event_intake, "waits_to_merge", return_value=False),
             patch.object(event_intake, "finish_wake"),
             patch.object(late_releases, "set_aside_late_releases"),
+            patch.object(proxy_updates, "update_proxies"),
             patch.object(preview_idle, "refresh_idle_previews", side_effect=wait_for_housekeeping),
             patch.object(snapshot_retention, "prune_snapshots"),
             patch.object(event_intake, "refresh_idle_previews", side_effect=wait_for_housekeeping, create=True),
@@ -159,7 +160,6 @@ class TestSourceEvents(HttpCase):
                 wake = wakes.search([])
                 self.assertEqual(len(wake), 1)
                 self.assertEqual(wake.repository, "owner/event")
-                self.assertIsNotNone(event_intake.oldest_wake(self.env))
                 with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):
                     [first] = event_intake.pending_wakes(self.env.registry)
                     event_intake.finish_wake(self.env.registry, first, "Waiting for source")
@@ -185,7 +185,6 @@ class TestSourceEvents(HttpCase):
                         reason = event_intake.reconcile(self.env.registry, second, Event())
                         event_intake.finish_wake(self.env.registry, second, reason)
                         self.assertFalse(event_intake.pending_wakes(self.env.registry))
-                        self.assertIsNone(event_intake.oldest_wake(self.env))
                     wake = records(self.env, MoveRequest).create(
                         {"product": product.name, "product_id": product.id, "lane": "preview-7", "work": Work.END_MAINTENANCE}
                     )

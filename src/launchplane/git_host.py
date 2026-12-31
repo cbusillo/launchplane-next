@@ -551,6 +551,10 @@ class ChangedCandidate(MergeRefused):
     pass
 
 
+class MovedBase(ChangedCandidate):
+    pass
+
+
 class ChangedTarget(ChangedCandidate):
     def __init__(self) -> None:
         super().__init__("Changed target. The change must target the current default branch.")
@@ -612,6 +616,7 @@ class OpenChange:
     title: str
     body: str
     head: str
+    author: str = ""
 
 
 def merge_client(repository: str, access: Access) -> GitHub[Any]:
@@ -797,14 +802,29 @@ class MergeHost:
 
     def open_changes(self) -> list[OpenChange]:
         changes = self.read_list(f"{self.path}/pulls", state="open", per_page=100)
-        return [OpenChange(row["number"], row["title"], row["body"] or "", row["head"]["sha"]) for row in changes]
+        return [
+            OpenChange(
+                row["number"], row["title"], row["body"] or "", row["head"]["sha"], row["user"]["login"] if row["user"] else ""
+            )
+            for row in changes
+        ]
+
+    # Nothing unless GitHub made and signed every commit for this author, so an amended copy doesn't count.
+    def signed_messages(self, number: int, author: str) -> list[str]:
+        commits = self.read_list(f"{self.path}/pulls/{number}/commits", per_page=100)
+        signed = [
+            [(row[who] or {"login": ""})["login"] for who in ("author", "committer")] == [author, "web-flow"]
+            and row["commit"]["verification"]["verified"] is True
+            for row in commits
+        ]
+        return [row["commit"]["message"] for row in commits] if all(signed) else []
 
     def rules(self, base: str) -> None:
         target = quote(self.target, safe="")
         branch_path = f"{self.path}/branches/{target}"
         branch = self.read(branch_path)
         if branch["commit"]["sha"] != base:
-            raise ChangedCandidate("The default branch moved. Read the current change before merging.")
+            raise MovedBase("The default branch moved. Read the current change before merging.")
         if branch["protected"] is not True:
             raise MergeRefused(STRICT_PROTECTION)
         classic = branch["protection"]["enabled"]
@@ -1088,7 +1108,7 @@ class MergeHost:
         if latest.head != change.head:
             raise ChangedCandidate("Changed head. Prepare the current candidate before merging.")
         if latest.base != change.base:
-            raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
+            raise MovedBase("The default branch moved. Prepare the current candidate before merging.")
         if latest.candidate != change.candidate:
             raise ChangedCandidate("The tested candidate changed. Prepare the current candidate before merging.")
         if latest.state != "open" or latest.merged:

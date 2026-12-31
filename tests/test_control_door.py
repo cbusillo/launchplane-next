@@ -128,6 +128,7 @@ QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question
 OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
+    ("GET", "/agent-session/connect"),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
@@ -146,13 +147,17 @@ CLOSED_CALLS = [
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),
-    ("GET", "/agent-session/connect"),
-    ("POST", "/agent-session/line"),
+    *(
+        ("GET", path)
+        for path in ("/agent-session/connect?key=1", "/agent-session/connect/", "/Agent-Session/connect", "/agent-session/line")
+    ),
+    *(("POST", f"/agent-session/{call}") for call in ("connect", "line")),
 ]
 
 
-def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "") -> str:
+def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "", stays: bool = False) -> str:
     headers = {"Host": SITE, "X-Forwarded-For": caller, "Authorization": key and f"Bearer {key}", "Cookie": cookie}
+    headers |= {"Upgrade": "websocket", "Connection": "Upgrade"} if stays else {}
     named = " ".join(f"-H '{name}: {value}'" for name, value in headers.items() if value)
     return f"curl -s --path-as-is -X {method} {named} -w ' %{{http_code}}\\n' 'http://127.0.0.1:8780{path}'"
 
@@ -173,6 +178,15 @@ def test_a_seat_key_opens_the_listed_calls_from_anywhere_and_nothing_else(tmp_pa
         f"{method} {path} host={SITE} cookie=[] key=[Bearer seat-key] 200" for method, path in OPEN_CALLS
     ]
     assert said[len(OPEN_CALLS) :] == ['{"error": "Seats cannot do that here."} 404'] * len(CLOSED_CALLS)
+
+
+def test_a_seats_session_arrives_as_a_live_connection_and_only_with_its_key(tmp_path: Path) -> None:
+    site = SEAT_ROUTE.replace("key=[$http_authorization]", "$http_upgrade $http_connection")
+    calls = [call_door("GET", "/agent-session/connect", key=key, stays=True) for key in ("seat-key", "person-key")]
+    said = ask_door(tmp_path, site, "\n".join(calls)).stdout.splitlines()
+
+    assert said[0].endswith("websocket upgrade 200")
+    assert said[1].endswith(" 403")
 
 
 def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_or_not(tmp_path: Path) -> None:
@@ -249,6 +263,42 @@ def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tm
     # A new sign-in cookie here would sign the person out.
     assert door.stderr.count("HTTP/1.1 200") == len(files)
     assert "set-cookie" not in door.stderr.lower()
+
+
+# It answers with the address it was given, and says which one the sign-in check was given.
+ADDRESS_ROUTE = """
+log_format visitor "$uri checked $http_x_forwarded_for";
+server {
+    listen 127.0.0.1:9000;
+    access_log off;
+    location ~ ^/launchplane/(?:session|seat)$ { access_log /dev/stderr visitor; return 200; }
+    location / { return 200 "$http_x_forwarded_for"; }
+}
+"""
+
+
+def test_the_site_gets_the_address_the_front_proxy_wrote_and_never_the_one_a_caller_chose(tmp_path: Path) -> None:
+    claimed, real = "198.51.100.77", "203.0.113.9"
+    calls = [
+        call_door(method, path, key=key, caller=f"{claimed}, {real}")
+        for method, path, key in (
+            ("GET", "/odoo", ""),
+            ("GET", "/websocket", ""),
+            ("GET", "/client-bar", ""),
+            ("POST", "/house-assistant", ""),
+            ("GET", "/authentik/login", ""),
+            ("GET", "/launchplane/release-status?revision=1", ""),
+            ("GET", "/decisions", "seat-key"),
+            ("GET", "/agent-session/connect", "seat-key"),
+        )
+    ]
+    # The one page open to everyone, asked by someone who did not come through the front proxy.
+    around = call_door("GET", "/launchplane/release-status?revision=1", caller=claimed).replace("curl", "curl --interface 127.0.0.2")
+    ran = ask_door(tmp_path, ADDRESS_ROUTE, "\n".join([*calls, around]))
+
+    assert ran.stdout.splitlines() == [f"{real} 200"] * len(calls) + ["127.0.0.2 200"]
+    assert f"/launchplane/session checked {real}" in ran.stderr
+    assert claimed not in ran.stderr
 
 
 def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:

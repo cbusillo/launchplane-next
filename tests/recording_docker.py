@@ -147,16 +147,30 @@ class RecordingContainers:
 
 
 @dataclass
+class RecordingNetwork:
+    made: dict[str, dict[str, Any]]
+    attrs: dict[str, Any]
+
+    def remove(self) -> None:
+        del self.made[self.attrs["Name"]]
+
+
+@dataclass
 class RecordingNetworks:
     made: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
 
-    def get(self, name: str) -> object:
+    def get(self, name: str) -> RecordingNetwork:
         if name not in self.made:
             raise NotFound(f"network {name} not found")
-        return type("Network", (), {"attrs": self.made[name]})()
+        return RecordingNetwork(self.made, self.made[name])
+
+    def list(self, *, filters: dict[str, str]) -> list[RecordingNetwork]:
+        return [RecordingNetwork(self.made, found) for found in [*self.made.values()] if filters["label"] in found["Labels"]]
 
     def create(self, name: str, **options: object) -> None:
-        self.made[name] = {"Name": name, "Internal": options.get("internal", False), "Options": options.get("options"), "Labels": {}}
+        labels = cast(dict[str, str], options.get("labels") or {})
+        internal = options.get("internal", False)
+        self.made[name] = {"Name": name, "Internal": internal, "Options": options.get("options"), "Labels": labels}
 
 
 @dataclass(frozen=True)

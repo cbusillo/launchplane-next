@@ -29,6 +29,8 @@ class LaneAnswer(BaseModel):
     a_move_is_at_work: bool
     in_maintenance: bool
     in_maintenance_since: datetime | None
+    # When its route was put on Back soon. Its parts may still be running.
+    back_soon_since: datetime | None = None
     findings: list[Finding]
     problems: list[str]
     release_under_way: list[str]
@@ -73,6 +75,7 @@ def lane_answer(judged: Judgement) -> LaneAnswer:
         a_move_is_at_work=judged.work is not None,
         in_maintenance=judged.lane.in_maintenance,
         in_maintenance_since=judged.lane.maintenance_since,
+        back_soon_since=judged.lane.route.back_soon_since,
         findings=list(judged.findings),
         problems=[
             finding.sentence
