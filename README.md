@@ -423,7 +423,7 @@ An archived site keeps its name and gives up its addresses. To bring it back, fi
 
 A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Without a login on the control server, a seat calls [Launchplane's normal address](#reach-launchplane-as-a-seat). Seats own their questions and conversations, and their name appears on moves and release requests.
 
-On the control operator's Odoo environment, use the seat command with the control configuration and an existing private directory owned by the Odoo user.
+Run the seat command inside the control site's web container, which knows its own configuration. Its key files go to an existing private directory owned by the Odoo user.
 
 ```sh
 odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat
