@@ -312,6 +312,19 @@ def test_only_the_copy_of_an_undecided_update_is_given_up_on(monkeypatch: pytest
     refused.assert_called_once()
 
 
+def test_a_server_without_a_free_network_leaves_the_old_version_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    refused = Mock(side_effect=ContainerHostRefused("The server has no private network left."))
+    monkeypatch.setattr(proxy.host, "create_data_set_volume", refused)
+    with pytest.raises(ContainerHostRefused, match="no private network"):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()))
+    refused.assert_called()
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == web
+    assert proxy.host.instances[web].state == InstanceState.RUNNING
+
+
 def test_a_hold_during_preparation_keeps_the_old_writer_running(live_release: LiveRelease) -> None:
     lanes, proxy, web, target = live_release
     lanes.release_start = Mock(return_value=RELEASE_HELD)
