@@ -113,13 +113,13 @@ BEGINS: dict[str, tuple[Lane, object]] = {
         Lane((WEB, BACK_SOON), RUNNING, RUNNING, database(RUNNING)),
         AwaitRoute(WEB_ADDRESS, BACK_SOON),
     ),
-    "killed once the back soon page shows: the background service and the web part stop together, the database not yet": (
+    "killed once the back soon page shows: the background service stops first": (
         Lane(IN_MAINTENANCE, RUNNING, RUNNING, database(RUNNING)),
-        StopParts((WEB, BACKGROUND_SERVICE)),
+        StopPart(BACKGROUND_SERVICE),
     ),
     "a background service that keeps restarting is stopped too": (
         Lane(IN_MAINTENANCE, RUNNING, InstanceState.RESTARTING, database(RUNNING)),
-        StopParts((WEB, BACKGROUND_SERVICE)),
+        StopPart(BACKGROUND_SERVICE),
     ),
     "killed after the background service stopped: the web part stops next": (
         Lane(IN_MAINTENANCE, RUNNING, STOPPED, database(RUNNING)),
@@ -147,6 +147,19 @@ BEGINS: dict[str, tuple[Lane, object]] = {
 @pytest.mark.parametrize(("lane", "step"), BEGINS.values(), ids=BEGINS.keys())
 def test_beginning_maintenance_takes_this_step_next_whatever_was_done_before(lane: Lane, step: object) -> None:
     assert decide_begin(lane.given().judged(Work.BEGIN_MAINTENANCE), ()) == step
+
+
+def test_several_background_parts_stop_beside_each_other_and_the_web_part_waits_for_all_of_them() -> None:
+    given = Lane(IN_MAINTENANCE, RUNNING, RUNNING, database(RUNNING)).given()
+    names = ("jobs", "reader", "worker")
+
+    def next_with(running: tuple[str, ...]) -> object:
+        parts = tuple(changed(background_service(RUNNING if name in running else STOPPED), container=name) for name in names)
+        return decide_begin(replace(given, background_services=parts).judged(Work.BEGIN_MAINTENANCE), ())
+
+    assert next_with(names) == StopParts(names)
+    assert next_with(("reader",)) == StopPart("reader")
+    assert next_with(()) == StopPart(WEB)
 
 
 def test_a_lane_with_nothing_on_the_host_is_not_given_a_back_soon_page() -> None:
@@ -259,10 +272,10 @@ ENDS: dict[str, tuple[Lane, tuple[Event, ...], object]] = {
         (START_REFUSED,),
         StopDatabase(DATABASE),
     ),
-    "a background service that did not stay up is stopped with the web part, then the rest": (
+    "a background service that did not stay up has itself stopped first, then the rest": (
         Lane(IN_MAINTENANCE, RUNNING, InstanceState.RESTARTING, STARTED_DATABASE),
         (CHECKED, STARTED_BACKGROUND_SERVICE, WATCH_REFUSED),
-        StopParts((WEB, BACKGROUND_SERVICE)),
+        StopPart(BACKGROUND_SERVICE),
     ),
     "a background service that did not stay up is answered as failed, and the lane is still in maintenance": (
         Lane(IN_MAINTENANCE),

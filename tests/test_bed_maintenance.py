@@ -181,7 +181,7 @@ def ledger_with_a_job() -> Iterator[LaneView]:
     describe_bed_product(PRODUCT, DESCRIPTION)
 
 
-def test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_while_the_web_part_stops_beside_it(
+def test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_before_its_web_part_stops(
     ledger_with_a_job: LaneView,
 ) -> None:
     wait_for(lambda: rows_read() == ["job began"], seconds=30)
@@ -193,9 +193,9 @@ def test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_while_the_web_par
     web_ended, job_ended, database_ended = (
         ended_at(name) for name in (web["container"], job["container"], database_of(ledger_with_a_job.data_sets[0]))
     )
-    # It ended by itself, was not killed, and the database stayed until it had.
+    # It ended by itself and was not killed. A job may call its own site, so the web part and the database outlive it.
     assert job_ended[0] == "0"
-    assert web_ended[1] < job_ended[1] < database_ended[1]
+    assert job_ended[1] < web_ended[1] < database_ended[1]
     assert end()[0] == 200
     assert rows_read()[:3] == ["job began", "asked to stop", "job finished"]
 
@@ -309,7 +309,7 @@ def test_beginning_maintenance_killed_at_this_point_is_finished_by_asking_again(
     if part == "route":
         hook, target = "after.proxy.edit", address
     elif part == "background_services":
-        hook, target = "after.host.stop_parts", ledger.background_services[0]["container"]
+        hook, target = "after.host.stop_part", ledger.background_services[0]["container"]
     else:
         hook, target = "before.host.stop_database", database_of(ledger.data_sets[0])
     with launchplane_held():
