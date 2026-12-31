@@ -219,8 +219,8 @@ Swarm restarts a container that Launchplane stops, so the adoption refuses a Swa
 window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
 use the site while that runs.
 
-1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
-   server and check them. The old proxy must find the site by its service name, as a file route does.
+1. [Shut the old tool out](the-move.md#shut-the-old-tool-out). Take a snapshot and a backup of the server and check them.
+   The old proxy must find the site by its service name, as a file route does.
 2. On that server, run the script with Python 3 and Docker's Compose plugin. It copies what runs now. It changes
    nothing if data is outside a named volume, or if a plain container would lack a setting it knows about. If a later step fails,
    it puts the services back. If it is cut off, run it with `undo`.
@@ -241,12 +241,11 @@ use the site while that runs.
    container has its service's name.
 
 The script is [scripts/swap-swarm-pair.py](../scripts/swap-swarm-pair.py). It holds both services with a rule that no server
-meets, so setting one back to 1 copy starts nothing. A new deploy from the old tool can remove that rule. Two PostgreSQL servers
-on one volume damage it.
+meets, so setting one back to 1 copy starts nothing. A new deploy from the old tool would remove that rule, which is why its key
+goes first. Two PostgreSQL servers on one volume damage it.
 
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
-`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then turn the old deploys and jobs back
-on. Never run it while a takeover is under way or after one has finished.
+`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then let the old tool back in. Never run it while a takeover is under way or after one has finished.
 
 #### When going back stops being free
 
