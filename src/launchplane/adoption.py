@@ -30,6 +30,7 @@ ENVIRONMENT: Final = TypeAdapter(list[str])
 # In the query of a PostgreSQL address, these win over what the address itself says.
 REDIRECTS: Final = frozenset({"dbname", "host", "hostaddr", "port", "service"})
 SWARM_SERVICE_LABEL: Final = "com.docker.swarm.service.name"
+COMPOSE_PROJECT_LABEL: Final = "com.docker.compose.project"
 
 
 class RestartPolicy(BaseModel, extra="forbid", frozen=True):
@@ -181,7 +182,7 @@ def observed_part(row: dict[str, object], container: str, project: str) -> Legac
     restart = OBJECT.validate_python(host.pop("RestartPolicy", None))
     if (
         row.get("Id") != container
-        or labels.get("com.docker.compose.project") != project
+        or labels.get(COMPOSE_PROJECT_LABEL) != project
         or "com.docker.swarm.service.id" in labels
         or "launchplane.product" in labels
     ):
@@ -201,7 +202,7 @@ def project_parts(host: ContainerHost, project: str, docker_host: str) -> set[st
     summary = OBJECT.validate_python(host.system_information())
     if not docker_host or summary.get("ID") != docker_host:
         raise ContainerHostRefused("The Docker host changed since the site was rehearsed.")
-    filters: dict[str, str | list[str] | bool] = {"label": f"com.docker.compose.project={project}"}
+    filters: dict[str, str | list[str] | bool] = {"label": f"{COMPOSE_PROJECT_LABEL}={project}"}
     return {identity for container in host.client.containers.list(all=True, filters=filters) if (identity := container.id)}
 
 

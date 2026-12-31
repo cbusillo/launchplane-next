@@ -7,7 +7,7 @@ Launchplane is an Odoo app. Every screen follows these rules. They come from the
 The home screen is a dashboard, not a to-do list.
 
 - Home opens on the last recorded checks with their age, and asks no server first. Each server is then read on its own and its facts replace the recorded ones, so a slow or dead server holds up only its own sites. Its last answer stays on screen for a minute, then reads Unknown. A green dot also ends a minute after its check, whatever else happens, and time a computer sleeps counts. A failed update shows its reason once its server has answered.
-- The boxes on top say how many sites need you, whether the live sites are up and, after the first visit, changes since the previous look. Pressing **Needs you** shows only those sites and opens them. Pressing it again brings back the rest.
+- The boxes on top say how much needs you, whether the live sites are up, and which were updated today. **Needs you** is the sum of the numbers in the rows, and the open questions about no site. Pressing it shows only the sites that need you and opens them, with a line that leads to the other questions. When only those wait, it opens them at once. Pressing it again brings back the rest.
 - Below them, one row per site. A site that is down comes first, then what needs you, then other trouble, then the rest. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge, which counts open questions, work that waits for you and people waiting. The column headings stay in view. Each row shows the site's kind and Client under its name, and a thin line for the last seven days, half a day at a time: it drops where the site was down for five minutes or more, or is down now. Shorter times, such as an ordinary update, count in the percentage only.
 - **Last 7 days** is the share of checked time that the live sites were up. It is rounded down, so a short outage never reads 100%. Time nobody checked, a planned pause and an update are left out. The numbers come from the same record as **Uptime** on the site's page.
 - Home is Odoo's own kanban view with styling. Only what keeps it live is ours: it fills the rows, reads each server by itself every 20 seconds, and orders them.
@@ -42,11 +42,11 @@ A hold means: leave this alone until someone ends it. Home says **On hold** in t
 | In progress | An agent, a reviewer or GitHub's checks are still on it. |
 | Stuck | It can't go on until you do something out of the ordinary. |
 | Ready to show | You can ask the Client now, or ask again because it changed. |
-| Preparing | Launchplane is getting its preview ready, then asks the Client. |
+| Preparing | Launchplane is getting its preview ready, then asks the Client. Or someone pressed **Merge**, and Launchplane is updating it first. |
 | With Client | The Client was asked and hasn't answered. |
 | Approved | The Client said it looks right. Launchplane merges it by itself. |
 | Declined | The Client said it isn't right. |
-| Ready to merge | It is finished and needs no Client. |
+| Ready to merge | It is finished and needs no Client. If it is only behind, Launchplane updates it first. |
 
 **Next** and the label always agree: what waits for you is never In progress, and what an agent must act on is never Stuck. A reason without a label of its own follows who acts next. Launchplane never merges its own changes, so on its own site they read In progress, with an agent next and no buttons. The reason itself is inside the opened change.
 
@@ -103,9 +103,11 @@ The Director set the first four on December 26, 2026.
 6. **One fixed set of states, each with one meaning:** Up, Updating, Back soon, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
 7. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
-9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. Truncate the title, never the age or the reason.
+9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. On Home a time under a minute says nothing, because fresh is what it should always be. Truncate the title, never the age or the reason.
 
-Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and a blue dot marks a site with a finished update on any lane.
+Every live site says Up while it answers, and under it when its version went live: **Updated 3:30 PM** today, **Updated yesterday**, then **Updated Dec 27**, in Eastern time. New keys on the same version don't count as an update. The opened row's **History** names the version. Testing says the date of the version it runs. More than one preview shows as a count, and the opened row lists each one; a preview in trouble shows in place of the count. A site that hasn't moved here says **Not moved** and has no **Updated** line, because Launchplane doesn't know its version. Launchplane itself says Up, since whoever reads Home got it from there. On a copy the line is empty, because only the server knows which version runs. After a failed update the site says **Still up**, with that line for the version that serves. **Updated today** counts the live sites that got a version since midnight Eastern, each once. While an update that failed today is unsolved, it says only **1 failed**, in red.
+
+Home mentions a GitHub change only when it has waited half an hour for Launchplane itself. A new change is looked at within 30 seconds and a failed look is tried again every five minutes, so by then about six tries failed. A sleeping preview and an approved change wait for something else, so they never count, and a change with no build yet isn't kept waiting.
 
 For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. A site's [second production name](the-move.md#keep-a-second-production-name) is checked with it. That name may show the site or send visitors to the first name. If only the second name fails, the site stays Up and keeps its uptime. The open row on Home and the site's page name that address, and after two failed checks the Director gets one message about it. There is no message when it works again. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 
@@ -123,7 +125,7 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 
 ## How a screen gets right
 
-- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
+- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what was updated today.
 - Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deployment running, at the same time.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - CI runs every test in `addons/launchplane/static/tests` in a browser, at desktop and phone size.

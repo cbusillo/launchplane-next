@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from http import HTTPStatus
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -28,6 +28,7 @@ from launchplane.git_host import (
     MergeHost,
     MergeReadiness,
     MergeRefused,
+    MovedBase,
     NoMergeKey,
     Publication,
     RepositoryIdentity,
@@ -51,6 +52,9 @@ from .preview_idle import PreviewReading, describe_preview, is_idle_pause, pendi
 from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
 from .store import ROOM_WAIT, RequestStore, last_lane_request, preview_update_failed, waits_for_room
+
+if TYPE_CHECKING:
+    from .pressed_merges import PressedMerge
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -218,8 +222,9 @@ def change_source(env: api.Environment, product: str, *, internal: bool) -> tupl
     return row, source
 
 
+# A seat may not read the stage itself.
 def merges_without_client(product: Product) -> bool:
-    return product.production_use == PRELAUNCH or is_director_client(product["client_id"])
+    return product.sudo().production_use == PRELAUNCH or is_director_client(product["client_id"])
 
 
 @dataclass(frozen=True)
@@ -335,7 +340,7 @@ def changed_since_approval() -> Result:
 
 
 # With `strict`, a comparison that can't be made is an error instead of a difference.
-def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: str, *, strict: bool = False) -> bool:
+def matches_review(host: MergeHost, review: MergeReceipt | PressedMerge, change: Change, base: str, *, strict: bool = False) -> bool:
     versions = str(review.base), str(review.head), base, change.head
     return review.target == change.target and host.same_change(*versions, strict=strict)
 
@@ -600,7 +605,10 @@ def ready_change(host: MergeHost, source: Publisher, change: Change) -> CheckedC
         return replace(wait, outcome="running", next_actor="CI") if running else wait
     if host.merge_base(change) != change.base:
         return behind()
-    host.rules(change.base)
+    try:
+        host.rules(change.base)
+    except MovedBase:  # Another change landed while this one was checked.
+        return behind()
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
         return waiting("Waiting for a test merge of the current base and head.", "Git host")
@@ -653,6 +661,7 @@ def run_merge(
     head: str,
     reason: str,
     review: MergeReceipt,
+    press: PressedMerge | None = None,
 ) -> Result:
     receipts = merge_receipts(env)
     repository = [("repository", "=", str(host.identity.repository_id))]
@@ -685,7 +694,7 @@ def run_merge(
             return waiting("The change merged without a recorded test tree. Check the landing.")
         result = reconcile(host, change, head, pending)
     else:
-        result = evaluate_attempt(receipts, host, product, source, change, head, reason, review)
+        result = evaluate_attempt(receipts, host, product, source, change, head, reason, review, press)
     return replace(result, head=result.head or change.head, title=change.title)
 
 
@@ -789,8 +798,19 @@ def check_unasked(host: MergeHost, product: Product, change: Change, review: Mer
 
 
 def check_change(
-    env: api.Environment, host: MergeHost, product: Product, source: Publisher, change: Change, review: MergeReceipt
+    env: api.Environment,
+    host: MergeHost,
+    product: Product,
+    source: Publisher,
+    change: Change,
+    review: MergeReceipt,
+    press: PressedMerge | None = None,
 ) -> CheckedChange | Result:
+    if press and change.state == "open":
+        # Anyone's push ends it, even one with the same content. Only Launchplane's own update from the default branch doesn't.
+        updated = host.was_only_updated(str(press.head), change.head, change.target)
+        if not (updated and matches_review(host, press, change, host.merge_base(change), strict=True)):
+            return Result("changed", NEWER_HEAD, "Change author")
     checked = ready_change(host, source, change)
     if isinstance(checked, Result):
         return checked
@@ -813,11 +833,12 @@ def evaluate_attempt(
     head: str,
     reason: str,
     review: MergeReceipt,
+    press: PressedMerge | None = None,
 ) -> Result:
     if head and head != change.head:
         return waiting(NEWER_HEAD, "Change author")
     env = receipts.env
-    checked = check_change(env, host, product, source, change, review)
+    checked = check_change(env, host, product, source, change, review, press)
     if isinstance(checked, Result):
         return checked
     if not merges_without_client(product):
@@ -825,7 +846,11 @@ def evaluate_attempt(
     if not head:
         return Result("ready", "Ready to merge", "Administrator", status=HTTPStatus.OK, review=review.ids[0] if review else None)
     owners = read_owners(env)
-    if wait := check_unasked(host, product, host.confirm_change(change), review):
+    try:
+        confirmed = host.confirm_change(change)
+    except MovedBase:
+        return behind()
+    if wait := check_unasked(host, product, confirmed, review):
         return wait
     reserved = reserve_merge(env, host.identity, owners, product, change, checked.commit.tree, reason, review, source)
     if isinstance(reserved, Result):
@@ -835,7 +860,7 @@ def evaluate_attempt(
     except MergeRefused as error:
         with env.registry.cursor() as cursor:
             finish(merge_receipts(env(cr=cursor)).browse(reserved))
-        return waiting(str(error))
+        return Result("refused", str(error), "Administrator")
     observed = host.change(change.number)
     with env.registry.cursor() as cursor:
         receipt = merge_receipts(env(cr=cursor)).browse(reserved)
@@ -854,7 +879,14 @@ def check_approval(product: Product, review: MergeReceipt) -> Result | None:
 
 
 def merge_with_host(
-    env: api.Environment, product: Product, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
+    env: api.Environment,
+    product: Product,
+    source: Publisher,
+    number: int,
+    head: str,
+    reason: str,
+    review: MergeReceipt,
+    press: PressedMerge | None,
 ) -> Result:
     try:
         with env.registry.cursor() as journal, merge_host(source.repository, "merge" if head else "inspect") as host:
@@ -862,7 +894,9 @@ def merge_with_host(
                 return wait
             if review and review.repository != str(host.identity.repository_id):
                 return waiting("The product's repository changed. Prepare this change for Client review.")
-            return run_merge(env(cr=journal), host, product, source, number, head, reason, review)
+            if press and press.repository != str(host.identity.repository_id):
+                return Result("changed", NEWER_HEAD, "Administrator")
+            return run_merge(env(cr=journal), host, product, source, number, head, reason, review, press)
     except NoMergeKey as error:
         return waiting(f"The Client approved version {str(review.head)[:12]}. {error}" if review else str(error))
 
@@ -870,11 +904,19 @@ def merge_with_host(
 def run(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
     if not manages_changes(env):
         return Result("refused", "Only a signed-in administrator can merge a change.", status=HTTPStatus.FORBIDDEN)
-    return merge_change(env, product, number, head, reason)
+    result = merge_change(env, product, number, head, reason)
+    # GitHub works out again whether a change can merge each time another one lands.
+    if head and (result.outcome == "behind" or result.reason == HOST_CHECKING):
+        from .pressed_merges import keep_press
+
+        return keep_press(env, product, number, head, reason)
+    return result
 
 
 # The caller has checked who may merge.
-def merge_change(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
+def merge_change(
+    env: api.Environment, product: str, number: int, head: str = "", reason: str = "", press: PressedMerge | None = None
+) -> Result:
     try:
         row = RequestStore.registration(env, product)
         internal = merges_without_client(row)
@@ -886,7 +928,7 @@ def merge_change(env: api.Environment, product: str, number: int, head: str = ""
             review = current_review(env, row, number)
             if review and (wait := check_approval(row, review)):
                 return wait
-        return merge_with_host(env, row, source, number, head, reason, review)
+        return merge_with_host(env, row, source, number, head, reason, review, press)
     except MergeRefused as error:
         return waiting(str(error))
     except ProductError as error:
@@ -952,16 +994,15 @@ def is_merge_sent(review: MergeReceipt) -> bool:
 
 
 # Apart from the answer, so it never costs the Client theirs. Without it, the worker's next look still finds the approval.
-def wake_merge(env: api.Environment, number: int) -> None:
+def wake_merge(env: api.Environment, product: int, repository: int) -> None:
     try:
         with env.registry.cursor() as cursor:
             env = env(cr=cursor, su=True)
-            review = merge_receipts(env).browse(number)
-            source = RequestStore.description(review["product_id"]).publishing_source
+            source = RequestStore.description(records(env, Product).browse(product)).publishing_source
             if source:
-                keep_wake(env, WakeHint(source.repository, int(str(review.repository)), None))
+                keep_wake(env, WakeHint(source.repository, repository, None))
     except IntegrityError, OperationalError, ProductError:
-        _logger.warning("Could not wake the merge of approved review %s. The worker looks again by itself.", number)
+        _logger.warning("Could not wake the merges of product %s. The worker looks again by itself.", product)
 
 
 def record_decision(env: api.Environment, number: int, reason: str, *, approve: bool) -> Result:
@@ -1033,7 +1074,7 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, reas
             with env.registry.cursor() as cursor:
                 result = record_decision(env(cr=cursor), number, reason, approve=approve)
         if approve and result.outcome == "approved":
-            wake_merge(env, number)
+            wake_merge(env, review["product_id"].id, int(str(review.repository)))
         return result
     except (CarriesASecret, ProductError, Refused) as error:
         return waiting(str(error))

@@ -9,6 +9,7 @@ import { useDebounced } from "@web/core/utils/timing";
 import { usePager } from "@web/search/pager_hook";
 import { FormController } from "@web/views/form/form_controller";
 import { formView } from "@web/views/form/form_view";
+import { useKeepDraft } from "../answer_box/keep_draft";
 
 class HotfixDialog extends Component {
     static template = "launchplane.HotfixDialog";
@@ -16,6 +17,10 @@ class HotfixDialog extends Component {
     props = useProps({ title: t.string(), body: t.string(), held: t.boolean(), submit: t.function(), close: t.function() });
     reason = signal("");
     busy = signal(false);
+
+    setup() {
+        useKeepDraft(() => Boolean(this.reason().trim()));
+    }
 
     async submit() {
         if (this.busy() || !this.reason().trim()) {

@@ -97,7 +97,6 @@ journey is the next piece of work.
 - guessing who must approve: change-impact routing, product-owner policy
   records, and manager, delegate and waiver roles
 - a GitHub approval standing in for a Client's decision
-- a billing system of our own; Odoo's standard apps do the Director's billing
 
 ## Milestones
 

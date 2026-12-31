@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -8,6 +9,7 @@ from lxml import html
 from markupsafe import Markup
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
+from psycopg2 import OperationalError
 from pydantic import BaseModel, ConfigDict, Field
 
 from launchplane.instance import is_test_copy
@@ -20,6 +22,7 @@ from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
 from .session_markdown import formatted
 
+_logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
 
@@ -450,7 +453,19 @@ class QuestionInChat(models.Model):
     _name = "launchplane.question"
     _inherit = "launchplane.question"
 
+    # The answer comes first. Whatever goes wrong here, it counts, and the seat still finds it on the question.
     def _tell_the_session(self, answer: str) -> None:
+        # noinspection PyBroadException
+        try:
+            with self.env.cr.savepoint():
+                self._write_it_into_the_chat(answer)
+        except OperationalError:
+            # Two writes met. Odoo repeats the whole press, the answer with it.
+            raise
+        except Exception:
+            _logger.exception("The seat's session could not be told of an answer")
+
+    def _write_it_into_the_chat(self, answer: str) -> None:
         # noinspection PyProtectedMember
         line = records(self.env, SessionLine)._of_seat(self.sudo()["create_uid"].id)  # pyright: ignore[reportPrivateUsage]
         if line:

@@ -70,6 +70,12 @@ class Product(models.Model):
         copy=False,
         groups="base.group_system",
     )
+    merges_finished = fields.Boolean(
+        string="Merge finished changes",
+        help="Once its agent says a change is ready, and small Renovate updates. Only where the Director is the Client.",
+        groups="base.group_system",
+        copy=False,
+    )
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     release_hold_marker = fields.Char(readonly=True, copy=False, groups=fields.NO_ACCESS)
     release_hold_since = fields.Datetime(readonly=True, copy=False, groups="base.group_system")
