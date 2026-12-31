@@ -174,20 +174,6 @@ class TestSessionLine(SessionLineCase):
         self._writes("Hello?")
         self.assertIsNone(self._next())
 
-    def test_an_earlier_connection_still_adds_its_last_lines_but_cannot_end_the_newer_one(self) -> None:
-        self._begins("first", "newer")
-        self._hears("user_message", message="Sent just before the cut")
-        self._hears("session_end")
-        self._hears("user_message", "newer", epoch="earlier", message="Too late")
-        self.assertEqual([text for _, text in self._shown()], ["Typed in the terminal:\nSent just before the cut"])
-        self.assertEqual(self.line.session, "first")
-
-    def test_a_line_that_is_or_may_be_secret_leaves_a_note_in_its_place(self) -> None:
-        self._hears("turn_complete", assistant_message=f"Authorization: Bearer {invented_token(42)}")
-        with patch.object(session_line, "transcript_matches", side_effect=SecretScanUnavailable):
-            self._hears("turn_complete", assistant_message="Anything")
-        self.assertEqual([text for _, text in self._shown()], [LEFT_OUT, UNCHECKED])
-
     def test_a_numbered_line_sent_again_shows_once_until_the_client_starts_anew(self) -> None:
         def says(number: int, epoch: str = "one", stream: str = "run-1") -> bool:
             self._begins("first", session_epoch=epoch, event_stream=stream)
@@ -202,6 +188,20 @@ class TestSessionLine(SessionLineCase):
         self.assertFalse(self.line._say_it_was_not_copied(stale))
         self.assertTrue(says(2, epoch="new", stream="run-2"))
         self.assertEqual(self._shown()[-1][1], "run-2 says 2")
+
+    def test_an_earlier_connection_still_adds_its_last_lines_but_cannot_end_the_newer_one(self) -> None:
+        self._begins("first", "newer")
+        self._hears("user_message", message="Sent just before the cut")
+        self._hears("session_end")
+        self._hears("user_message", "newer", epoch="earlier", message="Too late")
+        self.assertEqual([text for _, text in self._shown()], ["Typed in the terminal:\nSent just before the cut"])
+        self.assertEqual(self.line.session, "first")
+
+    def test_a_line_that_is_or_may_be_secret_leaves_a_note_in_its_place(self) -> None:
+        self._hears("turn_complete", assistant_message=f"Authorization: Bearer {invented_token(42)}")
+        with patch.object(session_line, "transcript_matches", side_effect=SecretScanUnavailable):
+            self._hears("turn_complete", assistant_message="Anything")
+        self.assertEqual([text for _, text in self._shown()], [LEFT_OUT, UNCHECKED])
 
     def test_other_chats_are_left_alone(self) -> None:
         other: Any = self.env["discuss.channel"].create([{"name": "Other", "channel_type": "group"}])
