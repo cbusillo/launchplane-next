@@ -674,8 +674,10 @@ class OldTool:
     # A server restart hands out the overlay's addresses again, and this proxy rarely gets its own back.
     def restart_elsewhere(self) -> None:
         before, network = self.address(), self.host.client.networks.get(INGRESS)
+        self.front.stop()
         network.disconnect(self.front)  # pyright: ignore[reportUnknownMemberType]
         network.connect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        self.front.start()
         assert self.address() != before
 
 
