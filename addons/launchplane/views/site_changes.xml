@@ -34,7 +34,9 @@
                 <group invisible="not needs_server">
                     <field name="host_id" options="{'no_create': True, 'no_open': True}"/>
                 </group>
+                <field name="wait" invisible="1"/>
                 <p invisible="blocked">It goes in the next version, not live yet.</p>
+                <p invisible="blocked or not wait"><field name="detail"/></p>
                 <group invisible="blocked or not asks_reason">
                     <field name="reason" string="Reason" placeholder="Why no Client needs to see it"
                            required="asks_reason and not blocked"/>

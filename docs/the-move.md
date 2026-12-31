@@ -46,7 +46,7 @@ Whether a release is real is answered in one place, [the gate](#the-gate) on the
 | `repaired` | 200 | It already did, and the move put something right on the lane. `did` lists what, such as an instance left by a move that failed, stopped and removed. A request that renamed the routes file never answers this. A request taken up more than once answers for all its attempts: `did` then lists what each changed, in the words of the request's events, and a request whose last attempt changed nothing still answers `repaired`. |
 | `check failed` | 422 | Nothing switched. `error` has the check's error and the instance's last log lines. The instance is gone. |
 | `not updated` | 422 | Only for [a release that updates](odoo.md#a-release-that-updates): nothing switched, and the lane serves from its own data again. |
-| `background service failed` | 422 | Only for a product with a background service, and only where nothing was switched: see [a move with data](data-sets.md#a-move-with-data). After a switch the request fails with the service error. |
+| `background service failed` | 422 | Only for a product with a background service, where nothing was switched or on production after a switch: see [a move with data](data-sets.md#a-move-with-data). After a switch on Testing or a preview the request fails with the service error. |
 
 A move does not answer success while the lane's web address does not answer a request for `/` with success: it answers `503` with the sentence the status call has for it.
 
@@ -184,6 +184,27 @@ or path policies, the ingress operator must preserve those in the override.
    the legacy path from outside. Once takeover starts, leave the override in
    place and use Launchplane's release recovery.
 
+### Shut the old tool out
+
+A tool that ran the site before keeps treating it as its own. It can deploy the old copy, tell the Client that a release
+shipped, and turn the old scheduled jobs back on. Do this at the start of the hour in which the site moves, before anything
+on the server changes.
+
+1. Hold the site's releases in the old tool. No release or hotfix may still wait for the Client's answer there, so settle
+   those before the day.
+2. Take the old tool's SSH key out of the server's `authorized_keys`, and keep that line in a private file. Without the key
+   the tool can't start a deploy, a rollback or a scheduled job there. Check that the server refuses the key and still
+   accepts the host operator's.
+3. What the tool had already started keeps running. Wait until none of its sessions or jobs is left on the server.
+
+From here until the new site runs them, nobody runs the site's scheduled jobs. If the move can't finish the same day, call it
+off. To call it off, first cancel the release here, so it can't start later. Have the old site running as it did before, with
+any swap undone. Then put the line back, and end the hold last. Never put it back once Launchplane has switched the address.
+
+Before the day, end every cleanup that could delete the build the site runs or the one before it, on the server and in the
+registry. **Go back** fetches a build the server no longer has, so the registry must keep it. Leave the site in the old
+tool's records while a cleanup still asks that tool what to keep.
+
 ### Take over a plain website
 
 A website with its own database [moves with its data](copying.md#take-over-a-website-with-its-own-database).
@@ -191,15 +212,16 @@ One with no database needs no copy and no pause. Its takeover is an ordinary fir
 release, made while the old site's route already serves.
 
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
-2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
+2. In the hour of the move, [shut the old tool out](#shut-the-old-tool-out).
+   Then put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
 3. Register the site as **Live**, the default for a site already in use, with **Host** set to the production server.
    Set the public production address, and any `production_alias`, exactly as staged. Then an administrator posts
    `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where production runs, and nothing
    moves it afterward, so check **Host** first.
-4. Assign Testing to another server, because `stage` refuses one that already has a lane. Request the release by
-   putting the build the old site runs on Testing: post `{"run": <number>, "release_changes": "<what changes>"}` to
-   `/lanes/<product>/testing/move`.
+4. Assign Testing to another server, because `stage` refuses one that already has a lane. Put the build the old site runs
+   there: post `{"run": <number>}` to `/lanes/<product>/testing/move`. Once Testing runs it, request the release with
+   `{"run": <number>, "release_changes": "<what changes>"}` to the same address.
 
 Compare the old container's variable names with `production_settings` first. Launchplane refuses a declared file that is
 missing. It cannot know about a variable nobody declared, and the page can pass its check while the forms fail.
@@ -235,8 +257,9 @@ once the Client is happy. The next release can roll back to the build taken over
 ### Keep a second production name
 
 Set `production_alias` in the product description to one lowercase DNS name,
-for example `"production_alias": "staff.example.net"`. Keep the public URL
-as the address Launchplane checks. Point the alias proxy at the production
+for example `"production_alias": "staff.example.net"`. Launchplane
+checks both names once they are saved. The first one alone decides whether the
+site is up. Point the alias proxy at the production
 server's own address on 443, preserving the incoming Host and WebSocket
 upgrades. Register the exact sign-in callback on that name. Change both names together in a release review.
 A rollback or settings change keeps the serving names. An older Launchplane cannot
