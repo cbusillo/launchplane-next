@@ -1,7 +1,0 @@
-{
-    "source_commit": "ec5895d2aa9e927852dbffe565d560cb2196cb56",
-    "image": {
-        "repository": "ghcr.io/cbusillo/odoo-tenant-tk",
-        "digest": "sha256:f0b8a27bdf7d9fa72991c79753c8251546f291188d6b3a2c09d1829f86e7708e"
-    }
-}
