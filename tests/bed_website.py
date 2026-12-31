@@ -5,7 +5,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -110,7 +110,7 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, BUILD)
+        self.answer(200, self.headers.get("X-Forwarded-For", "") if self.path == "/visitor" else BUILD)
 
     def do_POST(self):
         message = self.rfile.read(int(self.headers["Content-Length"]))
@@ -667,6 +667,17 @@ class OldTool:
         self.run("rm", f"/old/routes/{name}")
         sleep(3)
 
+    def address(self) -> str:
+        self.front.reload()
+        return str(self.front.attrs["NetworkSettings"]["Networks"][INGRESS]["IPAddress"])
+
+    # A server restart hands out the overlay's addresses again, and this proxy rarely gets its own back.
+    def restart_elsewhere(self) -> None:
+        before, network = self.address(), self.host.client.networks.get(INGRESS)
+        network.disconnect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        network.connect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        assert self.address() != before
+
 
 @contextmanager
 def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
@@ -704,6 +715,16 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
     finally:
         front.remove(force=True)
         client.swarm.leave(force=True)
+
+
+def visitor_seen(site: Website) -> str:
+    for _ in range(20):
+        with suppress(requests.RequestException):
+            answer = requests.get(f"{site.forms.origin}/visitor", headers={"Host": ADDRESS}, timeout=5, verify=False)  # noqa: S501
+            if answer.ok:
+                return answer.text
+        sleep(1)
+    raise AssertionError("The site did not answer through the old proxy.")
 
 
 def staged_site(site: Website) -> tuple[str, Site]:
@@ -862,6 +883,10 @@ def exercise_takeover(base: str) -> None:
                 site.check_forms(build, "operator")
         site.check_forms("one", "operator")
         assert not site.forms.told_failed
+        visitor = visitor_seen(site)
+        assert visitor
+        tool.restart_elsewhere()
+        assert visitor_seen(site) == visitor
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 
