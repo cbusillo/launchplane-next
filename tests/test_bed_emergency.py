@@ -70,13 +70,17 @@ def release(name: str) -> None:
     assert serving() == revision, on_control(f"journalctl -u {SERVICE} -n 40 -o cat")
 
 
+def shows_back_soon() -> bool:
+    route = on_control("docker exec launchplane-proxy cat /etc/traefik/launchplane/routes/production.launchplane.test.yml")
+    return "http://launchplane-back-soon:" in route
+
+
 def leave_stuck(name: str) -> None:
     on_control(f"systemd-run --unit=drill-{name} --working-directory={FIXTURE}/source.git python3 -m tests.emergency_watch {name}")
     control_move(name)
     wait_for(lambda: "active" not in on_control(f"systemctl show -P ActiveState drill-{name}").replace("inactive", ""), 600)
     assert on_control(f"cat {DEPLOY}/private/control-release.json"), on_control(f"journalctl -u drill-{name} -o cat")
-    route = on_control("docker exec launchplane-proxy cat /etc/traefik/launchplane/routes/production.launchplane.test.yml")
-    assert ("http://launchplane-back-soon:" in route) == (name == "before-switch"), route
+    assert shows_back_soon() == (name == "before-switch")
 
 
 def emergency(name: str, *, cut: str = "") -> subprocess.CompletedProcess[str]:
