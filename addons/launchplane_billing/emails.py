@@ -7,7 +7,7 @@ from typing import Any, Final, cast
 from uuid import uuid4
 
 from odoo import api, fields, models
-from odoo.addons.launchplane.client import client_address, is_client
+from odoo.addons.launchplane.client import is_client
 from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
 from odoo.exceptions import UserError
 from odoo.orm.registry import Registry
@@ -15,7 +15,7 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.instance import is_test_copy
 
-from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, require_a_reader
+from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, reader_address, require_a_reader
 
 BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
 EMAIL: Final = "launchplane.billing.email"
@@ -153,7 +153,7 @@ class PaperWithEmails(models.AbstractModel):
 
     def _email_to_client(self, message: models.BaseModel) -> None:
         contact = self["partner_id"]
-        address = client_address(contact)
+        address = reader_address(contact)
         if not address:
             raise UserError(f"This can't be sent: {contact['display_name']} can't sign in here.")
         if (message["partner_ids"] or contact) != contact or message["outgoing_email_to"]:
@@ -306,7 +306,7 @@ def send_one(registry: Registry, number: int, key: str) -> None:
             return
         paper = row._paper()
         problem = "" if key else "Launchplane has no key for sending billing emails."
-        if client_address(paper["partner_id"]) != row["address"] or paper["state"] not in ("sent", "sale", "posted"):
+        if reader_address(paper["partner_id"]) != row["address"] or paper["state"] not in ("sent", "sale", "posted"):
             problem = "The Client can't open this paper now. Check it, then send it again."
         if problem:
             row.stop(problem, may_be_out)

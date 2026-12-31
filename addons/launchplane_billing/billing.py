@@ -4,7 +4,7 @@ from odoo import api, fields, http, models
 from odoo.addons.launchplane.client import client_address, is_client
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
-from odoo.tools import config, format_amount  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import config, email_normalize, format_amount  # pyright: ignore[reportUnknownVariableType]
 
 WEEKS = "launchplane_billing.uom_weeks"
 PRICED = ("discount", "price_unit", "price_total", "product_uom_id", "product_uom_qty")
@@ -23,9 +23,17 @@ def is_billing_file(attachment: models.BaseModel) -> bool:
     return not {file["res_model"], *messages.mapped("model")}.isdisjoint(BILLING_PAPERS)
 
 
+# The Director can open every paper, so a first real email can go to the Director's own contact.
+def reader_address(contact: models.BaseModel) -> str:
+    users: Any = contact["user_ids"]
+    bills = any(user.active and user.has_groups(BILLING_ROLES) for user in users)
+    address = cast(object, email_normalize(contact["email"]))
+    return client_address(contact) or (address if bills and isinstance(address, str) else "")
+
+
 def require_a_reader(papers: models.BaseModel) -> None:
     for contact in papers["partner_id"]:
-        if not client_address(contact):
+        if not reader_address(contact):
             name = contact["display_name"]
             raise UserError(
                 f"Nobody could open this: {name} can't sign in here. Address it to a site's Client, not to their company."
