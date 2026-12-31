@@ -465,6 +465,9 @@ class ControlRelease:
         self.barrier.arm.side_effect = self.arm
         self.barrier.receipt.side_effect = lambda: self.receipt
         self.barrier.reopen_database.side_effect = self.reopen
+        self.opened: list[bool] = []
+        self.barrier.open_door.side_effect = self.open_door
+        self.barrier.is_open.side_effect = self.is_open
         monkeypatch.setattr(self.proxy, "why_web_address_fails", self.post_switch)
         monkeypatch.setattr(self.lanes, "control_barrier", Mock(return_value=self.barrier))
         self.read_log = Mock(wraps=host.read_log_tail)
@@ -489,6 +492,17 @@ class ControlRelease:
         if not self.proven:
             raise BarrierUnproven("The database opened during the failed switch.")
         self.receipt = self.receipt.model_copy(update={"phase": "returning" if returning else "checked"})
+
+    def is_open(self, _database: str) -> bool:
+        return self.receipt is None
+
+    # As the real door, it opens once, and only for a checked site.
+    def open_door(self, *, returned: bool) -> None:
+        if self.receipt is None:
+            return
+        assert self.receipt.phase == ("returning" if returned else "checked")
+        self.receipt = None
+        self.opened.append(returned)
 
     def release(self, attempt: int = 1) -> steps.MoveResult:
         return self.lanes.move_with_backup(
@@ -537,7 +551,71 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if failed else Outcome.SWITCHED)
     assert (result.container_receiving_visitors == old) == failed
     assert result.data_set == earlier.data_set
-    barrier.open_door.assert_called_once_with(returned=failed)
+    assert control.opened == [failed]
+
+
+def left_behind(control: ControlRelease) -> set[str]:
+    host, data = control.proxy.host, control.earlier.data_set
+    return ({control.old} & host.instances.keys()) | {name for name in host.data_sets if name != data}
+
+
+def test_visitors_are_back_before_anything_of_the_earlier_version_is_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    still_there: list[set[str]] = []
+
+    def look(*, returned: bool) -> None:
+        still_there.append(left_behind(control))
+        control.open_door(returned=returned)
+
+    control.barrier.open_door.side_effect = look
+    assert control.release().outcome is Outcome.SWITCHED
+
+    assert control.old in still_there[0] and len(still_there[0]) > 1
+    assert control.opened == [False]
+    assert not left_behind(control)
+
+
+def test_a_release_cut_off_right_after_it_opened_stays_open_and_the_next_try_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    host = control.proxy.host
+
+    def cut_off(*, returned: bool) -> None:
+        control.open_door(returned=returned)
+        raise LaunchplaneKilled
+
+    control.barrier.open_door.side_effect = cut_off
+    with pytest.raises(LaunchplaneKilled):
+        control.release()
+    serving, parts = control.serving, dict(host.background_services)
+    assert left_behind(control) and serving not in (BACK_SOON, control.old)
+
+    control.barrier.open_door.side_effect = control.open_door
+    result = control.release(attempt=2)
+
+    assert (result.outcome, control.serving, control.opened) == (Outcome.SWITCHED, serving, [False])
+    assert not left_behind(control)
+    assert host.background_services == parts
+    assert host.instances[str(serving)].state is InstanceState.RUNNING
+
+
+@pytest.mark.parametrize("stays_down", [False, True])
+def test_one_unanswered_check_after_the_site_opened_does_not_stop_the_release(
+    monkeypatch: pytest.MonkeyPatch, *, stays_down: bool
+) -> None:
+    control = ControlRelease(monkeypatch)
+    failures = iter([PageFailure(PageState.DOWN, "HTTP 503")] * (100 if stays_down else 1))
+
+    def check(address: str, container: str, port: int, health: str) -> PageFailure | None:
+        return next(failures, None) if control.opened else control.post_switch(address, container, port, health)
+
+    monkeypatch.setattr(control.proxy, "why_web_address_fails", check)
+    if stays_down:
+        with pytest.raises(NeedsOperator, match="now fails its public check"):
+            control.release()
+    else:
+        assert control.release().outcome is Outcome.SWITCHED
+    assert control.serving not in (BACK_SOON, control.old)
+    assert control.opened == [False]
 
 
 def host_control_fixture(
@@ -682,7 +760,7 @@ def test_control_worker_start_failure_leaves_only_a_closed_site_in_recovery(
 
     refused.side_effect = None
     assert control.release(2).outcome is Outcome.SWITCHED
-    control.barrier.open_door.assert_called_once_with(returned=False)
+    assert control.opened == [False]
 
 
 def test_control_handoff_keeps_the_earlier_release_settings_revision(
@@ -762,8 +840,6 @@ def test_host_control_release_uses_the_saved_backup_and_the_shared_move(monkeypa
     assert recovered.move.data_set == control.earlier.data_set
     assert (recovered.move.container_receiving_visitors == control.old) is broken
     if not broken:
-        control.receipt = None
-        control.barrier.is_open.return_value = True
         guest.release_archive.side_effect = GuestBackupUnavailable("PBS stopped answering after the switch.")
         reread = move_control_release(
             control.lanes,
@@ -951,8 +1027,7 @@ def test_a_lost_control_rollback_reply_keeps_the_checked_backup_capture(monkeypa
 def test_rerunning_a_finished_control_release_does_not_close_the_live_site(monkeypatch: pytest.MonkeyPatch, confirmed: bool) -> None:
     control = ControlRelease(monkeypatch)
     finished = control.release()
-    control.receipt = None
-    control.barrier.is_open.return_value = confirmed
+    monkeypatch.setattr(control.barrier, "is_open", Mock(return_value=confirmed))
 
     if confirmed:
         assert control.release().outcome is Outcome.SWITCHED

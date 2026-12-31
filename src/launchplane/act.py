@@ -1197,7 +1197,7 @@ class Lanes:
         move: plan.Move,
         writes: ReleaseWriteCheck | None,
         earlier: RunningInstance | None,
-    ) -> tuple[steps.OpenControlDatabase | steps.DisarmControlBarrier | steps.Check | None, bool]:
+    ) -> tuple[steps.OpenControlDatabase | steps.DisarmControlBarrier | steps.Check | steps.ReadPageAgain | None, bool]:
         if barrier is None:
             return None, bool(writes and writes.verified)
         if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
@@ -1208,8 +1208,7 @@ class Lanes:
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
         if receipt is None and move.gate.verdict is Verdict.COMMITTED:
-            cls.require_open_control(move, barrier)
-            return None, False
+            return cls.require_open_control(move, barrier), False
         checked = cls.open_checked_control(move, receipt)
         if checked is None and receipt is not None and receipt.phase == "checked":
             return cls.check_open_control_database(move), False
@@ -1283,7 +1282,7 @@ class Lanes:
     # A switched release keeps its receipt until its door opens. Without one, the release finished or a person opened the
     # site, and nothing here may close it again.
     @staticmethod
-    def require_open_control(move: plan.Move, barrier: ControlWriteBarrier) -> None:
+    def require_open_control(move: plan.Move, barrier: ControlWriteBarrier) -> steps.ReadPageAgain | None:
         lane = move.lane
         serving = move.instance(lane.route.sends_visitors_to)
         data = lane.data_set(serving.data_set) if serving is not None else None
@@ -1294,8 +1293,12 @@ class Lanes:
                 "The control release has no barrier receipt, and NGINX and PostgreSQL did not both confirm the site is open. "
                 "Nothing was changed. Asking again checks once more."
             )
-        if lane.web_address_failure is not None:
-            raise NeedsOperator("The control release finished and its site is open, and it now fails its public check.")
+        failure = lane.web_address_failure
+        if failure is None:
+            return None
+        if failure.unconfirmed or not plan.page_rereads(move.done):
+            return steps.ReadPageAgain(failure.why, once=True)
+        raise NeedsOperator("The control release finished and its site is open, and it now fails its public check.")
 
     @staticmethod
     def open_checked_control(move: plan.Move, receipt: BarrierReceipt | None) -> steps.OpenControlDatabase | None:
@@ -1330,9 +1333,15 @@ class Lanes:
             earlier is None or (result.container_receiving_visitors, result.data_set) != (earlier.container, earlier.data_set)
         ):
             raise BarrierUnproven("The release did not put the earlier control build back on current data.")
-        if result.container_receiving_visitors is not None:
+        Lanes.open_control_door(barrier, result.container_receiving_visitors, earlier, returned=returned)
+
+    @staticmethod
+    def open_control_door(
+        barrier: ControlWriteBarrier, serving: str | None, earlier: RunningInstance | None = None, *, returned: bool = False
+    ) -> None:
+        if serving is not None:
             try:
-                barrier.host.prove_control_roles(result.container_receiving_visitors, earlier=earlier)
+                barrier.host.prove_control_roles(serving, earlier=earlier)
             except ContainerHostError as error:
                 raise RefreshWaiting(str(error), "Control administrator") from error
         barrier.open_door(returned=returned)
@@ -1813,14 +1822,26 @@ class Lanes:
             return action
         if isinstance(action, steps.OpenControlDatabase | steps.VerifyRollback):
             return self.verify_release_writes(action, writes, write_barrier)
-        if isinstance(action, steps.DisarmControlBarrier) and write_barrier is not None:
-            self.disarm_control_barrier(action, write_barrier, target, witness)
+        if isinstance(action, steps.OpenControlDoor | steps.DisarmControlBarrier) and write_barrier is not None:
+            self.lift_control_barrier(action, write_barrier, target, witness)
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
         if placed_data:
             return self.take_placed_release(action, witness, forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def lift_control_barrier(
+        self,
+        action: steps.OpenControlDoor | steps.DisarmControlBarrier,
+        barrier: ControlWriteBarrier,
+        target: LaneBuild,
+        witness: Witness,
+    ) -> None:
+        if isinstance(action, steps.OpenControlDoor):
+            self.open_control_door(barrier, action.container)
+        else:
+            self.disarm_control_barrier(action, barrier, target, witness)
 
     def disarm_control_barrier(
         self, action: steps.DisarmControlBarrier, barrier: ControlWriteBarrier, target: LaneBuild, witness: Witness

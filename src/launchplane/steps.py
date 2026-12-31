@@ -195,6 +195,11 @@ class OpenControlDatabase:
 
 
 @dataclass(frozen=True)
+class OpenControlDoor:
+    container: str
+
+
+@dataclass(frozen=True)
 class DisarmControlBarrier:
     database: str
     fenced_attempt: int | None = None
@@ -598,6 +603,7 @@ type Action = (
     | VerifyReleaseBackup
     | VerifyRollback
     | OpenControlDatabase
+    | OpenControlDoor
     | DisarmControlBarrier
     | ConnectTestingWebsite
     | SavePreviewSource
