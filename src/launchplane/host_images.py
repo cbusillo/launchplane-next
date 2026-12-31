@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Final
@@ -68,15 +69,16 @@ class HostImages:
         return [name for name in names if name.partition("@")[0] in repositories]
 
     def remove(self, image: str, is_needed: Callable[[], bool]) -> bool:
-        with self.turn, attempting(f"Removing image {image}", self.address):
-            try:
-                found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
-                if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED or is_needed():
+        with attempting(f"Removing image {image}", self.address), suppress(ImageNotFound):
+            found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
+            if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
+                return False
+            with self.turn:
+                if is_needed():
                     return False
                 self.client.images.remove(image)
-            except ImageNotFound:
-                return False
-        return True
+            return True
+        return False
 
     def ensure(self, image: str, *, published: bool = False) -> None:
         if self.has_image(image):

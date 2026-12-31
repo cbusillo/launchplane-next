@@ -827,9 +827,9 @@ def staged_site(site: Website) -> tuple[str, Site]:
     return f"{old.rule_name}.yml", old
 
 
-def publish(site: Website) -> None:
+def publish(site: Website) -> Container:
     client = site.host.client
-    client.containers.run(REGISTRY_IMAGE, name="old-registry", ports={"5000/tcp": ("127.0.0.1", 5000)}, detach=True)
+    registry = client.containers.run(REGISTRY_IMAGE, name="old-registry", ports={"5000/tcp": ("127.0.0.1", 5000)}, detach=True)
     for build, image in tuple(site.images.items()):
         name = f"127.0.0.1:5000/{site.product}"
         client.images.get(image).tag(name, build)
@@ -840,6 +840,7 @@ def publish(site: Website) -> None:
             sleep(0.5)
         digests: list[str] = client.images.get(f"{name}:{build}").attrs["RepoDigests"]
         site.images[build] = next(digest for digest in digests if digest.startswith(f"{name}@"))
+    return registry
 
 
 class Killed(BaseException):
@@ -1341,8 +1342,8 @@ def exercise_way_back(base: str) -> None:
     proxy = TraefikProxy(host, attached_address=host.address)
     with website(host, proxy, base, relay_host, origin, page=PLAIN_PAGE) as site:
         tags = [*site.images.values()]
+        registry = publish(site)
         try:
-            publish(site)
             for build, tag in zip(site.images, tags, strict=True):
                 client.images.remove(tag)
                 client.images.remove(f"127.0.0.1:5000/{site.product}:{build}")
@@ -1350,7 +1351,7 @@ def exercise_way_back(base: str) -> None:
             for build in ("one", "two"):
                 assert site.move(build, Product(), first=build == "one").outcome is Outcome.SWITCHED
         finally:
-            client.containers.get("old-registry").remove(force=True)
+            registry.remove(force=True)
 
         def serving() -> str:
             return requests.get(origin, headers={"Host": site.forms.address}, timeout=10, verify=False).text  # noqa: S501
