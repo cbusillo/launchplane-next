@@ -1,10 +1,12 @@
-import { AnswerBox } from "@launchplane/answer_box/answer_box";
+import { AnswerBox, isPhone } from "@launchplane/answer_box/answer_box";
 import { ChatWindow } from "@mail/core/common/chat_window";
+import { Composer } from "@mail/core/common/composer";
 import { registerThreadAction } from "@mail/core/common/thread_actions";
 import { Discuss } from "@mail/core/public_web/discuss_app/discuss_app";
 import { DiscussApp } from "@mail/core/public_web/discuss_app/discuss_app_model";
 import { DiscussContent } from "@mail/core/public_web/discuss_content";
 import { ActionPanel } from "@mail/discuss/core/common/action_panel";
+import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
 import { Component, markup, onMounted, onWillDestroy, proxy, t, useOnChange, useProps } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
@@ -160,6 +162,22 @@ patch(Discuss.prototype, {
         const observer = new ResizeObserver(([entry]) => this.store.discuss.measure(entry.contentRect.width));
         onMounted(() => observer.observe(this.root()));
         onWillDestroy(() => observer.disconnect());
+    },
+});
+
+patch(DiscussChannel.prototype, {
+    get allowCalls() {
+        return super.allowCalls && !this.session_seat;
+    },
+});
+
+// Enter sends to a seat from a tablet too, as in the answer box.
+patch(Composer.prototype, {
+    onKeydown(ev) {
+        if (this.props.composer.thread?.channel?.session_seat) {
+            this.isMobileOS = isPhone();
+        }
+        return super.onKeydown(ev);
     },
 });
 

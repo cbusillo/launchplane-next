@@ -14,7 +14,7 @@ const shared = new WeakMap();
 const SMALLEST_TABLET = 700;
 
 // Odoo counts a tablet as a phone, and a narrow window says nothing about the device.
-function isPhone() {
+export function isPhone() {
     return isMobileOS() && Math.min(screen.width, screen.height) < SMALLEST_TABLET;
 }
 
