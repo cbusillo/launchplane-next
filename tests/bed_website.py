@@ -28,7 +28,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 from docker.models.containers import Container
-from docker.types import EndpointSpec, Mount
+from docker.models.networks import Network
+from docker.types import EndpointSpec, IPAMConfig, IPAMPool, Mount
 
 from launchplane import steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope, Stopped
@@ -45,7 +46,7 @@ from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
 from launchplane.prepare_serving_route import PreparationError, Site, prepare
 from launchplane.product import BackgroundService, Database, Product
-from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
+from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, PROXY_NAME, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
 from launchplane.storage import DATA, OVERLAY_IMAGE
@@ -368,6 +369,51 @@ def check_missing_check(move: Callable[[], object]) -> None:
     assert "read-only check for the production destination" in refusal, refusal or "It was released without a check."
 
 
+CLAIMED = "198.51.100.77"
+CALL = """
+import http.client, ssl, sys
+link = http.client.HTTPSConnection(sys.argv[1], timeout=5, context=ssl._create_unverified_context())
+try:
+    link.request("GET", "/visitor", headers={"Host": sys.argv[2], "X-Forwarded-For": sys.argv[3]})
+    answer = link.getresponse()
+    print(answer.status, answer.read().decode())
+except OSError:
+    print("no connection")
+"""
+
+
+# An outside door is on a private network. Anyone else could write any address they like into the same header.
+def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> None:
+    proxy = client.containers.get(PROXY_NAME)
+
+    def called(network: Network, server: str) -> str:
+        command = ["python", "-c", CALL, server, web_address, CLAIMED]
+        seen: bytes = client.containers.run(TAKEOVER_BASE, command, network=network.name, remove=True)
+        return seen.decode().strip()
+
+    with caller_network(client, "10.213.7.0/24") as door:
+        assert called(door, "10.213.7.1") == f"200 {CLAIMED}"
+    with caller_network(client, "203.0.113.0/24") as internet:
+        # Docker hides the address of a caller on the server itself, so this one calls the proxy and not the server.
+        internet.connect(proxy, ipv4_address="203.0.113.9")  # pyright: ignore[reportUnknownMemberType]
+        try:
+            assert called(internet, "203.0.113.9") == "200"
+        finally:
+            internet.disconnect(proxy)  # pyright: ignore[reportUnknownMemberType]
+    with caller_network(client, "2001:db8:15::/64") as internet:
+        assert called(internet, "[2001:db8:15::1]") == "no connection"
+
+
+@contextmanager
+def caller_network(client: docker.DockerClient, subnet: str) -> Generator[Network]:
+    pools = IPAMConfig(pool_configs=[IPAMPool(subnet=subnet)])
+    network = client.networks.create(f"caller-{uuid4().hex[:8]}", ipam=pools, enable_ipv6=":" in subnet)
+    try:
+        yield network
+    finally:
+        network.remove()
+
+
 def exercise_settings(base: str) -> None:
     host = ContainerHost.from_environment()
     origin = public_ingress(host.address, None)
@@ -419,6 +465,7 @@ def exercise_settings(base: str) -> None:
                 moved = site.move(build, saved, rollback=rollback)
                 assert moved.outcome is Outcome.SWITCHED, moved
             site.check_forms(build, "saved")
+        only_a_door_is_believed(host.client, site.forms.address)
 
 
 # A website that keeps notes and a job that signs one note a second, each saying which private values its process has.

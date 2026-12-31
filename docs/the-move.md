@@ -116,6 +116,10 @@ Production address changes appear in the release review and travel through the
 gated release path. A build rollback keeps the serving address. Point DNS and the
 outside proxy to the lane separately. Configure the outside proxy to pass the
 original Host through to the lane proxy, including on WebSocket requests.
+It must reach the server over IPv4 from a private address and write its visitor's
+address last in `X-Forwarded-For`. The proxy believes that header only from private
+networks and adds nothing to it, so a site sees the visitor and not the door. It
+doesn't listen on IPv6, where Docker would make any caller look private.
 Launchplane verifies the responding page through the lane proxy with that Host
 and links to the address once the route is loaded. Before downgrading Launchplane to a version
 that expects single-host routes, clear the extra addresses through lane moves.
