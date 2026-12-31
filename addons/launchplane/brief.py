@@ -74,6 +74,10 @@ def words_of(values: dict[str, Any]) -> list[str]:
     return [text_of(values, name) for name in TEXTS] + [part for row in choices for part in (row.label, row.outcome, row.reason)]
 
 
+def at_most(name: str) -> str:
+    return f"At most {LIMITS[name]} characters."
+
+
 def too_long(name: str, value: str) -> str | None:
     return f"{name} is {len(value)} characters; keep it to {LIMITS[name]}." if len(value) > LIMITS[name] else None
 

@@ -17,7 +17,7 @@ from launchplane.instance import is_test_copy
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
-from .brief import brief_html, brief_problems, choices_of, tidy, to_do_html, words_of
+from .brief import at_most, brief_html, brief_problems, choices_of, tidy, to_do_html, words_of
 from .controllers import RoutedRequest, bearer_get, json_response
 from .people import can_work_on, has_group, is_seat, production_id
 from .reports import product_named
@@ -243,23 +243,30 @@ class Question(models.Model):
     _mail_post_access = "read"
 
     subject = fields.Char(
-        "Question", required=True, help="The decision in one plain sentence. No commit, issue or question numbers."
+        "Question",
+        required=True,
+        help=f"The decision in one plain sentence. No commit, issue or question numbers. {at_most('subject')}",
     )
-    why = fields.Text("Why it matters", required=True, help="Two or three sentences on why this needs deciding.")
+    why = fields.Text("Why it matters", required=True, help=f"Two or three sentences on why this needs deciding. {at_most('why')}")
     choices = fields.Json(
         required=True,
         help='Two to four choices, each {"label": short button name, "outcome": what happens if he picks it, '
         'including any lasting cost, "recommended": true on exactly one, "reason": why, on the recommended one}. '
-        'With replaces_id, add "keeps": true to each choice that leaves the older decision as it is.',
+        'With replaces_id, add "keeps": true to each choice that leaves the older decision as it is. '
+        f"label: {at_most('label')} outcome: {at_most('outcome')} reason: {at_most('reason')}",
     )
     senior = fields.Text(
         "A senior developer would say",
         required=True,
-        help="The catch, the risk or what they would do differently. It must add something.",
+        help=f"The catch, the risk or what they would do differently. It must add something. {at_most('senior')}",
     )
-    you_do = fields.Text("You do", help="Only when there is more for him to do than answer.")
+    you_do = fields.Text(
+        "You do",
+        help="Only when there is more for him to do than answer. He sees it again under his answer, whichever he picks, "
+        f"so say which choice it goes with. {at_most('you_do')}",
+    )
     due = fields.Date("By when", help="Only when there is a real date.")
-    checked = fields.Char("What I checked", help="One line on what the seat checked. Links are allowed.")
+    checked = fields.Char("What I checked", help=f"One line on what the seat checked. Links are allowed. {at_most('checked')}")
     product_id = fields.Many2one("launchplane.product", ondelete="restrict", help="A seat can send the product's name.")
     step = fields.Char(
         help="Only when no product fits: a short name for the piece of work this belongs to. Send a product or a step, never both."
@@ -270,7 +277,8 @@ class Question(models.Model):
         help="Only when an answer here would replace a decision made under another question: its id from GET /decisions.",
     )
     replaces_why = fields.Text(
-        "What changed", help="With replaces_id: what changed since the older decision, and what replacing it costs."
+        "What changed",
+        help=f"With replaces_id: what changed since the older decision, and what replacing it costs. {at_most('replaces_why')}",
     )
     older_id = fields.Many2one("launchplane.decision", compute="_compute_older", ondelete="restrict")
     replaced_by_id = fields.Many2one("launchplane.decision", compute="_compute_older", ondelete="restrict")

@@ -33,6 +33,7 @@ from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
 from .. import decisions
+from ..brief import LIMITS, TEXTS
 from ..requests import records
 
 CHOICES: list[dict[str, str | bool]] = [
@@ -535,6 +536,12 @@ class TestDecisions(TransactionCase):
     def test_a_seat_reads_what_belongs_in_each_part_through_the_api(self) -> None:
         described = self.questions.fields_get(["subject", "why", "choices", "senior", "you_do", "due", "checked"], ["help"])
         self.assertTrue(all(field["help"] for field in described.values()))
+
+    def test_a_seat_reads_every_limit_before_it_can_run_into_it(self) -> None:
+        described = self.questions.fields_get([*TEXTS, "choices"], ["help"])
+        for name, limit in LIMITS.items():
+            with self.subTest(name=name):
+                self.assertIn(str(limit), described[name if name in TEXTS else "choices"]["help"])
 
     def test_the_brief_puts_the_recommended_choice_first_and_hides_empty_parts(self) -> None:
         choices = [
