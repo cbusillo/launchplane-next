@@ -266,8 +266,6 @@ class TestApprovedMerges(MergeFixture):
         self.assertEqual(self._waiting().reason, "Pressed again.")
 
     def test_a_bot_gets_the_regular_look_too(self) -> None:
-        self.now[CHANGE.number] = BEHIND
-        self._press()
         with (
             patch.object(event_intake.RequestStore, "is_bot", return_value=True),
             patch.object(event_intake.git_host, "has_reader", return_value=True),
@@ -756,22 +754,23 @@ class TestApprovedMerges(MergeFixture):
             ([update("major")], False),
             ([update("patch"), "Fix the update"], False),
             ([update("patch").replace("[{", "{")], False),
+            ([update("patch"), "Renovate-Updates: []"], False),
+            ([update("minor", "")], False),
             ([], False),
         ):
             self.assertEqual(pressed_merges.is_small_update(messages), small, messages)
         by_renovate = [OpenChange(CHANGE.number, CHANGE.title, "", HEAD, merges.RENOVATE)]
         self.host.open_changes.side_effect = None
         self.host.open_changes.return_value = [replace(by_renovate[0], author="someone")]
-        self.host.messages.return_value = [update("digest")]
+        self.host.signed_messages.return_value = [update("digest")]
         self._work()
         self.host.open_changes.return_value = by_renovate
-        self.host.messages.return_value = [update("major")]
+        self.host.signed_messages.return_value = [update("major")]
         self._work()
-        self.host.messages.return_value = [update("digest")]
-        client = self._assign_client()
+        self.host.signed_messages.return_value = [update("digest")]
+        self._assign_client()
         self._work()
         self.host.submit_merge.assert_not_called()
-        self.assertTrue(client)
         self.product["client_id"] = self.admin["partner_id"].id
         self._work()
         self.host.submit_merge.assert_called_once_with(CHANGE)

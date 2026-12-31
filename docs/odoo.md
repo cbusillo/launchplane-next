@@ -150,10 +150,10 @@ Merge reads the default branch's classic branch protection when enabled and its 
 
 #### Say a change is ready
 
-On a product whose Client is the Director, a finished change needs no press. The seat that holds the product says it is ready with `POST /lanes/<product>/changes/<number>/ready` and `{"head":"<the 40-character head it reviewed>"}`. Say it after weighing the outside review of that head. Launchplane brings the change up to date if needed and merges it once every check below passes. `GET` on the same address answers `Ready` or `Stopped`, what it waits for and who acts next. This only merges. A release still needs its own acceptance.
+On a product whose Client is the Director, a finished change needs no press. The seat that holds the product says it is ready with `POST /lanes/<product>/changes/<number>/ready` and `{"head":"<the 40-character head it reviewed>"}`. Say it after weighing the outside review of that head. Launchplane brings the change up to date if needed and merges it once every check below passes. `GET` on the same address answers `Ready`, `Merged` or `Stopped`, what it waits for and who acts next. This only merges. A release still needs its own acceptance.
 
-- **Say it again** after someone pushes to the change, after a conflict, after it was closed or made a draft, or after GitHub refused the merge. Launchplane's own update from the default branch and a failed check that later passes don't need it.
-- **Renovate's patch, minor and digest updates** need nobody. Launchplane takes them up by itself. A major update, a minor one before version 1, or one with somebody else's commit waits until someone says it is ready.
+- **Say it again** after someone pushes to the change, after a conflict, after it was closed or made a draft, or after GitHub refused the merge. An update that only brings in the default branch doesn't need it, and neither does a failed check that later passes.
+- **Renovate's patch, minor and digest updates** need nobody. Launchplane takes them up by itself. A major update, a minor one before version 1, or one that anybody else changed waits until someone says it is ready.
 - **On a product with its own Client,** only an administrator can start a merge without that Client.
 
 #### Changes a Client would not see

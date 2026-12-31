@@ -32,7 +32,7 @@ from .merges import (
     waiting,
 )
 from .people import AUTOMATIC
-from .pressed_merges import PressedMerge, has_ended, merge_pressed, press_updates, pressed_merges, waiting_presses
+from .pressed_merges import PressedMerge, how_it_ended, merge_pressed, press_updates, pressed_merges, waiting_presses
 from .reports import Product
 from .requests import records
 
@@ -126,8 +126,8 @@ def continue_press(registry: Registry, number: int, source: Publisher, *, update
         if (press.head, press["write_date"]) != pressed:
             return result  # Someone pressed again meanwhile, and that press still counts.
         actor = "Launchplane" if result.can_retry else result.next_actor
-        values = {"merge_wait": result.reason, "merge_next_actor": actor, "stopped": has_ended(result)}
-        if any(press[name] != value for name, value in values.items()):
+        values = {"merge_wait": result.reason, "merge_next_actor": actor, "ended": how_it_ended(result)}
+        if any((press[name] or "") != value for name, value in values.items()):
             press.write(values)
     return result
 
@@ -176,7 +176,10 @@ def open_presses(registry: Registry, number: int, source: Publisher) -> list[int
             press_updates(product, source)
         except GitHostError as error:
             _logger.info("Could not read the open updates of %s. %s", source.repository, error)
-        return waiting_presses(env, product).ids
+    # A press is saved apart from the look that found it.
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+        return waiting_presses(env, records(env, Product).browse(number)).ids
 
 
 def merge_approved_changes(registry: Registry, repository: str, repository_id: int, stopped: Event) -> bool:

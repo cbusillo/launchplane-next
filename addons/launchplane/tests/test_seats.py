@@ -131,10 +131,10 @@ class TestSeats(HttpCase):
         host.change.return_value = Change(7, "Fix", "main", "b" * 40, "a" * 40, "open", MergeReadiness.CHECKS, "", False, "main")
         host.merge_base.return_value = "b" * 40
 
-        def say(name: str, headers: dict[str, str], head: str = "a" * 40) -> Response:
+        def say(site: str, key: dict[str, str], version: str = "a" * 40) -> Response:
             with patch.object(pressed_merges, "review_host", return_value=nullcontext(host)):
                 return self.url_open(  # pyright: ignore[reportUnknownMemberType]
-                    f"/lanes/{name}/changes/7/ready", headers=headers, json={"head": head}, method="POST"
+                    f"/lanes/{site}/changes/7/ready", headers=key, json={"head": version}, method="POST"
                 )
 
         for name, headers, head, status in (
@@ -146,7 +146,8 @@ class TestSeats(HttpCase):
         ):
             self.assertEqual(say(name, headers, head).status_code, status)
         self.assertFalse(self.env["launchplane.pressed.merge"].search_count([]))
-        self.assertEqual(say("sample-one", self.headers).status_code, HTTPStatus.ACCEPTED)
+        said = say("sample-one", self.headers)
+        self.assertEqual((said.status_code, said.json()["head"]), (HTTPStatus.ACCEPTED, "a" * 40))
         shown = self.url_open("/lanes/sample-one/changes/7/ready", headers=self.headers).json()  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual((shown["did"], shown["next_actor"], shown["head"]), ("Ready", "Launchplane", "a" * 40))
         self.first["client_id"] = self.env["res.partner"].create({"name": "Client"})

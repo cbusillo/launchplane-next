@@ -1,4 +1,3 @@
-import json
 import re
 from dataclasses import replace
 from http import HTTPStatus
@@ -7,11 +6,13 @@ from typing import cast
 from odoo import api, fields, http, models
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from launchplane.git_host import GitHostError, MergeRefused, review_host
 from launchplane.secret_boundary import JsonValue
 from launchplane.workflow import Publisher
 
+from .client_asks import reason_for_seat
 from .controllers import bearer_get, bearer_post, current, json_response
 from .merges import (
     APPROVED_HEAD,
@@ -40,7 +41,14 @@ from .store import RequestStore
 ENDED = ("merged", "already_merged", "landed_elsewhere", "closed", "changed", "refused")
 UPDATES = re.compile(r"(?m)^Renovate-Updates: (.+)$")
 NOT_YOURS = "Only the seat that holds this product can say a change is ready, and only when the Director is its Client."
-SMALL = ("patch", "minor", "digest")
+
+
+class DependencyUpdate(BaseModel):
+    kind: str = Field(validation_alias="updateType")
+    version: str = Field(default="", validation_alias="currentVersion")
+
+
+UPDATE_LIST = TypeAdapter(list[DependencyUpdate])
 
 
 # Someone pressed Merge, or said a change is ready, before it could merge. It counts for that version alone.
@@ -58,7 +66,8 @@ class PressedMerge(models.Model):
     actor_id = fields.Many2one("res.users", required=True, ondelete="cascade")
     merge_wait = fields.Char()
     merge_next_actor = fields.Char()
-    stopped = fields.Boolean()
+    # How it ended, or nothing while it still waits.
+    ended = fields.Char()
     _one_press = models.UniqueIndex("(product_id, change)")
 
 
@@ -72,7 +81,7 @@ def find_press(env: api.Environment, product: Product, change: int) -> PressedMe
 
 
 def waiting_presses(env: api.Environment, product: Product) -> PressedMerge:
-    return pressed_merges(env).search([("product_id", "=", product.id), ("stopped", "=", False)], order="id")
+    return pressed_merges(env).search([("product_id", "=", product.id), ("ended", "=", False)], order="id")
 
 
 # Launchplane itself says it for small updates. On any other product, only an administrator can start a merge.
@@ -81,8 +90,8 @@ def can_say_ready(env: api.Environment, product: Product) -> bool:
     return manages_changes(env) or (says and is_director_client(product["client_id"]))
 
 
-def has_ended(result: Result) -> bool:
-    return result.outcome in ENDED or result.reason == CONFLICTS
+def how_it_ended(result: Result) -> str:
+    return "conflict" if result.reason == CONFLICTS else result.outcome if result.outcome in ENDED else ""
 
 
 def keep_press(env: api.Environment, name: str, number: int, head: str, reason: str) -> Result:
@@ -120,7 +129,7 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
         "actor_id": env.uid,
         "merge_wait": False,
         "merge_next_actor": False,
-        "stopped": False,
+        "ended": False,
     }
     with env.registry.cursor() as cursor:
         own = env(cr=cursor)
@@ -148,22 +157,19 @@ def merge_pressed(press: PressedMerge) -> Result:
 
 # The same updates the old train landed by itself. A major one, or anyone else's commit, needs someone to say it is ready.
 def is_small_update(messages: list[str]) -> bool:
-    updates: list[dict[str, str | None]] = []
-    for message in messages:
-        found = UPDATES.findall(message)
-        if len(found) != 1:
-            return False
-        try:
-            updates.extend(json.loads(found[0]))
-        except ValueError:
-            return False
-    small = [each.get("updateType") in SMALL and not is_early_minor(each) for each in updates]
-    return bool(small) and all(small)
+    return bool(messages) and all(is_small(message) for message in messages)
 
 
-# Before version 1, a minor update may break things.
-def is_early_minor(update: dict[str, str | None]) -> bool:
-    return update.get("updateType") == "minor" and str(update.get("currentVersion") or "").lstrip("v").startswith("0.")
+def is_small(message: str) -> bool:
+    found = UPDATES.findall(message)
+    try:
+        updates = UPDATE_LIST.validate_json(found[0]) if len(found) == 1 else []
+    except ValidationError:
+        return False
+    # Before version 1, a minor update may break things.
+    return bool(updates) and all(
+        each.kind in ("patch", "digest") or (each.kind == "minor" and re.match(r"v?[1-9]", each.version)) for each in updates
+    )
 
 
 def press_updates(product: Product, source: Publisher) -> None:
@@ -171,10 +177,10 @@ def press_updates(product: Product, source: Publisher) -> None:
     if not is_director_client(product["client_id"]):
         return
     with review_host(source.repository) as host:
-        for each in host.open_changes():
+        for each in (each for each in host.open_changes() if each.author == RENOVATE):
             press = find_press(env, product, each.number)
-            considered = press and (not press.stopped or press.head == each.head)
-            if each.author == RENOVATE and not considered and is_small_update(host.messages(each.number)):
+            considered = press and (not press.ended or press.head == each.head)
+            if not considered and is_small_update(host.signed_messages(each.number, RENOVATE)):
                 keep_press(env, str(product.name), each.number, each.head, "A small dependency update.")
 
 
@@ -182,14 +188,20 @@ def describe_press(product: Product, change: int) -> dict[str, JsonValue]:
     press = find_press(product.env, product, change)
     if not press:
         return {"did": "Nobody said it is ready", "waiting": None, "next_actor": None, "head": None}
-    did = "Stopped" if press.stopped else "Ready"
+    head = str(press.head)
+    if press.ended in ("merged", "already_merged"):
+        return {"did": "Merged", "waiting": None, "next_actor": None, "head": head}
+    who = str(press.merge_next_actor or "Launchplane")
     waits = str(press.merge_wait or "Launchplane merges it once every check passes")
-    return {
-        "did": did,
-        "waiting": waits,
-        "next_actor": str(press.merge_next_actor or ("" if press.stopped else "Launchplane")),
-        "head": str(press.head),
-    }
+    if press.ended:
+        return {"did": "Stopped", "waiting": waits, "next_actor": who, "head": head}
+    return {"did": "Ready", "waiting": reason_for_seat(waits, who), "next_actor": who, "head": head}
+
+
+# The press was saved apart from this request, which can't see it.
+def read_press(product: Product, change: int) -> dict[str, JsonValue]:
+    with product.env.registry.cursor() as cursor:
+        return describe_press(product.with_env(product.env(cr=cursor)), change)
 
 
 class ReadyChanges(http.Controller):
@@ -210,7 +222,7 @@ class ReadyChanges(http.Controller):
         kept = keep_press(current.env, product, number, head, f"{current.env.user['name']} said it is ready.")
         if kept.outcome != "updating":
             return json_response({"error": kept.reason, "next_actor": kept.next_actor}, kept.status)
-        return json_response(describe_press(row, number), HTTPStatus.ACCEPTED)
+        return json_response(read_press(row, number), HTTPStatus.ACCEPTED)
 
     @bearer_get("/lanes/<product>/changes/<int:number>/ready")
     def read(self, product: str, number: int) -> http.Response:

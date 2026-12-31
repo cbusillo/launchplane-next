@@ -827,8 +827,15 @@ class MergeHost:
             for row in changes
         ]
 
-    def messages(self, number: int) -> list[str]:
-        return [row["commit"]["message"] for row in self.read_list(f"{self.path}/pulls/{number}/commits", per_page=100)]
+    # Nothing unless GitHub made and signed every commit for this author, so an amended copy doesn't count.
+    def signed_messages(self, number: int, author: str) -> list[str]:
+        commits = self.read_list(f"{self.path}/pulls/{number}/commits", per_page=100)
+        signed = [
+            [(row[who] or {"login": ""})["login"] for who in ("author", "committer")] == [author, "web-flow"]
+            and row["commit"]["verification"]["verified"] is True
+            for row in commits
+        ]
+        return [row["commit"]["message"] for row in commits] if all(signed) else []
 
     def rules(self, base: str) -> None:
         target = quote(self.target, safe="")
