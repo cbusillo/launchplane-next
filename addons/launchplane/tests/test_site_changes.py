@@ -184,7 +184,7 @@ class TestSiteChanges(MergeFixture):
         self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
         self.host.change.return_value = CHANGE
         press = pressed_merges.find_press(self.env, self.product, CHANGE.number)
-        press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator"})
+        press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator", "ended": "refused"})
         self.assertEqual(self._shown(), ("stuck", "You", False, True))
         self.host.submit_merge.assert_not_called()
 
