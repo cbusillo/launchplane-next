@@ -239,7 +239,7 @@ def receiving(
         return True
 
     @contextmanager
-    def helper(_client: object, command: list[str], _folder: Path, **_details: object) -> Generator[MagicMock]:
+    def helper(_client: object, _address: str, command: list[str], _folder: Path, **_details: object) -> Generator[MagicMock]:
         container = MagicMock(put_archive=receive)
 
         def start() -> None:

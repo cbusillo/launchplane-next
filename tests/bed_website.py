@@ -908,7 +908,7 @@ def public_page_is_wrong() -> Any:  # noqa: ANN401 the type of a patch is privat
 
 def exercise_takeover(base: str) -> None:
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
-    host = ContainerHost(client, "/var/run/docker.sock")
+    host = ContainerHost(client, "unix:///var/run/docker.sock")
     for image in TAKEOVER_IMAGES:
         if not host.images.has_image(image):
             client.images.pull(image)
@@ -1224,7 +1224,7 @@ def read_old_database(client: docker.DockerClient, postgres: str) -> tuple[list[
 
 def exercise_database(base: str, postgres: str, script: str) -> None:
     client = docker.DockerClient(base_url="unix:///var/run/docker.sock")
-    host = ContainerHost(client, "/var/run/docker.sock", storage_root=str(DATA))
+    host = ContainerHost(client, "unix:///var/run/docker.sock", storage_root=str(DATA))
     for image in TAKEOVER_IMAGES:
         if not host.images.has_image(image):
             client.images.pull(image)

@@ -201,7 +201,7 @@ A server that can't be reached is caught up on a later night. **Hosts** shows th
 
 A proxy that another one passes visitors to keeps its local port and its shared network. If the server or Launchplane stops halfway, the old proxy serves again and the update is tried another time. If only the connection between them breaks in the second between stopping one and starting the other, the sites there stay away until it is back.
 
-Launchplane isn't connected to its own server, so this doesn't update the proxy there.
+Launchplane isn't connected to its own server. There, Launchplane's own update replaces the proxy, just before it opens the door again, so people see Back soon and nothing else. The version that is already running does it and brings its own proxy, so that server's proxy is normally one Launchplane update behind. If the new one doesn't work, the old one comes back, the update still finishes and Discord gets a message.
 
 ### Shut the old tool out
 
@@ -225,6 +225,11 @@ registry. **Go back** fetches a build the server no longer has, so the registry 
 tool's records while a cleanup still asks that tool what to keep.
 
 ### Take over a plain website
+
+**A first move that copies a lot of data can send one false alarm.** An Odoo site or a website with its own database is on
+Back soon while its data is copied. If that takes longer than about 17 minutes, the Director gets "X has been on Back soon
+since T. Needs an agent.", and "X is back." once it serves again. Launchplane can't tell a long planned copy from one that
+is stuck. Tell the Director before the move, and follow the move itself.
 
 A website with its own database [moves with its data](copying.md#take-over-a-website-with-its-own-database).
 One with no database needs no copy and no pause. Its takeover is an ordinary first production

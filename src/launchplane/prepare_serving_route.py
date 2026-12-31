@@ -326,7 +326,7 @@ def open_proxy(
         if cut:
             refuse("The prepared proxy has lost its overlay attachment.")
         read_route(proxy, web_address_of(site.product, "production"))
-        invoke(["docker", "--host", f"unix://{host.address}", "network", "connect", "--gw-priority=-1", site.overlay, PROXY_NAME])
+        invoke(["docker", "--host", host.address, "network", "connect", "--gw-priority=-1", site.overlay, PROXY_NAME])
         existing.reload()
     overlay_ip(existing, overlay)
     return proxy
@@ -468,6 +468,7 @@ def main() -> None:
     parser.add_argument("--docker-socket", type=Path, default=Path("/var/run/docker.sock"))
     parser.add_argument("--worker-origin")
     args = parser.parse_args()
+    docker_socket = f"unix://{args.docker_socket}"
     try:
         site = Site.model_validate_json(args.settings.read_text())
         worker: str | None = args.worker_origin
@@ -484,7 +485,7 @@ def main() -> None:
             refuse("Supply the assigned worker HTTPS origin on port 443.")
         if args.action == "stage" and worker is not None:
             refuse("Give the worker origin to check after the cut.")
-        with closing(ContainerHost(docker.DockerClient(base_url=f"unix://{args.docker_socket}"), str(args.docker_socket))) as host:
+        with closing(ContainerHost(docker.DockerClient(base_url=docker_socket), docker_socket)) as host:
             prepare(host, site, worker)
     except subprocess.CalledProcessError as error:
         parser.exit(1, f"Preparation stopped: {error.stderr.strip() or error}\n")

@@ -5340,6 +5340,12 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(admin["oauth_access_token"] or admin["authentik_session_key"] or attachment["access_token"])
         self.assertEqual(bytes(attachment["raw"]), b"Keep this file")
 
+    def test_a_paid_service_account_does_not_block_the_next_update(self) -> None:
+        service = self.env["iap.service"].search([], limit=1)
+        accounts = self.env["iap.account"].create([{"service_id": service.id, "account_token": uuid4().hex}])
+        self._apply_testing_update()
+        self.assertFalse(accounts.exists())
+
     def test_people_keep_their_password_and_second_factor_on_a_copy_and_nothing_else_passes_as_one(self) -> None:
         person = self.env["res.users"].create({"name": "Pat Example", "login": "pat@example.invalid", "password": "live-password"})
         second_factor = "JBSWY3DPEHPK3PXP"

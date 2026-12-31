@@ -1,12 +1,17 @@
-from typing import cast
+from typing import Any, cast
 from unittest import TestCase
+from unittest.mock import patch
 
 from odoo import fields, models
-from odoo.exceptions import AccessError, UserError
+from odoo.addons.iap.tools import iap_tools  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
+from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.modules import module
 from odoo.tests import TransactionCase
 
 NOTES = "launchplane_private_notes"
 PROFILE = "launchplane_profile_url"
+# No real account has an ID that starts with zero.
+DISCORD = "000000000000000042"
 
 
 class TestContacts(TransactionCase):
@@ -67,12 +72,12 @@ class TestContacts(TransactionCase):
             ]
         )
         github = self._add_id(first, "github", "merged-handle")
-        people = self._add_id(second, "people", "merged-person")
+        discord = self._add_id(second, "discord", DISCORD)
         self._merge(destination, first | second, operator)
         survivor = destination.with_user(director)
         self.assertFalse((first | second).exists())
         self.assertEqual(survivor[NOTES], "First private detail\n\nSecond private detail")
-        self.assertEqual(set(survivor["external_ids"].ids), set((github | people).ids))
+        self.assertEqual(set(survivor["external_ids"].ids), set((github | discord).ids))
         self.assertEqual(github[PROFILE], "https://github.com/merged-handle")
 
     def test_contact_merge_preserves_both_contacts_when_an_archived_id_conflicts(self) -> None:
@@ -98,19 +103,25 @@ class TestContacts(TransactionCase):
         self.assertEqual(incoming["res_id"], destination.id)
         self.assertFalse(incoming["active"])
 
-    def test_contact_form_loads_external_ids_and_the_github_profile_link(self) -> None:
+    def test_contact_form_loads_external_ids_and_their_profile_links(self) -> None:
         director = self._user("contact.director", "base.group_system", "launchplane.group_director")
         contact = self.env["res.partner"].with_user(director).create({"name": "Contact fixture"})
         github = self._add_id(contact, "github", "sample-handle")
-        people = self._add_id(contact, "people", "sample-person")
+        discord = self._add_id(contact, "discord", f" {DISCORD} ")
         form = self._form(director)
         self.assertIn('name="external_ids"', form)
         self.assertIn(f'name="{PROFILE}" widget="url"', form)
         contact.invalidate_recordset(["external_ids"])
-        self.assertEqual(contact["external_ids"], github | people)
-        self.assertEqual(contact["external_ids"].mapped("external_id"), ["sample-handle", "sample-person"])
+        self.assertEqual(contact["external_ids"], github | discord)
+        self.assertEqual(contact["external_ids"].mapped("external_id"), [DISCORD, "sample-handle"])
         self.assertEqual(github[PROFILE], "https://github.com/sample-handle")
-        self.assertFalse(people[PROFILE])
+        self.assertEqual(discord[PROFILE], f"https://discord.com/users/{DISCORD}")
+
+    def test_a_discord_user_name_is_refused_with_the_way_to_find_the_id(self) -> None:
+        contact = self.env["res.partner"].create({"name": "Contact fixture"})
+        for typed in (" ", "sample.name", "@sample", DISCORD[:16], f"{DISCORD}000", f"<@{DISCORD}>"):
+            with self.subTest(typed=typed), cast(TestCase, self).assertRaisesRegex(ValidationError, "not the user name"):
+                self._add_id(contact, "discord", typed)
 
     def test_private_notes_do_not_reach_other_users_through_the_form_or_contact_api(self) -> None:
         director = self._user("notes.director", "base.group_system", "launchplane.group_director")
@@ -146,9 +157,38 @@ class TestContacts(TransactionCase):
         client = self._user("ids.client", "launchplane.group_client")
         staff = self._user("ids.staff", "launchplane.group_staff")
         other = self.env["res.partner"].create({"name": "Outside the Client workspace"})
-        entry = self._add_id(other, "people", "outside-contact")
+        entry = self._add_id(other, "discord", DISCORD)
         self.assertNotIn('name="external_ids"', self._form(client))
         self.assertNotIn("external_ids_count", client["partner_id"].with_user(client).fields_get(["external_ids_count"]))
         with cast(TestCase, self).assertRaises(AccessError):
             entry.with_user(client).read(["external_id"])
-        self.assertEqual(entry.with_user(staff).read(["external_id"])[0]["external_id"], "outside-contact")
+        self.assertEqual(entry.with_user(staff).read(["external_id"])[0]["external_id"], DISCORD)
+
+    def test_a_contact_never_tells_a_client_its_ids_whichever_call_they_make(self) -> None:
+        director = self._user("calls.director", "base.group_system", "launchplane.group_director")
+        client = self._user("calls.client", "launchplane.group_client")
+        contact = client["partner_id"]
+        self._add_id(contact, "discord", DISCORD)
+        calls: dict[str, tuple[object, ...]] = {
+            "get_external_id_record": ("discord",),
+            "get_external_system_id": ("discord",),
+            "get_external_url": ("discord", "profile", "default"),
+            "search_by_external_id": ("discord", DISCORD),
+            "map_by_external_id": ("discord", [DISCORD]),
+            "domain_by_external_id": ("discord", DISCORD),
+            "domain_by_external_ids": ("discord", [DISCORD]),
+        }
+        for name, arguments in calls.items():
+            with self.subTest(call=name):
+                self.assertTrue(getattr(contact.with_user(director), name)(*arguments))
+                with cast(TestCase, self).assertRaises(AccessError):
+                    getattr(contact.with_user(client), name)(*arguments)
+
+    def test_a_typed_name_never_leaves_for_odoos_servers(self) -> None:
+        contacts: Any = self.env["res.partner"]
+        with patch.object(module, "current_test", new=False), patch.object(iap_tools, "iap_jsonrpc") as asked:
+            self.assertEqual(contacts.autocomplete_by_name("Example Client", False), [])
+            self.assertEqual(contacts.autocomplete_by_vat("US123456789", False), [])
+            self.assertEqual(contacts.enrich_by_domain("client.example"), {})
+        asked.assert_not_called()
+        self.assertFalse(self.env["iap.account"].search_count([("service_name", "=", "partner_autocomplete")]))

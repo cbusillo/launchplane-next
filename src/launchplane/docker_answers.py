@@ -31,6 +31,7 @@ from launchplane.sizing import SIZE_LABEL
 from launchplane.steps import Verb
 from launchplane.telling import Said, Witness
 
+NO_PRIVATE_NETWORK: Final = "The server has no private network left."
 PRODUCT_LABEL: Final = "launchplane.product"
 LANE_LABEL: Final = "launchplane.lane"
 BUILD_LABEL: Final = "launchplane.build"
