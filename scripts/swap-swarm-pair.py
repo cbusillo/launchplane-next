@@ -32,7 +32,7 @@ def tasks(service: str) -> list[str]:
 
 
 def plain_pair() -> list[str]:
-    return docker("ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={PROJECT}").split()
+    return docker("ps", "--all", "--format", "{{.Names}}", "--filter", f"label=com.docker.compose.project={PROJECT}").split()
 
 
 def wait_until(reached: Callable[[], bool], waiting_for: str) -> None:
@@ -141,7 +141,17 @@ def wait_for_free_data(database: str) -> None:
     wait_until(lambda: not users_of_data(spec), f"the data volume of {database} to be free")
 
 
-def swap(web: str, database: str) -> None:
+# A second container of the site that only runs its scheduled job. A takeover stops it with the site and brings it back with it.
+def job_container(web: dict[str, Any], command: list[str]) -> dict[str, Any]:
+    return web | {
+        "container_name": f"{web['container_name']}-job",
+        "command": literal(command),
+        "environment": [*web.get("environment", ()), "PLATFORM_INSTANCE=prod"],
+        "networks": {name: {} for name in web.get("networks", {})},
+    }
+
+
+def swap(web: str, database: str, *job: str) -> None:
     if plain_pair():
         refuse(f"The Compose project {PROJECT} already has containers.")
     containers = {name: running_container(name) for name in (web, database)}
@@ -154,6 +164,8 @@ def swap(web: str, database: str) -> None:
         else:
             check_named(name, spec, running["Mounts"])
         services[name] = plain_container(name, spec, running, pair)
+    if job:
+        services[f"{web}-job"] = job_container(services[web], [*job])
     networks = {name for service in services.values() for name in service.get("networks", {})}
     volumes = {each["source"] for service in services.values() for each in service.get("volumes", ()) if each["type"] == "volume"}
     project = {
@@ -170,21 +182,24 @@ def swap(web: str, database: str) -> None:
         wait_for_free_data(database)
         # Both exist before either starts, so an interrupted start leaves nothing that undo can't see.
         docker(*compose, "create", given=json.dumps(project))
-        docker("start", database, web)
+        docker("start", database, *(name for name in services if name != database))
     except BaseException:
         sys.stderr.write("The swap failed. Putting the services back.\n")
         undo(web, database)
         raise
 
 
-def remove_plain_pair() -> None:
-    if pair := plain_pair():
-        docker("stop", "--timeout", "60", *pair)
-        docker("rm", *pair)
+# The database stops last, so a job can finish its run and save it.
+def remove_plain_pair(database: str) -> None:
+    pair = plain_pair()
+    for names in ([name for name in pair if name != database], [name for name in pair if name == database]):
+        if names:
+            docker("stop", "--timeout", "60", *names)
+            docker("rm", *names)
 
 
 def undo(web: str, database: str) -> None:
-    remove_plain_pair()
+    remove_plain_pair(database)
     for name in (database, web):
         placement: dict[str, Any] = read_service(name)["TaskTemplate"].get("Placement") or {}
         if HOLD in placement.get("Constraints", ()):
@@ -193,10 +208,10 @@ def undo(web: str, database: str) -> None:
             docker("service", "update", "--detach", "--constraint-rm", HOLD, "--replicas", "1", name)
         wait_until(lambda name=name: bool(tasks(name)), f"{name} to start")
     # Docker may finish making a container a moment after an interrupted swap gave up on it. It never starts by itself.
-    remove_plain_pair()
+    remove_plain_pair(database)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] not in ("swap", "undo"):
-        sys.exit("Usage: python3 swap-swarm-pair.py swap|undo WEB_SERVICE DATABASE_SERVICE")
+    if len(sys.argv) < 4 or sys.argv[1] not in ("swap", "undo") or (sys.argv[1] == "undo" and len(sys.argv) > 4):
+        sys.exit("Usage: python3 swap-swarm-pair.py swap|undo WEB_SERVICE DATABASE_SERVICE. A swap can end with a job's command.")
     {"swap": swap, "undo": undo}[sys.argv[1]](*sys.argv[2:])
