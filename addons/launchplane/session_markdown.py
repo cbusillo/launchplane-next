@@ -46,7 +46,7 @@ def inline(text: str) -> Markup:
     return Markup(re.sub(r"<br ?/?>\n", "\n", READER.renderer.render(_spans(text), READER.options, {})))  # noqa: S704
 
 
-# Each address in the text as a button. One without words of its own is named after its site.
+# Each address in the text as a button, which always names the site it opens.
 def link_buttons(text: str) -> Markup:
     spans = _spans(text)
     buttons: list[Markup] = []
@@ -54,7 +54,8 @@ def link_buttons(text: str) -> Markup:
         if span.type == "link_open":
             address = str(span.attrGet("href"))
             words = "".join(inside.content for inside in takewhile(lambda inside: inside.type != "link_close", spans[at + 1 :]))
-            label = f"Open {urlsplit(address).hostname or words}" if span.markup == "linkify" else words
+            site = urlsplit(address).hostname or address.removeprefix("mailto:")
+            label = f"{words} ({site})" if words and span.markup != "linkify" else f"Open {site}"
             buttons.append(
                 Markup('<a class="btn btn-primary" href="%s" target="_blank" rel="noreferrer noopener">%s</a>') % (address, label)
             )

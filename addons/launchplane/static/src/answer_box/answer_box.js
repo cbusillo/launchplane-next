@@ -126,7 +126,7 @@ export class AnswerBox extends Component {
     }
 
     get toDo() {
-        return this.data.to_do && markup(String(this.data.to_do));
+        return !this.data.replaced_by_id && this.data.to_do && markup(String(this.data.to_do));
     }
 
     get choices() {

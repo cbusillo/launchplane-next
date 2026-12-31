@@ -565,7 +565,7 @@ class TestDecisions(TransactionCase):
         buttons = etree.HTML(str(question["to_do"])).xpath("//a[contains(@class, 'btn')]")
         self.assertEqual(
             [(button.text, button.get("href")) for button in buttons],
-            [("Open forms.example.test", site), ("Send", "https://send.example.test")],
+            [("Open forms.example.test", site), ("Send (send.example.test)", "https://send.example.test")],
         )
 
     def test_a_question_with_nothing_left_to_do_says_nothing_of_it(self) -> None:
