@@ -736,6 +736,11 @@ class TestDecisions(TransactionCase):
         with self._session(self.agent.ids[0]), TestCase.assertRaises(self, AccessError):
             self.question.action_retract()
 
+    def test_a_question_that_is_not_saved_yet_can_be_shown(self) -> None:
+        draft = self.questions.with_user(self.director).new(self._question_values())
+        shown = [draft[name] for name in ("number", "source", "waiting_on", "conversation", "brief", "older_note")]
+        self.assertEqual((shown[0], shown[2]), (False, "you"))
+
     def test_a_question_is_found_by_its_number_and_sorted_by_it(self) -> None:
         self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
             "SELECT setval('launchplane_question_id_seq', GREATEST(last_value, 9999)) FROM launchplane_question_id_seq"
