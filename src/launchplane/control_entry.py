@@ -3,6 +3,7 @@ import json
 import re
 import shlex
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from os import EX_TEMPFAIL
@@ -15,13 +16,14 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
 from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSION, ContainerHost
-from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_port, loopback_proxy
+from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_port, loopback_proxy, nginx_door
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlBackupState, ControlResult
 from launchplane.control_release import PRODUCT, TESTING_COPIES, save_control_file
 from launchplane.control_roles import ControlRoles
 from launchplane.control_source import SERVING_FILE, ControlSource, control_backup
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused
+from launchplane.down_alert import Door
 from launchplane.guest_backup import GuestBackup
 from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
@@ -90,6 +92,12 @@ class InstalledControl:
 
     def read_lane(self) -> LaneReading:
         return Lanes(self.host, self.proxy).read(Scope(lane=LANE, storage=False)).lane(*LANE)
+
+    # A look that gets no answer must not keep the wait itself from being recorded.
+    def is_working(self) -> bool:
+        with suppress(*REQUEST_UNANSWERED):
+            return self.read_lane().web_address_failure is None and nginx_door(self.door.hostname, self.door.port) is Door.ANSWERING
+        return False
 
     def request(self, container: str, action: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         data = json.dumps(payload)
@@ -289,7 +297,7 @@ def resume(control: InstalledControl) -> int:
                 reason = "The control gate has not confirmed the cancellation."
                 raise Waiting(reason)
     except REQUEST_UNANSWERED as error:
-        record_wait(control, handoff.generation, error)
+        record_wait(control, handoff, error)
         raise
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
@@ -315,11 +323,17 @@ def next_action(error: Exception) -> tuple[bool, str]:
     return retry, "Launchplane" if retry else "Control administrator"
 
 
-def record_wait(control: InstalledControl, generation: str, error: Exception) -> None:
+def record_wait(control: InstalledControl, handoff: ControlHandoff, error: Exception) -> None:
     try:
         serving = control.serving()
         _, actor = next_action(error)
-        control.request(serving.container, "wait", {"generation": generation, "reason": control.clean(str(error)), "actor": actor})
+        waits: dict[str, JsonValue] = {
+            "generation": handoff.generation,
+            "reason": control.clean(str(error)),
+            "actor": actor,
+            "works": serving.build == handoff.build and control.is_working(),
+        }
+        control.request(serving.container, "wait", waits)
     except REQUEST_UNANSWERED:
         sys.stderr.write("Could not record the control wait in Odoo. The host still has the saved release.\n")
 

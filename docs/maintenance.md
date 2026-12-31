@@ -97,6 +97,9 @@ A preview stays awake until its server needs the room. When one has to start or 
 - **What a preview needs** is its size, or what its product's Testing site uses there now. Where neither is known, it counts as the largest site on the server, or as 4 GB on an empty one.
 - **Use** is a visit or a start. A preview visited in the last 3 minutes, or with an Odoo page open, stays awake. Launchplane's own checks don't count.
 - **Disk:** no new preview starts with less than 15% of the server's disk free. Sleeping frees no disk, and nothing is deleted until a change closes.
+- **Networks:** a new preview waits unless its server can make four private networks: two for the preview, and two for the next version of a site. A sleeping preview keeps its own, because it can't start again without them.
+
+An update that needs a copy of a site's data holds a private network for it while the site is still open. If the server has none left, the update ends there, says "The server has no private network left." and the version that runs keeps serving. Docker's own address pools hold about 30 networks, so set `default-address-pools` in a server's `daemon.json` before Docker first starts on it. Preparing a server without them says so. Setting them later takes a restart of Docker, which stops that server's sites for a moment.
 
 One preview starts at a time on a server. The others say **Waiting for room on the server** and start by themselves. The worker's log says when a preview needs more than its server can give. A new version starts beside the old one. Where both don't fit, the old one stops just before the new one starts, once nobody is looking at the preview. If the new version doesn't pass its checks, the old one starts again.
 

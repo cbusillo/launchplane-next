@@ -411,8 +411,8 @@ class TestReleaseStart(HttpCase):
             listed = self._request(self.bot, "production", saved_release_changes=f"- {WHAT_CHANGED}\n- More", ended_at=noon)
             self.assertEqual(listed["site_note"], WHAT_CHANGED)
             self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])
-            for later in (back, rekeyed):
-                self.assertEqual(home.serving_name(later), WRITTEN_FOR_A_RELEASE, "Home names the version that runs.")
+            tested = self._request(self.bot, "testing", ended_at=noon)
+            self.assertRegex(home.serving_name(tested), r"^Dec \d+, \d+:\d\d [AP]M$", "Two on one day read differently.")
             refreshed = self._request(self.bot, "testing", work=Work.REFRESH, build=False)
             self.assertTrue(refreshed["site_title"])
 
