@@ -5,11 +5,6 @@
         <field name="url">https://github.com</field>
         <field name="applicable_model_ids" eval="[Command.link(ref('base.model_res_partner'))]"/>
     </record>
-    <record id="external_system_people" model="external.system">
-        <field name="name">People</field>
-        <field name="code">people</field>
-        <field name="applicable_model_ids" eval="[Command.link(ref('base.model_res_partner'))]"/>
-    </record>
     <record id="external_url_github_profile" model="external.system.url">
         <field name="name">GitHub profile</field>
         <field name="code">profile</field>

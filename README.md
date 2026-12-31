@@ -539,7 +539,7 @@ The front proxy must write the caller's address in `X-Forwarded-For`, last if th
 
 ### Look a person up
 
-A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name or email as `who`. Write `@name` for only a GitHub name.
 
 ```sh
 curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
@@ -550,31 +550,16 @@ HTTP 200 is the only answer about a person, and its `status` says which:
 | `status` | What comes with it |
 | --- | --- |
 | `matched` | `person`: `name`, `call_them`, `role`, `company`, `github` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
-| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, email or People ID. |
+| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name or email. |
 | `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
 
-Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. One word that is someone's nickname or ID and also in someone else's name returns both.
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email or GitHub name has to be exact. One word that is someone's nickname or GitHub name and also in someone else's name returns both.
 
 The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
 
 Only the Launchplane Seat role gets an answer. That role is for the Director's own agents. A Client's agents must get a role of their own, and every other role is refused.
 
-**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**. To fill in both once for contacts that have a People ID, put a private JSON file on the control server:
-
-```json
-[{"people_id": "sam-example", "nicknames": ["Sam", "Sammy"], "github": "sam-example"}]
-```
-
-Then run this in the Odoo shell, and delete that file from the server afterward:
-
-```python
-from odoo.addons.launchplane.people_lookup import fill_contacts
-
-print(fill_contacts(env, "/private/people.json"))
-env.cr.commit()
-```
-
-It fills only what is empty, so a second run changes nothing. It never replaces what someone typed, takes a GitHub name from another contact or creates a contact. The result says what it did for each People ID. A file with any other detail in it is refused.
+**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**.
 
 ### Known limits
 
