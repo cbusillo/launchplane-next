@@ -30,6 +30,8 @@ def is_at(point: str) -> bool:
     if not SAVED.exists():
         return False
     saved = json.loads(SAVED.read_text())
+    if point == "proxy":
+        return "launchplane-proxy-before" in names("name=launchplane-proxy")
     made = names(f"label=launchplane.generation={saved['generation']}", "label=launchplane.part=web", "status=running")
     if point == "opened":
         return is_open_for(made)

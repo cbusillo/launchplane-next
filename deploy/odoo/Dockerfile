@@ -4,7 +4,7 @@ WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
 RUN uv export --frozen --no-dev --no-emit-project --no-hashes --output-file /tmp/versions.txt >/dev/null \
     && { uv pip install --no-cache --python /venv/bin/python --only-binary :all: -c /tmp/versions.txt \
-       -c /opt/launchplane/base-python-constraints.txt docker aiohttp cryptography 'githubkit[auth-app]' httpx2 markdown-it-py pydantic psycopg 'pyjwt[crypto]' scramp \
+       -c /opt/launchplane/base-python-constraints.txt docker aiohttp cryptography 'githubkit[auth-app]' httpx2 linkify-it-py markdown-it-py pydantic psycopg 'pyjwt[crypto]' scramp \
        || { echo "If a package's versions clash above, uv.lock and the base image differ. Run: uv lock --upgrade-package NAME==THE_IMAGES_VERSION" >&2; exit 1; }; } \
     && rm /tmp/versions.txt
 COPY src/launchplane /opt/project/src/launchplane

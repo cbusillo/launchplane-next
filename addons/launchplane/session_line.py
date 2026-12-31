@@ -1,3 +1,5 @@
+import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Self, cast
@@ -7,6 +9,7 @@ from lxml import html
 from markupsafe import Markup
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
+from psycopg2 import OperationalError
 from pydantic import BaseModel, ConfigDict, Field
 
 from launchplane.instance import is_test_copy
@@ -17,7 +20,9 @@ from .decisions import Decision, Question, Turn, is_director_session, refuse_sec
 from .people import production_id, seat_scope
 from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
+from .session_markdown import formatted
 
+_logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
 
@@ -35,6 +40,8 @@ NOT_COUNTED = {
     "twice": "the line answers it twice.",
     "unclear": "the line has other words too, so none of it counts.",
 }
+RECEIPTS = "event_receipts"
+ANSWERS = {"command_ack", "command_reject"}
 TRANSCRIPT = {"user_message", "turn_complete", "notice", "error"}
 
 
@@ -55,6 +62,12 @@ class Event(BaseModel):
     reason: str | None = None
     delivery_unconfirmed: bool = False
     capabilities: list[str] = []
+    client_features: list[str] = []
+    event_stream: str | None = Field(default=None, pattern=NAME)
+    event_seq: int | None = Field(default=None, ge=1, lt=2**31)
+
+    def wants_receipts(self) -> bool:
+        return RECEIPTS in self.client_features and self.event_stream is not None
 
 
 def words_typed_in(body: object) -> str:
@@ -69,6 +82,10 @@ def words_typed_in(body: object) -> str:
 # A session without a label may be an agent's, so it counts as one.
 def was_started_by_an_agent(hello: Event) -> bool:
     return hello.session_kind != "director"
+
+
+def needs_a_persons_label(hello: Event) -> bool:
+    return was_started_by_an_agent(hello) and not is_test_copy()
 
 
 def without_secrets(text: str) -> str:
@@ -90,6 +107,8 @@ class SessionLine(models.Model):
     connection = fields.Char()
     heard_at = fields.Datetime()
     takes_messages = fields.Boolean()
+    stream = fields.Char(help="The client run that numbers what it sends.")
+    last_stored = fields.Integer(help="The last number of that run whose line is in the chat.")
     is_an_agents_trial = fields.Boolean()
     just_asked_id = fields.Many2one(
         "launchplane.question",
@@ -127,8 +146,7 @@ class SessionLine(models.Model):
 
     def _begin(self, hello: Event, connection: str) -> bool:
         self._wait_for_a_turn()
-        by_an_agent = was_started_by_an_agent(hello)
-        if self._is_held_by_another(hello.session_id) or (by_an_agent and not is_test_copy()):
+        if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
         self.write(
@@ -138,30 +156,48 @@ class SessionLine(models.Model):
                 "connection": connection,
                 "heard_at": now(),
                 "takes_messages": "reply" in hello.capabilities,
-                "is_an_agents_trial": by_an_agent,
+                "is_an_agents_trial": was_started_by_an_agent(hello),
                 "just_asked_id": self["just_asked_id"].id if is_the_same else False,
             }
+            | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
 
-    # What an earlier connection of the same session still sends is copied, since the client won't send it again.
-    # Only the connection that holds the line now can confirm a message, keep the line or end it.
-    def _hear(self, event: Event, connection: str) -> None:
-        if (self.session, self.epoch) != (event.session_id, event.session_epoch):
-            return
+    # What an earlier connection of the same session still sends is taken too. Only the connection that holds the line now
+    # can confirm a message, keep the line or end it. Says whether the client may forget the event.
+    def _hear(self, event: Event, connection: str) -> bool:
+        if not self._is_from_its_session(event):
+            return False
+        if self._has_stored(event):
+            return True
         if event.type in TRANSCRIPT:
             self._copy(event)
-        if self.connection != connection:
-            return
-        self.write(
-            {"heard_at": now()} | ({"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {})
-        )
+        elif event.type in ANSWERS:
+            self._settle(event, connection)
+        if self.connection == connection:
+            ended = {"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {}
+            self.write({"heard_at": now()} | ended)
+        return True
+
+    def _is_from_its_session(self, event: Event) -> bool:
+        return (self.session, self.epoch) == (event.session_id, event.session_epoch)
+
+    # The number is kept together with the line, so a repeat after a lost confirmation shows once.
+    def _has_stored(self, event: Event) -> bool:
+        if event.event_seq is None:
+            return False
+        if event.event_seq <= self.last_stored:
+            return True
+        self.last_stored = event.event_seq
+        return False
 
     def _copy(self, event: Event) -> None:
         if event.type == "user_message":
             self._copy_what_was_typed(event)
-        elif text := event.assistant_message if event.type == "turn_complete" else event.message:
-            self._show(without_secrets(text))
+        elif event.type == "turn_complete" and event.assistant_message:
+            self._show_body(formatted(without_secrets(event.assistant_message)))
+        elif event.type != "turn_complete" and event.message:
+            self._show(without_secrets(event.message))
         if event.type == "notice":
             self["just_asked_id"] = False
         elif event.type == "turn_complete":
@@ -187,12 +223,15 @@ class SessionLine(models.Model):
             self["just_asked_id"] = own if not asks_more else False
 
     def _answers_typed_in(self, text: str) -> list[Answer]:
-        questions = records(self.env, Question).sudo()
-        if (asked := questions.browse(self["just_asked_id"].ids)) and (label := only_label_in(text, self._labels(asked))):
+        asked = records(self.env, Question).sudo().browse(self["just_asked_id"].ids)
+        if asked and (label := only_label_in(text, self._labels(asked))):
             return [Answer(asked.ids[0], label)]
+        return self._numbered_answers_in(text)
+
+    def _numbered_answers_in(self, text: str) -> list[Answer]:
         if not (numbers := numbers_answered_in(text)):
             return []
-        named = questions.search([("id", "in", numbers)])
+        named = records(self.env, Question).sudo().search([("id", "in", numbers)])
         return answers_in(text, {row.ids[0]: self._labels(row) for row in named})
 
     @staticmethod
@@ -202,21 +241,32 @@ class SessionLine(models.Model):
     def _settle_what_was_typed(self, text: str) -> Markup:
         if self["is_an_agents_trial"]:
             return NOTHING
+        source = {"harness": "claude_code", "session": str(self.session), "entry": uuid4().hex}
+        return self._settle_answers(self._answers_typed_in(text), source | {"text": text}, "terminal")
+
+    # The Director wrote this in the chat, signed in. What came of it shows under it.
+    def _settle_what_was_written(self, text: str, message: models.BaseModel) -> None:
+        source = {"harness": "launchplane", "session": f"chat-{self['chat_id'].id}", "entry": str(message.ids[0])}
+        if told := self._settle_answers(self._numbered_answers_in(text), source | {"text": text}, "chat"):
+            # noinspection PyProtectedMember
+            self["chat_id"]._post_from_session(self["seat_id"], told, is_new=False)
+
+    def _settle_answers(self, answers: list[Answer], source: dict[str, str], where: str) -> Markup:
         turn = records(self.env, Turn)
         told = NOTHING
-        for answer in self._answers_typed_in(text):
+        for answer in answers:
             question = records(self.env(user=self._director().ids[0], su=False), Question)
             if answer.problem not in {"short", "unknown"}:
                 question = question.browse(answer.question)
             why = NOT_COUNTED.get(answer.problem) or self._why_closed(question.sudo())
             if why:
-                told += self._not_counted(answer, question, why)
+                told += self._not_counted(answer, question, why, where)
                 continue
-            turn = turn or self._keep_as_a_turn(text)
-            told += self._settled(answer, question, turn)
+            turn = turn or self._keep_as_a_turn(source)
+            told += self._settled(answer, question, turn, where)
         return told
 
-    def _settled(self, answer: Answer, question: Question, turn: Turn) -> Markup:
+    def _settled(self, answer: Answer, question: Question, turn: Turn, where: str) -> Markup:
         # noinspection PyProtectedMember
         question._make_a_withdrawal_retry()  # pyright: ignore[reportPrivateUsage]
         decisions = records(question.env, Decision)
@@ -226,7 +276,7 @@ class SessionLine(models.Model):
         decisions._decide(question, answer.label, replaces=replaces, typed=turn)  # pyright: ignore[reportPrivateUsage]
         # noinspection PyProtectedMember
         effect = decisions._effect(older, replaces=replaces).replace("\n", " ")  # pyright: ignore[reportPrivateUsage]
-        return self._linked(f"Settled in the terminal: Q{answer.question}, {answer.label}.{effect}", question, "Change answer")
+        return self._linked(f"Settled in the {where}: Q{answer.question}, {answer.label}.{effect}", question, "Change answer")
 
     def _why_closed(self, question: Question) -> str:
         if question["create_uid"] != self["seat_id"]:
@@ -235,16 +285,15 @@ class SessionLine(models.Model):
             return "it already has an answer."
         return "it was withdrawn." if question["withdrawn"] else ""
 
-    def _keep_as_a_turn(self, text: str) -> Turn:
-        words = {"harness": "claude_code", "session": self.session, "entry": uuid4().hex, "text": text}
-        said = {"text_sha256": sha256(text.encode()).hexdigest(), "said_at": datetime.now(UTC).isoformat()}
-        return records(self.env, Turn).sudo().create([words | said | {"author_id": self._director().id}])
+    def _keep_as_a_turn(self, source: dict[str, str]) -> Turn:
+        said = {"text_sha256": sha256(source["text"].encode()).hexdigest(), "said_at": datetime.now(UTC).isoformat()}
+        return records(self.env, Turn).sudo().create([source | said | {"author_id": self._director().id}])
 
-    def _not_counted(self, answer: Answer, question: Question, why: str) -> Markup:
+    def _not_counted(self, answer: Answer, question: Question, why: str, where: str) -> Markup:
         if not question:
             return Markup("<div>%s</div>") % f"{answer.question} didn't count: {why}"
         # noinspection PyProtectedMember
-        question._log(f"Typed in {self['seat_id']['name']}'s terminal: {answer.label}. It didn't count: {why}")  # pyright: ignore[reportPrivateUsage]
+        question._log(f"Written in {self['seat_id']['name']}'s {where}: {answer.label}. It didn't count: {why}")  # pyright: ignore[reportPrivateUsage]
         return self._linked(f"Q{question.ids[0]} didn't count: {why}", question, "Open the question")
 
     def _linked(self, told: str, question: Question, name: str) -> Markup:
@@ -252,14 +301,20 @@ class SessionLine(models.Model):
         return Markup('<div>%s <a href="/odoo/%s/%s" target="_blank">%s</a></div>') % (told, path, question.ids[0], name)
 
     def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
-        body = before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after
+        self._show_body(before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after, is_new=is_new)
+
+    def _show_body(self, body: Markup, *, is_new: bool = True) -> None:
         # noinspection PyProtectedMember
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
 
     # What was lost may be the Director's, so their next plain choice may answer something else.
-    def _say_it_was_not_copied(self) -> None:
-        self["just_asked_id"] = False
-        self._show(UNCHECKED)
+    def _say_it_was_not_copied(self, event: Event) -> bool:
+        if not self._is_from_its_session(event):
+            return False
+        if not self._has_stored(event):
+            self["just_asked_id"] = False
+            self._show(UNCHECKED)
+        return True
 
     def _next_message(self, connection: str) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:
@@ -345,14 +400,27 @@ class SessionChat(models.Model):
             # noinspection PyProtectedMember
             raise UserError(env._("Write between 1 and %s characters.", LONGEST_REPLY))  # pyright: ignore[reportUnknownMemberType]
         refuse_secrets(env, text, str(kwargs.get("body")))
+        message = self._hand_to_session(line, text, kwargs)
+        # noinspection PyProtectedMember
+        line._settle_what_was_written(text, message)  # pyright: ignore[reportPrivateUsage]
+        return message
+
+    def _hand_to_session(self, line: SessionLine, text: str, post: dict[str, object]) -> models.BaseModel:
+        parent: Any = super()
         # noinspection PyProtectedMember
         line._wait_for_a_turn()  # pyright: ignore[reportPrivateUsage]
-        message = cast(models.BaseModel, parent.message_post(**kwargs))
+        message = cast(models.BaseModel, parent.message_post(**post))
         line["just_asked_id"] = False
-        records(env, SessionMessage).sudo().create([{"line_id": line.id, "message_id": message.id, "text": text}])
+        records(self.env, SessionMessage).sudo().create([{"line_id": line.id, "message_id": message.id, "text": text}])
         # noinspection PyProtectedMember
         line._tell()  # pyright: ignore[reportPrivateUsage]
         return message
+
+    def _store_channel_fields(self, res: Any) -> None:  # noqa: ANN401
+        parent: Any = super()
+        parent._store_channel_fields(res)
+        seat_of: Callable[[Self], int | bool] = lambda chat: chat._line()["seat_id"].id  # noqa: E731
+        res.attr("session_seat", seat_of)
 
     def _check_can_update_message_content(self, message: models.BaseModel) -> None:
         if self._line():
@@ -379,3 +447,35 @@ class SessionChat(models.Model):
         )
         if has_read_all and not is_new:
             reader._mark_as_read(message.id)
+
+
+class QuestionInChat(models.Model):
+    _name = "launchplane.question"
+    _inherit = "launchplane.question"
+
+    # The answer comes first. Whatever goes wrong here, it counts, and the seat still finds it on the question.
+    def _tell_the_session(self, answer: str) -> None:
+        # noinspection PyBroadException
+        try:
+            with self.env.cr.savepoint():
+                self._write_it_into_the_chat(answer)
+        except OperationalError:
+            # Two writes met. Odoo repeats the whole press, the answer with it.
+            raise
+        except Exception:
+            _logger.exception("The seat's session could not be told of an answer")
+
+    def _write_it_into_the_chat(self, answer: str) -> None:
+        # noinspection PyProtectedMember
+        line = records(self.env, SessionLine)._of_seat(self.sudo()["create_uid"].id)  # pyright: ignore[reportPrivateUsage]
+        if line:
+            chat: Any = line["chat_id"].with_env(self.env)
+            text = f"Q{self.ids[0]}: {answer}"
+            # noinspection PyProtectedMember
+            chat._hand_to_session(line, text, {"body": text, "message_type": "comment", "subtype_xmlid": "mail.mt_comment"})
+
+    def _refresh_the_chat(self) -> None:
+        director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin"))
+        for seat in self.sudo()["create_uid"].ids:
+            # noinspection PyProtectedMember
+            director.partner_id._bus_send("launchplane.questions", {"seat": seat})

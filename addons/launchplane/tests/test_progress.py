@@ -7,7 +7,10 @@ from unittest.mock import patch
 from odoo import fields
 from odoo.tests import TransactionCase
 
+from launchplane.docker_answers import NO_PRIVATE_NETWORK
 from launchplane.record import RELEASE_HELD
+from launchplane.steps import Outcome
+from launchplane.updating import COPY_REFUSED
 
 from ..home import move_surface
 from ..requests import BACKING_UP
@@ -115,6 +118,16 @@ class TestReleaseProgress(TransactionCase):
         self.assertIn(self.wait, self.job.work_progress)
         self.assertFalse(self.recovery.planned(self.job))
         self.assertTrue(self.job.needs_operator)
+
+    def test_an_update_the_server_had_no_room_for_says_so_without_the_server_s_own_words(self) -> None:
+        job, source = self.job, self.job.rollback_of_id
+        for plain in (NO_PRIVATE_NETWORK, COPY_REFUSED):
+            with self.subTest(plain=plain):
+                error = f"Going back stopped: {plain} driver failed programming example-data-7"
+                job.write({"stands": "failed", "error": error, "answer": {"outcome": Outcome.NOT_UPDATED, "error": error}})
+                shown = self.recovery.progress(job, source, datetime.now(UTC), maintenance=False)
+                self.assertIn(plain, shown)
+                self.assertNotIn("example-data-7", shown)
 
     def test_a_backup_for_testing_reads_as_stuck_only_once_it_hangs(self) -> None:
         waits = {"stands": "waiting", "retry_at": self.started, "waiting_since": self.started, "waiting_for": "Lane worker"}

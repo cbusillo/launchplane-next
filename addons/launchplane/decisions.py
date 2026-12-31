@@ -457,6 +457,7 @@ class Question(models.Model):
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         questions = super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+        questions._refresh_the_chat()  # pyright: ignore[reportPrivateUsage]
         questions._ring()  # pyright: ignore[reportPrivateUsage]
         return questions
 
@@ -546,7 +547,9 @@ class Question(models.Model):
         # Messages on a question change only here, as the sender, once the checks above pass.
         post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         # noinspection PyUnnecessaryCast
-        return cast(models.BaseModel, post(**kwargs))
+        message = cast(models.BaseModel, post(**kwargs))
+        self._refresh_the_chat()
+        return message
 
     def _keep_words(self, message: models.BaseModel, text: str) -> None:
         said: datetime = message["date"]
@@ -573,7 +576,15 @@ class Question(models.Model):
 
     def _log(self, line: str) -> int:
         thread: Any = self.sudo()
-        return thread._message_log(body=plaintext2html(line), author_id=self.env.user["partner_id"].id).id
+        logged = thread._message_log(body=plaintext2html(line), author_id=self.env.user["partner_id"].id).id
+        self._refresh_the_chat()
+        return logged
+
+    def _tell_the_session(self, answer: str) -> None:
+        """A seat with a live conversation hears a pressed answer there. Without one it reads the question."""
+
+    def _refresh_the_chat(self) -> None:
+        """An open chat shows this question's buttons and has to know that it changed."""
 
     def withdraw(self, reason: object) -> bool:
         self.ensure_one()
@@ -654,6 +665,7 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, picked[0].label, replaces=not picked[0].keeps)  # pyright: ignore[reportPrivateUsage]
+        self._tell_the_session(picked[0].label)
         return True
 
     def action_confirm_reading(self) -> bool:
@@ -663,6 +675,7 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=bool(reading["replaces"]))  # pyright: ignore[reportPrivateUsage]
+        self._tell_the_session(str(reading.reading))
         return True
 
     def action_write_back(self, text: object) -> bool:
@@ -763,7 +776,12 @@ class Decision(models.Model):
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        told = self.env._("Answered in the terminal: %s", reading) if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        answered_in = {
+            "claude_code": self.env._("Answered in the terminal: %s", reading),  # pyright: ignore[reportUnknownMemberType]
+            "launchplane": self.env._("Answered in the chat: %s", reading),  # pyright: ignore[reportUnknownMemberType]
+        }
+        # noinspection PyProtectedMember
+        told = answered_in[str(typed.harness)] if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
         line = told + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:

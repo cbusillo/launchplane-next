@@ -64,6 +64,7 @@ from launchplane.docker_answers import (
     GENERATION_LABEL,
     INSTANCE_LABEL,
     LANE_LABEL,
+    NO_PRIVATE_NETWORK,
     ODOO_PRIVATE_VOLUME,
     PART_LABEL,
     PRODUCT_LABEL,
@@ -154,7 +155,16 @@ from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
-from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
+from launchplane.storage import (
+    DATA,
+    OVERLAY_IMAGE,
+    SCRUB_PATH,
+    STORAGE_HELPERS,
+    STORAGE_PATHS,
+    Storage,
+    read_snapshot,
+    read_storage_on,
+)
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -849,7 +859,7 @@ class ContainerHost:
         except APIError as error:
             if "address pool" not in str(error):
                 raise
-            raise ContainerHostRefused("The server has no private network left.") from error
+            raise ContainerHostRefused(NO_PRIVATE_NETWORK) from error
 
     # Only Docker knows what its address pools still hold, so these are made and taken away again.
     def network_room(self, count: int) -> None:
@@ -1041,6 +1051,10 @@ class ContainerHost:
     def prepare_build(self, target: LaneBuild) -> None:
         try:
             self.images.ensure(target.build, published=target.published)
+            # The move needs these once the old version has stopped, when a slow download would keep the site closed.
+            for needed, image in ((self.storage, OVERLAY_IMAGE), (target.run.files == BOT_STATE, TRAEFIK_IMAGE)):
+                if needed:
+                    self.images.ensure(image)
         except ImageUnreachable as error:
             raise ContainerHostError(str(error)) from None
         if target.run.files == BOT_STATE:
@@ -1231,6 +1245,7 @@ class ContainerHost:
             reader.remove()
 
     def run_on_bot_state(self, volume: str, command: list[str]) -> int:
+        self.images.ensure(TRAEFIK_IMAGE)
         with attempting(f"Preparing the bot state {volume}", self.address):
             helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
@@ -1763,13 +1778,12 @@ class ContainerHost:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
                 holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
-                if holds_parent and path == DATA and container.image == OVERLAY_IMAGE:
-                    scopes = container.labels.get(STORAGE_PATHS)
-                    if scopes:
-                        holds_parent = any(
-                            directory.is_relative_to(scope) or scope.is_relative_to(directory)
-                            for scope in map(PurePosixPath, scopes.split(":"))
-                        )
+                is_helper = path == DATA and container.image.startswith(STORAGE_HELPERS)
+                if holds_parent and is_helper and (scopes := container.labels.get(STORAGE_PATHS)):
+                    holds_parent = any(
+                        directory.is_relative_to(scope) or scope.is_relative_to(directory)
+                        for scope in map(PurePosixPath, scopes.split(":"))
+                    )
                 if mount.name in volumes or path.is_relative_to(directory) or holds_parent:
                     raise ContainerHostRefused(
                         f"{container.name} holds a mount on data set {data_set}; its storage is still in use."
@@ -1933,7 +1947,7 @@ class ContainerHost:
         filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
         with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
             for helper in self.client.containers.list(all=True, filters=filters):
-                if helper.attrs.get("Config", {}).get("Image") == OVERLAY_IMAGE:
+                if str(helper.attrs.get("Config", {}).get("Image")).startswith(STORAGE_HELPERS):
                     with suppress(NotFound):
                         helper.remove(force=True)
 
