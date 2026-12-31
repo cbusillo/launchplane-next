@@ -184,6 +184,25 @@ or path policies, the ingress operator must preserve those in the override.
    the legacy path from outside. Once takeover starts, leave the override in
    place and use Launchplane's release recovery.
 
+### Proxy updates
+
+The proxy is part of the server, and Launchplane keeps it up to date like the server's other security updates ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8243587597)). Between 2:00 and 5:00 AM ET it replaces a proxy whose version or any other setting differs from the one it would make today, one server at a time. Visitors notice a second or two.
+
+1. Servers without a site in use go first.
+2. A live server follows once the same proxy has run for a day on one of those that carries sites. With no such server, live ones keep their proxy.
+3. A live server's first update waits for the Director's yes under **Needs you**. It is asked once for each server.
+4. An update waits while anything works on the server, and on a live server while one of its addresses doesn't answer.
+
+A major version of Traefik never gets this far without the Director. Renovate offers it as a draft pull request of its own, to try on a throwaway server and merge after his yes. Small versions go on meanwhile.
+
+After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. After one that can't start, the old one is back within about five seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets a message, and that server keeps the old proxy until Launchplane brings a different one. To try the same one again, remove `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer.
+
+A server that can't be reached is caught up on a later night. **Hosts** shows the version each server runs.
+
+A proxy that another one passes visitors to keeps its local port and its shared network. If the server or Launchplane stops halfway, the old proxy serves again and the update is tried another time. If only the connection between them breaks in the second between stopping one and starting the other, the sites there stay away until it is back.
+
+Launchplane isn't connected to its own server, so this doesn't update the proxy there.
+
 ### Shut the old tool out
 
 A tool that ran the site before keeps treating it as its own. It can deploy the old copy, tell the Client that a release

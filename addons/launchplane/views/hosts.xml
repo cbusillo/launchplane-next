@@ -11,6 +11,7 @@
                         <div><field name="product_names"/></div>
                         <div>Certificate expires <field name="expiry"/></div>
                         <div>Issuer expires <field name="issuer_expiry"/></div>
+                        <div groups="base.group_system,launchplane.group_staff">Proxy <field name="proxy"/></div>
                         <div>Checked <field name="checked"/></div>
                         <div class="text-break"><field name="problem"/></div>
                     </t>
@@ -32,6 +33,7 @@
                         <field name="product_names"/>
                         <field name="expiry"/>
                         <field name="issuer_expiry"/>
+                        <field name="proxy" groups="base.group_system,launchplane.group_staff"/>
                         <field name="checked"/>
                         <field name="problem"/>
                     </group>

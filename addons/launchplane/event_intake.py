@@ -486,15 +486,19 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .home import report_check_gaps
     from .late_releases import set_aside_late_releases
     from .preview_idle import CommentReceipts, refresh_idle_previews
+    from .proxy_updates import update_proxies
     from .release_reviews import clear_recovered_rejections
     from .snapshot_retention import prune_snapshots
 
     finished: dict[int, str] = {}
     published: CommentReceipts = {}
+    unprepared: set[int] = set()
     started = datetime.now(UTC)
     while not stopped.is_set():
         try:
             now = datetime.now(UTC)
+            # First, because an update that was cut off may have left a server without a proxy.
+            update_proxies(registry, stopped, now, unprepared)
             report_check_gaps(registry, stopped, started, now)
             set_aside_late_releases(registry, now)
             report_failed_releases(registry, stopped, now)
