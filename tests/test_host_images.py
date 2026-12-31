@@ -1,6 +1,6 @@
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from typing import Any
@@ -10,7 +10,8 @@ import pytest
 from docker.errors import APIError, ImageNotFound
 from requests import ReadTimeout
 
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane import host_images
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.host_images import LEAVING, HostImages
 
 SHOP = "registry.example/shop"
@@ -124,6 +125,22 @@ def test_a_look_takes_an_image_back_while_the_records_are_still_read() -> None:
     assert not images_on(client).remove(OLD, read_records)
     assert looks == [True]
     client.images.remove.assert_not_called()
+
+
+def test_a_look_never_waits_longer_than_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host_images, "LONGEST_WAIT", 0.1)
+    client = MagicMock()
+    with removal_under_way(client, lambda: None), ThreadPoolExecutor() as threads:
+        assert threads.submit(images_on(client).has_image, OLD).result(2)
+
+
+@pytest.mark.parametrize("answer", [True, OSError("The records did not answer.")])
+def test_an_image_that_stays_leaves_no_mark(answer: bool | OSError) -> None:
+    client = MagicMock()
+    client.images.get.return_value.attrs = fetched(LONG_AGO)
+    with suppress(ContainerHostError, OSError):
+        assert not images_on(client).remove(OLD, MagicMock(side_effect=[answer]))
+    assert not LEAVING
 
 
 def test_only_a_look_for_the_image_being_removed_waits() -> None:

@@ -36,6 +36,7 @@ JUST_FETCHED: Final = timedelta(hours=1)
 # waits for Docker when it is too late for that. A look for any other image never waits.
 LEAVING: Final[dict[tuple[str, str], Event | None]] = {}
 MARKING: Final = Lock()
+LONGEST_WAIT: Final = 10.0
 
 
 class ImageUnreachable(ContainerHostRefused):
@@ -61,7 +62,7 @@ class HostImages:
             if going is None:
                 LEAVING.pop((self.address, image), None)
         if going is not None:
-            going.wait()
+            going.wait(LONGEST_WAIT)
         with attempting(f"Looking up image {image}", self.address):
             try:
                 self.client.images.get(image)
@@ -82,20 +83,21 @@ class HostImages:
             found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
             if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
                 return False
+            place, gone = (self.address, image), Event()
             with MARKING:
-                LEAVING[self.address, image] = None
-            if is_needed():
-                return False
-            with MARKING:
-                if (self.address, image) not in LEAVING:
-                    return False
-                gone = LEAVING[self.address, image] = Event()
+                LEAVING[place] = None
             try:
+                if is_needed():
+                    return False
+                with MARKING:
+                    if place not in LEAVING:
+                        return False
+                    LEAVING[place] = gone
                 self.client.images.remove(image)
                 removed = True
             finally:
                 with MARKING:
-                    LEAVING.pop((self.address, image), None)
+                    LEAVING.pop(place, None)
                 gone.set()
         return removed
 
