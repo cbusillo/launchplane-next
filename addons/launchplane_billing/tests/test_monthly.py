@@ -1,9 +1,14 @@
 from datetime import date
-from typing import Any
+from smtplib import SMTPDataError
+from threading import Event
+from typing import Any, cast
+from unittest.mock import patch
 
 from freezegun import freeze_time  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.fields import Command
+from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
+from .. import emails
 from ..billing import WEEKS
 from .cases import BillingCase
 
@@ -53,6 +58,31 @@ class TestMonthlyInvoices(BillingCase):
         february.action_post()
         self.assertEqual(self._next(january).amount_total, 5 * 130 + 5 * 50)
 
+    def test_a_skipped_week_is_not_named_and_the_next_month_counts_again(self) -> None:
+        january = self._invoice()
+        every = "Weeks of January 4, 11, 18 and 25"
+        for weeks, words in ((3, "3 weeks in January"), (1, "1 week in January"), (4, every), (3, "3 weeks in January")):
+            january.invoice_line_ids.quantity = weeks
+            self.assertEqual(january.invoice_line_ids.launchplane_weeks, words)
+        january.action_post()
+        line = self._next(january).invoice_line_ids
+        self.assertEqual((line.quantity, line.launchplane_weeks), (4, "Weeks of February 1, 8, 15 and 22"))
+
+    def test_a_product_fills_in_its_words_and_keeps_a_clients_own_price(self) -> None:
+        weeks = self.env.ref(WEEKS)
+        care = {"name": "Weekly care", "type": "service", "uom_id": weeks.id, "list_price": 120}
+        products = self.env["product.product"].create([care, {"name": "New page", "type": "service", "list_price": 300}])
+        january = self._invoice()
+        lines = [Command.create({"product_id": product.id, "quantity": 4}) for product in products]
+        january.write({"invoice_line_ids": [Command.clear(), *lines]})
+        line = january.invoice_line_ids.filtered_domain([("product_id", "=", products[0].id)])
+        self.assertEqual((line.price_unit, line.product_uom_id), (120, weeks))
+        line.price_unit = 110
+        january.action_post()
+        february = self._next(january)
+        self.assertEqual((february.invoice_line_ids.product_id, february.invoice_line_ids.price_unit), (products[0], 110))
+        self.assertTrue(february.message_ids.filtered_domain([("body", "ilike", "Not carried over: New page")]))
+
     def test_the_client_reads_each_week_on_the_paper(self) -> None:
         january = self._invoice()
         january.action_post()
@@ -95,6 +125,57 @@ class TestMonthlyInvoices(BillingCase):
         january.button_draft()
         january.action_post()
         self.assertEqual(self._next(january), march)
+
+    def _clock(self, director: Any) -> int:  # noqa: ANN401 Odoo's own record
+        self.env.invalidate_all()
+        return sum(group["total_count"] for group in director.with_user(director)._get_activity_groups())
+
+    def _with_a_director(self) -> Any:  # noqa: ANN401 Odoo's own record
+        director = cast(Any, new_test_user(self.env, login="billing-reminded", groups="launchplane.group_director"))
+        parameters: Any = self.env["ir.config_parameter"]
+        parameters.set_int("launchplane.production_admin", director.id)
+        self.clients["first"]["partner_id"]["email"] = "billing-first@example.test"
+        self.env.company["email"] = "office@launchplane.example"
+        return director
+
+    def test_the_clock_reminds_the_director_from_the_invoices_date_until_it_is_sent(self) -> None:
+        director = self._with_a_director()
+        before = self.env["mail.mail"].search_count([])
+        with freeze_time("2027-02-27"):
+            january = self._invoice()
+            january.action_post()
+            february = self._next(january)
+            self.assertEqual(self._clock(director), 0)
+        with freeze_time("2027-02-28"):
+            self.assertEqual(self._clock(director), 1)
+            self.assertEqual(february.activity_ids.summary, "Send February's invoice and statement")
+            february.action_post()
+            wizard: Any = self.env["account.move.send.wizard"].create([{"move_id": february.id, "sending_methods": ["email"]}])
+            wizard.action_send_and_print()
+            self.assertEqual(self._clock(director), 1, "Resend hasn't taken it yet.")
+            server = type(self.env["ir.mail_server"])
+            for problem, left in ((SMTPDataError(550, b"No"), 1), (None, 0)):
+                self.env.flush_all()
+                with (
+                    patch.object(emails, "read_mail_key", return_value="fixture"),
+                    patch.object(server, "send_email", side_effect=problem),
+                ):
+                    emails.send_billing_emails(self.env.registry, Event())
+                self.assertEqual(self._clock(director), left)
+                if left:
+                    february.action_try_email_again()
+        self.assertEqual(self.env["mail.mail"].search_count([]), before, "A reminder is never an email.")
+
+    def test_a_cancelled_or_replaced_month_leaves_one_reminder(self) -> None:
+        director = self._with_a_director()
+        january = self._invoice()
+        january.action_post()
+        january.button_draft()
+        january.action_post()
+        self.assertEqual(self._clock(director), 1)
+        self._next(january).button_cancel()
+        march = self._next(january)
+        self.assertEqual((self._clock(director), march.activity_ids.date_deadline), (1, date(2027, 3, 31)))
 
     def test_nothing_confirms_an_invoice_by_itself(self) -> None:
         january = self._invoice()

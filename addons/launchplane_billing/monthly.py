@@ -2,9 +2,12 @@ from datetime import date, timedelta
 from typing import Any
 
 from odoo import api, fields, models
+from odoo.addons.launchplane.people import production_id
 from odoo.tools import format_date
 
 from .billing import WEEKS
+
+REMINDER = "mail.mail_activity_data_todo"
 
 
 # A week belongs to the month its Monday is in.
@@ -22,12 +25,16 @@ class WeeklyLine(models.Model):
 
     launchplane_weeks = fields.Char(string="Weeks", compute="_compute_launchplane_weeks", store=True, readonly=False, copy=False)
 
-    @api.depends("product_uom_id", "move_id.invoice_date")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends("product_uom_id", "quantity", "move_id.invoice_date")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_launchplane_weeks(self) -> None:
         for line in self:
-            month = line["product_uom_id"] == self.env.ref(WEEKS) and line["move_id"]["invoice_date"]
-            *others, last = [str(day.day) for day in mondays_in(month)] if month else [""]
-            line["launchplane_weeks"] = f"Weeks of {month:%B} {', '.join(others)} and {last}" if month else False
+            line["launchplane_weeks"] = False
+            month = line["move_id"]["invoice_date"]
+            if month and line["product_uom_id"] == self.env.ref(WEEKS):
+                *others, last = [str(day.day) for day in mondays_in(month)]
+                dates = f"Weeks of {month:%B} {', '.join(others)} and {last}"
+                some = f"{line['quantity']:g} week{'' if line['quantity'] == 1 else 's'} in {month:%B}"
+                line["launchplane_weeks"] = dates if line["quantity"] == len(others) + 1 else some
 
 
 class MonthlyInvoice(models.Model):
@@ -70,16 +77,35 @@ class MonthlyInvoice(models.Model):
         repeating._copy_recurring_entries()
         odoo: Any = super()
         odoo.button_cancel()
+        self.stop_reminding()
+
+    # Odoo's clock shows it from the invoice's date on, the first day it can be confirmed.
+    @api.private
+    def remind_to_send(self) -> None:
+        number = production_id(self.env, "admin")
+        director = self.env["res.users"].sudo().search([("id", "=", number)])
+        if director:
+            month = self["invoice_date"]
+            quiet: Any = self.with_context(mail_activity_quick_update=True)  # pyright: ignore[reportUnknownMemberType]
+            quiet.activity_schedule(REMINDER, month, f"Send {month:%B}'s invoice and statement", user_id=director.ids[0])
+
+    @api.private
+    def stop_reminding(self) -> None:
+        reminded: Any = self
+        reminded.activity_unlink([REMINDER])
 
     # Only what is counted in weeks comes back next month.
     def copy(self, default: dict[str, Any] | None = None) -> models.BaseModel:
         copies = super().copy(default)
         if default and default.get("auto_post_origin_id"):
             for invoice in copies.filtered(is_monthly):
+                invoice.remind_to_send()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
                 lines = invoice["invoice_line_ids"].filtered_domain([("display_type", "=", "product")])
                 weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
                 if weekly and (left := lines - weekly):
-                    invoice._message_log(body=f"Not carried over: {', '.join(left.mapped('name'))}")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                    names = ", ".join(line["name"] or line["product_id"]["name"] for line in left)
+                    draft: Any = invoice
+                    draft._message_log(body=f"Not carried over: {names}")
                     left.unlink()
                 if weekly:
                     weekly["quantity"] = len(mondays_in(invoice["invoice_date"]))

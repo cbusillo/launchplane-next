@@ -161,6 +161,7 @@ class PaperWithEmails(models.AbstractModel):
         name = self["display_name"]
         shown = {"message": message["body"], "link": f"{self.get_base_url()}{self['access_url']}", "name": self["name"]}
         pages: Any = self.env["ir.qweb"]
+        is_paper = context_of(self)["billing_sends"] == "paper"
         self.env[EMAIL].sudo().create(
             [
                 {
@@ -170,12 +171,16 @@ class PaperWithEmails(models.AbstractModel):
                     "sender": self.env.company["email_formatted"],
                     "subject": message["subject"] or f"{self.env.company['name']}: {name}",
                     "body": pages._render("launchplane_billing.paper_email", shown),
-                    "is_paper": context_of(self)["billing_sends"] == "paper",
+                    "is_paper": is_paper,
                     "was_draft": self.ids[0] in context_of(self).get("billing_drafts", ()),
                     "stands": "copy" if is_test_copy() else "waiting",
                 }
             ]
         )
+        # A copy sends nothing, so this press is as far as the invoice gets there.
+        if is_test_copy() and is_paper and paper_field(self) == "invoice_id":
+            paper: Any = self
+            paper.stop_reminding()
 
 
 class EmailedPaper(models.AbstractModel):
@@ -332,6 +337,7 @@ def send_one(registry: Registry, number: int, key: str) -> None:
         row.write({"stands": "sent", "problem": False, "sent_at": right_now()})
         if row["is_paper"]:
             row["invoice_id"].write({"is_move_sent": True})
+            row["invoice_id"].stop_reminding()
 
 
 def send_billing_emails(registry: Registry, stopped: Event) -> None:
