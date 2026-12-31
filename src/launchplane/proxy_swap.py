@@ -10,9 +10,10 @@ from docker.models.containers import Container
 from pydantic import TypeAdapter
 
 from launchplane.act import EVERY_LANE, Lanes
-from launchplane.container_host import ContainerHost, HelperContainer, helper_options
+from launchplane.container_host import ALWAYS_RUNS, ContainerHost, HelperContainer, helper_options
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
 from launchplane.instance import BACK_SOON
+from launchplane.product import Product
 from launchplane.proxy import (
     BRIDGE_PORT,
     CHECK_REQUEST_SECONDS,
@@ -24,14 +25,17 @@ from launchplane.proxy import (
     TraefikProxy,
 )
 
-# The new proxy is made beside the old one, takes its name while the old one still serves, and only then its port.
-# Every step can be cut off anywhere: the names and restart policies on the server say what is left to do.
+# The new proxy is made beside the old one, takes its name while the old one still serves, and only then its port. It may
+# start by itself only once it passed its checks, so after a power cut the old one comes back. Every step can be cut off
+# anywhere: the names and restart policies on the server say what is left to do.
 NEXT: Final = f"{PROXY_NAME}-next"
 BEFORE: Final = f"{PROXY_NAME}-before"
+# It failed and nobody was told yet. Once the message is out it gets its last name.
+WENT_BACK: Final = f"{PROXY_NAME}-went-back"
 FAILED: Final = f"{PROXY_NAME}-failed"
-STAYS_OFF: Final = "no"
-# Docker's stubs leave this policy out.
-STAYS_OFF_POLICY: Final[Any] = {"Name": STAYS_OFF}
+UNPROVEN: Final = "no"
+# Docker's stubs ask for a retry count too, which this policy has none of.
+PROVEN_POLICY: Final[Any] = {"Name": ALWAYS_RUNS}
 LOOPBACK_ADDRESS: Final = "127.0.0.1"
 # The old proxy takes no new visitor while it finishes with the ones it has.
 STOP_SECONDS: Final = 1
@@ -80,13 +84,16 @@ def runs_as(container: Container, helper: HelperContainer) -> bool:
     )
 
 
-def stays_off(container: Container) -> bool:
-    return settings_of(container, "HostConfig")["RestartPolicy"]["Name"] == STAYS_OFF
+def restart_policy(container: Container) -> str:
+    return str(settings_of(container, "HostConfig")["RestartPolicy"]["Name"])
+
+
+def is_current(container: Container) -> bool:
+    return restart_policy(container) == ALWAYS_RUNS and runs_as(container, wanted_proxy(container))
 
 
 def failed_proxy(host: ContainerHost) -> Container | None:
-    ahead = host.find_container(NEXT)
-    return ahead if ahead is not None and stays_off(ahead) else host.find_container(FAILED)
+    return host.find_container(WENT_BACK) or host.find_container(FAILED)
 
 
 # What the proxy sends to whom, and which of the names visitors use answered.
@@ -119,14 +126,17 @@ def read_answers(proxy: TraefikProxy, lanes: Lanes) -> Answers:
     if not seen.runs:
         raise ProxyError("The proxy is not running.")
     routes = dict(seen.enabled_routes())
-    others: dict[str, tuple[str, int, str]] = {
-        route.alias: (route.container, route.port, "/") for route in routes.values() if route.alias
-    }
+    others: dict[str, tuple[str, int, str]] = {}
+    for address, route in routes.items():
+        if route.alias:
+            described = lanes.description_of(address.split(".")[1])
+            path = described.health_path if isinstance(described, Product) else "/"
+            others[route.alias] = (route.container, route.port, path)
     # The lanes' own check leaves a lane on Back soon out.
     others |= {
         route.public_host or address: (route.container, route.port, "/")
         for address, route in routes.items()
-        if route.container == BACK_SOON
+        if route.container == BACK_SOON and not route.private
     }
     answers = {name: failure is None for name, failure in lanes.web_address_failures(seen, EVERY_LANE, deadline).items()}
     answers |= {name: failure is None for name, failure in proxy.check_web_addresses(others, deadline).items()}
@@ -153,10 +163,10 @@ def join_network(host: ContainerHost, network: str, settings: Mapping[str, Any])
 def make_ready(host: ContainerHost, running: Container, helper: HelperContainer) -> None:
     with attempting("Making the new proxy", host.address):
         host.prepare_helper(helper)
-        for name in (NEXT, FAILED):
+        for name in (NEXT, WENT_BACK, FAILED):
             if (earlier := host.find_container(name)) is not None:
                 earlier.remove(force=True)
-        host.create(helper_options(replace(helper, container=NEXT)))
+        host.create(replace(helper_options(helper), container=NEXT, restart=UNPROVEN))
         for network, settings in settings_of(running, "NetworkSettings")["Networks"].items():
             if network not in helper.networks:
                 join_network(host, network, settings)
@@ -177,27 +187,25 @@ def go_back(host: ContainerHost, *, failed: bool) -> None:
         if old is None:
             return
         if new is not None:
-            if failed:
-                new.update(restart_policy=STAYS_OFF_POLICY)  # pyright: ignore[reportUnknownMemberType]
             new.stop(timeout=STOP_SECONDS)
         old.start()
-        if new is not None:
-            if failed:
-                if (earlier := host.find_container(NEXT)) is not None:
-                    earlier.remove(force=True)
-                new.rename(NEXT)
-            else:
-                new.remove(force=True)
+        if new is not None and failed:
+            new.rename(WENT_BACK)
+        elif new is not None:
+            new.remove(force=True)
         old.rename(PROXY_NAME)
 
 
-# An update that was cut off goes back, whatever it had reached, and is tried again another time.
+# An update that was cut off before the new proxy was proven goes back and is tried again another time.
 def settle(host: ContainerHost) -> None:
     with attempting("Looking for an unfinished proxy update", host.address):
-        if host.find_container(BEFORE) is not None:
-            current = host.find_container(PROXY_NAME)
-            go_back(host, failed=current is not None and stays_off(current))
-        elif (ahead := host.find_container(NEXT)) is not None and not stays_off(ahead):
+        if (old := host.find_container(BEFORE)) is not None:
+            new = host.find_container(PROXY_NAME)
+            if new is not None and new.status == "running" and restart_policy(new) == ALWAYS_RUNS:
+                old.remove(force=True)
+            else:
+                go_back(host, failed=False)
+        elif (ahead := host.find_container(NEXT)) is not None:
             ahead.remove(force=True)
 
 
@@ -241,11 +249,13 @@ def replace_proxy(
     try:
         switch(host)
         await_answers(host, before, read, sleep)
-    except (ContainerHostError, SwapFailed) as error:
+    # Whatever went wrong, the sites are behind a proxy nobody has checked.
+    except Exception as error:
         failed = isinstance(error, (ContainerHostRefused, SwapFailed))
         return_to_old(host, failed=failed, sleep=sleep)
         if failed:
             raise SwapFailed(str(error)) from error
         raise
     with attempting("Removing the old proxy", host.address):
+        host.client.containers.get(PROXY_NAME).update(restart_policy=PROVEN_POLICY)  # pyright: ignore[reportUnknownMemberType]
         host.client.containers.get(BEFORE).remove(force=True)

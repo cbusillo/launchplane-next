@@ -13,7 +13,18 @@ from launchplane import proxy_swap
 from launchplane.container_host import ContainerHost, HelperContainer, RunOptions, helper_options
 from launchplane.instance import LoadedRoute, ProxySeen, RouteStatus
 from launchplane.proxy import PROXY, PROXY_NAME, ProxyError
-from launchplane.proxy_swap import BEFORE, FAILED, NEXT, Answers, SwapFailed, port_bindings, replace_proxy, runs_as, settle
+from launchplane.proxy_swap import (
+    BEFORE,
+    FAILED,
+    NEXT,
+    WENT_BACK,
+    Answers,
+    SwapFailed,
+    port_bindings,
+    replace_proxy,
+    runs_as,
+    settle,
+)
 
 OLD = replace(PROXY, image="traefik:v3.0.0")
 SITE = {"production.site.test": LoadedRoute("web", RouteStatus.ENABLED)}
@@ -57,7 +68,7 @@ class Server:
         self.fails_at = 0
         for each in self.made:
             each.status = "exited"
-        for each in self.made:
+        for each in reversed(self.made):
             if each.policy == "always" and each.ran and not self.serving():
                 each.status = "running"
 
@@ -68,11 +79,10 @@ class Proxy:
     options: RunOptions
     status: str = "created"
     ran: bool = False
-    policy: str = "always"
     extra: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
 
     def __post_init__(self) -> None:
-        self.name = self.options.container
+        self.name, self.policy = self.options.container, self.options.restart
 
     @property
     def attrs(self) -> dict[str, Any]:
@@ -156,9 +166,9 @@ def test_the_new_proxy_takes_over_and_nothing_else_is_left(server: Server, host:
 def test_an_address_that_stops_answering_brings_the_old_proxy_back(server: Server, host: ContainerHost) -> None:
     with pytest.raises(SwapFailed, match=r"site\.example"):
         swap(host, visitor(server, works=False))
-    assert server.names() == {PROXY_NAME: "running", NEXT: "exited"}
+    assert server.names() == {PROXY_NAME: "running", WENT_BACK: "exited"}
     assert server.get(PROXY_NAME).options.image == OLD.image
-    assert proxy_swap.failed_proxy(host) is server.get(NEXT)
+    assert proxy_swap.failed_proxy(host) is server.get(WENT_BACK)
     server.lose_power()
     assert [each.name for each in server.serving()] == [PROXY_NAME]
 
@@ -173,7 +183,7 @@ def test_a_proxy_that_cannot_start_goes_back(server: Server, host: ContainerHost
     server.fails_at, server.failure = 4, partial(APIError, "cannot start")
     with pytest.raises(SwapFailed, match="cannot start"):
         swap(host, visitor(server))
-    assert server.names() == {PROXY_NAME: "running", NEXT: "exited"}
+    assert server.names() == {PROXY_NAME: "running", WENT_BACK: "exited"}
 
 
 @pytest.mark.parametrize("works", [True, False])
@@ -196,14 +206,17 @@ def test_an_update_cut_off_after_any_step_ends_with_one_working_proxy(
         server.fails_at = 0
         if power:
             server.lose_power()
-            assert server.serving(), f"The site stayed away after step {step}."
+            [serving] = server.serving()
+            assert works or serving.options.image == OLD.image, f"The bad proxy came up by itself after step {step}."
         settle(host)
         settle(host)
         names = server.names()
         assert names.pop(PROXY_NAME) == "running", step
         # A proxy that failed stays as the mark that it did. One that was only cut off leaves nothing.
-        assert names in ({}, {NEXT: "exited"}), step
+        assert names in ({}, {WENT_BACK: "exited"}), step
         assert not works or not names, step
+        # Whichever comes up by itself, visitors reach their site.
+        assert visitor(server, works=works)().good, step
     else:
         pytest.fail("The update never ended.")
     assert server.steps > 4
@@ -214,6 +227,28 @@ def test_a_server_that_stops_answering_halfway_gets_its_old_proxy_back_and_no_fa
     with pytest.raises(proxy_swap.ContainerHostError):
         swap(host, visitor(server))
     assert server.names() == {PROXY_NAME: "running"}
+
+
+def test_an_answer_nobody_expected_after_the_switch_goes_back_too(server: Server, host: ContainerHost) -> None:
+    def read() -> Answers:
+        if server.steps:
+            raise LookupError("no database")
+        return Answers(SITE, frozenset())
+
+    with pytest.raises(LookupError):
+        swap(host, read)
+    assert server.names() == {PROXY_NAME: "running"}
+    assert server.get(PROXY_NAME).options.image == OLD.image
+
+
+def test_a_good_update_stays_when_the_old_proxy_could_not_be_removed(server: Server, host: ContainerHost) -> None:
+    server.fails_at, server.failure = 5, NoConnection
+    with pytest.raises(proxy_swap.ContainerHostError):
+        swap(host, visitor(server))
+    server.fails_at = 0
+    settle(host)
+    assert server.names() == {PROXY_NAME: "running"}
+    assert server.get(PROXY_NAME).options.image == PROXY.image
 
 
 def test_a_proxy_behind_another_keeps_its_local_port_and_that_network(server: Server, host: ContainerHost) -> None:
@@ -255,14 +290,6 @@ def test_a_stopped_proxy_gives_no_answers() -> None:
     proxy = Mock(read=Mock(return_value=ProxySeen(runs=False, back_soon_runs=False)))
     with pytest.raises(ProxyError, match="not running"):
         proxy_swap.read_answers(proxy, Mock())
-
-
-def test_a_mark_left_by_an_earlier_failure_does_not_stop_the_way_back(server: Server, host: ContainerHost) -> None:
-    server.get(PROXY_NAME).name = BEFORE
-    server.create(helper_options(PROXY)).policy = "no"
-    server.create(replace(helper_options(PROXY), container=NEXT)).policy = "no"
-    settle(host)
-    assert server.names() == {PROXY_NAME: "running", NEXT: "exited"}
 
 
 def test_a_new_try_clears_the_mark_of_an_earlier_failure(server: Server, host: ContainerHost) -> None:

@@ -1409,8 +1409,9 @@ class Lanes:
             raise Stopped(f"Only one bot on a host may declare bridge, and {others[0]} already does. Nothing was started.")
         if not self.proxy.has_bridge_listener():
             raise RefreshWaiting(
-                "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
-                "starts it again; that briefly interrupts every lane on the host. Nothing was started.",
+                "The host's proxy has no port 8787 for bridge callers yet. The nightly proxy update opens it. To have it sooner, "
+                "remove the launchplane-proxy container so Launchplane starts it again; that briefly interrupts every lane on "
+                "the host. Nothing was started.",
                 HOST_OPERATOR,
             )
 

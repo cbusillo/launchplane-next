@@ -4,7 +4,7 @@ from contextlib import closing
 
 # noinspection PyPackageRequirements
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
@@ -161,7 +161,8 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     except InventoryUnavailable as failure:
         problem = " ".join([str(failure), certificates.problem or "Needs an agent."])
         return Card("", "Stuck", "just now", certificates.expiry, problem, certificates.issuer_expiry)
-    return summarize_host(snapshot, certificates.problem, certificates.expiry, certificates.issuer_expiry)
+    card = summarize_host(snapshot, certificates.problem, certificates.expiry, certificates.issuer_expiry)
+    return card if can_read_host(env) else replace(card, proxy="")
 
 
 def certificate_warning(env: api.Environment, row: HostRecord) -> str:

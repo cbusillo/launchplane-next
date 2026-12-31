@@ -1,17 +1,20 @@
+import os
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
 from odoo.tests import TransactionCase
 
-from launchplane.proxy_swap import FAILED, NEXT, Answers, SwapFailed
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.proxy_swap import FAILED, WENT_BACK, Answers, SwapFailed
 
-from .. import proxy_updates
+from .. import placement, proxy_updates
 from ..decisions import Decision, Question
-from ..hosts import Host
+from ..hosts import Host, HostRecord
 from ..proxy_updates import YES, Server
 from ..requests import records
 
@@ -95,6 +98,25 @@ class TestProxyUpdates(TransactionCase):
         servers = [self._server(name, live=False) for name in ("test-one", "test-two")]
         self.assertEqual(self._look(*servers), ["test-one", "test-two"])
 
+    def test_a_live_site_without_a_server_of_its_own_makes_the_default_one_live(self) -> None:
+        people = {"client_id": self.env.user["partner_id"].id, "responsible_id": self.env.ref("base.user_admin").id}
+        with TemporaryDirectory() as root, patch.dict(os.environ, {"LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS": root}):
+            for name in ("default-one", "other-one"):
+                prepared = Path(root) / "hosts" / name
+                prepared.mkdir(parents=True)
+                (prepared / "address").write_text(f"tcp://{name}.test:2376")
+                (prepared / "current").symlink_to("fixture")
+            default, other = (records(self.env, HostRecord).create([{"name": name}]) for name in ("default-one", "other-one"))
+        host = Mock(list_marked=Mock(return_value=[]))
+        with patch.object(placement, "default_host_record", return_value=default):
+            for name, live in ((CONTROL_PRODUCT, False), ("unassigned-site", True)):
+                product = self.env["launchplane.product"].search([("name", "=", name)]) or self.env["launchplane.product"].create(
+                    [{"name": name, **people}]
+                )
+                self.env["launchplane.lane.registration"].create([{"product_id": product.id, "name": "production"}])
+                self.assertIs(placement.host_is_live(self.env, default, host), live, name)
+                self.assertFalse(placement.host_is_live(self.env, other, host))
+
     def _turn(self, _product: str, _lane: str) -> AbstractContextManager[object]:
         return nullcontext(self.turn)
 
@@ -125,7 +147,7 @@ class TestProxyUpdates(TransactionCase):
     def test_the_message_is_sent_until_it_arrives_and_then_only_once(self) -> None:
         target = Host(7, "live-one", "tcp://192.0.2.1:2396", Path("/none"))
         failed = Mock()
-        failed.name = NEXT
+        failed.name = WENT_BACK
 
         def rename(name: str) -> None:
             failed.name = name

@@ -25,12 +25,12 @@ from launchplane.proxy_swap import (
     FAILED,
     SwapFailed,
     failed_proxy,
+    is_current,
     proxy_version,
     read_answers,
     replace_proxy,
     runs_as,
     settle,
-    stays_off,
     wanted_proxy,
 )
 from launchplane.record import Gate, RecordError
@@ -74,7 +74,7 @@ def read_server(env: api.Environment, target: Host, host: ContainerHost) -> Serv
             target,
             host,
             live=host_is_live(env, records(env, HostRecord).browse([target.id] if target.id else []), host),
-            current=runs_as(running, wanted) and not stays_off(running),
+            current=is_current(running),
             since=datetime.fromisoformat(running.attrs["State"]["StartedAt"]),
             carries_sites=bool(TraefikProxy(host).read_folder()),
             failed=failed if failed is not None and runs_as(failed, wanted) else None,
