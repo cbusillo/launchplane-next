@@ -161,6 +161,8 @@ class TestBillingEmails(BillingCase):
 
     def test_a_statement_goes_out_from_send_statement(self) -> None:
         composer: Any = self.env["mail.compose.message"].with_context(**self.invoice.action_send_statement()["context"])  # pyright: ignore[reportUnknownMemberType]
+        with TestCase.assertRaisesRegex(self, UserError, "Attach the statement"):
+            composer.create([{"body": "Your statement"}]).action_send_mail()
         composer.create([{"body": "Your statement", "attachment_ids": [Command.set(self._pdf())]}]).action_send_mail()
         (message,) = self._work()
         self.assertEqual([name for part in message.walk() if (name := part.get_filename())], ["January statement.pdf"])

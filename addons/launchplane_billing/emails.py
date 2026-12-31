@@ -237,6 +237,8 @@ class Composer(models.TransientModel):
         if self["model"] in BILLING_PAPERS:
             papers = self.env[self["model"]].browse(composer._evaluate_res_ids())
             sends = "paper" if context_of(self).get("mark_so_as_sent") else context_of(self).get("billing_sends")
+            if sends == "statement" and not self["attachment_ids"]:
+                raise UserError("Attach the statement first, then press Send.")
             drafts = [paper.id for paper in papers if paper["state"] == "draft"]
             composer = composer.with_context(billing_sends=sends, billing_drafts=drafts)
         odoo: Any = super(Composer, composer)
