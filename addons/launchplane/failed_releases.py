@@ -127,7 +127,9 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
         if own := unfinished_own_update(env):
             link = urljoin(origin, product_form_path(env, own["product_id"].id)) if origin else ""
             own.failure_notified = post_notice(webhook, "Launchplane", Outcome.STUCK, link=link, message=OWN_UPDATE)
-            return
+            if own.failure_notified:
+                return
+            _logger.warning("Could not deliver the notice about Launchplane's own update. Housekeeping will retry.")
         failures = unreported_failures(env)
         checks = latest_public_checks(env, failures["product_id"].ids)
         for row in failures:

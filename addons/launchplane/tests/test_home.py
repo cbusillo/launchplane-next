@@ -1195,12 +1195,13 @@ class TestHome(TransactionCase):
         row = as_itself.create(
             {"product": product.name, "product_id": product.id, "lane": "production", "work": "moving", "build": "fixture"}
         )
+        other = self._product("Other fixture")
         posted: list[str] = []
 
         def deliver(*_args: object, message: str, link: str) -> bool:
             posted.append(message)
             self.assertIn("/odoo/", link)
-            return len(posted) > 1
+            return posted.count(failed_releases.OWN_UPDATE) > 1 or message != failed_releases.OWN_UPDATE
 
         with (
             patch.object(failed_releases, "read_alert_webhook", return_value="fixture-sender"),
@@ -1218,9 +1219,12 @@ class TestHome(TransactionCase):
                 self._checking_tick(now)
             self.assertFalse(posted, "The earlier version serves, it goes on by itself, or it has ended.")
             row.write(waits)
+            long_ago = now.replace(tzinfo=None) - timedelta(hours=1)
+            self._move(other, stands="failed", ended_at=long_ago, release_verdict=Verdict.NONE)
             for _tick in range(4):
                 self._checking_tick(now)
-        self.assertEqual(posted, [failed_releases.OWN_UPDATE] * 2, "It tries again until Discord takes it, and then stops.")
+        late = f"{other.display_name}'s release failed. {failed_releases.UNKNOWN}"
+        self.assertEqual(posted, [failed_releases.OWN_UPDATE, late, failed_releases.OWN_UPDATE], "It holds up no other message.")
 
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")
