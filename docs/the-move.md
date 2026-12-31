@@ -230,8 +230,9 @@ once the Client is happy. The next release can roll back to the build taken over
 ### Keep a second production name
 
 Set `production_alias` in the product description to one lowercase DNS name,
-for example `"production_alias": "staff.example.net"`. Keep the public URL
-as the address Launchplane checks. Point the alias proxy at the production
+for example `"production_alias": "staff.example.net"`. On a Live site
+Launchplane checks both names once they are saved, so a name that doesn't answer
+yet shows Down until the release that adds it. Point the alias proxy at the production
 server's own address on 443, preserving the incoming Host and WebSocket
 upgrades. Register the exact sign-in callback on that name. Change both names together in a release review.
 A rollback or settings change keeps the serving names. An older Launchplane cannot

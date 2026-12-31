@@ -124,7 +124,7 @@ def public_target(product: Product, registered: Collection[str]) -> Target | Non
     description = product_description(product["description"])
     if "production" in registered and (description.single_instance or product.name == CONTROL_PRODUCT):
         return None
-    return Target(product.public_address, description.health_path)
+    return Target(product.public_address, description.health_path, second_name=description.production_alias)
 
 
 def public_targets(env: api.Environment) -> dict[int, Target]:
@@ -163,7 +163,7 @@ def production_targets(env: api.Environment, public: dict[int, Target] | None = 
         host_id = host.ids[0] if host else 0
         number = lane["product_id"].id
         site = targets.get(number) or Target(f"host:{host_id}", "production")
-        targets[number] = ManagedTarget(site.address, site.health_path, host_id)
+        targets[number] = ManagedTarget(site.address, site.health_path, host_id, second_name=site.second_name)
     return targets
 
 
@@ -430,6 +430,9 @@ def deliver_production_notice(
     reason = ""
     title = ""
     if result.outcome is Outcome.DOWN:
+        second_name = product_description(product["description"]).production_alias
+        if second_name and result.reason.startswith(f"{second_name}: "):
+            reason = f"{result.reason}."
         if isinstance(result, ManagedCheck):
             title = live_release_title(env, number, result.generation)
     elif result.outcome is Outcome.STUCK and result.reason == HOST_UNREAD:
