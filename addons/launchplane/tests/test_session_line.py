@@ -449,6 +449,23 @@ class TestTypedAnswers(SessionLineCase):
         self._answers()
         self.assertIsNone(self._next())
 
+    def test_a_pressed_answer_counts_even_when_the_session_cannot_be_told(self) -> None:
+        def presses(name: str) -> None:
+            question = self._asks("Paint it?")
+            with self.subTest(name), TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                records(self.env, Question).with_user(self.director).browse(question).action_choose(0)
+                self.assertEqual(self._answers_to(question), ["Yes"])
+
+        self._begins("first", capabilities=[])
+        presses("a session that takes no messages")
+        self._hears("session_end")
+        presses("a session that ended")
+        chat = self.env.registry["discuss.channel"]
+        with patch.object(chat, "_hand_to_session", side_effect=UserError("No.")), self.assertLogs(session_line.__name__):
+            presses("a chat that refuses it")
+        self.line.unlink()
+        presses("a chat that was switched off")
+
     def test_a_question_never_gets_the_number_of_a_decision_on_github_or_of_an_earlier_question(self) -> None:
         first = self._asks("Paint it?")
         records(self.env, Question).init()
