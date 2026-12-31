@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
-from smtplib import SMTPResponseException
+from smtplib import SMTPRecipientsRefused, SMTPResponseException
 from threading import Event
 from typing import Any, Final, cast
 from uuid import uuid4
@@ -51,6 +51,7 @@ class BillingEmail(models.Model):
     subject = fields.Char(required=True, readonly=True)
     body = fields.Html("Email", readonly=True, sanitize=False)
     file_ids = fields.Many2many(related="message_id.attachment_ids", string="Files")
+    is_paper = fields.Boolean(readonly=True)
     was_draft = fields.Boolean(readonly=True)
     stands = fields.Selection(
         [
@@ -86,23 +87,31 @@ class BillingEmail(models.Model):
             told = {"type": "danger", "title": f"{title}: {self['subject']}", "message": problem, "sticky": True}
             self["create_uid"]._bus_send("simple_notification", told)
 
+    @api.private
+    def stop(self, problem: str, may_be_out: bool) -> None:
+        if may_be_out:
+            self._end("unsure", f"An earlier try may have gone out. {problem}")
+        else:
+            self["started_at"] = False
+            self._end("refused", problem)
+
     def action_try_again(self) -> None:
         self.ensure_one()
         self._paper().sudo(False).check_access("write")
         row = self.sudo()
         if row["stands"] not in ("refused", "unsure"):
             raise UserError("This email is not waiting for another try.")
-        if row["stands"] == "unsure" and not row.is_known():
+        if not row.is_known():
             raise UserError(TOO_LATE)
         if row["was_draft"] and row["order_id"]["state"] == "draft":
             row["order_id"]["state"] = "sent"
         row.write(
             {
-                "stands": "waiting",
+                "stands": "copy" if is_test_copy() else "waiting",
                 "problem": False,
                 "tries": 0,
                 "next_try_at": False,
-                "key": row["key"] if row.is_known() else str(uuid4()),
+                "key": row["key"] if row["started_at"] else str(uuid4()),
             }
         )
 
@@ -139,13 +148,14 @@ class PaperWithEmails(models.AbstractModel):
             self._email_to_client(message)
         return told
 
-    # A statement goes out as a message with a file, written on the paper itself.
+    # A statement goes out as a message with a PDF, written on the paper itself. Any other reply stays here.
     def _is_statement(self, message: models.BaseModel) -> bool:
         asked: Any = http.request
         user: Any = self.env.user
-        by_hand = asked and asked.httprequest.path == "/mail/message/post"
+        by_hand = context_of(self).get("billing_written_by_hand") or (asked and asked.httprequest.path == "/mail/message/post")
+        has_pdf = "application/pdf" in message["attachment_ids"].mapped("mimetype")
         external = message["message_type"] == "comment" and not message["is_internal"] and not message["subtype_id"]["internal"]
-        return bool(by_hand and external and message["attachment_ids"] and user.has_groups(BILLING_ROLES))
+        return bool(by_hand and external and has_pdf and user.has_groups(BILLING_ROLES))
 
     def _email_to_client(self, message: models.BaseModel) -> None:
         contact = self["partner_id"]
@@ -166,6 +176,7 @@ class PaperWithEmails(models.AbstractModel):
                     "sender": self.env.company["email_formatted"],
                     "subject": message["subject"] or f"{self.env.company['name']}: {name}",
                     "body": pages._render("launchplane_billing.paper_email", shown),
+                    "is_paper": bool(context_of(self).get("billing_sent_by_hand")),
                     "was_draft": self.ids[0] in context_of(self).get("billing_drafts", ()),
                     "stands": "copy" if is_test_copy() else "waiting",
                 }
@@ -212,7 +223,8 @@ class Composer(models.TransientModel):
         if self["model"] in BILLING_PAPERS:
             papers = self.env[self["model"]].browse(composer._evaluate_res_ids())
             drafts = [paper.id for paper in papers if paper["state"] == "draft"]
-            composer = composer.with_context(billing_sent_by_hand=True, billing_drafts=drafts)
+            is_paper = bool(context_of(self).get("mark_so_as_sent"))
+            composer = composer.with_context(billing_sent_by_hand=is_paper, billing_written_by_hand=True, billing_drafts=drafts)
         odoo: Any = super(Composer, composer)
         return odoo.action_send_mail()
 
@@ -246,6 +258,8 @@ class SendInvoices(models.AbstractModel):
 
 def refusal(error: BaseException | None) -> str:
     while error:
+        if isinstance(error, SMTPRecipientsRefused):
+            return "Resend refused the Client's address."
         if isinstance(error, SMTPResponseException) and error.smtp_code >= 500:
             said = error.smtp_error.decode(errors="replace") if isinstance(error.smtp_error, bytes) else str(error.smtp_error)
             return f"Resend refused it: {said[:200]}"
@@ -262,23 +276,23 @@ def email_in(cursor: Any, number: int) -> Any:  # noqa: ANN401 Odoo's own cursor
 def send_one(registry: Registry, number: int, key: str) -> None:
     with registry.cursor() as cursor:
         row = email_in(cursor, number).exists()
-        cut_off = row["stands"] == "sending"
         if not row or row["stands"] not in ("waiting", "sending"):
             return
-        now = right_now()
-        if cut_off and not row.is_known():
+        may_be_out = bool(row["started_at"])
+        if not row.is_known():
             row._end("unsure", TOO_LATE)
             return
         if row["tries"] >= MOST_TRIES:
             row._end("unsure", NO_ANSWER)
             return
-        if not key:
-            row._end("refused", "Launchplane has no key for sending billing emails.")
+        paper = row._paper()
+        problem = "" if key else "Launchplane has no key for sending billing emails."
+        if client_address(paper["partner_id"]) != row["address"] or paper["state"] not in ("sent", "sale", "posted"):
+            problem = "The Client can't open this paper now. Check it, then send it again."
+        if problem:
+            row.stop(problem, may_be_out)
             return
-        if client_address(row._paper()["partner_id"]) != row["address"] or row._paper()["state"] == "cancel":
-            row._end("refused", "The paper changed after you pressed Send. Send it again.")
-            return
-        row.write({"stands": "sending", "tries": row["tries"] + 1, "started_at": row["started_at"] or now})
+        row.write({"stands": "sending", "tries": row["tries"] + 1, "started_at": row["started_at"] or right_now()})
     with registry.cursor() as cursor:
         row = email_in(cursor, number)
         files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
@@ -289,17 +303,16 @@ def send_one(registry: Registry, number: int, key: str) -> None:
         except Exception as error:  # noqa: BLE001
             _logger.warning("Could not send billing email %s (%s).", number, type(error).__name__)
             problem = refusal(error)
-            if problem and cut_off:
-                row._end("unsure", f"An earlier try was cut off, so this may have gone out. {problem}")
-            elif problem:
-                row._end("refused", problem)
+            if problem:
+                row.stop(problem, may_be_out)
             elif row["tries"] >= MOST_TRIES:
                 row._end("unsure", NO_ANSWER)
             else:
                 row.write({"stands": "waiting", "next_try_at": right_now() + BETWEEN_TRIES})
             return
         row.write({"stands": "sent", "problem": False, "sent_at": right_now()})
-        row["invoice_id"].write({"is_move_sent": True})
+        if row["is_paper"]:
+            row["invoice_id"].write({"is_move_sent": True})
 
 
 def send_billing_emails(registry: Registry, stopped: Event) -> None:

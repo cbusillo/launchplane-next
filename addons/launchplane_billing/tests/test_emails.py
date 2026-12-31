@@ -1,7 +1,8 @@
 import os
+from base64 import b64decode
 from datetime import timedelta
 from pathlib import Path
-from smtplib import SMTPDataError
+from smtplib import SMTPDataError, SMTPRecipientsRefused
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Any
@@ -17,6 +18,8 @@ from launchplane.instance import SITE_LANE_VARIABLE
 
 from .. import emails
 from .cases import BillingCase
+
+PICTURE = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 
 
 class TestBillingEmails(BillingCase):
@@ -87,6 +90,33 @@ class TestBillingEmails(BillingCase):
         with TestCase.assertRaisesRegex(self, UserError, "Ask the Client"):
             self.invoice.action_try_email_again()
 
+    def test_a_try_that_waited_more_than_a_day_never_sends_again(self) -> None:
+        self._email_button(self.invoice)
+        self._work(problem=ConnectionError("fixture"))
+        self.invoice.launchplane_email_id.sudo().write({"next_try_at": False, "started_at": emails.right_now() - timedelta(days=2)})
+        self.assertEqual((self._work(), self.invoice.launchplane_email_stands), ([], "unsure"))
+
+    def test_a_refusal_after_an_unanswered_try_never_says_not_sent(self) -> None:
+        self._email_button(self.invoice)
+        self._work(problem=ConnectionError("fixture"))
+        self._later()
+        self._work(problem=SMTPRecipientsRefused({"billing-first@example.test": (550, b"No")}))
+        self.assertEqual(self.invoice.launchplane_email_stands, "unsure")
+        self.assertIn("refused the Client's address", self.invoice.launchplane_email_problem)
+
+    def test_a_paper_the_client_can_no_longer_open_is_not_sent(self) -> None:
+        self._email_button(self.invoice)
+        self.invoice.button_draft()
+        self.assertEqual((self._work(), self.invoice.launchplane_email_stands), ([], "refused"))
+
+    def test_trying_again_on_a_copy_only_shows_the_email(self) -> None:
+        self._email_button(self.invoice)
+        self._work(key="")
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "preview"}):
+            self.invoice.action_try_email_again()
+        self.env.invalidate_all()
+        self.assertEqual(self.invoice.launchplane_email_stands, "copy")
+
     def test_it_gives_up_after_a_few_tries(self) -> None:
         self._email_button(self.invoice)
         for _try in range(emails.MOST_TRIES):
@@ -133,7 +163,8 @@ class TestBillingEmails(BillingCase):
         file = {"name": "January statement.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": self.invoice.id}
         statement = self.env["ir.attachment"].create([file])
         said = {"thread_model": "account.move", "thread_id": self.invoice.id}
-        for files, goes in (([], 0), (statement.ids, 1)):
+        picture = self.env["ir.attachment"].create([file | {"name": "screen.png", "raw": PICTURE}])
+        for files, goes in (([], 0), (picture.ids, 0), (statement.ids, 1)):
             words = {
                 "body": "Your statement",
                 "message_type": "comment",
@@ -143,6 +174,12 @@ class TestBillingEmails(BillingCase):
             self.assertNotIn("error", self._call("/mail/message/post", said | {"post_data": words}))
             self.env.invalidate_all()
             self.assertEqual(len(self._work()), goes)
+        self.assertFalse(self.invoice.is_move_sent, "Only the statement went out.")
+
+    def test_a_reply_from_the_large_message_window_is_not_emailed(self) -> None:
+        reply = {"model": "account.move", "res_ids": str(self.invoice.ids), "composition_mode": "comment", "body": "A reply"}
+        self.env["mail.compose.message"].create([reply]).action_send_mail()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
     def test_a_paper_goes_only_to_its_own_client(self) -> None:
         agreement = self.papers["first"]["agreement"]
