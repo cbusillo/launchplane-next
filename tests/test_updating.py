@@ -307,11 +307,11 @@ class Crash(BaseException):
     pass
 
 
-# A new attempt doesn't know that the last one gave up. It may go forward only while nobody could have written anything:
-# the site was never open, and what it switches to holds all that the old version's server holds.
+# A new attempt doesn't know that the last one gave up. Whatever the old version's server could have saved by then must be
+# in the copy that goes live, also what a scheduled job wrote before the site opened.
 @pytest.mark.parametrize("part", ["create_data_set_network", "create_database"])
 @pytest.mark.parametrize("crash_at", range(8))
-def test_after_a_crash_on_the_way_back_no_update_goes_live_without_todays_data(
+def test_after_a_crash_on_the_way_back_the_site_keeps_everything_written(
     monkeypatch: pytest.MonkeyPatch, part: str, crash_at: int
 ) -> None:
     old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
@@ -319,37 +319,42 @@ def test_after_a_crash_on_the_way_back_no_update_goes_live_without_todays_data(
     mount_release_overlays(monkeypatch, proxy)
     monkeypatch.setattr(act.time, "sleep", Mock())
     host, address = proxy.host, web_address_of(old.product, old.lane)
+    [original] = host.data_sets
     make, take = getattr(host, part), lanes.take_behind_back_soon
     refused = Mock(side_effect=ContainerHostRefused("No room."))
     monkeypatch.setattr(host, part, refused)
-    taken: list[steps.Action] = []
+    way_back: list[steps.Action] = []
+    saved = {original: 0}
 
-    def crash(web_address: str, action: steps.Action, witness: Witness, *, with_logs: bool = False) -> steps.Event:
-        if refused.call_count == 3:
-            if len(taken) == crash_at:
+    def take_and_save(web_address: str, action: steps.Action, witness: Witness, *, with_logs: bool = False) -> steps.Event:
+        if refused.call_count == 3 and getattr(host, part) is refused:
+            if len(way_back) == crash_at:
                 raise Crash
-            taken.append(action)
-        return take(web_address, action, witness, with_logs=with_logs)
+            way_back.append(action)
+        used = None
+        if isinstance(action, steps.OverlayStep) and action.operation == "merge":
+            used = action.source if action.source != original else action.destination
+        elif isinstance(action, steps.Switch):
+            used = host.instances[action.container].data_set
+        assert used is None or saved[used] == saved[original], "The site goes on without something the old version saved."
+        event = take(web_address, action, witness, with_logs=with_logs)
+        if isinstance(action, steps.CloneDataSet):
+            saved[action.destination] = saved[action.source]
+        if any(server.state is InstanceState.RUNNING for server in host.data_sets[original].databases):
+            saved[original] += 1
+        return event
 
     target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
     writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
-    monkeypatch.setattr(lanes, "take_behind_back_soon", crash)
+    monkeypatch.setattr(lanes, "take_behind_back_soon", take_and_save)
     with pytest.raises(Crash) if crash_at < 7 else nullcontext():
         lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
-    opening = any(isinstance(action, steps.EditRoute) for action in taken)
-    restarted = any(isinstance(action, steps.StartDatabase) for action in taken)
     if crash_at == 7:
         assert proxy.loaded_to(address) == web, "The way back has no more steps than these."
         return
     monkeypatch.setattr(host, part, make)
-    again = Mock(side_effect=take)
-    monkeypatch.setattr(lanes, "take_behind_back_soon", again)
     result = lanes.move_with_backup(target, GENERATION, 2, first(), backup=(1, Mock()), writes=writes)
-    if result.outcome is Outcome.SWITCHED:
-        copied_again = any(isinstance(call.args[1], steps.CloneDataSet) for call in again.call_args_list)
-        assert not opening and (copied_again or not restarted)
-    else:
-        assert (result.outcome, proxy.loaded_to(address)) == (Outcome.NOT_UPDATED, web)
+    assert result.outcome is Outcome.SWITCHED or proxy.loaded_to(address) == web
 
 
 @pytest.mark.parametrize("whose", ["the version that was serving", "another update", "a switched update"])
