@@ -1804,9 +1804,7 @@ class ContainerHost:
             elif restore.snapshot.facts.lane == "production":
                 if guest is None:
                     raise ContainerHostRefused("The restore needs the production LXC's existing PBS connection.")
-                shared: dict[str, str] = {}
-                if sharing is not None and restore.snapshot.facts.files:
-                    shared = storage.share_saved_files(sharing, restore.data_set, f"{restore.product}/{restore.lane}")
+                shared = self.share_saved_files(restore, sharing) if sharing and restore.snapshot.facts.files else {}
                 with guest.restore_data(restore.snapshot) as archive:
                     storage.restore(restore.snapshot, restore.lane, restore.data_set, archive, shared)
             else:
@@ -1818,6 +1816,15 @@ class ContainerHost:
         except Exception:
             self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
             raise
+
+    # Sharing only saves room. The backup holds every file, so a saved copy that cannot be used must not stop its replacement.
+    def share_saved_files(self, restore: RestoreDataSet, source: str) -> dict[str, str]:
+        storage = self.lane_storage()
+        try:
+            return storage.share_saved_files(source, restore.data_set, f"{restore.product}/{restore.lane}")
+        except ContainerHostRefused:
+            storage.prepare_restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
+            return {}
 
     @staticmethod
     def check_restore_source(restore: RestoreDataSet, has_legacy_stream: bool) -> None:

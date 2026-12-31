@@ -280,7 +280,7 @@ class Storage:
             found = SHARED_FILES.validate_json(self.overlay("restore-share", source, name, owner))
         except ValidationError:
             reason = "The storage did not list the saved files a restore can share."
-            raise ContainerHostError(reason) from None
+            raise ContainerHostRefused(reason) from None
         return {path: access for access, paths in found.items() for path in paths}
 
     def restore(

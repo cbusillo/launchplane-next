@@ -547,7 +547,7 @@ def check_file_contents(destination: Path, expected: Iterable[tuple[str, tuple[s
         entries = {str(path.relative_to(destination)): path for path in file_entries(destination)}
         for name, content in expected:
             path = entries.pop(name, None)
-            if path is None or (content[0] != "shared" and file_content(path) != content):
+            if path is None or file_content(path) != content:
                 raise CopyError(mismatch)
         if entries:
             raise CopyError(mismatch)

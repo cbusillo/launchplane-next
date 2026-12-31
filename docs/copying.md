@@ -54,7 +54,7 @@ The prior trials measured overlay setup, refusals, merge-back and restores on in
 
 Launchplane selects the newest PBS archive of the serving production build and data set, except one the backup server found damaged. Restoring and checking it in testing is its check. It restores that data-set directory into private staging on the testing host using the production host's scoped token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
-Testing and its previews share one base. A refresh of an Odoo site first makes a copy-on-write copy of the files the serving Testing saved for previews, and keeps those whose bytes still match their names. It then reads the whole backup, compares each of those files with it and writes only the files that are new or different. A file production no longer has is removed. The first refresh on a server has nothing to share and writes everything. Testing serves its own data until the switch, and a refresh that stops part way can be asked for again.
+Testing and its previews share one base. A refresh of an Odoo site first makes a copy-on-write copy of the files the serving Testing saved for previews, and keeps those whose bytes still match their names. It then reads the whole backup, compares each of those files with it and writes only the files that are new or different, or larger than 64 MB. A file production no longer has is removed. The first refresh on a server has nothing to share and writes everything, and so does one whose saved copy can't be read. Testing serves its own data until the switch, and a refresh that stops part way can be asked for again.
 
 The time is mostly the reading of the backup, so it depends on the link to the backup server and not on how much changed. Files share disk space only where the server's storage allows it, as ZFS on prox-main does. On other storage the copy is a full one.
 
@@ -62,7 +62,7 @@ ZFS counts each copy in full against a dataset's quota, although shared files ta
 
 A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
 
-Before scrubbing, Launchplane compares the restored database and any filestore files with the bytes in the archive. A shared file is compared as the archive is read, and the others once they are written. It also checks both directories when saving a preview source and when making a copy from it.
+Before scrubbing, Launchplane compares the restored database and any filestore files with the bytes in the archive. It also checks both directories when saving a preview source and when making a copy from it.
 
 ## Standalone copies
 

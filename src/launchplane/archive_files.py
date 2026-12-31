@@ -1,6 +1,7 @@
 import hashlib
 import io
 import stat
+import sys
 import tarfile
 from collections.abc import Buffer, Iterable, Iterator, Mapping
 from pathlib import PurePosixPath
@@ -20,10 +21,6 @@ def read_tar(reader: BinaryIO) -> tarfile.TarFile:
     return tarfile.open(  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
         fileobj=reader, mode="r|", bufsize=BLOCK_SIZE, stream=True
     )
-
-
-def end_of(member: tarfile.TarInfo) -> int:
-    return member.offset_data + -(-member.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
 
 
 class ArchiveFiles(io.RawIOBase):
@@ -52,18 +49,17 @@ class ArchiveFiles(io.RawIOBase):
         view[:size], self.unread = self.unread[:size], self.unread[size:]
         return size
 
-    def take(self, end: int) -> bytes:
-        size = end - self.position
-        taken = bytes(self.pending[:size])
-        del self.pending[:size]
+    def drop(self, end: int) -> None:
+        del self.pending[: end - self.position]
         self.position = end
-        return taken
 
     def forward(self, end: int) -> Iterator[bytes]:
         if self.skipped_to > self.position:
-            self.take(self.skipped_to)
+            self.drop(self.skipped_to)
+        end = min(end, self.position + len(self.pending))
         if end > self.position:
-            yield self.take(end)
+            yield bytes(self.pending[: end - self.position])
+            self.drop(end)
 
     def stream(self) -> Iterator[bytes]:
         try:
@@ -74,18 +70,17 @@ class ArchiveFiles(io.RawIOBase):
         except tarfile.TarError as error:
             reason = "The backed-up data set has an unreadable tar entry."
             raise GuestArchiveDamaged(reason) from error
-        yield from self.forward(self.position + len(self.pending))
+        yield from self.forward(sys.maxsize)
         yield from self.chunks
 
     def is_shared(self, name: str, member: tarfile.TarInfo) -> bool:
         access = f"{member.uid}:{member.gid}:{stat.S_IMODE(member.mode):o}"
         return member.size <= LARGEST_SHARED and self.shared.get(name) == access
 
-    def compare_shared(self, name: str, member: tarfile.TarInfo, content: bytes) -> None:
-        same = hashlib.sha1(content, usedforsecurity=False).hexdigest() == PurePosixPath(name).name
-        self.contents[name] = ("shared" if same else "file", hashlib.sha256(content).hexdigest())
-        if same:
-            self.skipped_to = end_of(member)
+    def compare_shared(self, name: str, content: bytes, end: int) -> None:
+        self.contents[name] = ("file", hashlib.sha256(content).hexdigest())
+        if hashlib.sha1(content, usedforsecurity=False).hexdigest() == PurePosixPath(name).name:
+            self.skipped_to = end
 
     def read_member(self, archive: tarfile.TarFile, member: tarfile.TarInfo) -> Iterator[bytes]:
         path = PurePosixPath(member.name)
@@ -98,13 +93,13 @@ class ArchiveFiles(io.RawIOBase):
                 raise GuestArchiveDamaged(reason)
             with content:
                 if self.is_shared(name, member):
-                    self.compare_shared(name, member, content.read())
+                    self.compare_shared(name, content.read(), archive.offset)
                     return
-                digest, read = hashlib.sha256(), member.offset_data
+                digest = hashlib.sha256()
                 while block := content.read(BLOCK_SIZE):
-                    digest.update(block)
-                    read += len(block)
-                    yield from self.forward(read)
+                    if in_data_set:
+                        digest.update(block)
+                    yield from self.forward(archive.offset)
             if in_data_set:
                 self.contents[name] = ("file", digest.hexdigest())
         elif in_data_set and member.issym():
@@ -115,4 +110,4 @@ class ArchiveFiles(io.RawIOBase):
             if linked is None:
                 reason = "The copy could not check a hard link to a file outside the restored data set or missing from the archive."
                 raise ContainerHostRefused(reason)
-            self.contents[name] = ("file" if linked[0] == "shared" else linked[0], linked[1])
+            self.contents[name] = linked

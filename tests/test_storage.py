@@ -392,17 +392,69 @@ def test_a_refresh_cut_off_halfway_can_be_started_again(
     assert files_under(Path(executor.root) / "target" / "plain") == files_under(live)
 
 
-def test_a_shared_file_lost_before_the_restore_finishes_stops_it(
-    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path]
+@pytest.mark.parametrize("fault", ["missing", "damaged"])
+def test_a_shared_file_changed_before_the_restore_finishes_stops_it(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path], fault: str
 ) -> None:
     live, _ = live_and_saved
-    lost = store_file(live, b"unchanged " * 60_000)
+    changed = store_file(live, b"unchanged " * 60_000)
     incoming = Path(copy_storage.root) / "target" / "incoming" / "plain"
-    executor = receiving(copy_storage, monkeypatch, lambda _: (incoming / lost).unlink())
+    executor = receiving(copy_storage, monkeypatch, lambda _: break_copy(incoming / changed, fault))
     executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
     shared = executor.share_saved_files("serving", "target", "shop/testing")
-    with pytest.raises(ContainerHostRefused, match="missing"):
+    with pytest.raises(ContainerHostRefused, match="missing or has different bytes"):
         executor.restore(PRODUCTION, "testing", "target", iter([archive_of(live)]), shared)
+
+
+def test_a_saved_copy_that_cannot_be_used_never_stops_the_refresh() -> None:
+    storage = MagicMock()
+    storage.share_saved_files.side_effect = ContainerHostRefused("The saved files could not be read.")
+    host = ContainerHost(MagicMock(), "scratch")
+    host.storage = storage
+    restore = RestoreDataSet(PRODUCTION, "shop", "testing", "target", GENERATION, scrub_odoo_files=True)
+    assert host.share_saved_files(restore, "serving") == {}
+    storage.prepare_restore.assert_called_once_with(PRODUCTION, "testing", "target", GENERATION)
+
+
+@pytest.mark.parametrize("layout", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])
+@pytest.mark.parametrize("chunk", [1, 512, 5_000, 1_000_000])
+def test_leaving_out_shared_files_keeps_every_other_entry_whole(layout: int, chunk: int) -> None:
+    whole, expected = io.BytesIO(), io.BytesIO()
+    shared: dict[str, str] = {}
+    with (
+        tarfile.open(fileobj=whole, mode="w", format=layout) as archive,
+        tarfile.open(fileobj=expected, mode="w", format=layout) as kept,
+    ):
+        for number in range(12):
+            content = b"%d" % number * (number * 300)
+            name = hashlib.sha1(content, usedforsecurity=False).hexdigest()
+            path = f"files/filestore/{'long-name-' * 12}/{name[:2]}/{name}"
+            member = tarfile.TarInfo(f"plain/{path}")
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+            if number % 3:
+                shared[path] = "0:0:644"
+            else:
+                kept.addfile(member, io.BytesIO(content))
+    raw = whole.getvalue()
+    sent = b"".join(ArchiveFiles((raw[at : at + chunk] for at in range(0, len(raw), chunk)), shared).stream())
+    assert sent.rstrip(b"\0") == expected.getvalue().rstrip(b"\0")
+
+
+def test_a_sparse_file_does_not_move_the_files_after_it() -> None:
+    content = b"shared bytes"
+    path = f"files/filestore/odoo/00/{hashlib.sha1(content, usedforsecurity=False).hexdigest()}"
+    sparse = tarfile.TarInfo("plain/database/relation")
+    sparse.size = 3
+    sparse.pax_headers = {"GNU.sparse.map": "1048576,3", "GNU.sparse.size": "2097152"}
+    kept, shared = io.BytesIO(), tarfile.TarInfo(f"plain/{path}")
+    with tarfile.open(fileobj=kept, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        archive.addfile(sparse, io.BytesIO(b"row"))
+        end = archive.offset
+        shared.size = len(content)
+        archive.addfile(shared, io.BytesIO(content))
+    sent = b"".join(ArchiveFiles([kept.getvalue()], {path: "0:0:644"}).stream())
+    assert sent.rstrip(b"\0") == kept.getvalue()[:end].rstrip(b"\0")
 
 
 def test_a_file_production_reads_with_other_access_is_written_again(tmp_path: Path) -> None:
