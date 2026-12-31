@@ -1,3 +1,4 @@
+from ast import literal_eval
 from datetime import date
 from smtplib import SMTPDataError
 from threading import Event
@@ -82,6 +83,27 @@ class TestMonthlyInvoices(BillingCase):
         february = self._next(january)
         self.assertEqual((february.invoice_line_ids.product_id, february.invoice_line_ids.price_unit), (products[0], 110))
         self.assertTrue(february.message_ids.filtered_domain([("body", "ilike", "Not carried over: New page")]))
+
+    def test_the_report_adds_up_weeks_and_what_was_given_away(self) -> None:
+        care = self.env["product.product"].create([{"name": "Weekly care", "type": "service", "uom_id": self.env.ref(WEEKS).id}])
+        line = {"product_id": care.id, "price_unit": 1000}
+        action: Any = self.env.ref("launchplane_billing.weeks_billed")
+        report: Any = self.env["account.invoice.report"]
+
+        def added_up() -> tuple[float, float, float]:
+            self.env.flush_all()
+            domain = [*literal_eval(action.domain), ("product_id", "=", care.id)]
+            return report._read_group(domain, [], ["quantity:sum", "price_subtotal:sum", "launchplane_given_away:sum"])[0]
+
+        for discount, given in ((0, 0), (25, 1000), (100, 5000)):
+            invoice = self._invoice()
+            invoice.write({"invoice_line_ids": [Command.clear(), Command.create(line | {"quantity": 4, "discount": discount})]})
+            invoice.auto_post = "no"
+            invoice.action_post()
+            self.assertEqual(added_up()[2], given)
+        self.assertEqual(added_up(), (12, 7000, 5000))
+        invoice._reverse_moves([{"invoice_date": date(2027, 2, 1)}]).action_post()
+        self.assertEqual(added_up(), (8, 7000, 1000))
 
     def test_the_client_reads_each_week_on_the_paper(self) -> None:
         january = self._invoice()

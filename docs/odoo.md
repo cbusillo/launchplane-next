@@ -292,6 +292,8 @@ The worker sends within about a minute. The paper then says **Sent** and when, o
 
 From the draft's invoice date, Odoo's clock reminds the Director to send that month's invoice and statement, until the invoice is sent or cancelled. A draft can be confirmed from that date, and nothing confirms it by itself. **Cancel** skips the month and makes the next draft. To end the series, set **Repeat** to **No**.
 
+**What a year adds up to.** **Invoicing > Reporting > Weeks billed** shows the weeks, the amount and what discounts gave away, by Client and product. It counts confirmed invoices whose product has the unit **Week(s)**. A credit note takes its weeks back.
+
 **Where to put things.** Send a statement as a PDF with **Send statement** on an invoice. A Client doesn't see a file attached without a message or in an internal note. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them.
 
 ## Known and not fixed

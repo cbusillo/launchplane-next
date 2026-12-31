@@ -14,4 +14,12 @@
             <div t-if="line.launchplane_weeks" t-field="line.launchplane_weeks" class="text-muted small"/>
         </xpath>
     </template>
+    <record id="weeks_billed" model="ir.actions.act_window">
+        <field name="name">Weeks billed</field>
+        <field name="res_model">account.invoice.report</field>
+        <field name="view_mode">pivot,graph</field>
+        <field name="domain" eval="str([('product_uom_id', '=', ref('uom_weeks')), ('move_type', 'in', ('out_invoice', 'out_refund')), ('state', '=', 'posted')])"/>
+        <field name="context">{'pivot_measures': ['quantity', 'price_subtotal', 'launchplane_given_away'], 'pivot_row_groupby': ['partner_id', 'product_id'], 'pivot_column_groupby': ['invoice_date:year']}</field>
+    </record>
+    <menuitem id="menu_weeks_billed" parent="account.account_reports_management_menu" action="weeks_billed" sequence="1"/>
 </odoo>
