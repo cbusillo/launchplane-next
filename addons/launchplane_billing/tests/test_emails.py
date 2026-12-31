@@ -12,6 +12,7 @@ from unittest.mock import patch
 from odoo.addons.launchplane import client_email
 from odoo.addons.launchplane.tests.test_client_bar import ClientBarCase
 from odoo.exceptions import UserError
+from odoo.fields import Command
 from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -179,6 +180,25 @@ class TestBillingEmails(BillingCase):
     def test_a_reply_from_the_large_message_window_is_not_emailed(self) -> None:
         reply = {"model": "account.move", "res_ids": str(self.invoice.ids), "composition_mode": "comment", "body": "A reply"}
         self.env["mail.compose.message"].create([reply]).action_send_mail()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertFalse(self.env[emails.EMAIL].search_count([]))
+
+    def test_a_statement_never_sends_a_draft_agreement(self) -> None:
+        draft = self.papers["first"]["agreement"].copy()
+        file = {"name": "January statement.pdf", "raw": b"%PDF-1.4", "res_model": "sale.order", "res_id": draft.id}
+        statement = self.env["ir.attachment"].create([file])
+        said = {"model": "sale.order", "res_ids": str(draft.ids), "composition_mode": "comment", "body": "Your statement"}
+        said |= {"attachment_ids": [Command.set(statement.ids)]}
+        self.env["mail.compose.message"].create([said]).action_send_mail()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertEqual((self._work(), draft.launchplane_email_stands), ([], "refused"))
+        draft.action_try_email_again()
+        self.assertEqual((self._work(), draft.state), ([], "draft"))
+
+    def test_a_file_on_a_vendor_bill_is_not_emailed(self) -> None:
+        bill: Any = self.env["account.move"].create([{"move_type": "in_invoice", "partner_id": self.invoice.partner_id.id}])
+        file = {"name": "Bill.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": bill.id}
+        files = self.env["ir.attachment"].create([file])
+        said = {"message_type": "comment", "subtype_xmlid": "mail.mt_comment", "attachment_ids": files.ids}
+        bill.with_context(billing_written_by_hand=True).message_post(body="For the books", **said)
         self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
     def test_a_paper_goes_only_to_its_own_client(self) -> None:

@@ -150,6 +150,8 @@ class PaperWithEmails(models.AbstractModel):
 
     # A statement goes out as a message with a PDF, written on the paper itself. Any other reply stays here.
     def _is_statement(self, message: models.BaseModel) -> bool:
+        if "move_type" in self and self["move_type"] not in ("out_invoice", "out_refund"):
+            return False
         asked: Any = http.request
         user: Any = self.env.user
         by_hand = context_of(self).get("billing_written_by_hand") or (asked and asked.httprequest.path == "/mail/message/post")
@@ -222,8 +224,8 @@ class Composer(models.TransientModel):
         composer: Any = self
         if self["model"] in BILLING_PAPERS:
             papers = self.env[self["model"]].browse(composer._evaluate_res_ids())
-            drafts = [paper.id for paper in papers if paper["state"] == "draft"]
             is_paper = bool(context_of(self).get("mark_so_as_sent"))
+            drafts = [paper.id for paper in papers if is_paper and paper["state"] == "draft"]
             composer = composer.with_context(billing_sent_by_hand=is_paper, billing_written_by_hand=True, billing_drafts=drafts)
         odoo: Any = super(Composer, composer)
         return odoo.action_send_mail()
