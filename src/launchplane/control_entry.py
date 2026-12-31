@@ -6,6 +6,7 @@ import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from os import EX_TEMPFAIL
 from pathlib import Path
 from socket import gethostname
@@ -22,13 +23,25 @@ from launchplane.control_move import ControlBackupState, ControlResult
 from launchplane.control_release import PRODUCT, TESTING_COPIES, save_control_file
 from launchplane.control_roles import ControlRoles
 from launchplane.control_source import SERVING_FILE, ControlSource, control_backup
-from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, attempting
 from launchplane.down_alert import Door
 from launchplane.guest_backup import GuestBackup
 from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, new_generation, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.odoo import SERVER
-from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
+from launchplane.proxy import PROXY, PROXY_NAME, ProxyError, TraefikProxy
+from launchplane.proxy_swap import (
+    FAILED,
+    WENT_BACK,
+    Answers,
+    SwapFailed,
+    failed_proxy,
+    is_current,
+    replace_proxy,
+    runs_as,
+    settle,
+    wanted_proxy,
+)
 from launchplane.record import RELEASE_HELD
 from launchplane.secret_boundary import cleaned
 from launchplane.steps import MoveResult, Outcome
@@ -259,6 +272,7 @@ def resume(control: InstalledControl) -> int:
     pending = PendingControlMove(STATE, control.clean)
     handoff = pending.handoff
     control.host.connect_guest_backup = backup_binding
+    fetch_own_proxy(control.host)
     lanes = Lanes(control.host, control.proxy, lambda _product: handoff.description, control_door=control.door)
     cancelled = False
 
@@ -307,11 +321,20 @@ def resume(control: InstalledControl) -> int:
 def record_result(control: InstalledControl, generation: str, result: ControlResult, verdict: Verdict) -> dict[str, JsonValue]:
     try:
         serving = control.serving()
-        return control.request(
+        went_back = control.host.find_container(WENT_BACK)
+        value = control.request(
             serving.container,
             "finish",
-            {"generation": generation, "result": TypeAdapter(ControlResult).dump_python(result, mode="json"), "verdict": verdict},
+            {
+                "generation": generation,
+                "result": TypeAdapter(ControlResult).dump_python(result, mode="json"),
+                "verdict": verdict,
+                "proxy_went_back": went_back is not None,
+            },
         )
+        if went_back is not None:
+            went_back.rename(FAILED)
+        return value
     except ContainerHostRefused as error:
         raise Waiting(str(error)) from error
 
@@ -366,7 +389,44 @@ def control_guest() -> ContainerHost:
     return ContainerHost(client, DOCKER_SOCKET, storage_root=str(DATA))
 
 
+def read_own_answers(proxy: TraefikProxy) -> Answers:
+    seen = proxy.read()
+    if not seen.runs:
+        reason = "The proxy is not running."
+        raise ProxyError(reason)
+    serving = seen.sends_visitors_to().get(ADDRESS)
+    works = serving is not None and proxy.why_control_health_fails(ADDRESS, serving) is None
+    own = frozenset({ADDRESS})
+    return Answers(seen.loaded, own, frozenset()) if works else Answers(seen.loaded, frozenset(), own)
+
+
+# The running build brings its own proxy, so each one arrives with the update after the build that made it. One that did
+# not work is not tried again until there is another.
+def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
+    try:
+        with attempting("Reading the proxy", host.address):
+            running, failed = host.client.containers.get(PROXY_NAME), failed_proxy(host)
+            wanted = wanted_proxy(running)
+        if is_current(running) or (failed is not None and runs_as(failed, wanted)) or not host.images.has_image(wanted.image):
+            return
+        before = read_own_answers(proxy)
+        if not before.bad:
+            replace_proxy(host, before, partial(read_own_answers, proxy))
+    except SwapFailed as failure:
+        sys.stderr.write(f"The proxy update went back: {cleaned(str(failure), host.secrets_seen())}\n")
+    except (ContainerHostError, ProxyError) as error:
+        sys.stderr.write(f"The proxy could not be updated this time: {cleaned(str(error), host.secrets_seen())}\n")
+
+
+def fetch_own_proxy(host: ContainerHost) -> None:
+    # The site is still open here, so a slow download keeps nobody waiting. Without the image the old proxy stays.
+    with suppress(ContainerHostError):
+        host.images.ensure(PROXY.image)
+
+
 def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:
+    if resuming:
+        settle(host)
     proxy = host.find_container(PROXY_NAME)
     if proxy is None:
         reason = "Adopt the control site on its private loopback route before releasing it."
@@ -378,7 +438,7 @@ def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledContro
     loopback_proxy(host, private)
     settings = TypeAdapter(dict[str, JsonValue]).validate_json((DEPLOYMENT / "private/production-sign-in.json").read_bytes())
     hostname = str(settings["web_base_url"]).removeprefix("https://")
-    return InstalledControl(host, private, ControlDoor(DEPLOYMENT, hostname))
+    return InstalledControl(host, private, ControlDoor(DEPLOYMENT, hostname, update_proxy=partial(update_own_proxy, host, private)))
 
 
 def main() -> None:

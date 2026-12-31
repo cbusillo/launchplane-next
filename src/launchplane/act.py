@@ -1143,7 +1143,7 @@ class Lanes:
                 requested_rollback=requested_rollback,
                 judged_work=Work.END_MAINTENANCE if placed_data else None,
             )
-            self.finish_control_barrier(write_barrier, result, original_instance)
+            self.finish_control_barrier(target, write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, None if source_stays_closed else deferred)
         return result
 
@@ -1316,8 +1316,9 @@ class Lanes:
             raise BarrierUnproven("The switched control database could not be identified.")
         return steps.OpenControlDatabase(data.databases[0].container)
 
-    @staticmethod
-    def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
+    def finish_control_barrier(
+        self, target: LaneBuild, barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None
+    ) -> None:
         if barrier is None:
             return
         if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED and barrier.receipt() is not None:
@@ -1335,6 +1336,10 @@ class Lanes:
                 barrier.host.prove_control_roles(result.container_receiving_visitors, earlier=earlier)
             except ContainerHostError as error:
                 raise RefreshWaiting(str(error), "Control administrator") from error
+        if not returned and self.control_door is not None and self.control_door.update_proxy is not None:
+            self.control_door.update_proxy()
+            # The door is proven closed through one exact proxy, and that may be another one now.
+            barrier = self.control_barrier(target, barrier.generation, backed=True) or barrier
         barrier.open_door(returned=returned)
 
     @contextmanager

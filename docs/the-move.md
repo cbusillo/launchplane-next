@@ -201,7 +201,7 @@ A server that can't be reached is caught up on a later night. **Hosts** shows th
 
 A proxy that another one passes visitors to keeps its local port and its shared network. If the server or Launchplane stops halfway, the old proxy serves again and the update is tried another time. If only the connection between them breaks in the second between stopping one and starting the other, the sites there stay away until it is back.
 
-Launchplane isn't connected to its own server, so this doesn't update the proxy there.
+Launchplane isn't connected to its own server. There, Launchplane's own update replaces the proxy, just before it opens the door again, so people see Back soon and nothing else. The version that is already running does it and brings its own proxy, so that server's proxy is always one Launchplane update behind. If the new one doesn't work, the old one comes back, the update still finishes and Discord gets a message.
 
 ### Shut the old tool out
 

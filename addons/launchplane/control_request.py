@@ -23,6 +23,8 @@ from .requests import SELF_RELEASE, MoveRequest, records
 from .reviews import review_lock
 from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests, try_lane_turn
 
+PROXY_WENT_BACK = "proxy_went_back"
+
 
 class ControlRequest(NamedTuple):
     number: int
@@ -138,6 +140,8 @@ def finish_control_request(
     generation: str,
     result: ControlResult,
     verdict: Verdict,
+    *,
+    proxy_went_back: bool = False,
 ) -> int | None:
     move, archive = result.move, result.archive
     row = control_request(env, generation)
@@ -146,6 +150,8 @@ def finish_control_request(
         reason = "The control move does not match the original release request."
         raise Refused(reason)
     answer = move.model_dump(mode="json")
+    if proxy_went_back:
+        answer[PROXY_WENT_BACK] = True
     switched = move.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED)
     if (switched and verdict is not Verdict.COMMITTED) or (verdict is Verdict.COMMITTED and archive is None):
         reason = "The control move needs its confirmed switch and checked outside backup."
@@ -230,6 +236,7 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
     if action == "finish":
         result = TypeAdapter(ControlResult).validate_python(data["result"])
         verdict = TypeAdapter(Verdict).validate_python(data["verdict"])
-        return {"request": finish_control_request(store, env, generation, result, verdict)}
+        went_back = data.get(PROXY_WENT_BACK) is True
+        return {"request": finish_control_request(store, env, generation, result, verdict, proxy_went_back=went_back)}
     reason = "The host did not name a control release operation."
     raise Refused(reason)

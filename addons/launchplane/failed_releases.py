@@ -13,10 +13,11 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome, post_notice
 from launchplane.instance import Verdict
 from launchplane.judge import Work
-from launchplane.record import Stands
+from launchplane.record import ENDED, Stands
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import NOT_FINISHED
 
+from .control_request import PROXY_WENT_BACK
 from .controllers import product_form_path
 from .home import PublicCheck, fresh_observation, latest_public_checks, notified_outcomes, read_alert_webhook
 from .release_state import kept_the_old_version
@@ -28,6 +29,10 @@ EARLIER = "The earlier version is still running."
 LATER = "Another version has gone live since."
 JOBS_OFF = "The new version is running, but its scheduled jobs are off."
 UNKNOWN = "Launchplane can't tell which version is running."
+OWN_PROXY = (
+    "Launchplane is updated and working, but its new proxy didn't work, so the old one is back. "
+    "It stays until there is another. Needs an agent."
+)
 OWN_UPDATE = "Launchplane is updated and working, but the update couldn't finish. Needs an agent."
 
 _logger = logging.getLogger(__name__)
@@ -63,6 +68,13 @@ def unfinished_own_update(env: api.Environment) -> MoveRequest:
         ],
         limit=1,
     )
+
+
+# The update itself worked, so only its answer knows that the proxy went back.
+def own_proxy_went_back(env: api.Environment) -> MoveRequest:
+    own = [("product_id.name", "=", CONTROL_PRODUCT), ("lane", "=", "production"), ("work", "=", Work.MOVE.value)]
+    latest = records(env, MoveRequest).search([*own, ("stands", "in", ENDED)], order="id desc", limit=1)
+    return latest.filtered(lambda row: not row.failure_notified and PROXY_WENT_BACK in (row["saved_answer"] or {}))
 
 
 def stopped_at(row: MoveRequest) -> datetime:
@@ -124,9 +136,11 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
         if cursor.fetchone() != (True,):
             return
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        if own := unfinished_own_update(env):
+        unfinished = unfinished_own_update(env)
+        if own := unfinished or own_proxy_went_back(env):
+            message = OWN_UPDATE if unfinished else OWN_PROXY
             link = urljoin(origin, product_form_path(env, own["product_id"].id)) if origin else ""
-            own.failure_notified = post_notice(webhook, "Launchplane", Outcome.STUCK, link=link, message=OWN_UPDATE)
+            own.failure_notified = post_notice(webhook, "Launchplane", Outcome.STUCK, link=link, message=message)
             if own.failure_notified:
                 return
             _logger.warning("Could not deliver the notice about Launchplane's own update. Housekeeping will retry.")

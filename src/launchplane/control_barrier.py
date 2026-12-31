@@ -112,6 +112,8 @@ class ControlDoor:
     deployment: Path
     hostname: str
     port: int = 8780
+    # Runs while the door still shows Back soon and the new version is already proven. It never stops the release.
+    update_proxy: Callable[[], None] | None = None
 
     @property
     def closed(self) -> Path:

@@ -279,6 +279,9 @@
   "production-release-self": [
     "tests/test_bed_self_release.py::test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data",
     "tests/test_bed_self_release.py::test_an_update_that_is_cut_off_ends_by_itself[cut-before-before-switch]",
-    "tests/test_bed_self_release.py::test_an_update_that_is_cut_off_ends_by_itself[cut-after-later]"
+    "tests/test_bed_self_release.py::test_an_update_that_is_cut_off_ends_by_itself[cut-after-later]",
+    "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[new-proxy]",
+    "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[cut-proxy]",
+    "tests/test_bed_self_release.py::test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works[bad-proxy]"
   ]
 }
