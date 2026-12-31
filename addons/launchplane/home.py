@@ -109,6 +109,10 @@ class PublicCheck(models.Model):
     latest = fields.Boolean()
     confirmed_outcome = fields.Char()
     notified_outcome = fields.Char()
+    # Kept beside the site's own outcome, because its visitors may never use this name.
+    second_problem = fields.Char()
+    second_since = fields.Datetime()
+    second_notified = fields.Char()
 
     _one_latest = models.UniqueIndex("(product_id) WHERE latest")
 
@@ -124,7 +128,7 @@ def public_target(product: Product, registered: Collection[str]) -> Target | Non
     description = product_description(product["description"])
     if "production" in registered and (description.single_instance or product.name == CONTROL_PRODUCT):
         return None
-    return Target(product.public_address, description.health_path)
+    return Target(product.public_address, description.health_path, second_name=description.production_alias)
 
 
 def public_targets(env: api.Environment) -> dict[int, Target]:
@@ -163,7 +167,7 @@ def production_targets(env: api.Environment, public: dict[int, Target] | None = 
         host_id = host.ids[0] if host else 0
         number = lane["product_id"].id
         site = targets.get(number) or Target(f"host:{host_id}", "production")
-        targets[number] = ManagedTarget(site.address, site.health_path, host_id)
+        targets[number] = ManagedTarget(site.address, site.health_path, host_id, second_name=site.second_name)
     return targets
 
 
@@ -238,6 +242,28 @@ def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetim
     return values
 
 
+def second_name_values(row: PublicCheck | None, target: Target, result: Result, at: datetime) -> dict[str, Any]:
+    name, second = target.second_name, result.second
+    unknown = {"second_problem": False, "second_since": False}
+    if not name or (second and second.outcome is Outcome.HEALTHY):
+        return unknown | {"second_notified": False}
+    if result.outcome is not Outcome.HEALTHY or second is None or second.outcome is Outcome.STUCK:
+        return unknown
+    failing = bool(row and row.observed and at - row.observed <= CHECK_FRESHNESS and second_problem_of(row, name))
+    return {"second_problem": f"{name}: {second.reason}"} | ({} if failing else {"second_since": at})
+
+
+def second_problem_of(row: PublicCheck, name: str) -> str:
+    problem = str(row.second_problem or "")
+    return problem if problem.startswith(f"{name}: ") else ""
+
+
+def second_name_problem(row: PublicCheck | None, target: Target | None, now: datetime) -> str:
+    if not row or not target or not target.second_name or not same_target(row, target) or row.outcome != Outcome.HEALTHY:
+        return ""
+    return second_problem_of(row, target.second_name) if row.observed and fresh_observation(row.observed, now) else ""
+
+
 def save_public_checks(
     env: api.Environment, targets: Mapping[int, Target], results: Mapping[int, Result], previous_sweep: datetime | None = None
 ) -> dict[int, timedelta]:
@@ -287,6 +313,7 @@ def save_public_checks(
         ):
             downtime[number] = at - since
         latest_values = values | alert_values(row if same or isinstance(target, ManagedTarget) else None, result, gap, at)
+        latest_values |= second_name_values(row, target, result, at)
         if row:
             row.write(latest_values)
         else:
@@ -451,6 +478,19 @@ def deliver_production_notice(
     return post_notice(webhook, product.display_name, result.outcome, link=urljoin(origin, path) if origin else "", message=message)
 
 
+def second_notice_due(row: PublicCheck, target: Target) -> bool:
+    failed_before = row.second_since and row.observed and row.second_since < row.observed
+    told = row.second_notified == target.second_name
+    return bool(failed_before and not told and second_name_problem(row, target, datetime.now(UTC)))
+
+
+def deliver_second_notice(row: PublicCheck, target: Target, webhook: str, origin: str) -> bool:
+    product = row["product_id"]
+    message = f"{product.display_name}'s other address, {target.second_name}, isn't working. The site is up."
+    link = urljoin(origin, f"{HOME}?product={product.id}") if origin else ""
+    return post_notice(webhook, product.display_name, Outcome.DOWN, link=link, message=message)
+
+
 def send_public_notices(
     registry: Registry, results: Mapping[int, Result], stopped: Event, downtime: Mapping[int, timedelta] | None = None
 ) -> None:
@@ -470,6 +510,12 @@ def send_public_notices(
                 isinstance(result, ManagedCheck) and datetime.now(UTC) - result.at >= CHECK_FRESHNESS
             ):
                 continue
+            if second_notice_due(row, target):
+                if deliver_second_notice(row, target, webhook, origin):
+                    row.second_notified = target.second_name
+                    cursor.commit()
+                else:
+                    _logger.warning("Could not deliver the second address notice for product %s. The next check will retry.", number)
             notified = notified_outcomes(row)
             if not notice_due(row, result, notified):
                 continue
@@ -494,6 +540,7 @@ def record_production_checks(
 
 
 def combined_check(managed: ManagedCheck, public: Result | None) -> ManagedCheck:
+    managed = replace(managed, second=public.second if public else None)
     if managed.outcome == Outcome.DOWN or (managed.outcome == Outcome.STUCK and not check_unread(managed.reason)):
         return managed
     if not public or not fresh_observation(public.at, datetime.now(UTC)):

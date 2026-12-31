@@ -2,7 +2,6 @@ import base64
 import io
 import os
 import re
-import sys
 import zipfile
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
@@ -430,19 +429,6 @@ def public_reader(*, base_url: str | None = None) -> GitHub[Any]:
     )
 
 
-def print_production_build() -> None:
-    repository, image, commit = sys.argv[1:]
-    try:
-        with public_reader() as client:
-            build = main_build(client, Publisher(repository, ".github/workflows/ci.yml", image), commit)
-    except BuildNotPublished as error:
-        sys.stderr.write(f"No verified production image for {commit}. {error}\n")
-        return
-    except (GitHubException, GitHostError) as error:
-        raise SystemExit(f"Could not verify the production build of {commit}: {error}") from None
-    sys.stdout.write(f"{build.run} {build.attempt} {build.image}\n")
-
-
 @dataclass(frozen=True)
 class PublicationTarget:
     repository_id: int
@@ -547,10 +533,6 @@ class EventSource:
         return None
 
 
-if __name__ == "__main__":
-    print_production_build()
-
-
 class RepositoryIdentity(BaseModel):
     repository: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")
     repository_id: int = Field(gt=0)
@@ -566,6 +548,10 @@ class NoMergeKey(MergeRefused):
 
 
 class ChangedCandidate(MergeRefused):
+    pass
+
+
+class MovedBase(ChangedCandidate):
     pass
 
 
@@ -822,7 +808,7 @@ class MergeHost:
         branch_path = f"{self.path}/branches/{target}"
         branch = self.read(branch_path)
         if branch["commit"]["sha"] != base:
-            raise ChangedCandidate("The default branch moved. Read the current change before merging.")
+            raise MovedBase("The default branch moved. Read the current change before merging.")
         if branch["protected"] is not True:
             raise MergeRefused(STRICT_PROTECTION)
         classic = branch["protection"]["enabled"]
@@ -1106,7 +1092,7 @@ class MergeHost:
         if latest.head != change.head:
             raise ChangedCandidate("Changed head. Prepare the current candidate before merging.")
         if latest.base != change.base:
-            raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
+            raise MovedBase("The default branch moved. Prepare the current candidate before merging.")
         if latest.candidate != change.candidate:
             raise ChangedCandidate("The tested candidate changed. Prepare the current candidate before merging.")
         if latest.state != "open" or latest.merged:

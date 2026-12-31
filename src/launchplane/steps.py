@@ -406,6 +406,8 @@ class StartBackgroundService:
     use: DataSetUse | None
     command: tuple[str, ...]
     generation: str | None = None
+    # Whether the site stays open with its jobs off when this fails.
+    production_jobs: bool = False
 
 
 @dataclass(frozen=True)

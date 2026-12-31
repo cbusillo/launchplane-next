@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import socket
@@ -768,6 +769,79 @@ class TestHome(TransactionCase):
                 self.assertEqual(sweep(401), Outcome.HEALTHY)
                 self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.HEALTHY])
 
+    def test_a_broken_second_name_sends_one_message_and_leaves_the_site_up_before_and_after_a_move(self) -> None:
+        product = self._product("two-names")
+        product.write({"public_address": "https://shop.example.com", "description": {"production_alias": "side.example.com"}})
+        number, host = product.ids[0], self._external_host()
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        broken: list[str] = []
+        no_connection: list[str] = []
+        server = Outcome.HEALTHY
+
+        def visit(url: str, *, allow_redirects: bool) -> MagicMock:
+            self.assertFalse(allow_redirects)
+            if url in no_connection:
+                raise OSError(errno.EMFILE, "Too many open files")
+            page = MagicMock()
+            reply = page.__aenter__.return_value
+            reply.status, reply.headers = 204 if url == REFERENCE else 502 if url in broken else 401, {}
+            return page
+
+        def serving(*_: object) -> dict[int, home.ManagedCheck]:
+            return {number: home.ManagedCheck(server)}
+
+        def sweep(*failing: str, unread: tuple[str, ...] = ()) -> tuple[str, str]:
+            broken[:] = [f"https://{name}.example.com" for name in failing]
+            no_connection[:] = [f"https://{name}.example.com" for name in unread]
+            home.sweep_public_checks(registry, Event())
+            row = home.latest_public_checks(self.env, [number])[number]
+            target = home.production_targets(self.env)[number]
+            return str(row.outcome), home.second_name_problem(row, target, datetime.now(UTC))
+
+        problem = "side.example.com: Site returned HTTP 502"
+        message = f"{product.display_name}'s other address, side.example.com, isn't working. The site is up."
+        history = records(self.env, home.PublicCheck).sudo()
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+            patch.object(home, "read_managed_checks", side_effect=serving),
+            patch.object(ClientSession, "get", side_effect=visit),
+        ):
+            for moved in (False, True):
+                with self.subTest(moved=moved):
+                    if moved:
+                        lane = {"product_id": number, "name": "production", "host_id": host.id}
+                        records(self.env, LaneRegistration).create(lane)
+                    self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
+                    self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+                    post.assert_not_called()
+                    for _ in range(3):
+                        self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+                    self.assertEqual([call.kwargs["message"] for call in post.call_args_list], [message])
+                    self.assertFalse(history.search([("product_id", "=", number), ("outcome", "!=", Outcome.HEALTHY)]))
+                    self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
+                    post.assert_called_once()
+                    post.reset_mock()
+            for server, failing in ((Outcome.HEALTHY, "side"), (Outcome.HEALTHY, "side"), (Outcome.DOWN, "")):  # noqa: B007
+                sweep(failing)
+            server = Outcome.HEALTHY
+            sweep("side")
+            post.assert_called_once()
+            sweep("side")
+            self.assertEqual([call.kwargs["message"] for call in post.call_args_list], [message, message])
+            sweep()
+            post.reset_mock()
+            self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+            self.assertEqual(sweep(unread=("side",)), (Outcome.HEALTHY, ""))
+            self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+            post.assert_not_called()
+            for _ in range(3):
+                self.assertEqual(sweep("shop", "side"), (Outcome.DOWN, ""))
+            self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN])
+            self.assertNotIn("side.example.com", post.call_args.kwargs["message"])
+
     def test_a_lost_server_sends_one_notice_while_its_public_page_still_answers(self) -> None:
         product = self._product("lost-server")
         product.public_address = "https://example.com"
@@ -1210,6 +1284,46 @@ class TestHome(TransactionCase):
             ],
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
+
+    def test_an_own_update_that_could_not_finish_says_so_once_while_the_new_version_works(self) -> None:
+        now = datetime.now(UTC)
+        product = self._product("Own fixture")
+        product.name = failed_releases.CONTROL_PRODUCT
+        waits: dict[str, Any] = {"stands": "working", "waiting_for": "Control administrator", "release_switch_sent": True}
+        as_itself = records(self.env(context={"self_release": requests.SELF_RELEASE}), MoveRequest)
+        row = as_itself.create(
+            {"product": product.name, "product_id": product.id, "lane": "production", "work": "moving", "build": "fixture"}
+        )
+        other = self._product("Other fixture")
+        posted: list[str] = []
+
+        def deliver(*_args: object, message: str, link: str) -> bool:
+            posted.append(message)
+            self.assertIn("/odoo/", link)
+            return posted.count(failed_releases.OWN_UPDATE) > 1 or message != failed_releases.OWN_UPDATE
+
+        with (
+            patch.object(failed_releases, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "read_alert_webhook", return_value=""),
+            patch.object(failed_releases, "post_notice", side_effect=deliver),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://launchplane.example.com"}),
+        ):
+            for unlike in (
+                {"release_switch_sent": False},
+                {"waiting_for": "Launchplane"},
+                {"waiting_for": False},
+                {"stands": "done"},
+            ):
+                row.write(waits | unlike)
+                self._checking_tick(now)
+            self.assertFalse(posted, "The earlier version serves, it goes on by itself, or it has ended.")
+            row.write(waits)
+            long_ago = now.replace(tzinfo=None) - timedelta(hours=1)
+            self._move(other, stands="failed", ended_at=long_ago, release_verdict=Verdict.NONE)
+            for _tick in range(4):
+                self._checking_tick(now)
+        late = f"{other.display_name}'s release failed. {failed_releases.UNKNOWN}"
+        self.assertEqual(posted, [failed_releases.OWN_UPDATE, late, failed_releases.OWN_UPDATE], "It holds up no other message.")
 
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")
