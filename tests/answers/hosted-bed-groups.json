@@ -128,6 +128,7 @@
     "tests/test_bed_data_set.py::test_retiring_a_lane_keeps_its_data_set_until_it_is_named",
     "tests/test_bed_data_set.py::test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again[the data set exists]",
     "tests/test_bed_data_set.py::test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again[its database runs]",
+    "tests/test_bed_maintenance.py::test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_before_its_web_part_stops",
     "tests/test_bed_maintenance.py::test_a_plain_site_lane_goes_into_maintenance_and_out_and_asking_again_changes_nothing",
     "tests/test_bed_maintenance.py::test_a_move_is_refused_while_the_lane_is_in_maintenance_and_retiring_it_still_works",
     "tests/test_bed_maintenance.py::test_a_part_that_crashes_is_started_again_by_docker",

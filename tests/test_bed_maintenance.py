@@ -1,6 +1,7 @@
 import sys
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -142,6 +143,64 @@ def site() -> Iterator[str]:
     yield f"{SITE_LANE}.{SITE}.test"
     status, body = retire(SITE, SITE_LANE)
     assert status == 200, body
+
+
+# It works until it is asked to stop, and then needs ten more seconds to finish and save what it was doing.
+JOB = """
+import signal, sys, time
+sys.path.insert(0, "/")
+import app
+
+def note(what):
+    with app.connect() as connection:
+        connection.execute("INSERT INTO entries (body, build) VALUES (%s, 'job')", (what,))
+
+asked = []
+signal.signal(signal.SIGTERM, lambda *_: asked.append(True))
+app.create_tables_once_the_database_answers()
+note("job began")
+while not asked:
+    time.sleep(0.1)
+note("asked to stop")
+time.sleep(10)
+note("job finished")
+"""
+
+
+def ended_at(container: str) -> tuple[str, datetime]:
+    code, at = on_scratch(f"docker inspect --format '{{{{.State.ExitCode}}}} {{{{.State.FinishedAt}}}}' {container}").split()
+    return code, datetime.fromisoformat(at)
+
+
+@pytest.fixture
+def ledger_with_a_job() -> Iterator[LaneView]:
+    retire_lane_and_its_data(LANE)
+    describe_bed_product(PRODUCT, DESCRIPTION | {"background_service": {"command": ["python", "-c", JOB]}})
+    try:
+        move(BUILD_A)
+        yield lane_view()
+        retire_lane_and_its_data(LANE)
+    finally:
+        describe_bed_product(PRODUCT, DESCRIPTION)
+
+
+def test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_before_its_web_part_stops(
+    ledger_with_a_job: LaneView,
+) -> None:
+    wait_for(lambda: rows_read() == ["job began"], seconds=30)
+    [web], [job] = ledger_with_a_job.instances, ledger_with_a_job.background_services
+
+    status, body = begin()
+    assert (status, body["outcome"]) == (200, "in maintenance"), body
+
+    web_ended, job_ended, database_ended = (
+        ended_at(name) for name in (web["container"], job["container"], database_of(ledger_with_a_job.data_sets[0]))
+    )
+    # It ended by itself and was not killed. A job may call its own site, so the web part and the database outlive it.
+    assert job_ended[0] == "0"
+    assert job_ended[1] < web_ended[1] < database_ended[1]
+    assert end()[0] == 200
+    assert rows_read()[:3] == ["job began", "asked to stop", "job finished"]
 
 
 @pytest.mark.isolated_bed
