@@ -21,7 +21,7 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 | `database.testing` | For a website that isn't Odoo: the `clean` and `check` commands that let Testing use [a copy of its live data](#clean-a-copy-of-live-data). |
 | `production_settings` | For a website that isn't Odoo: the environment variables its web part gets, each naming [its private file](../README.md#move-production-settings). |
 | `production_destinations` | For a website that isn't Odoo: each private file that leads to an outside service, with [the check that confirms it](../README.md#move-production-settings). |
-| `background_service` | The `command` that runs the product's background service, from the same build as its web part. For a website that isn't Odoo, its own `production_settings` name what this part gets. Leave it out for a product with none. |
+| `background_service` | The `command` that runs the product's background service, from the same build as its web part. For a website that isn't Odoo, its own `production_settings` name what this part gets. Leave it out for a product with none. [Testing and previews start it too](#work-that-must-run-only-on-the-live-site). |
 
 The web part and the background service reach their database through libpq's own variables: `PGHOST=database`, `PGPORT=5432`, `PGDATABASE=app`, `PGUSER` and `PGPASSWORD`. The login is the instance's own: see [logins](#logins).
 
@@ -32,6 +32,18 @@ A website that isn't Odoo has to apply its own database changes when it starts. 
 The check gives the site 20 s to answer `health_path` steadily and serve its front page. A database change that keeps the site from answering for longer is refused.
 
 Going back starts the earlier version on a copy of today's data. Launchplane refuses if `health_path` or the front page fails its check. It checks no other page. If both hide a database error, going back can succeed while other pages fail. Make `health_path` fail when the site can't read the tables it needs.
+
+## Work that must run only on the live site
+
+Every lane starts the background service, previews included. The command decides what to do there:
+
+- Do work for real people, such as billing, only when `PLATFORM_INSTANCE` is `prod`. Anywhere else, stay running and do nothing. A website's Testing and previews have no way out to the internet either. A Prelaunch site is `prod` too.
+- Save in the database when a scheduled job last ran, and read it at every start. A release, a rollback and a restart each start the command again, so counting from the start would run a job twice or late.
+- Finish the current run on `SIGTERM`. After 30 seconds Docker ends it.
+
+Only one runs at a time. It never runs on the copy a release checks. The new one starts after the public address answers from the new version.
+
+It can't call the web part by a fixed name, because each release makes a new container. A website whose job is a web request can serve its own copy of the site inside the background service, on `127.0.0.1`.
 
 ## Clean a copy of live data
 
@@ -155,9 +167,9 @@ Launchplane compares mounts with the expected mounts for the product, including 
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
-| `background service failed` | 422 | Only where the move switched nothing: the lane already served the build, and its background service did not stay up 3 s. `error` has why and its last log lines. The background service is left as it is, since the instance it belongs to serves. Asking again retires it and starts it again. |
+| `background service failed` | 422 | The lane serves the build, and its background service did not start or stay up 3 s. `error` has why. On production see below. Elsewhere this is only for a move that switched nothing. The background service is left as it is, and asking again retires it and starts it again. |
 
-If the background service fails after the switch, the request ends `failed`. Read `error` for the reason and the cleaned log lines. The old instance stays. A new move can deploy a corrected build on the serving data.
+If the background service fails after the switch on production, the request ends `failed` with this outcome. The site stays open on the new version, and a part that stopped is removed. Choose **Try again** on the site's page after repair, or release another version. On Testing or a preview the old instance stays. Read `error` for the reason and the cleaned log lines. A new move can deploy a corrected build on the serving data.
 
 The other outcomes are those of [the move](the-move.md). `data_set` in the answer is the data set of the instance receiving visitors. After an interruption the request is taken up again, reads the host and goes on from what is there.
 
@@ -192,6 +204,7 @@ One judgement is made of a lane from one reading of it, what the product's descr
 | `parts` | For each container of the lane, its standing: `good`, `wrong`, `on purpose` or `could not be read`. It is the worst of what was found about that container. With nothing found it is good, or on purpose when it is stopped in a lane in maintenance. |
 | `in_maintenance` | The web address serves the back-soon page and the old site's writers have stopped. See [maintenance](maintenance.md). |
 | `in_maintenance_since` | When the route was written. This is `null` until maintenance is confirmed. |
+| `back_soon_since` | When the route was put on the back soon page, also while parts of the lane still run. |
 | `problems`, `release_under_way`, `left_unfinished` | The sentences of the findings shown as `conflicting`, `wrong` or `could not be read`, as `under way`, and as `left unfinished`. |
 | `unfit` | What is wrong with the instance receiving visitors, its data set, its background service or its route. A version is ready to release only when Testing has none. |
 

@@ -203,6 +203,18 @@ class TestSessionLine(SessionLineCase):
             self._hears("turn_complete", assistant_message="Anything")
         self.assertEqual([text for _, text in self._shown()], [LEFT_OUT, UNCHECKED])
 
+    def test_a_finished_answer_never_rings_and_another_chat_still_does(self) -> None:
+        devices: Any = self.env["mail.push.device"]
+        devices.get_web_push_vapid_public_key()
+        devices.create([{"partner_id": self.director["partner_id"].id, "endpoint": "https://alerts.example/ipad", "keys": "{}"}])
+        someone = person(self.env, "someone", "base.group_user")
+        with patch("odoo.addons.mail.models.mail_thread.push_to_end_point") as ring:
+            self._hears("turn_complete", assistant_message="All done.")
+            self.assertEqual(ring.call_count, 0)
+            chats: Any = self.env["discuss.channel"].with_user(someone)
+            chats._get_or_create_chat([self.director["partner_id"].id]).message_post(body="Hello", message_type="comment")
+            self.assertEqual(ring.call_count, 1)
+
     def test_other_chats_are_left_alone(self) -> None:
         other: Any = self.env["discuss.channel"].create([{"name": "Other", "channel_type": "group"}])
         other.message_post(body="", message_type="comment", attachments=[("a.txt", b"a")])

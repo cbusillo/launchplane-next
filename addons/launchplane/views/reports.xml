@@ -24,7 +24,7 @@
                         <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"
                                decoration-danger="not site_unread and site_now == 'Not answering'"/>
                         <field name="site_check" groups="base.group_system" widget="badge" invisible="not site_check or site_now"
-                               decoration-success="not site_unread and site_check and 'Up ·' in site_check"
+                               decoration-success="not site_unread and site_check and 'Up' in site_check"
                                decoration-danger="not site_unread and site_check and 'Down ·' in site_check"
                                decoration-warning="not site_unread and site_check and 'stopped' in site_check"/>
                         <field name="site_unread" groups="base.group_system" invisible="not site_unread" class="text-muted" role="status"/>
@@ -33,6 +33,7 @@
                         <field name="site_director" invisible="1"/>
                         <div invisible="not public_address"><field name="public_address" widget="url" class="w-auto"/></div>
                         <div invisible="not site_alias">Also <field name="site_alias" widget="url" class="w-auto"/></div>
+                        <field name="site_alias_problem" class="d-block text-warning-emphasis" invisible="not site_alias_problem"/>
                     </div>
                     <div groups="base.group_system" class="d-flex align-items-center gap-2 mb-2" role="status" invisible="not site_hold">
                         <strong>Live site</strong><field name="site_hold" class="w-auto mb-0"/>
@@ -248,6 +249,7 @@
                         <field name="public_address" nolabel="1" colspan="2" widget="url" text="Live site" invisible="not public_address"/>
                         <field name="site_alias" nolabel="1" colspan="2" widget="url" text="Second address" groups="base.group_system" invisible="not site_alias"/>
                         <field name="testing_address" nolabel="1" colspan="2" widget="url" text="Testing" invisible="not testing_address"/>
+                        <widget name="launchplane_home_facts" part="previews" colspan="2"/>
                         <a colspan="2" href="/odoo/helpdesk-tickets">Helpdesk</a>
                     </group>
                 </group>
@@ -272,6 +274,7 @@
                 <field name="preview_address" groups="base.group_system" placeholder="https://preview.example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
+                <field name="merges_finished" groups="base.group_system" invisible="name == 'launchplane'"/>
             </group><group string="Placement" groups="base.group_system" invisible="not id">
                 <widget name="launchplane_lane_placement" colspan="2"/>
             </group><group string="Sizes" groups="base.group_system" invisible="not sizing_lines">

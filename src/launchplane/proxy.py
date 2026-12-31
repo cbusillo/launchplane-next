@@ -74,6 +74,11 @@ PREVIEW_ACCESS_LOG: Final = [
     f"--accesslog.fields.headers.names.{PROBE_HEADER}=keep",
     f"--entrypoints.{ENTRY_POINT}.observability.accessLogs=false",
 ]
+# An outside door reaches a server from a private network and writes its visitor's address last, where Odoo reads it.
+DOORS_WORD: Final = [
+    f"--entrypoints.{ENTRY_POINT}.forwardedheaders.trustedips=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+    f"--entrypoints.{ENTRY_POINT}.forwardedheaders.notappendxforwardedfor=true",
+]
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK: Final = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY: Final = HelperContainer(
@@ -83,6 +88,7 @@ PROXY: Final = HelperContainer(
         *ROUTES_FOLDER_THEN_TRAEFIK,
         f"--entrypoints.{ENTRY_POINT}.address=:{PRODUCT_HTTPS_PORT}",
         f"--entrypoints.{ENTRY_POINT}.http.tls=true",
+        *DOORS_WORD,
         f"--entrypoints.{LOOPBACK}.address=127.0.0.1:8080",
         f"--entrypoints.{BRIDGE}.address=:{BRIDGE_PORT}",
         f"--entrypoints.{BRIDGE}.observability.accessLogs=false",
@@ -91,7 +97,8 @@ PROXY: Final = HelperContainer(
         "--providers.file.watch=true",
         *PREVIEW_ACCESS_LOG,
     ],
-    ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT, BRIDGE_PORT: BRIDGE_PORT},
+    # Docker gives any IPv6 caller its own private address, so one from the internet would pass for a door.
+    ports={PRODUCT_HTTPS_PORT: ("0.0.0.0", PRODUCT_HTTPS_PORT), BRIDGE_PORT: BRIDGE_PORT},  # noqa: S104
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
     quiet_networks=[LANE_NETWORK],
     outside_network=PROXY_UPLINK,
@@ -850,15 +857,7 @@ class TraefikProxy:
     def helper(self) -> HelperContainer:
         if self.control_port is None:
             return PROXY
-        if not isinstance(self.host, ContainerHost):
-            raise ProxyError("The private control proxy must start on its own Docker host.")
-        self.host.ensure_network(PROXY_UPLINK, quiet=False)
-        try:
-            gateway = IPv4Address(self.host.client.networks.get(PROXY_UPLINK).attrs["IPAM"]["Config"][0]["Gateway"])
-        except (KeyError, TypeError, IndexError, ValueError) as error:
-            raise ProxyError("The private control proxy could not identify its local gateway.") from error
-        command = [*PROXY.command, f"--entrypoints.web.forwardedheaders.trustedips={gateway}"]
-        return replace(PROXY, command=command, ports={PRODUCT_HTTPS_PORT: ("127.0.0.1", self.control_port)})
+        return replace(PROXY, ports={PRODUCT_HTTPS_PORT: ("127.0.0.1", self.control_port)})
 
     def is_running(self) -> bool:
         return self.host.is_running(PROXY_NAME)
