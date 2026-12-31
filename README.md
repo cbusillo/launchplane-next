@@ -460,8 +460,10 @@ odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
 This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. From outside, the live site takes only a seat's own key there, and a copy only a test key.
 
 - What is typed in the terminal, and each finished answer, shows in the chat. A typed line comes from the seat and starts with "Typed in the terminal:", so the Director's name stands only on what they wrote signed in. A message from another session isn't shown.
+- A finished answer shows its Markdown: headings, lists, tables, code and links. HTML in it stays plain words, and a picture becomes a link, so it can neither run nor load anything. A link to a file on the session's computer is plain words too. The rules for questions read the answer as the session wrote it.
 - The Director answers the seat's open questions in its terminal, and it counts at once. The choice alone is enough, such as `yes`, for the question the seat asked last, when that question starts with its Q number, such as `Q2001: Should it ship?` or `Q2001: Keep a month of backups.`. It stays asked through later answers that ask nothing, messages from other sessions and scheduled checks. It ends when the seat asks anything else, in the same answer or a later one, when the session waits for something in the terminal, or when the Director writes. Otherwise the line is nothing but numbers and choices, such as `Q2001 yes` or `2001 yes, 2002 keep 14 days`. A number below 100 needs its Q, because `5 yes` may answer a point in the seat's own list.
 - The question says it was answered in the terminal and quotes the words. The chat says what was settled and which older decision that replaced, and links to **Change answer**. When one answer in a line can't count, the others still do, and the chat and that question say why. When a numbered answer comes with other words, none of the line counts, and they say that too. Nothing typed in a session that an agent started answers a question.
+- The seat's open questions stand beside the chat with their buttons. Where there is no room, a bar above the chat leads to them, and the list of chats folds away. A numbered answer written in the chat counts by the same rules as one typed in the terminal. The choice alone doesn't count there. An answer pressed on a question, here or on its page, is written into the chat in the Director's name, so the session hears it.
 - Questions in Launchplane start at 2001, so no number is also that of a decision recorded on GitHub.
 - Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
@@ -545,7 +547,7 @@ The front proxy must write the caller's address in `X-Forwarded-For`, last if th
 
 ### Look a person up
 
-A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, Discord ID or email as `who`. Write `@name` for only a GitHub name.
 
 ```sh
 curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
@@ -555,32 +557,17 @@ HTTP 200 is the only answer about a person, and its `status` says which:
 
 | `status` | What comes with it |
 | --- | --- |
-| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
-| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, email or People ID. |
+| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github`, `discord` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
+| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, Discord ID or email. |
 | `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
 
-Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. One word that is someone's nickname or ID and also in someone else's name returns both.
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or Discord ID has to be exact. One word that is someone's nickname or GitHub name and also in someone else's name returns both.
 
 The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
 
 Only the Launchplane Seat role gets an answer. That role is for the Director's own agents. A Client's agents must get a role of their own, and every other role is refused.
 
-**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**. To fill in both once for contacts that have a People ID, put a private JSON file on the control server:
-
-```json
-[{"people_id": "sam-example", "nicknames": ["Sam", "Sammy"], "github": "sam-example"}]
-```
-
-Then run this in the Odoo shell, and delete that file from the server afterward:
-
-```python
-from odoo.addons.launchplane.people_lookup import fill_contacts
-
-print(fill_contacts(env, "/private/people.json"))
-env.cr.commit()
-```
-
-It fills only what is empty, so a second run changes nothing. It never replaces what someone typed, takes a GitHub name from another contact or creates a contact. The result says what it did for each People ID. A file with any other detail in it is refused.
+**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name and Discord ID are under **External IDs**, each with a link to the profile. A Discord ID is a number of 17 to 20 digits, not the user name. Unlike a name, it never changes. To mention the person in a Discord message, write `<@ID>`.
 
 ### Known limits
 
