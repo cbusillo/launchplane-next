@@ -127,11 +127,11 @@ def test_a_look_takes_an_image_back_while_the_records_are_still_read() -> None:
     client.images.remove.assert_not_called()
 
 
-def test_a_look_never_waits_longer_than_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_look_never_waits_longer_than_its_limit_nor_counts_on_the_image(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(host_images, "LONGEST_WAIT", 0.1)
     client = MagicMock()
     with removal_under_way(client, lambda: None), ThreadPoolExecutor() as threads:
-        assert threads.submit(images_on(client).has_image, OLD).result(2)
+        assert not threads.submit(images_on(client).has_image, OLD).result(2)
 
 
 @pytest.mark.parametrize("answer", [True, OSError("The records did not answer.")])
@@ -149,15 +149,41 @@ def test_only_a_look_for_the_image_being_removed_waits() -> None:
         assert threads.submit(images_on(client).has_image, SERVING).result(2)
 
 
-def test_a_removal_that_fails_lets_the_waiting_look_go_on() -> None:
+def test_a_removal_docker_refuses_lets_the_waiting_look_go_on() -> None:
     client = MagicMock()
 
-    def no_answer() -> None:
-        lost = "no reply"
-        raise ReadTimeout(lost)
+    def refuse() -> None:
+        reason = "conflict: the image is in use"
+        raise APIError(reason)
 
     with ThreadPoolExecutor() as threads:
-        with removal_under_way(client, no_answer):
+        with removal_under_way(client, refuse):
             look = threads.submit(images_on(client).has_image, OLD)
         assert look.result(5)
+    assert not LEAVING
+
+
+def test_an_image_is_fetched_again_when_docker_did_not_say_it_is_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = MagicMock()
+    client.images.get.return_value.attrs = fetched(LONG_AGO)
+    client.images.remove.side_effect = ReadTimeout("no reply")
+    images, pull = images_on(client), MagicMock()
+    monkeypatch.setattr(images, "pull", pull)
+    with pytest.raises(ContainerHostError):
+        images.remove(OLD, lambda: False)
+    assert not images.has_image(OLD)
+    images.ensure(OLD)
+    pull.assert_called_once()
+    assert images.has_image(OLD)
+    assert not LEAVING
+
+
+def test_the_next_look_settles_an_image_docker_did_not_answer_for() -> None:
+    client = MagicMock()
+    client.images.get.return_value.attrs = fetched(LONG_AGO)
+    client.images.remove.side_effect = ReadTimeout("no reply")
+    with pytest.raises(ContainerHostError):
+        images_on(client).remove(OLD, lambda: False)
+    assert not images_on(client).remove(OLD, lambda: True)
+    assert images_on(client).has_image(OLD)
     assert not LEAVING
