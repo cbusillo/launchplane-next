@@ -871,6 +871,56 @@ class TestHome(TransactionCase):
             self.assertEqual(paused.reason, home.PAUSED_CHECK)
             self.assertFalse(home.check_unread(paused.reason))
 
+    def test_a_live_site_that_a_failing_step_keeps_on_back_soon_is_told_of(self) -> None:
+        product, now, host = self._product("stuck"), datetime.now(UTC), self._external_host()
+        closed, saved = now - timedelta(minutes=10), now.replace(tzinfo=None)
+        failing = {"error": "No room.", "waiting_since": closed.replace(tzinfo=None), "waiting_for": False}
+        move = self._move(product, stands="working")
+        # Its database server may still run, and then the lane isn't called in maintenance yet.
+        lane = MagicMock(a_move_is_at_work=True, in_maintenance=False, in_maintenance_since=closed)
+        page = MagicMock(answers=False, shows_back_soon_page=True)
+        number = product.ids[0]
+        seen = home.Observed(checks={(number, "production"): home.LaneCheck(lane, page, None, now, serving=False, paused=False)})
+
+        found: list[home.ManagedCheck] = []
+
+        def reason(*, tried: timedelta = timedelta(), open_page: bool = False, **values: object) -> str | None:
+            move.write(failing | values)
+            move["attempt_ids"].write({"ended": False})
+            self.env.flush_all()
+            began = [saved - tried, move["attempt_ids"].ids]
+            self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE id = ANY(%s)", began)  # pyright: ignore[reportUnknownMemberType]
+            self.env.invalidate_all()
+            page.shows_back_soon_page = not open_page
+            with (
+                patch.object(home, "host_connection"),
+                patch.object(home, "observe", return_value=seen),
+                patch.object(inventory, "read_inventory"),
+            ):
+                found.append(home.read_managed_checks(self.env, host.ids[0], [number])[number])
+            return found[-1].reason
+
+        self.assertEqual(reason(), home.NEEDS_AGENT)
+        records(self.env, LaneRegistration).create({"product_id": number, "name": "production", "host_id": host.id})
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            for minutes in range(5):
+                samples = {number: replace(found[-1], at=now + timedelta(minutes=minutes))}
+                home.record_production_checks(registry, home.production_targets(self.env), samples, Event())
+        self.assertEqual(post.call_count, 1, "One message, however long it lasts.")
+        self.assertIn("has been on Back soon since", post.call_args.kwargs["message"])
+        self.assertIn(home.NEEDS_AGENT, post.call_args.kwargs["message"])
+        quiet = home.WORK_UNDER_WAY
+        self.assertEqual(reason(open_page=True), quiet, "The site is open.")
+        self.assertEqual(reason(waiting_since=saved), quiet, "It only just began to fail.")
+        self.assertEqual(reason(waiting_for="Launchplane"), quiet, "A backup names who it waits for.")
+        self.assertEqual(reason(tried=timedelta(minutes=5)), quiet, "This try is a long update, not another failure.")
+
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
         bot.write(

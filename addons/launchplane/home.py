@@ -54,6 +54,7 @@ from .people import has_group, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import (
+    EXPECTED_WORK_SECONDS,
     PREVIEW,
     LaneRegistration,
     MoveRequest,
@@ -709,6 +710,15 @@ def managed_check(
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, generation)
 
 
+# A step can fail again and again with nobody named to wait for. A try that has run for a while is work, whatever failed
+# before it.
+def keeps_failing(move: MoveRequest, now: datetime) -> bool:
+    before = now - timedelta(seconds=EXPECTED_WORK_SECONDS)
+    last = move["attempt_ids"][-1:]
+    trying_again = bool(last) and (last["ended"] or last["create_date"] >= before)
+    return bool(not move.waiting_for and move.error and move.waiting_since and move.waiting_since < before and trying_again)
+
+
 def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[int]) -> dict[int, ManagedCheck]:
     host = records(env, HostRecord).browse(host_id).exists()
     snapshot = None
@@ -730,10 +740,10 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             ("product_id", "in", list(lanes)),
             ("lane", "=", "production"),
             ("stands", "=", Stands.WORKING),
-            ("waiting_for", "in", ["Director", HOST_OPERATOR]),
         ]
     )
-    for move in waiting:
+    failing = {move["product_id"].id for move in waiting if keeps_failing(move, now.replace(tzinfo=None))}
+    for move in waiting.filtered(lambda row: row.waiting_for in ("Director", HOST_OPERATOR)):
         if release_can_retry(move):
             reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
@@ -743,10 +753,11 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
-    return {
-        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now, waiting=reasons.get(number, ""))
-        for number in lanes
-    }
+    checks = {number: observed.checks.get((number, "production")) for number in lanes}
+    for number in failing - reasons.keys():
+        if (check := checks.get(number)) and check.address and check.address.shows_back_soon_page:
+            reasons[number] = NEEDS_AGENT
+    return {number: managed_check(snapshot, check, number, now, waiting=reasons.get(number, "")) for number, check in checks.items()}
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:
