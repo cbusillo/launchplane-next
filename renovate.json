@@ -24,5 +24,19 @@
       "packageNameTemplate": "https://github.com/{{{depName}}}",
       "datasourceTemplate": "git-refs"
     }
+  ],
+  "packageRules": [
+    {
+      "description": "The base image comes with the dev kit as soon as it is there, as for the tenants. The weekly window can pass without a run.",
+      "matchManagers": ["dockerfile"],
+      "matchDepNames": ["ghcr.io/cbusillo/odoo-docker"],
+      "matchUpdateTypes": ["digest"],
+      "groupName": "Odoo devkit and base images",
+      "groupSlug": "cbusillo-odoo-devkit-digest",
+      "groupSingleUpdates": true,
+      "schedule": [],
+      "updateNotScheduled": true,
+      "minimumReleaseAge": null
+    }
   ]
 }
