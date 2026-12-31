@@ -202,6 +202,11 @@ tool's records while a cleanup still asks that tool what to keep.
 
 ### Take over a plain website
 
+**A first move that copies a lot of data can send one false alarm.** An Odoo site or a website with its own database is on
+Back soon while its data is copied. If that takes longer than about 17 minutes, the Director gets "X has been on Back soon
+since T. Needs an agent.", and "X is back." once it serves again. Launchplane can't tell a long planned copy from one that
+is stuck. Tell the Director before the move, and follow the move itself.
+
 A website with its own database [moves with its data](copying.md#take-over-a-website-with-its-own-database).
 One with no database needs no copy and no pause. Its takeover is an ordinary first production
 release, made while the old site's route already serves.
