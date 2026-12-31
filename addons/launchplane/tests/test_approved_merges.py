@@ -30,12 +30,16 @@ UPDATED = "f" * 40
 BEHIND = replace(CHANGE, readiness=MergeReadiness.BEHIND)
 
 
+def same_or_default(reviewed: str, head: str, _target: str) -> object:
+    return True if head == reviewed else DEFAULT
+
+
 class TestApprovedMerges(MergeFixture):
     def setUp(self) -> None:
         super().setUp()
         self.host.checks_running.return_value = False
         self.host.was_only_updated.return_value = False
-        self.host.was_only_updated.side_effect = lambda reviewed, head, _target: True if head == reviewed else DEFAULT
+        self.host.was_only_updated.side_effect = same_or_default
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.now = {CHANGE.number: CHANGE}
         self.host.change.side_effect = self._read_change
