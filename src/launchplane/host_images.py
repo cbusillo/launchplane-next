@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from threading import Lock
+from threading import Event
 from typing import Final
 
 from docker import DockerClient
@@ -31,8 +31,9 @@ from launchplane.secret_boundary import cleaned
 PULL_SECONDS: Final = 180.0
 # A step can fetch an image before anything on record names it.
 JUST_FETCHED: Final = timedelta(hours=1)
-# A request is on record before its image is looked for. Taking turns, a removal either sees the request or is over first.
-TURNS: Final[dict[str, Lock]] = {}
+# The images being removed, by server. A request is on record before its image is looked for, and an image is named here
+# before the records are read. So a removal sees the request, or the look for that image waits for it. No other look waits.
+LEAVING: Final[dict[tuple[str, str], Event]] = {}
 
 
 class ImageUnreachable(ContainerHostRefused):
@@ -44,7 +45,6 @@ class HostImages:
         self.client = client
         self.address = address
         self.secrets = secrets
-        self.turn = TURNS.setdefault(address, Lock())
         self.registry = os.environ.get("LAUNCHPLANE_REGISTRY")
         self.login = {
             "username": os.environ.get("LAUNCHPLANE_REGISTRY_USER", ""),
@@ -54,7 +54,9 @@ class HostImages:
             secrets.note([self.login["password"]])
 
     def has_image(self, image: str) -> bool:
-        with self.turn, attempting(f"Looking up image {image}", self.address):
+        if leaving := LEAVING.get((self.address, image)):
+            leaving.wait()
+        with attempting(f"Looking up image {image}", self.address):
             try:
                 self.client.images.get(image)
             except ImageNotFound:
@@ -74,10 +76,14 @@ class HostImages:
             found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
             if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
                 return False
-            with self.turn:
+            gone = LEAVING[self.address, image] = Event()
+            try:
                 if not is_needed():
                     self.client.images.remove(image)
                     removed = True
+            finally:
+                LEAVING.pop((self.address, image), None)
+                gone.set()
         return removed
 
     def ensure(self, image: str, *, published: bool = False) -> None:

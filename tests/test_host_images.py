@@ -1,13 +1,17 @@
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from threading import Event, Thread
+from threading import Event
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from docker.errors import APIError, ImageNotFound
+from requests import ReadTimeout
 
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.host_images import HostImages
+from launchplane.host_images import LEAVING, HostImages
 
 SHOP = "registry.example/shop"
 OLD, SERVING, STOPPED = (f"{SHOP}@sha256:{letter * 64}" for letter in "abc")
@@ -73,37 +77,55 @@ def test_an_image_docker_keeps_is_a_refusal_the_caller_can_pass_over() -> None:
         images_on(client).remove(OLD, lambda: False)
 
 
-def test_a_move_never_counts_on_an_image_that_is_being_removed() -> None:
-    client = MagicMock()
+@contextmanager
+def removal_under_way(client: MagicMock, outcome: Callable[[], None]) -> Generator[None]:
     client.images.get.return_value.attrs = fetched(LONG_AGO)
-    present, removing, finish, looked = Event(), Event(), Event(), Event()
-    present.set()
+    removing, finish = Event(), Event()
 
     def remove(_image: str) -> None:
         removing.set()
         assert finish.wait(5)
-        present.clear()
+        outcome()
 
-    def look() -> None:
-        answers.append(images_on(client).has_image(OLD))
-        looked.set()
-
-    def find(_image: str) -> MagicMock:
-        if not present.is_set():
-            missing = "gone"
-            raise ImageNotFound(missing)
-        return MagicMock()
-
-    answers: list[bool] = []
     client.images.remove.side_effect = remove
-    cleanup = Thread(target=images_on(client).remove, args=(OLD, lambda: False))
-    cleanup.start()
-    assert removing.wait(5)
-    client.images.get.side_effect = find
-    move = Thread(target=look)
-    move.start()
-    assert not looked.wait(0.2)
-    finish.set()
-    move.join(5)
-    cleanup.join(5)
-    assert answers == [False]
+    with ThreadPoolExecutor() as threads:
+        cleanup = threads.submit(images_on(client).remove, OLD, lambda: False)
+        assert removing.wait(5)
+        try:
+            yield
+        finally:
+            finish.set()
+            wait([cleanup])
+
+
+def test_a_move_never_counts_on_an_image_that_is_being_removed() -> None:
+    client = MagicMock()
+
+    def disappear() -> None:
+        client.images.get.side_effect = ImageNotFound("gone")
+
+    with ThreadPoolExecutor() as threads:
+        with removal_under_way(client, disappear):
+            look = threads.submit(images_on(client).has_image, OLD)
+            assert not wait([look], timeout=0.2).done
+        assert look.result(5) is False
+
+
+def test_only_a_look_for_the_image_being_removed_waits() -> None:
+    client = MagicMock()
+    with removal_under_way(client, lambda: None), ThreadPoolExecutor() as threads:
+        assert threads.submit(images_on(client).has_image, SERVING).result(2)
+
+
+def test_a_removal_that_fails_lets_the_waiting_look_go_on() -> None:
+    client = MagicMock()
+
+    def no_answer() -> None:
+        lost = "no reply"
+        raise ReadTimeout(lost)
+
+    with ThreadPoolExecutor() as threads:
+        with removal_under_way(client, no_answer):
+            look = threads.submit(images_on(client).has_image, OLD)
+        assert look.result(5)
+    assert not LEAVING
