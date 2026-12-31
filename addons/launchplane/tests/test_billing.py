@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from odoo import fields, models
 from odoo.addons.mail.tests.common import MockEmail  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
+from odoo.exceptions import AccessError
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 SIGNATURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -111,7 +112,7 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
             own["agreement"].write({"signature": False, "state": "sent"})
             own["agreement"].flush_recordset()
 
-    def test_a_client_sees_neither_a_draft_nor_a_colleagues_papers(self) -> None:
+    def test_a_client_sees_no_draft_no_cost_and_no_colleagues_papers(self) -> None:
         company = self.env["res.partner"].create([{"name": "Shared company", "is_company": True}])
         colleague = self._client("colleague")
         (self.clients["first"]["partner_id"] | colleague["partner_id"]).write({"parent_id": company.ids[0]})
@@ -121,6 +122,10 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
         for path in (f"/my/orders/{draft.id}", f"/my/orders/{theirs['agreement'].id}", f"/my/invoices/{theirs['invoice'].id}"):
             with self.subTest(path=path):
                 self.assertEqual(urlsplit(str(self.url_open(path).url)).path, "/my")  # pyright: ignore[reportUnknownMemberType]
+        line: Any = self.papers["first"]["agreement"].order_line
+        for hidden in ("purchase_price", "margin"):
+            with TestCase.assertRaises(self, AccessError):
+                line.with_user(self.clients["first"]).read([hidden])
         draft.action_quotation_sent()
         self.env.flush_all()
         self.assertTrue(self._shows(f"/my/orders/{draft.id}", draft.name))
@@ -139,7 +144,7 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
                     files[f"/web/content/{file.id}?access_token={key}"] = (kind, file.name)
         self.env.flush_all()
         self._sign_in("first")
-        sent = {("agreement", "statement.pdf"), ("agreement", "notes.txt"), ("invoice", "statement.pdf")}
+        sent = {(kind, name) for kind in self.papers["first"] for name in ("statement.pdf", "notes.txt")}
         self.assertEqual(self._opened(files), sent)
         self._sign_in("second")
         self.assertFalse([link for link in papers if self._shows(link, "Week for first")])
@@ -216,6 +221,8 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
                 self.assertEqual((landed.status_code, urlsplit(address).path), (200, f"{page}{paper.id}"))
                 self.assertIn(paper.name, landed.text)
                 self.assertEqual(contact["user_ids"]["partner_id"], contact)
+                emailed = next(file for file in paper.message_ids.attachment_ids if paper.name.replace("/", "_") in file.name)
+                self.assertEqual(self.url_open(f"/web/content/{emailed.id}").content, bytes(emailed.raw))  # pyright: ignore[reportUnknownMemberType]
                 if kind == "agreement":
                     self.assertNotIn("error", self._sign(paper)["result"])
                     self.assertTrue(paper.signature)

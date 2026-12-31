@@ -16,6 +16,7 @@
         "external_ids",
         "launchplane_readonly",
         "sale_management",
+        "sale_margin",
         "web",
         "rpc",
     ],

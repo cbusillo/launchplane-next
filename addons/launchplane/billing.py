@@ -6,6 +6,7 @@ from odoo.addons.mail.controllers.attachment import AttachmentController  # pyri
 from .client import is_client
 
 BILLING_PAPERS = ("sale.order", "account.move")
+BILLING_ROLES = "sales_team.group_sale_salesman,account.group_account_invoice"
 SENT = [("is_internal", "=", False), ("subtype_id", "!=", False), ("subtype_id.internal", "=", False)]
 
 
@@ -13,7 +14,6 @@ def is_billing_paper(record: models.BaseModel) -> bool:
     return record._name in BILLING_PAPERS  # pyright: ignore[reportPrivateUsage]
 
 
-# Odoo keeps some files sent in an invoice's messages, such as plain text, on the message alone.
 def is_billing_file(attachment: models.BaseModel) -> bool:
     file = attachment.sudo()
     return not {file["res_model"], *file["helpdesk_scope_message_ids"].mapped("model")}.isdisjoint(BILLING_PAPERS)
@@ -30,6 +30,7 @@ class PortalPaper(models.AbstractModel):
         return cast(str, super()._portal_ensure_token())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
     # Odoo counts a Client as internal and would open its own form, which a Client can't use.
+    # noinspection PyMethodOverriding
     def _get_access_action(self, access_uid: int | None = None, **options: Any) -> dict[str, Any]:  # noqa: ANN401 Odoo's own options
         if is_billing_paper(self) and is_client(self.env(user=access_uid or self.env.uid, su=False)):
             options["force_website"] = True
@@ -37,19 +38,38 @@ class PortalPaper(models.AbstractModel):
         return cast(dict[str, Any], super()._get_access_action(access_uid, **options))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
 
+# Odoo shows these to everyone it counts as internal, and a Client is one of them.
+class Agreement(models.Model):
+    _inherit = "sale.order"
+
+    margin = fields.Monetary(groups=BILLING_ROLES)
+    margin_percent = fields.Float(groups=BILLING_ROLES)
+
+
+class AgreementLine(models.Model):
+    _inherit = "sale.order.line"
+
+    margin = fields.Float(groups=BILLING_ROLES)
+    margin_percent = fields.Float(groups=BILLING_ROLES)
+    purchase_price = fields.Float(groups=BILLING_ROLES)
+
+
 class PaperFile(models.Model):
     _inherit = "ir.attachment"
 
-    # A Client opens what was sent to them, not a file on an internal note or one only filed on the paper.
+    # A Client opens what was sent in a message on their paper. Odoo may keep that file on the paper, the message or neither.
     def _access_domain(self, operation: str) -> fields.Domain:
         allowed = super()._access_domain(operation)
-        if self.env.su or not is_client(self.env):
+        if operation != "read" or self.env.su or not is_client(self.env):
             return allowed
-        files = ("attachment_ids", "in", self.ids) if self else ("attachment_ids", "!=", False)
-        sent = self.env["mail.message"].sudo().search([("model", "in", BILLING_PAPERS), *SENT, files])
-        return allowed & (
-            fields.Domain("res_model", "not in", BILLING_PAPERS) | fields.Domain("id", "in", sent["attachment_ids"].ids)
-        )
+        own = [
+            fields.Domain("model", "=", name) & fields.Domain("res_id", "in", self.env[name].search([]).ids)
+            for name in BILLING_PAPERS
+        ]
+        files = fields.Domain("attachment_ids", "in", self.ids) if self else fields.Domain("attachment_ids", "!=", False)
+        on_own_papers = fields.Domain.OR(own)  # pyright: ignore[reportUnknownMemberType]
+        sent = self.env["mail.message"].sudo().search(on_own_papers & fields.Domain(SENT) & files)
+        return allowed | fields.Domain("id", "in", sent["attachment_ids"].ids)
 
 
 class FilePreview(AttachmentController):  # pyright: ignore[reportUntypedBaseClass]
