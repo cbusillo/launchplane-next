@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from .controllers import bearer_get, bearer_post, current, json_response
 from .people import is_seat, seat_scope
 from .requests import records
-from .session_line import ANSWERS, RECEIPTS, TRANSCRIPT, Event, SessionLine
+from .session_line import ANSWERS, RECEIPTS, TRANSCRIPT, Event, SessionLine, needs_a_persons_label
 
 _logger = logging.getLogger(__name__)
 COPY = "/agent-session/line"
@@ -85,7 +85,9 @@ class SessionSocket(Websocket):
     def begin(self, hello: Event) -> None:
         chat = self.with_line(lambda line: line._begin(hello, self.name) and line.chat_id.id)
         if not chat:
-            self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
+            no_label = "The launcher has to say that the Director started this session."
+            held = "Another session holds this conversation."
+            self.hang_up(CloseCode.TRY_LATER, no_label if needs_a_persons_label(hello) else held)
             return
         self.identity = {"session_id": hello.session_id, "session_epoch": hello.session_epoch}
         self.say({"type": "hello_ack", "thread_id": chat, "features": [RECEIPTS] if hello.wants_receipts() else []})

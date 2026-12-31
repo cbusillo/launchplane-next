@@ -79,6 +79,10 @@ def was_started_by_an_agent(hello: Event) -> bool:
     return hello.session_kind != "director"
 
 
+def needs_a_persons_label(hello: Event) -> bool:
+    return was_started_by_an_agent(hello) and not is_test_copy()
+
+
 def without_secrets(text: str) -> str:
     try:
         return LEFT_OUT if transcript_matches(text, "") else text
@@ -137,8 +141,7 @@ class SessionLine(models.Model):
 
     def _begin(self, hello: Event, connection: str) -> bool:
         self._wait_for_a_turn()
-        by_an_agent = was_started_by_an_agent(hello)
-        if self._is_held_by_another(hello.session_id) or (by_an_agent and not is_test_copy()):
+        if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
         self.write(
@@ -148,7 +151,7 @@ class SessionLine(models.Model):
                 "connection": connection,
                 "heard_at": now(),
                 "takes_messages": "reply" in hello.capabilities,
-                "is_an_agents_trial": by_an_agent,
+                "is_an_agents_trial": was_started_by_an_agent(hello),
                 "just_asked_id": self["just_asked_id"].id if is_the_same else False,
             }
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
