@@ -490,7 +490,7 @@ The question page shows him what his answer would replace: the older answer, its
 
 A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable under **Withdrawn** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Withdrawn**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
 
-A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
+A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director can answer or confirm: in a signed-in browser session, or with a numbered answer typed in [the seat's own window](#a-live-conversation-with-one-seat). Clients do not see questions or decisions.
 
 ### A live conversation with one seat
 

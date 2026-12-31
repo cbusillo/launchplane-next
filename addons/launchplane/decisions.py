@@ -567,15 +567,18 @@ class Question(models.Model):
         value: object = self.env.context.get(key)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         return value if isinstance(value, int) else False
 
-    def _lock_for_answer(self) -> None:
-        _director_session(self.env)
-        self.ensure_one()
-        self.check_access("read")
+    def _make_a_withdrawal_retry(self) -> None:
         # Writing the row, not only locking it, makes a withdrawal that started earlier retry and see the answer.
         # The older decision's question is written too, so nobody changes or replaces that decision meanwhile.
         rows = [self.ids[0], *self["older_id"].sudo()["question_id"].ids]
         self.env.cr.execute("UPDATE launchplane_question SET write_date = write_date WHERE id = ANY(%s)", (rows,))  # pyright: ignore[reportUnknownMemberType]
         self.invalidate_recordset()
+
+    def _lock_for_answer(self) -> None:
+        _director_session(self.env)
+        self.ensure_one()
+        self.check_access("read")
+        self._make_a_withdrawal_retry()
         self._refuse_replaced()
         if (self["older_id"].id or False) != self._from_page("older_id"):
             # noinspection PyProtectedMember
@@ -707,7 +710,7 @@ class Decision(models.Model):
         proposal: Self | None = None,
         *,
         replaces: bool = False,
-        in_the_terminal: bool = False,
+        typed: Turn | None = None,
     ) -> Self:
         older = question["older_id"].sudo()
         values: dict[str, object] = {
@@ -719,14 +722,14 @@ class Decision(models.Model):
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        told = self.env._("Answered in the terminal: %s", reading) if in_the_terminal else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        told = self.env._("Answered in the terminal: %s", reading) if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
         line = told + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
             return proposal
-        values["message_id"] = answered
+        values |= {"message_id": answered, "turn_id": typed.id if typed else False}
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
     # The latest answer to another question that replaced this decision. Changing that answer to one that keeps this

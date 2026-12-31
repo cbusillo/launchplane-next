@@ -173,11 +173,11 @@ class SessionLine(models.Model):
         said = {"text_sha256": sha256(text.encode()).hexdigest(), "said_at": datetime.now(UTC).isoformat()}
         turn = records(self.env, Turn).sudo().create([words | said | {"author_id": self._director().id}])
         as_the_director = self.env(user=self._director().ids[0], su=False)
-        for question in answered:
-            decisions = records(as_the_director, Decision)
+        for question in answered.with_env(as_the_director):
             # noinspection PyProtectedMember
-            decision = decisions._decide(question.with_env(as_the_director), answers[question.ids[0]], in_the_terminal=True)  # pyright: ignore[reportPrivateUsage]
-            decision.sudo().write({"turn_id": turn.id})
+            question._make_a_withdrawal_retry()  # pyright: ignore[reportPrivateUsage]
+            # noinspection PyProtectedMember
+            records(as_the_director, Decision)._decide(question, answers[question.ids[0]], typed=turn)  # pyright: ignore[reportPrivateUsage]
         return answered
 
     def _settled_line(self, question: models.BaseModel) -> Markup:
