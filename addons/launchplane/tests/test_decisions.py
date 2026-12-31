@@ -118,6 +118,11 @@ class TestDecisions(TransactionCase):
         self.assertEqual(rings[0]["title"], "decisions-test-agent asks")
         self.assertEqual(rings[0]["options"]["body"], asked[0]["subject"])
 
+    def test_a_question_launchplane_files_itself_rings_in_its_own_name(self) -> None:
+        self._device()
+        self.questions.with_user(api.SUPERUSER_ID).create([self._question_values()])
+        self.assertEqual([ring["title"] for ring in self._rings()], ["Launchplane asks"])
+
     def test_questions_within_a_minute_ring_once_and_a_later_one_rings_again(self) -> None:
         self._device()
         first = self.questions.create(self._question_values())

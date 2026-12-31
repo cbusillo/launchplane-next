@@ -468,10 +468,11 @@ class Question(models.Model):
         self.env.cr.execute("UPDATE mail_push_device SET write_date = write_date WHERE id = %s", (devices.ids[0],))  # pyright: ignore[reportUnknownMemberType]
         first = asked[0]
         first.rang_at = now
+        asker = "Launchplane" if first.create_uid.id == api.SUPERUSER_ID else first.create_uid.name
         # noinspection PyProtectedMember
         payload = first._web_push_truncate_payload(
             {
-                "title": self.env._("%s asks", first.create_uid.name),  # pyright: ignore[reportUnknownMemberType]
+                "title": self.env._("%s asks", asker),  # pyright: ignore[reportUnknownMemberType]
                 "options": {
                     "body": first.subject,
                     "icon": "/launchplane/app/icon-192.png",
