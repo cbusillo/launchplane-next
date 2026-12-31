@@ -644,6 +644,15 @@ def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | N
     return None
 
 
+# Visitors don't wait for what the earlier build left to be removed, so what serves them is judged before they come back.
+def open_control(move: Move, serving: RunningInstance) -> OpenControlDoor | Stop:
+    judged = move.judged
+    problems = [*judged.about_instance(serving), *judged.about_data_set(move.lane.data_set(serving.data_set))]
+    if problems:
+        return Stop(f"The site is not as it must be, so it stays closed: {sentences(problems)}. {changes_so_far(move.done)}")
+    return OpenControlDoor(serving.container)
+
+
 def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
     judged, done = move.judged, move.done
     if step := public_failure(move, serving):
@@ -677,8 +686,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
         return old_part_step(move, serving.container) or Done(
             move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)
         )
-    # Everything that serves is checked by now. Visitors don't wait for what the earlier build left to be removed.
-    step = step or (OpenControlDoor(serving.container) if move.open_to_new_writes else old_part_step(move, serving.container))
+    step = step or (open_control(move, serving) if move.open_to_new_writes else old_part_step(move, serving.container))
     if step is not None:
         return step
     left = left_for_a_move(judged, serving)

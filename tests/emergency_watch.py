@@ -1,4 +1,6 @@
-"""Ends a release's driver the first time the server is seen at the named point. Unless told "goes-on", it stays ended."""
+"""Ends a release's driver the first time the server is seen at the named point. Unless told "goes-on", it stays ended.
+
+Told "door-gone", it stops the sign-in door instead."""
 
 import json
 import subprocess
@@ -43,6 +45,9 @@ def main() -> None:
         if time.monotonic() > deadline:
             sys.exit("The release never got there.")
         time.sleep(0.05)
+    if sys.argv[2:] == ["door-gone"]:
+        subprocess.run(["/usr/bin/docker", "stop", "launchplane-odoo-door-1"], check=True)  # noqa: S603
+        return
     goes_on = sys.argv[2:] == ["goes-on"]
     subprocess.run(["/usr/bin/docker", "kill", DRIVER], check=goes_on)  # noqa: S603
     if not goes_on:

@@ -16,7 +16,7 @@ install -d "$deploy/offline-backups"
 previous=$base
 receipt=
 index=300
-for name in steady mute repaired before-switch after-switch later last down-in-public cut-before cut-after cut-open; do
+for name in steady mute repaired before-switch after-switch later last down-in-public cut-before cut-after cut-open door-gone; do
     index=$((index + 1))
     printf '%s\n' "$name" > emergency-fixture
     git add emergency-fixture
