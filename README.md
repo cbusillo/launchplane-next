@@ -468,7 +468,7 @@ This opens one private chat between the Director and the seat. Point the client'
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
 - Permission prompts stay in the terminal, and the chat says that the session waits there.
 
-Known limits of the client: it cuts a line at 32,000 characters. It counts a line as delivered once it is sent, so lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
+Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
