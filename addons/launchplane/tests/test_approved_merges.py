@@ -6,7 +6,7 @@ from http import HTTPStatus
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import DEFAULT, Mock, patch
+from unittest.mock import Mock, patch
 
 from odoo import fields, models
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -30,16 +30,11 @@ UPDATED = "f" * 40
 BEHIND = replace(CHANGE, readiness=MergeReadiness.BEHIND)
 
 
-def same_or_default(reviewed: str, head: str, _target: str) -> object:
-    return True if head == reviewed else DEFAULT
-
-
 class TestApprovedMerges(MergeFixture):
     def setUp(self) -> None:
         super().setUp()
         self.host.checks_running.return_value = False
         self.host.was_only_updated.return_value = False
-        self.host.was_only_updated.side_effect = same_or_default
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.now = {CHANGE.number: CHANGE}
         self.host.change.side_effect = self._read_change
@@ -201,7 +196,7 @@ class TestApprovedMerges(MergeFixture):
         self.now[CHANGE.number] = BEHIND
         self._press()
         self._show_updated(MergeReadiness.READY)
-        self.host.was_only_updated.return_value = False
+        self.host.same_change.return_value = False
         self.assertFalse(self._work())
         self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number))
         self.host.submit_merge.assert_not_called()
@@ -232,7 +227,13 @@ class TestApprovedMerges(MergeFixture):
         self.now[CHANGE.number] = BEHIND
         self._press()
         self._show_updated(MergeReadiness.READY)
-        self.host.same_change.side_effect = GitHostError("GitHub did not answer.")
+
+        def fail_to_compare(*_versions: str, strict: bool = False) -> bool:
+            if strict:
+                raise GitHostError("GitHub did not answer.")
+            return False
+
+        self.host.same_change.side_effect = fail_to_compare
         self.assertTrue(self._work())
         self.host.submit_merge.assert_not_called()
         self.host.same_change.side_effect = None
@@ -244,12 +245,12 @@ class TestApprovedMerges(MergeFixture):
         self._press()
         newer = replace(BEHIND, head=UPDATED)
 
-        def press_again(*_versions: str) -> bool:
+        def press_again(*_versions: str, **_options: bool) -> bool:
             self.now[CHANGE.number] = newer
             merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, UPDATED, "Pressed again.")
             return False
 
-        self.host.was_only_updated.side_effect = press_again
+        self.host.same_change.side_effect = press_again
         self._work()
         self.assertEqual(pressed_merges.find_press(self.env, self.product, CHANGE.number).reason, "Pressed again.")
 
@@ -280,6 +281,15 @@ class TestApprovedMerges(MergeFixture):
         self._show_updated(MergeReadiness.READY)
         self._work()
         self.host.submit_merge.assert_not_called()
+
+    def test_asking_the_client_ends_an_earlier_press(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self._approved()
+        with patch.object(merges, "manages_changes", return_value=True):
+            self._work()
+        self.assertFalse(pressed_merges.find_press(self.env, self.product, CHANGE.number))
+        self.assertFalse(self.receipts.search_count([("reason", "=", "Only agents see it.")]))
 
     def test_a_press_ends_with_the_right_to_merge_and_with_the_change(self) -> None:
         self.now[CHANGE.number] = BEHIND

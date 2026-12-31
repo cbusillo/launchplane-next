@@ -660,6 +660,7 @@ def run_merge(
     head: str,
     reason: str,
     review: MergeReceipt,
+    press: PressedMerge | None = None,
 ) -> Result:
     receipts = merge_receipts(env)
     repository = [("repository", "=", str(host.identity.repository_id))]
@@ -692,7 +693,7 @@ def run_merge(
             return waiting("The change merged without a recorded test tree. Check the landing.")
         result = reconcile(host, change, head, pending)
     else:
-        result = evaluate_attempt(receipts, host, product, source, change, head, reason, review)
+        result = evaluate_attempt(receipts, host, product, source, change, head, reason, review, press)
     return replace(result, head=result.head or change.head, title=change.title)
 
 
@@ -796,8 +797,16 @@ def check_unasked(host: MergeHost, product: Product, change: Change, review: Mer
 
 
 def check_change(
-    env: api.Environment, host: MergeHost, product: Product, source: Publisher, change: Change, review: MergeReceipt
+    env: api.Environment,
+    host: MergeHost,
+    product: Product,
+    source: Publisher,
+    change: Change,
+    review: MergeReceipt,
+    press: PressedMerge | None = None,
 ) -> CheckedChange | Result:
+    if press and change.state == "open" and not matches_review(host, press, change, host.merge_base(change), strict=True):
+        return Result("changed", NEWER_HEAD, "Administrator")
     checked = ready_change(host, source, change)
     if isinstance(checked, Result):
         return checked
@@ -820,11 +829,12 @@ def evaluate_attempt(
     head: str,
     reason: str,
     review: MergeReceipt,
+    press: PressedMerge | None = None,
 ) -> Result:
     if head and head != change.head:
         return waiting(NEWER_HEAD, "Change author")
     env = receipts.env
-    checked = check_change(env, host, product, source, change, review)
+    checked = check_change(env, host, product, source, change, review, press)
     if isinstance(checked, Result):
         return checked
     if not merges_without_client(product):
@@ -865,7 +875,14 @@ def check_approval(product: Product, review: MergeReceipt) -> Result | None:
 
 
 def merge_with_host(
-    env: api.Environment, product: Product, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
+    env: api.Environment,
+    product: Product,
+    source: Publisher,
+    number: int,
+    head: str,
+    reason: str,
+    review: MergeReceipt,
+    press: PressedMerge | None,
 ) -> Result:
     try:
         with env.registry.cursor() as journal, merge_host(source.repository, "merge" if head else "inspect") as host:
@@ -873,7 +890,9 @@ def merge_with_host(
                 return wait
             if review and review.repository != str(host.identity.repository_id):
                 return waiting("The product's repository changed. Prepare this change for Client review.")
-            return run_merge(env(cr=journal), host, product, source, number, head, reason, review)
+            if press and press.repository != str(host.identity.repository_id):
+                return Result("changed", NEWER_HEAD, "Administrator")
+            return run_merge(env(cr=journal), host, product, source, number, head, reason, review, press)
     except NoMergeKey as error:
         return waiting(f"The Client approved version {str(review.head)[:12]}. {error}" if review else str(error))
 
@@ -890,7 +909,9 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
 
 
 # The caller has checked who may merge.
-def merge_change(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
+def merge_change(
+    env: api.Environment, product: str, number: int, head: str = "", reason: str = "", press: PressedMerge | None = None
+) -> Result:
     try:
         row = RequestStore.registration(env, product)
         internal = merges_without_client(row)
@@ -902,7 +923,7 @@ def merge_change(env: api.Environment, product: str, number: int, head: str = ""
             review = current_review(env, row, number)
             if review and (wait := check_approval(row, review)):
                 return wait
-        return merge_with_host(env, row, source, number, head, reason, review)
+        return merge_with_host(env, row, source, number, head, reason, review, press)
     except MergeRefused as error:
         return waiting(str(error))
     except ProductError as error:

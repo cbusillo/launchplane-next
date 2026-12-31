@@ -118,7 +118,7 @@ def continue_press(registry: Registry, number: int, source: Publisher, *, update
         if not press or not press["product_id"]["active"]:
             return None
         pressed = press.head, press["write_date"]
-        result = bring_up_to_date(press, source) if update else merge_pressed(press, source)
+        result = bring_up_to_date(press, source) if update else merge_pressed(press)
     _logger.info("Pressed merge in %s: %s", source.repository, result.reason)
     with registry.cursor() as cursor:
         press = pressed_merges(api.Environment(cursor, SUPERUSER_ID, {})).browse(number).exists()

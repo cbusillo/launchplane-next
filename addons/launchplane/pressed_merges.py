@@ -1,21 +1,22 @@
+from dataclasses import replace
 from http import HTTPStatus
 from typing import cast
 
 from odoo import api, fields, models
 from psycopg2 import IntegrityError, OperationalError
 
-from launchplane.git_host import Change, GitHostError, MergeHost, MergeRefused, merge_host
-from launchplane.workflow import Publisher
+from launchplane.git_host import GitHostError, MergeRefused, merge_host
 
 from .merges import (
+    APPROVED_HEAD,
     NEWER_HEAD,
+    NOT_OPEN,
     Result,
     behind,
     change_source,
     check_unasked,
     current_review,
     manages_changes,
-    matches_review,
     merge_change,
     merge_receipts,
     merges_without_client,
@@ -106,32 +107,13 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
     return Result("updating", told, "Launchplane", head=head, status=HTTPStatus.ACCEPTED)
 
 
-def still_covers(host: MergeHost, press: PressedMerge, change: Change) -> bool:
-    if press.repository != str(host.identity.repository_id) or press.target != change.target:
-        return False
-    if change.merged:
-        return True
-    updated = host.was_only_updated(str(press.head), change.head, change.target)
-    return updated and matches_review(host, press, change, host.merge_base(change), strict=True)
-
-
-def merge_pressed(press: PressedMerge, source: Publisher) -> Result:
+def merge_pressed(press: PressedMerge) -> Result:
     product, number = cast(Product, press["product_id"]), int(press.change)
     # Once a Client is asked, only their answer counts.
     if not merges_without_client(product) and current_review(press.env, product, number):
         return Result("refused", "The Client was asked about this change.", "Client")
-    try:
-        with merge_host(source.repository, "inspect") as host:
-            change = host.change(number)
-            if change.state == "closed" and not change.merged:
-                return Result("closed", "The change was closed.")
-            if not still_covers(host, press, change):
-                return Result("changed", NEWER_HEAD, "Administrator")
-    except MergeRefused as error:
-        return waiting(str(error))
-    except GitHostError as error:
-        return unknown(str(error))
     actor = press.env(user=press["actor_id"].id, su=False)
     if not (actor.user["active"] and manages_changes(actor)):
         return Result("refused", "Whoever pressed Merge can't merge any more.", "Administrator")
-    return merge_change(actor, str(product.name), number, change.head, str(press.reason or ""))
+    result = merge_change(actor, str(product.name), number, APPROVED_HEAD, str(press.reason or ""), press)
+    return replace(result, outcome="closed") if result.reason == NOT_OPEN else result
