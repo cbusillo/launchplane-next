@@ -99,7 +99,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
+from launchplane.docker_sizing import HostCapacity, charged_while_running, configured_limit, observed_limit
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
 from launchplane.host_images import HostImages, ImageUnreachable
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
@@ -608,8 +608,9 @@ class ContainerHost:
             listed: list[Container] = self.client.containers.list(ignore_removed=True)
             containers = [item for item in listed if item.id != replacing]
             with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
-                observed = list(readers.map(partial(charged_for, host), containers))
-        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), list(zip(containers, observed, strict=True))
+                observed = list(readers.map(partial(charged_while_running, host), containers))
+        used = [(container, charge) for container, charge in zip(containers, observed, strict=True) if charge is not None]
+        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), used
 
     def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):

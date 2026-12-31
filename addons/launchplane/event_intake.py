@@ -478,7 +478,7 @@ def run_testing_updates(registry: Registry, stopped: Event) -> None:
 
 def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .client_asks import continue_asks
-    from .client_email import send_waiting_emails
+    from .client_email import OTHER_SENDERS, send_waiting_emails
     from .failed_releases import report_failed_releases
     from .home import report_check_gaps
     from .image_retention import remove_old_images
@@ -500,7 +500,8 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
             report_check_gaps(registry, stopped, started, now)
             set_aside_late_releases(registry, now)
             report_failed_releases(registry, stopped, now)
-            send_waiting_emails(registry, stopped)
+            for send in (send_waiting_emails, *OTHER_SENDERS):
+                send(registry, stopped)
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
             clear_recovered_rejections(registry, stopped)

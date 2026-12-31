@@ -1,0 +1,54 @@
+from html import unescape
+from typing import Any
+
+from odoo.fields import Command
+
+from ..billing import WEEKS
+from .cases import BillingCase
+
+WEEKLY = "$\N{NO-BREAK SPACE}120.00 a week, billed once a month"
+
+
+class TestAgreementWords(BillingCase):
+    def _agreement(self, *lines: dict[str, Any]) -> Any:  # noqa: ANN401 Odoo's own record
+        care = {"name": "Website care", "price_unit": 120, "product_uom_id": self.env.ref(WEEKS).id}
+        rows = [Command.create(care | line | {"tax_ids": [Command.clear()]}) for line in lines]
+        contact = self.clients["first"]["partner_id"]
+        contact["email"] = "billing-first@example.test"
+        return self.env["sale.order"].create([{"partner_id": contact.id, "require_signature": True, "order_line": rows}])
+
+    def test_the_price_says_what_is_weekly_and_what_is_paid_once(self) -> None:
+        page = {"name": "New page", "price_unit": 300, "product_uom_id": self.env.ref("uom.product_uom_unit").id}
+        once = "$\N{NO-BREAK SPACE}300.00"
+        cases: list[tuple[list[dict[str, Any]], str]] = [
+            ([{}], WEEKLY),
+            ([{"product_uom_qty": 4}], WEEKLY),
+            ([{}, page], f"{once} once, and {WEEKLY}"),
+            ([page], once),
+            ([page, {"product_uom_qty": 0}], once),
+            ([{"price_unit": 0.1}, {"price_unit": 0.2}], WEEKLY.replace("120.00", "0.30")),
+        ]
+        for lines, words in cases:
+            with self.subTest(words=words):
+                self.assertEqual(self._agreement(*lines).launchplane_price, words)
+
+    def test_the_price_follows_an_edit_and_a_signature_is_asked_for_only_when_needed(self) -> None:
+        agreement = self._agreement({})
+        self.assertEqual(agreement.launchplane_price, WEEKLY)
+        agreement.order_line.price_unit = 130
+        self.assertEqual(agreement.launchplane_price, WEEKLY.replace("120", "130"))
+        for needed in (True, False):
+            agreement.require_signature = needed
+            self._email_button(agreement)
+            self.assertEqual("sign it" in str(agreement.launchplane_email_id.body), needed)
+
+    def test_the_email_the_page_and_the_signing_window_name_the_same_price(self) -> None:
+        agreement = self._agreement({})
+        self._email_button(agreement)
+        self.assertIn(WEEKLY, unescape(str(agreement.launchplane_email_id.body)))
+        self.assertEqual(len(agreement.launchplane_email_id.file_ids), 1)
+        self._sign_in("first")
+        answer = self.url_open(f"/my/orders/{agreement.id}")  # pyright: ignore[reportUnknownMemberType]
+        self.assertGreaterEqual(unescape(answer.text).count(WEEKLY), 3)
+        self.assertIn("By signing, you agree to this", answer.text)
+        self.assertNotIn("Down payment", answer.text)
