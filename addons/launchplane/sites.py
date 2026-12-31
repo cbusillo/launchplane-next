@@ -8,6 +8,7 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.http import request
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome
 from launchplane.guest_backup import GuestBackupError
 from launchplane.instance import TEST_COPY_ONLY, is_test_copy
@@ -34,6 +35,7 @@ from .home import (
     production_targets,
     release_title,
     same_target,
+    second_name_problem,
 )
 from .hosts import HostRecord, default_host_record
 from .merges import note_title
@@ -162,6 +164,7 @@ class Site(models.Model):
     site_update_request = fields.Integer(compute="_compute_update", groups="base.group_system")
     site_update_check = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
+    site_alias_problem = fields.Char(compute="_compute_check", groups="base.group_system")
     site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_can_restart = fields.Boolean(compute="_compute_check", groups="base.group_system")
@@ -202,6 +205,7 @@ class Site(models.Model):
             site.site_director = director
             site.site_check = site._last_check() if director and site.id else False
             site.site_unread = False
+            site.site_alias_problem = site._alias_problem() if director and site.id else False
             site.site_alias = f"https://{description.production_alias}" if description.production_alias else False
             keys: list[str] = []
             for key in sorted(description.private_names) if director else ():
@@ -221,10 +225,19 @@ class Site(models.Model):
             site.site_restart = recovery.restart_line(restarted) if restarted else False
             site.site_restart_state = recovery.restart_state(restarted) if restarted else False
 
+    def _alias_problem(self) -> str:
+        number = self.ids[0]
+        row = latest_public_checks(self.env, [number]).get(number)
+        problem = second_name_problem(row, production_targets(self.env).get(number), copied_at(self.env) or datetime.now(UTC))
+        name, _, reason = problem.partition(": ")
+        return f"{name} isn't working. {reason}." if problem else ""
+
     def _last_check(self) -> str:
         number = self.ids[0]
         target = production_targets(self.env).get(number)
         row = latest_public_checks(self.env, [number]).get(number)
+        if self["name"] == CONTROL_PRODUCT and not is_test_copy():
+            return "Up"
         if not target or not row or not same_target(row, target) or not row.observed:
             return "Not checked"
         at = recovery.eastern(row.observed).removesuffix(" ET")

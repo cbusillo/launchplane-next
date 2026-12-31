@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 from threading import Event
 from types import MappingProxyType
-from typing import Any, Literal, Self, cast
+from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -54,6 +54,7 @@ TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
 APPROVED_CHANGE = "Waiting to merge a change its Client approved."
+STUCK_AFTER = timedelta(minutes=30)
 _logger = logging.getLogger(__name__)
 
 
@@ -65,28 +66,13 @@ class SourceWake(models.Model):
     repository_number = fields.Char(required=True)
     version = fields.Char(required=True)
     reason = fields.Char()
+    since = fields.Datetime(required=True, default=fields.Datetime.now)  # pyright: ignore[reportUnknownMemberType]
     _repository = models.Constraint("unique(repository)", "One wake per repository.")
 
-    @api.model_create_multi
-    def create(self, vals_list: list[dict[str, Any]]) -> Self:
-        made = super().create(vals_list)
-        tell_homes(self.env)
-        return made
-
-    def write(self, vals: dict[str, Any]) -> Literal[True]:
-        written = super().write(vals)
-        tell_homes(self.env)
-        return written
-
-    def unlink(self) -> Literal[True]:
-        gone = super().unlink()
-        tell_homes(self.env)
-        return gone
-
-
-# The message says it all, so an open Home asks nothing.
-def tell_homes(env: api.Environment) -> None:
-    cast(Any, env.ref("base.group_system").sudo())._bus_send("launchplane.wake", unread_since(env))
+    # The time starts over after an ordinary wait, and keeps running through repeated failures.
+    def follow(self, values: dict[str, str | bool]) -> None:
+        waited = self.reason in (SLEEPING_PREVIEW, APPROVED_CHANGE)
+        self.write(values | ({"since": datetime.now(UTC).replace(tzinfo=None)} if waited else {}))
 
 
 def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publisher] | None:
@@ -107,7 +93,7 @@ def keep_wake(env: api.Environment, hint: WakeHint) -> bool:
     row = model.search([("repository", "=", hint.repository)], limit=1)
     values = {"repository_number": str(hint.repository_id), "version": uuid4().hex, "reason": False}
     if row:
-        row.write(values)
+        row.follow(values)
     else:
         model.create(values | {"repository": hint.repository})
     return True
@@ -173,17 +159,12 @@ def wake_reason(env: api.Environment, repository: str) -> str:
     return str(records(env(su=True), SourceWake).search([("repository", "=", repository)], limit=1).reason or "")
 
 
-def oldest_wake(env: api.Environment) -> datetime | None:
-    found = (
-        records(env, SourceWake)
-        .sudo()
-        .search([("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE])], order="create_date, id", limit=1)
-    )
-    return found["create_date"] if found else None
-
-
-def unread_since(env: api.Environment) -> str:
-    return wake.replace(tzinfo=UTC).isoformat() if (wake := oldest_wake(env)) else ""
+# A sleeping preview or an approved change waits for something else. Anything else waits for Launchplane.
+def stuck_since(env: api.Environment) -> str:
+    before = datetime.now(UTC).replace(tzinfo=None) - STUCK_AFTER
+    waiting = fields.Domain("since", "<", before) & fields.Domain("reason", "not in", (SLEEPING_PREVIEW, APPROVED_CHANGE))
+    found = records(env, SourceWake).sudo().search(waiting, order="since, id", limit=1)
+    return cast(datetime, found.since).replace(tzinfo=UTC).isoformat() if found else ""
 
 
 def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
@@ -193,7 +174,7 @@ def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
         row = records(env, SourceWake).search([("repository", "=", wake.repository), ("version", "=", wake.version)], limit=1)
         if row:
             if reason:
-                row.write({"reason": reason})
+                row.follow({"reason": reason})
             else:
                 row.unlink()
 
@@ -211,7 +192,7 @@ def revisit_preview_source(request: MoveRequest) -> None:
     lock_wake(request.env, source.repository)
     wake = records(request.env, SourceWake).search([("repository", "=", source.repository)], limit=1)
     if wake:
-        wake.write({"version": uuid4().hex, "reason": False})
+        wake.follow({"version": uuid4().hex, "reason": False})
 
 
 def admit_event(
@@ -402,9 +383,12 @@ def follow_main(registry: Registry, number: int) -> None:
 
 # An event sent while Launchplane was closed never arrives, so previews are also looked at without one.
 def wake_previews(registry: Registry, number: int) -> None:
+    from .pressed_merges import waiting_presses
+
     with registry.cursor() as cr:
         product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
-        if not product or RequestStore.is_bot(product):
+        # A bot has no previews, but a merge someone pressed can still wait there.
+        if not product or (RequestStore.is_bot(product) and not waiting_presses(product.env, product)):
             return
         source = RequestStore.description(product).publishing_source
     if source is None or not git_host.has_reader():

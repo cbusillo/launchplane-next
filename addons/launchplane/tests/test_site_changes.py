@@ -10,12 +10,12 @@ from unittest.mock import Mock, patch
 from odoo.exceptions import AccessError
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, NoMergeKey, OpenChange
+from launchplane.git_host import Commit, GitHostError, MergeHost, MergeReadiness, MovedBase, NoMergeKey, OpenChange
 from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
-from .. import approved_merges, client_asks, merges, moves, site_changes
+from .. import approved_merges, client_asks, merges, moves, pressed_merges, site_changes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import PRELAUNCH
@@ -167,6 +167,46 @@ class TestSiteChanges(MergeFixture):
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
 
+    def test_pressing_merge_on_a_change_that_is_only_behind_hands_it_to_launchplane(self) -> None:
+        late = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        self.host.change.return_value = late
+        self.assertEqual(self._shown(), ("ready_to_merge", "You", False, True))
+        row = self._row()
+        row.action_merge()
+        self.assertEqual((row.blocked, row.asks_reason, row.ready_head), (False, True, HEAD))
+        row.reason = "Only agents use this page."
+        with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
+            told = row.with_context(head=row.ready_head).action_confirm_merge()
+        self.assertEqual(told["tag"], "display_notification")
+        self.assertTrue(pressed_merges.find_press(self.env, self.product, CHANGE.number))
+        self.assertEqual(self._shown(), ("preparing", "Launchplane", False, False))
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.CONFLICT)
+        self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
+        self.host.change.return_value = CHANGE
+        press = pressed_merges.find_press(self.env, self.product, CHANGE.number)
+        press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator"})
+        self.assertEqual(self._shown(), ("stuck", "You", False, True))
+        self.host.submit_merge.assert_not_called()
+
+    def test_the_merge_window_still_works_when_another_change_lands_while_it_opens(self) -> None:
+        row = self._row()
+        self.host.rules.side_effect = MovedBase("The default branch moved.")
+        row.action_merge()
+        self.assertEqual((row.blocked, row.ready_head), (False, HEAD))
+
+    def test_a_client_who_says_no_shows_over_an_earlier_press(self) -> None:
+        client = self._assign_client()
+        late = replace(UNSEEN, readiness=MergeReadiness.BEHIND)
+        self.host.change.return_value = self.host.confirm_change.return_value = late
+        self.host.open_changes.return_value = [replace(OPENED, body=NOTHING)]
+        with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
+            pressed = merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, HEAD)
+        self.assertEqual((pressed.outcome, self._shown()[:2]), ("updating", ("preparing", "Launchplane")))
+        self.assertIn(self.product["client_id"].display_name, self._row().detail)
+        self.host.change.return_value = UNSEEN
+        self._decide(client, self._open_review(), approve=False)
+        self.assertEqual(self._shown(), ("declined", "An agent", False, False))
+
     def test_a_change_with_nothing_to_test_says_why_nobody_is_asked_and_merges_without_a_reason(self) -> None:
         client = self._assign_client()
         name = self.product["client_id"].display_name
@@ -175,8 +215,8 @@ class TestSiteChanges(MergeFixture):
         told = f"{name} isn't asked. The notes say there's nothing to test."
         self.assertEqual((*self._shown(), self._row().detail), ("ready_to_merge", "You", True, True, told))
         self.host.change.return_value = replace(UNSEEN, readiness=MergeReadiness.BEHIND)
-        waits = f"{told} It has to be updated first."
-        self.assertEqual((*self._shown(), self._row().detail), ("in_progress", "An agent", False, False, waits))
+        waits = f"{told} Launchplane updates it first."
+        self.assertEqual((*self._shown(), self._row().detail), ("ready_to_merge", "You", False, True, waits))
         self.host.change.return_value = UNSEEN
         row = self._row()
         row.action_merge()

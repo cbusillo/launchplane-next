@@ -195,6 +195,11 @@ class OpenControlDatabase:
 
 
 @dataclass(frozen=True)
+class OpenControlDoor:
+    container: str
+
+
+@dataclass(frozen=True)
 class DisarmControlBarrier:
     database: str
     fenced_attempt: int | None = None
@@ -406,6 +411,8 @@ class StartBackgroundService:
     use: DataSetUse | None
     command: tuple[str, ...]
     generation: str | None = None
+    # Whether the site stays open with its jobs off when this fails.
+    production_jobs: bool = False
 
 
 @dataclass(frozen=True)
@@ -598,6 +605,7 @@ type Action = (
     | VerifyReleaseBackup
     | VerifyRollback
     | OpenControlDatabase
+    | OpenControlDoor
     | DisarmControlBarrier
     | ConnectTestingWebsite
     | SavePreviewSource
