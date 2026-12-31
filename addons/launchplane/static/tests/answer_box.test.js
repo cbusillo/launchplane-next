@@ -8,10 +8,17 @@ import { _makeUser, user } from "@web/core/user";
 import "@house_standard/color_scheme";
 import "@launchplane/answer_box/answer_box";
 
+const LEFT_TO_DO = `<div>You do: buy paint. <a class="btn" href="https://paint.example.test">Open paint.example.test</a></div>`;
+
 class Question extends models.Model {
     _name = "launchplane.question";
     subject = fields.Char();
-    _records = [{ id: 1, subject: "Paint it?" }];
+    answer = fields.Char();
+    to_do = fields.Html();
+    _records = [
+        { id: 1, subject: "Paint it?", to_do: LEFT_TO_DO },
+        { id: 2, subject: "Paint it?", to_do: LEFT_TO_DO, answer: "Blue" },
+    ];
 }
 
 defineMailModels();
@@ -61,4 +68,19 @@ test("a reply being typed survives the device turning dark", async () => {
     mockMatchMedia({ "prefers-color-scheme": "light" });
     await animationFrame();
     expect.verifySteps(["reload"]);
+});
+
+test("what is left to do shows with its link once the question is answered", async () => {
+    onRpc("launchplane.question", "read", () => [{ id: 1, message_ids: [] }]);
+    const open = (resId) =>
+        mountView({
+            type: "form",
+            resModel: "launchplane.question",
+            resId,
+            arch: /* language=XML */ `<form><field name="answer" invisible="1"/><field name="to_do" invisible="1"/><widget name="launchplane_answer_box" part="answer"/></form>`,
+        });
+    await open(1);
+    expect("a[href='https://paint.example.test']").toHaveCount(0);
+    await open(2);
+    expect("a[href='https://paint.example.test']").toHaveCount(1);
 });

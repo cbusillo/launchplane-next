@@ -34,6 +34,7 @@ from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
 from .. import decisions
+from ..brief import LIMITS, TEXTS
 from ..requests import records
 
 CHOICES: list[dict[str, str | bool]] = [
@@ -586,6 +587,12 @@ class TestDecisions(TransactionCase):
         described = self.questions.fields_get(["subject", "why", "choices", "senior", "you_do", "due", "checked"], ["help"])
         self.assertTrue(all(field["help"] for field in described.values()))
 
+    def test_a_seat_reads_every_limit_before_it_can_run_into_it(self) -> None:
+        described = self.questions.fields_get([*TEXTS, "choices"], ["help"])
+        for name, limit in LIMITS.items():
+            with self.subTest(name=name):
+                self.assertIn(str(limit), described[name if name in TEXTS else "choices"]["help"])
+
     def test_the_brief_puts_the_recommended_choice_first_and_hides_empty_parts(self) -> None:
         choices = [
             {"label": "Keep both", "outcome": "Both names stay."},
@@ -596,6 +603,37 @@ class TestDecisions(TransactionCase):
         self.assertLess(brief.index("Recommended: Use the short name."), brief.index("Other ways:"))
         self.assertNotIn("You do:", brief)
         self.assertNotIn("By when:", brief)
+
+    def test_addresses_in_a_question_are_links_and_its_words_stay_as_written(self) -> None:
+        site = "https://forms.example.test/new?a=1&b=2"
+        choices = [
+            {"label": "Post it", "outcome": f"It is at {site}.", "recommended": True, "reason": "Run `make post`."},
+            {"label": "Keep it", "outcome": "<b>Nothing</b> happens."},
+        ]
+        asked = self._question_values(
+            choices=choices, why="1. First\n2. Then", you_do=f"Open {site} and press [Send](https://send.example.test)."
+        )
+        question = self.questions.create(asked)
+        brief = etree.HTML(str(question["brief"]))
+        self.assertEqual(brief.xpath("//a/@href"), [site, site, "https://send.example.test"])
+        self.assertEqual(brief.xpath("//code/text()"), ["make post"])
+        self.assertIn("<b>Nothing</b> happens.", brief.xpath("string()"))
+        self.assertEqual(etree.HTML(str(question["reason"])).xpath("//text()"), ["1. First\n2. Then"])
+        buttons = etree.HTML(str(question["to_do"])).xpath("//a[contains(@class, 'btn')]")
+        self.assertEqual(
+            [(button.text, button.get("href")) for button in buttons],
+            [("Open forms.example.test", site), ("Send (send.example.test)", "https://send.example.test")],
+        )
+
+    def test_a_question_with_nothing_left_to_do_says_nothing_of_it(self) -> None:
+        self.assertFalse(self.question["to_do"])
+
+    def test_only_what_a_seat_writes_is_read_for_links(self) -> None:
+        self._write(self.question, "See https://mine.example.test and `this`.")
+        self._write(self.question, "See https://seats.example.test\nand `that`.", self.agent)
+        talk = etree.HTML(str(self.question.with_user(self.director)["conversation"]))
+        self.assertEqual(talk.xpath("//a/@href"), ["https://seats.example.test"])
+        self.assertEqual(talk.xpath("//code/text()"), ["that"])
 
     def test_a_button_answer_reads_back_through_the_seats_api(self) -> None:
         self.assertEqual(self._waiting_on(self.question), "you")

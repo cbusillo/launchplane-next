@@ -17,7 +17,7 @@ const ACTION = "launchplane-questions";
 const CHAT_AND_QUESTIONS_WIDTH = 780;
 const LINK = { fields: {} };
 const SHOWN = {
-    subject: {}, why: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
+    subject: {}, reason: {}, to_do: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
     older_note: {}, current_id: LINK, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
 };
 
