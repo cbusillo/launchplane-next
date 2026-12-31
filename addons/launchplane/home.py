@@ -112,7 +112,7 @@ class PublicCheck(models.Model):
     # Kept beside the site's own outcome, because its visitors may never use this name.
     second_problem = fields.Char()
     second_since = fields.Datetime()
-    second_notified = fields.Boolean()
+    second_notified = fields.Char()
 
     _one_latest = models.UniqueIndex("(product_id) WHERE latest")
 
@@ -244,21 +244,24 @@ def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetim
 
 def second_name_values(row: PublicCheck | None, target: Target, result: Result, at: datetime) -> dict[str, Any]:
     name, second = target.second_name, result.second
-    if name and (result.outcome is not Outcome.HEALTHY or second is None or second.outcome is Outcome.STUCK):
-        return {}
-    if not name or second is None or second.outcome is Outcome.HEALTHY:
-        return {"second_problem": False, "second_since": False, "second_notified": False}
-    known = bool(row and str(row.second_problem or "").startswith(f"{name}: "))
-    started = {} if known else {"second_since": at, "second_notified": False}
-    return {"second_problem": f"{name}: {second.reason}"} | started
+    unknown = {"second_problem": False, "second_since": False}
+    if not name or (second and second.outcome is Outcome.HEALTHY):
+        return unknown | {"second_notified": False}
+    if result.outcome is not Outcome.HEALTHY or second is None or second.outcome is Outcome.STUCK:
+        return unknown
+    failing = bool(row and row.observed and at - row.observed <= CHECK_FRESHNESS and second_problem_of(row, name))
+    return {"second_problem": f"{name}: {second.reason}"} | ({} if failing else {"second_since": at})
+
+
+def second_problem_of(row: PublicCheck, name: str) -> str:
+    problem = str(row.second_problem or "")
+    return problem if problem.startswith(f"{name}: ") else ""
 
 
 def second_name_problem(row: PublicCheck | None, target: Target | None, now: datetime) -> str:
     if not row or not target or not target.second_name or not same_target(row, target) or row.outcome != Outcome.HEALTHY:
         return ""
-    problem = str(row.second_problem or "")
-    current = problem.startswith(f"{target.second_name}: ") and row.observed and fresh_observation(row.observed, now)
-    return problem if current else ""
+    return second_problem_of(row, target.second_name) if row.observed and fresh_observation(row.observed, now) else ""
 
 
 def save_public_checks(
@@ -478,7 +481,8 @@ def deliver_production_notice(
 
 def second_notice_due(row: PublicCheck, target: Target) -> bool:
     failed_before = row.second_since and row.observed and row.second_since < row.observed
-    return bool(failed_before and not row.second_notified and second_name_problem(row, target, datetime.now(UTC)))
+    told = row.second_notified == target.second_name
+    return bool(failed_before and not told and second_name_problem(row, target, datetime.now(UTC)))
 
 
 def deliver_second_notice(row: PublicCheck, target: Target, webhook: str, origin: str) -> bool:
@@ -509,7 +513,7 @@ def send_public_notices(
                 continue
             if second_notice_due(row, target):
                 if deliver_second_notice(row, target, webhook, origin):
-                    row.second_notified = True
+                    row.second_notified = target.second_name
                     cursor.commit()
                 else:
                     _logger.warning("Could not deliver the second address notice for product %s. The next check will retry.", number)

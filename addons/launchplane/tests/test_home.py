@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import socket
@@ -749,10 +750,13 @@ class TestHome(TransactionCase):
         number, host = product.ids[0], self._external_host()
         registry = MagicMock(spec=Registry)
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
-        broken: set[str] = set()
+        broken: list[str] = []
+        no_connection: list[str] = []
 
         def visit(url: str, *, allow_redirects: bool) -> MagicMock:
             self.assertFalse(allow_redirects)
+            if url in no_connection:
+                raise OSError(errno.EMFILE, "Too many open files")
             page = MagicMock()
             reply = page.__aenter__.return_value
             reply.status, reply.headers = 204 if url == REFERENCE else 502 if url in broken else 401, {}
@@ -761,9 +765,9 @@ class TestHome(TransactionCase):
         def serving(*_: object) -> dict[int, home.ManagedCheck]:
             return {number: home.ManagedCheck(Outcome.HEALTHY)}
 
-        def sweep(*failing: str) -> tuple[str, str]:
-            broken.clear()
-            broken.update(f"https://{name}.example.com" for name in failing)
+        def sweep(*failing: str, unread: tuple[str, ...] = ()) -> tuple[str, str]:
+            broken[:] = [f"https://{name}.example.com" for name in failing]
+            no_connection[:] = [f"https://{name}.example.com" for name in unread]
             home.sweep_public_checks(registry, Event())
             row = home.latest_public_checks(self.env, [number])[number]
             target = home.production_targets(self.env)[number]
@@ -794,6 +798,10 @@ class TestHome(TransactionCase):
                     self.assertEqual(sweep(), (Outcome.HEALTHY, ""))
                     post.assert_called_once()
                     post.reset_mock()
+            self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+            self.assertEqual(sweep(unread=("side",)), (Outcome.HEALTHY, ""))
+            self.assertEqual(sweep("side"), (Outcome.HEALTHY, problem))
+            post.assert_not_called()
             for _ in range(3):
                 self.assertEqual(sweep("shop", "side"), (Outcome.DOWN, ""))
             self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN])
