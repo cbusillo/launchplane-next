@@ -426,10 +426,10 @@ A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Int
 On the control operator's Odoo environment, use the seat command with the control configuration and an existing private directory owned by the Odoo user.
 
 ```sh
-odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat -c /etc/odoo.conf
-odoo launchplane_seat rotate example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
-odoo launchplane_seat test-key example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
-odoo launchplane_seat disable example-seat -c /etc/odoo.conf
+odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat
+odoo launchplane_seat rotate example-seat --key-file /private/keys/example-seat-next
+odoo launchplane_seat test-key example-seat --key-file /private/keys/example-seat-next
+odoo launchplane_seat disable example-seat
 ```
 
 Supply one `--product` per initial assignment. Keys go to new owner-readable files and have no end date. `create` makes two: the seat's own key, and beside it a [test key](#one-key-for-launchplane-one-for-its-copies) in a file ending in `.test`. `rotate` replaces only the seat's own key. `test-key` makes or replaces only the test key. Each revokes the key it replaces. Disabling an account revokes both and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
@@ -455,8 +455,8 @@ A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answere
 A seat's Claude Code session can talk with the Director in Launchplane's own chat, through [Discord Blue's Claude client](https://github.com/cbusillo/discord-blue). It is off until the seat is switched on:
 
 ```sh
-odoo launchplane_seat chat example-seat -c /etc/odoo.conf
-odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
+odoo launchplane_seat chat example-seat
+odoo launchplane_seat chat example-seat --off
 ```
 
 This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. From outside, the live site takes only a seat's own key there, and a copy only a test key.
