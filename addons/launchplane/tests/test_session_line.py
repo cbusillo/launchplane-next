@@ -359,6 +359,7 @@ class TestTypedAnswers(SessionLineCase):
             "a quoted question": ([f"> {ask}\n\nThat went out this morning."], "yes"),
             "a report": ([f"Q{paint} is still open."], "yes"),
             "two questions": ([f"{ask} Q{sell}: Should I sell it?"], "yes"),
+            "two on one line": ([f"**{ask}** **Q{sell}: Sell it.**"], "yes"),
             "two in one": ([f"Yes to both Q{paint} and Q{sell}?"], "yes"),
             "another question in the same answer": ([f"{ask} And do the bars look right?"], "yes"),
             "another question later": ([ask, "Do the bars look right?"], "yes"),
