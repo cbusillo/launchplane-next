@@ -69,6 +69,7 @@ from .requests import (
 from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
+from .store import began
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -148,7 +149,7 @@ class ManagedTarget(Target):
 @dataclass(frozen=True)
 class ManagedCheck(Result):
     generation: str | None = None
-    # Set only while a release behind Back soon waits for a person.
+    # Set only while an update behind Back soon needs someone.
     back_soon_since: datetime | None = None
 
 
@@ -681,11 +682,11 @@ def jobs_off(check: LaneCheck) -> bool:
 
 
 # Work on a site someone had closed before gets as long as work that closed it. Updates measured so far took seconds, and
-# Launchplane waits no longer than this for any one step.
-def is_closed_too_long(check: LaneCheck | None, began: datetime | None, now: datetime) -> bool:
-    if not (check and check.address and check.address.shows_back_soon_page and check.lane.back_soon_since and began):
+# Launchplane waits no longer than this for any one step. After a switch the page goes away at once.
+def is_closed_too_long(check: LaneCheck | None, started: datetime, now: datetime) -> bool:
+    if not (check and check.address and check.address.shows_back_soon_page):
         return False
-    return now - max(check.lane.back_soon_since, began) > timedelta(seconds=RUN_ONCE_DEADLINE_SECONDS)
+    return now - max(check.lane.back_soon_since or started, started) > timedelta(seconds=RUN_ONCE_DEADLINE_SECONDS)
 
 
 def managed_check(
@@ -744,7 +745,7 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
     for move in waiting:
         check = observed.checks.get((move["product_id"].id, "production"))
         if move.waiting_for not in ("Director", HOST_OPERATOR):
-            if is_closed_too_long(check, move["create_date"].replace(tzinfo=UTC), now):
+            if is_closed_too_long(check, began(move).replace(tzinfo=UTC), now):
                 reasons[move["product_id"].id] = NEEDS_AGENT
             continue
         if release_can_retry(move):

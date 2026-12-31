@@ -901,12 +901,12 @@ class TestHome(TransactionCase):
         number, page = product.ids[0], MagicMock(answers=False, shows_back_soon_page=True)
         move = self._move(product, stands="working")
 
-        def check(minutes: int, *, began: int = 60, stopped: bool = True, **values: object) -> home.ManagedCheck:
-            closed = now - timedelta(minutes=minutes)
+        def check(minutes: int | None, *, began: int = 60, stopped: bool = True, **values: object) -> home.ManagedCheck:
+            closed = now - timedelta(minutes=minutes) if minutes else None
             move.write(values)
             self.env.flush_all()
             started = [now.replace(tzinfo=None) - timedelta(minutes=began), move.id]
-            self.env.cr.execute("UPDATE launchplane_request SET create_date = %s WHERE id = %s", started)  # pyright: ignore[reportUnknownMemberType]
+            self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE request_id = %s", started)  # pyright: ignore[reportUnknownMemberType]
             self.env.invalidate_all()
             # Until everything has stopped, Launchplane doesn't call the lane in maintenance, though visitors see the page.
             since = closed if stopped else None
@@ -921,6 +921,7 @@ class TestHome(TransactionCase):
 
         self.assertEqual(check(14).reason, home.WORK_UNDER_WAY, "An update may take this long.")
         self.assertEqual(check(600, began=14).reason, home.WORK_UNDER_WAY, "Someone had closed the site before.")
+        self.assertEqual(check(None).reason, home.NEEDS_AGENT, "It switched, but the proxy never took the new route.")
         page.shows_back_soon_page = False
         self.assertEqual(check(16).reason, home.WORK_UNDER_WAY, "Visitors don't see Back soon.")
         self.assertIsNone(check(16, stopped=False, waiting_for="Director").back_soon_since)
