@@ -4,7 +4,7 @@ import sys
 from ast import literal_eval
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -20,6 +20,7 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
+from freezegun import freeze_time  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from lxml import etree
 from markupsafe import Markup
 from odoo import api, fields, models, sql_db
@@ -147,6 +148,48 @@ class TestDecisions(TransactionCase):
         self.question.message_post(body="Here is more.", message_type="comment")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         self.question.withdraw("It settled itself.")
         self.assertEqual(self._rings(), [])
+
+    def _morning(self, at: str) -> list[dict[str, Any]]:
+        self.env["mail.push"].search([]).unlink()
+        job: Any = self.env.ref("launchplane.morning_alert")
+        with freeze_time(at):
+            job.ir_actions_server_id.run()
+        return self._rings()
+
+    def test_the_directors_own_morning_rings_once_for_what_is_due_that_day(self) -> None:
+        self._device()
+        self.director["tz"] = "America/New_York"
+        contact: Any = self.director["partner_id"]
+        winter, summer = date(2027, 1, 31), date(2027, 7, 31)
+        for day in (winter, summer):
+            contact.activity_schedule("mail.mail_activity_data_todo", day, "Send the invoice", user_id=self.director.id)
+        for at, rings in (
+            ("2027-01-31 12:30", 0),
+            ("2027-01-31 13:00", 1),
+            ("2027-01-31 14:00", 0),
+            ("2027-02-01 13:00", 0),
+            ("2027-07-31 12:00", 1),
+        ):
+            with self.subTest(at=at):
+                self.assertEqual(len(self._morning(at)), rings)
+        (alert,) = self._rings()
+        self.assertEqual(
+            (alert["title"], alert["options"]["body"], alert["options"]["silent"]), ("Due today", "Send the invoice", True)
+        )
+        self.assertEqual(alert["options"]["data"]["res_id"], contact.id)
+
+    def test_a_morning_with_several_things_rings_once_and_a_question_is_not_one_of_them(self) -> None:
+        self._device()
+        self.director["tz"] = "UTC"
+        self.questions.create([self._question_values()])
+        self.assertTrue(self._on_the_clock())
+        self.assertEqual(self._morning(f"{datetime.now(UTC).date()} 08:00"), [], "A question already rang when it was asked.")
+        contact: Any = self.director["partner_id"]
+        for words in ("Send the invoice", "Send the invoice", "Call back"):
+            contact.activity_schedule("mail.mail_activity_data_todo", date(2027, 1, 31), words, user_id=self.director.id)
+        contact.activity_schedule("mail.mail_activity_data_todo", date(2027, 1, 31), "Not the Director's", user_id=self.agent.id)
+        (alert,) = self._morning("2027-01-31 08:00")
+        self.assertEqual((alert["title"], alert["options"]["body"]), ("3 things are due today", "Send the invoice, Call back"))
 
     def _on_the_clock(self) -> list[int]:
         director: Any = self.director.with_user(self.director)

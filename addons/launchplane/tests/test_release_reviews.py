@@ -7097,7 +7097,15 @@ class TestReleaseReviews(HttpCase):
         target = Mock()
         target.name = "images-fixture"
         images = target.connect.return_value.images
-        images.unused.return_value = [failing, BUILD, old]
+        connection = target.connect.return_value.client.api
+        connection.timeout = 5
+        waits: list[int] = []
+
+        def unused(_repositories: object) -> list[str]:
+            waits.append(connection.timeout)
+            return [failing, BUILD, old]
+
+        images.unused.side_effect = unused
         said: dict[str, bool] = {}
 
         def remove(build: str, is_needed: Callable[[], bool]) -> bool:
@@ -7118,8 +7126,13 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(said, {BUILD: True, old: False})
             images.remove.side_effect = ContainerHostError("No answer.")
             images.remove.reset_mock()
-            image_retention.remove_old_images(self.env.registry, Event())
+            with self.assertLogs(image_retention.__name__, "WARNING") as told:
+                image_retention.remove_old_images(self.env.registry, Event())
+            self.assertIn("images-fixture stay", told.output[0])
+            self.assertIn("No answer.", told.output[0])
         images.remove.assert_called_once()
+        self.assertEqual(set(waits), {image_retention.LIST_SECONDS}, "A long list needs more time than one container.")
+        self.assertEqual(connection.timeout, 5, "A move can wait for a removal, so that keeps its short limit.")
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()
