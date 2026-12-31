@@ -1,19 +1,22 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from lxml import html
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import HttpCase, TransactionCase
 from psycopg2.pool import PoolError
+from requests import ConnectionError, HTTPError
 
 from launchplane.secret_scan import SecretScanUnavailable
 
-from .. import session_line
+from .. import session_line, session_socket
 from ..decisions import Decision, Question, Turn
 from ..requests import records
 from ..seat_answers import answers_in
@@ -49,8 +52,8 @@ class SessionLineCase(TransactionCase):
         self._begins("first")
 
     def _begins(self, session: str, connection: str = "now", **more: Any) -> bool:  # noqa: ANN401
-        hello: dict[str, Any] = {"session_kind": "director", "capabilities": ["reply"]} | more
-        return self.line._begin(Event(type="hello", session_id=session, session_epoch="one", **hello), connection)
+        hello: dict[str, Any] = {"session_epoch": "one", "session_kind": "director", "capabilities": ["reply"]} | more
+        return self.line._begin(Event(type="hello", session_id=session, **hello), connection)
 
     def _hears(self, kind: str, connection: str = "now", epoch: str = "one", **more: Any) -> None:  # noqa: ANN401
         self.line._hear(Event(type=kind, session_id="first", session_epoch=epoch, **more), connection)
@@ -71,7 +74,10 @@ class SessionLineCase(TransactionCase):
         return message and message["text"]
 
     def _shown(self) -> list[tuple[str, str]]:
-        return [(row["author_id"]["name"], session_line.words_typed_in(row["body"])) for row in self.line.chat_id.message_ids[::-1]]
+        return [
+            (row["author_id"]["name"], session_line.words_typed_in(row["body"]).strip())
+            for row in self.line.chat_id.message_ids[::-1]
+        ]
 
     def _ticked(self) -> str:
         seat: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.seat["partner_id"].id)]
@@ -172,6 +178,21 @@ class TestSessionLine(SessionLineCase):
         self._writes("Hello?")
         self.assertIsNone(self._next())
 
+    def test_a_numbered_line_sent_again_shows_once_until_the_client_starts_anew(self) -> None:
+        def says(number: int, epoch: str = "one", stream: str = "run-1") -> bool:
+            self._begins("first", session_epoch=epoch, event_stream=stream)
+            event: dict[str, Any] = {"assistant_message": f"{stream} says {number}", "event_seq": number}
+            return self.line._hear(Event(type="turn_complete", session_id="first", session_epoch=epoch, **event), "now")
+
+        self.assertEqual([says(3), says(3), says(7), says(5, epoch="after-clear"), says(8, epoch="after-clear")], [True] * 5)
+        self.assertTrue(says(1, epoch="new", stream="run-2"))
+        self.assertEqual([text for _, text in self._shown()], ["run-1 says 3", "run-1 says 7", "run-1 says 8", "run-2 says 1"])
+        stale = Event(type="turn_complete", session_id="first", session_epoch="one", assistant_message="Late", event_seq=9)
+        self.assertFalse(self.line._hear(stale, "now"))
+        self.assertFalse(self.line._say_it_was_not_copied(stale))
+        self.assertTrue(says(2, epoch="new", stream="run-2"))
+        self.assertEqual(self._shown()[-1][1], "run-2 says 2")
+
     def test_an_earlier_connection_still_adds_its_last_lines_but_cannot_end_the_newer_one(self) -> None:
         self._begins("first", "newer")
         self._hears("user_message", message="Sent just before the cut")
@@ -185,6 +206,47 @@ class TestSessionLine(SessionLineCase):
         with patch.object(session_line, "transcript_matches", side_effect=SecretScanUnavailable):
             self._hears("turn_complete", assistant_message="Anything")
         self.assertEqual([text for _, text in self._shown()], [LEFT_OUT, UNCHECKED])
+
+    def test_a_finished_answer_never_rings_and_another_chat_still_does(self) -> None:
+        devices: Any = self.env["mail.push.device"]
+        devices.get_web_push_vapid_public_key()
+        devices.create([{"partner_id": self.director["partner_id"].id, "endpoint": "https://alerts.example/ipad", "keys": "{}"}])
+        someone = person(self.env, "someone", "base.group_user")
+        with patch("odoo.addons.mail.models.mail_thread.push_to_end_point") as ring:
+            self._hears("turn_complete", assistant_message="All done.")
+            self.assertEqual(ring.call_count, 0)
+            chats: Any = self.env["discuss.channel"].with_user(someone)
+            chats._get_or_create_chat([self.director["partner_id"].id]).message_post(body="Hello", message_type="comment")
+            self.assertEqual(ring.call_count, 1)
+
+    def test_a_finished_answer_keeps_its_shape_and_can_neither_run_nor_load_anything(self) -> None:
+        self._hears(
+            "turn_complete",
+            assistant_message="# Done\n\n- **Both** sites\n\n| Site | State |\n| --- | --- |\n| Shop | up |\n\n> Your words",
+        )
+        page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
+        found = [page.findtext(f".//{tag}") for tag in ("h1", "li/strong", "th", "td", "div[@class='lp_quote']/p")]
+        self.assertEqual(found, ["Done", "Both", "Site", "Shop", "Your words"])
+        self.assertIsNone(page.find(".//*[@data-o-mail-quote]"))
+        for told in (
+            "<script>run()</script>",
+            "<img src='https://example.com/a.png' onerror='run()'>",
+            "![a](https://example.com/a.png)",
+            "[a](javascript:run())",
+            "<iframe src='https://example.com'></iframe>",
+            '[a](https://example.com "\' onmouseover=run()")',
+        ):
+            with self.subTest(told=told):
+                self._hears("turn_complete", assistant_message=told)
+                page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
+                self.assertFalse(page.xpath("//script | //img | //iframe | //style | //@*[starts-with(name(), 'on')] | //@src"))
+                self.assertFalse(page.xpath("//a[not(starts-with(@href, 'https://'))]"))
+
+    def test_only_a_whole_address_becomes_a_link(self) -> None:
+        self._hears("turn_complete", assistant_message="See https://example.com/a, [the file](/work/a.py) and README.md.")
+        page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
+        self.assertEqual(page.xpath("//a/@href"), ["https://example.com/a"])
+        self.assertEqual(self._shown()[-1][1], "See https://example.com/a, the file and README.md.")
 
     def test_other_chats_are_left_alone(self) -> None:
         other: Any = self.env["discuss.channel"].create([{"name": "Other", "channel_type": "group"}])
@@ -375,7 +437,9 @@ class TestTypedAnswers(SessionLineCase):
             "typed": lambda: self._hears("user_message", message="Wait a moment."),
             "written in the chat": lambda: self._writes("And the fence?"),
             "waiting in the terminal": lambda: self._hears("notice", message="Waiting for permission."),
-            "a lost line": self.line._say_it_was_not_copied,
+            "a lost line": lambda: self.line._say_it_was_not_copied(
+                Event(type="user_message", session_id="first", session_epoch="one")
+            ),
             "a new session": lambda: (self._hears("session_end"), self._begins("first")),
         }
         for name, happens in between.items():
@@ -391,6 +455,49 @@ class TestTypedAnswers(SessionLineCase):
         self._says(f"Q{paint}: Should I paint it?", f"**Q{keep}: Keep a month of backups.**", f"Q{sell}: answered.")
         self._hears("user_message", message="yes")
         self.assertEqual(self._answers_to(paint, keep), [None, "Yes"])
+
+    def test_a_numbered_answer_written_in_the_chat_counts_and_still_reaches_the_session(self) -> None:
+        paint, sell = self._asks("Paint it?"), self._asks("Sell it?")
+        self._says(f"Q{paint}: Should I paint it?")
+        for words in ("yes", f"Q{paint} yes, but wait"):
+            self._writes(words)
+            self.assertEqual(self._next(), words)
+            self._answers()
+            self.assertEqual(self._answers_to(paint), [None])
+        self._writes(f"Q{paint} yes, Q{sell} no")
+        self.assertEqual(self._next(), f"Q{paint} yes, Q{sell} no")
+        self.assertEqual(self._answers_to(paint, sell), ["Yes", "No"])
+        question = records(self.env, Question).browse(paint).with_user(self.director)
+        self.assertIn("Answered in the chat: Yes", session_line.words_typed_in(question["conversation"]))
+        self.assertIn(f"Settled in the chat: Q{paint}, Yes. Change answer", self._shown()[-1][1])
+
+    def test_an_answer_pressed_on_a_question_reaches_the_seats_session_once(self) -> None:
+        paint = self._asks("Paint it?")
+        other = self._asks("Keep it?", person(self.env, "other", "launchplane.group_agent"))
+        for number in (other, paint):
+            with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                records(self.env, Question).with_user(self.director).browse(number).action_choose(0)
+        self.assertEqual(self._shown(), [(self.director["name"], f"Q{paint}: Yes")])
+        self.assertEqual(self._next(), f"Q{paint}: Yes")
+        self._answers()
+        self.assertIsNone(self._next())
+
+    def test_a_pressed_answer_counts_even_when_the_session_cannot_be_told(self) -> None:
+        def presses(name: str) -> None:
+            question = self._asks("Paint it?")
+            with self.subTest(name), TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                records(self.env, Question).with_user(self.director).browse(question).action_choose(0)
+                self.assertEqual(self._answers_to(question), ["Yes"])
+
+        self._begins("first", capabilities=[])
+        presses("a session that takes no messages")
+        self._hears("session_end")
+        presses("a session that ended")
+        chat = self.env.registry["discuss.channel"]
+        with patch.object(chat, "_hand_to_session", side_effect=UserError("No.")), self.assertLogs(session_line.__name__):
+            presses("a chat that refuses it")
+        self.line.unlink()
+        presses("a chat that was switched off")
 
     def test_a_question_never_gets_the_number_of_a_decision_on_github_or_of_an_earlier_question(self) -> None:
         first = self._asks("Paint it?")
@@ -426,6 +533,38 @@ class TestSessionSocket(TransactionCase):
             say.assert_called_once_with(message)
             socket.hear(beat)
             self.assertEqual(say.call_count, 2)
+
+    def _hears_one(self, answer: object, number: int | None = 4) -> tuple[list[Any], list[Any]]:
+        socket: Any = SessionSocket.__new__(SessionSocket)
+        socket.name, socket.key, socket.on_its_way, socket.identity = (
+            "now",
+            "key",
+            None,
+            {"session_id": "first", "session_epoch": "one"},
+        )
+        event = Event(type="turn_complete", session_id="first", session_epoch="one", assistant_message="Done.", event_seq=number)
+        with (
+            patch.object(session_socket.requests, "post", side_effect=[answer]),
+            patch.object(SessionSocket, "with_line") as line,
+            patch.object(SessionSocket, "say") as say,
+            patch.object(SessionSocket, "hang_up") as hang_up,
+            self.assertLogs(session_socket.__name__) if isinstance(answer, Exception) else nullcontext(),
+        ):
+            socket.hear(event.model_dump_json())
+        self.assertEqual(line.call_count, int(isinstance(answer, Exception) and not hang_up.called))
+        return [call.args[0] for call in say.call_args_list], hang_up.call_args_list
+
+    def test_a_numbered_line_is_confirmed_once_stored_and_comes_again_when_it_could_not_be(self) -> None:
+        confirmed = {"type": "event_ack", "session_id": "first", "session_epoch": "one", "event_seq": 4}
+        stored, refused = Mock(), Mock()
+        stored.json.return_value, refused.json.return_value = {"copied": True}, {"copied": False}
+        self.assertEqual(self._hears_one(stored), ([confirmed], []))
+        self.assertEqual(self._hears_one(stored, number=None), ([], []))
+        for not_stored in (refused, ConnectionError("The web part restarts.")):
+            said, hung_up = self._hears_one(not_stored)
+            self.assertEqual((said, len(hung_up)), ([], 1))
+        self.assertEqual(self._hears_one(ConnectionError("The web part restarts."), number=None), ([], []))
+        self.assertEqual(self._hears_one(HTTPError("That line breaks it.")), ([confirmed], []))
 
 
 class TestSessionAddress(HttpCase):

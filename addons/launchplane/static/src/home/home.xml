@@ -16,15 +16,18 @@
                 <p t-if="this.stuckWake" class="lp_home_wake text-muted">A GitHub change is stuck · <t t-out="this.stuckWake"/></p>
                 <p t-if="this.home.questions?.total === null" role="status" class="text-muted">Questions unavailable</p>
                 <t t-if="this.home.at">
-                    <t t-set="mine" t-value="this.rows().filter((row) => row.place &lt;= 1).length"/>
                     <section class="lp_home_tiles d-flex flex-wrap" aria-label="Overview">
                         <button type="button" class="lp_home_tile btn btn-light text-start" t-att-aria-pressed="this.home.onlyMine ? 'true' : 'false'" t-on-click="this.showMine">
-                            <span class="small fw-bold">Needs you</span> <span class="h2 m-0" t-attf-class="{{this.tiles[0].tone === 'danger' ? 'text-danger-emphasis' : ''}}" t-out="mine or 'Nothing'"/>
+                            <span class="small fw-bold">Needs you</span> <span class="h2 m-0" t-attf-class="{{this.tiles[0].tone === 'danger' ? 'text-danger-emphasis' : ''}}" t-out="this.needsYou or 'Nothing'"/>
                         </button>
                         <div t-foreach="this.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <span class="small fw-bold" t-out="tile.title"/> <span t-attf-class="h2 m-0 text-{{tile.tone}}-emphasis" t-attf-style="--lp-letters: {{tile.value.length}}" t-out="tile.value"/>
                         </div>
                     </section>
+                    <p t-if="this.home.onlyMine and this.questionsAboutNoSite" class="mb-2">
+                        <t t-out="this.questionsAboutNoSite === 1 ? 'A question about no site waits for you' : this.questionsAboutNoSite + ' questions about no site wait for you'"/>
+                        · <button type="button" class="btn btn-link p-0 align-baseline" t-on-click="this.openQuestions">Questions</button>
+                    </p>
                     <p t-if="this.notes" class="lp_home_held text-muted" t-out="this.notes"/>
                     <p t-if="!this.home.rows.length" class="text-muted">No sites</p>
                 </t>

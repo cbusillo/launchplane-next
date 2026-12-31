@@ -626,6 +626,10 @@ def data_network_name(data_set: str) -> str:
     return f"launchplane-data-{data_set}"
 
 
+def held_network(data_set: str) -> str:
+    return f"launchplane-held-{data_set}"
+
+
 def data_volume_name(data_set: str, files: bool) -> str:
     return f"launchplane-data-{data_set}-{'files' if files else 'database'}"
 

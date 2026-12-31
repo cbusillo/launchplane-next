@@ -436,6 +436,8 @@ Supply one `--product` per initial assignment. Keys go to new owner-readable fil
 
 A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. `product_id` takes the name of a product the seat holds, or its number. When an answer would change a decision made under another question, send that decision's `id` from `GET /decisions` as `replaces_id`, say what changed and what it costs in `replaces_why`, and add `"keeps": true` to each choice that leaves the older decision as it is. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
+A new question rings on each device where the Director allowed notifications, with the seat's name and the subject. A tap opens it. Questions within a minute of a ring don't ring again. Nothing else about a question rings. On an iPad or iPhone, add Launchplane to the home screen, open it there and choose **Enable** beside **Turn on notifications** in the chat menu. Testing and previews never ring, because a copy runs only approved jobs.
+
 The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
 If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
@@ -455,18 +457,20 @@ odoo launchplane_seat chat example-seat -c /etc/odoo.conf
 odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
 ```
 
-This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. The live site's front door doesn't pass that address on yet, so from outside it works only on a copy without that door.
+This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. From outside, the live site takes only a seat's own key there, and a copy only a test key.
 
 - What is typed in the terminal, and each finished answer, shows in the chat. A typed line comes from the seat and starts with "Typed in the terminal:", so the Director's name stands only on what they wrote signed in. A message from another session isn't shown.
+- A finished answer shows its Markdown: headings, lists, tables, code and links. HTML in it stays plain words, and a picture becomes a link, so it can neither run nor load anything. A link to a file on the session's computer is plain words too. The rules for questions read the answer as the session wrote it.
 - The Director answers the seat's open questions in its terminal, and it counts at once. The choice alone is enough, such as `yes`, for the question the seat asked last, when that question starts with its Q number, such as `Q2001: Should it ship?` or `Q2001: Keep a month of backups.`. It stays asked through later answers that ask nothing, messages from other sessions and scheduled checks. It ends when the seat asks anything else, in the same answer or a later one, when the session waits for something in the terminal, or when the Director writes. Otherwise the line is nothing but numbers and choices, such as `Q2001 yes` or `2001 yes, 2002 keep 14 days`. A number below 100 needs its Q, because `5 yes` may answer a point in the seat's own list.
 - The question says it was answered in the terminal and quotes the words. The chat says what was settled and which older decision that replaced, and links to **Change answer**. When one answer in a line can't count, the others still do, and the chat and that question say why. When a numbered answer comes with other words, none of the line counts, and they say that too. Nothing typed in a session that an agent started answers a question.
+- The seat's open questions stand beside the chat with their buttons. Where there is no room, a bar above the chat leads to them, and the list of chats folds away. A numbered answer written in the chat counts by the same rules as one typed in the terminal. The choice alone doesn't count there. An answer pressed on a question, here or on its page, is written into the chat in the Director's name, so the session hears it.
 - Questions in Launchplane start at 2001, so no number is also that of a decision recorded on GitHub.
 - Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
 - Permission prompts stay in the terminal, and the chat says that the session waits there.
 
-Known limits of the client: it cuts a line at 32,000 characters. It counts a line as delivered once it is sent, so lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
+Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
@@ -515,6 +519,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, and `read` or `search_read` every answer. |
@@ -542,7 +547,7 @@ The front proxy must write the caller's address in `X-Forwarded-For`, last if th
 
 ### Look a person up
 
-A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, Discord ID or email as `who`. Write `@name` for only a GitHub name.
 
 ```sh
 curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
@@ -552,32 +557,17 @@ HTTP 200 is the only answer about a person, and its `status` says which:
 
 | `status` | What comes with it |
 | --- | --- |
-| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
-| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, email or People ID. |
+| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github`, `discord` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
+| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, Discord ID or email. |
 | `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
 
-Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. One word that is someone's nickname or ID and also in someone else's name returns both.
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or Discord ID has to be exact. One word that is someone's nickname or GitHub name and also in someone else's name returns both.
 
 The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
 
 Only the Launchplane Seat role gets an answer. That role is for the Director's own agents. A Client's agents must get a role of their own, and every other role is refused.
 
-**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**. To fill in both once for contacts that have a People ID, put a private JSON file on the control server:
-
-```json
-[{"people_id": "sam-example", "nicknames": ["Sam", "Sammy"], "github": "sam-example"}]
-```
-
-Then run this in the Odoo shell, and delete that file from the server afterward:
-
-```python
-from odoo.addons.launchplane.people_lookup import fill_contacts
-
-print(fill_contacts(env, "/private/people.json"))
-env.cr.commit()
-```
-
-It fills only what is empty, so a second run changes nothing. It never replaces what someone typed, takes a GitHub name from another contact or creates a contact. The result says what it did for each People ID. A file with any other detail in it is refused.
+**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name and Discord ID are under **External IDs**, each with a link to the profile. A Discord ID is a number of 17 to 20 digits, not the user name. Unlike a name, it never changes. To mention the person in a Discord message, write `<@ID>`.
 
 ### Known limits
 
@@ -735,7 +725,7 @@ Put a changed set of files in a new sibling directory and keep the earlier direc
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
-A bot's production lane can also take private callers, such as an agent-session bridge, on port 8787 of its host. Declare each caller's exact IPv4 address as `bridge` in the product description, for example `"bridge": ["192.0.2.7"]`. Ranges and IPv6 addresses are refused: Docker hands IPv6 and host-local callers to the proxy from its own network's gateway. Callers from any other address get 403, and a product without `bridge` opens nothing on that port. Testing never opens it. The port carries the bot's own web part, so the bot's token check still applies, and plain `ws://` on it suits a trusted private network only. The source check needs the caller's own address, so it does not work behind a router that rewrites addresses. Only one bot on a host may declare `bridge`; a release of a second one is refused before anything starts. The declaration is part of the accepted release: it takes effect at the bot's next production release, and a rollback returns to the earlier release's declaration. To shut out a caller at once, change the bridge token through the bot settings. A host's proxy started before this change has no port 8787. A release that declares `bridge` waits for the host operator until it does, and Lanes shows a declared bridge the proxy has not opened as wrong. Remove the proxy container so Launchplane starts it again; that briefly interrupts every lane on the host, so Launchplane does not do it on its own.
+A bot's production lane can also take private callers, such as an agent-session bridge, on port 8787 of its host. Declare each caller's exact IPv4 address as `bridge` in the product description, for example `"bridge": ["192.0.2.7"]`. Ranges and IPv6 addresses are refused: Docker hands IPv6 and host-local callers to the proxy from its own network's gateway. Callers from any other address get 403, and a product without `bridge` opens nothing on that port. Testing never opens it. The port carries the bot's own web part, so the bot's token check still applies, and plain `ws://` on it suits a trusted private network only. The source check needs the caller's own address, so it does not work behind a router that rewrites addresses. Only one bot on a host may declare `bridge`; a release of a second one is refused before anything starts. The declaration is part of the accepted release: it takes effect at the bot's next production release, and a rollback returns to the earlier release's declaration. To shut out a caller at once, change the bridge token through the bot settings. A host's proxy started before this change has no port 8787. A release that declares `bridge` waits until it does, and Lanes shows a declared bridge the proxy has not opened as wrong. The [nightly proxy update](docs/the-move.md#proxy-updates) opens the port. To have it sooner, remove the proxy container so Launchplane starts it again; that briefly interrupts every lane on the host.
 
 The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. Never use the live bot in testing.
 

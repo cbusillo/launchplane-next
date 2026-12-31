@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
@@ -19,7 +19,7 @@ from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, t
 
 from .brief import brief_html, brief_problems, choices_of, tidy, words_of
 from .controllers import RoutedRequest, bearer_get, json_response
-from .people import can_work_on, has_group, is_seat
+from .people import can_work_on, has_group, is_seat, production_id
 from .reports import product_named
 from .requests import records
 
@@ -43,6 +43,7 @@ PROPOSAL_FIELDS = {"question_id", "reading", "turn_id", "replaces"}
 TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered"), ("withdrawn", "Withdrawn")]
 REFUSED_MESSAGE = "This looks like it has a secret in it. Remove it and send again."
 POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
+ONE_RING_WITHIN = timedelta(minutes=1)
 
 
 def is_director_session(env: api.Environment) -> bool:
@@ -278,6 +279,7 @@ class Question(models.Model):
     answer = fields.Text(related="current_id.reading")
     withdrawn = fields.Text("Why the seat withdrew it", readonly=True)
     withdrawn_message_id = fields.Many2one("mail.message", readonly=True, ondelete="restrict")
+    rang_at = fields.Datetime("Alert sent", readonly=True, help="When this question rang on the Director's devices.")
     waiting_on = fields.Selection(TURNS, "Status", compute="_compute_turn", compute_sql="_waiting_on_sql", compute_sudo=False)  # pyright: ignore[reportArgumentType]
     since = fields.Datetime(compute="_compute_turn", compute_sql="_since_sql", compute_sudo=False)
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
@@ -454,7 +456,41 @@ class Question(models.Model):
         vals_list = [self._with_product(tidy(values)) for values in vals_list]
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
-        return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+        questions = super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+        questions._refresh_the_chat()  # pyright: ignore[reportPrivateUsage]
+        questions._ring()  # pyright: ignore[reportPrivateUsage]
+        return questions
+
+    # Odoo's own queue sends it once the question is saved, so a device that doesn't answer never holds up the seat.
+    def _ring(self) -> None:
+        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        asked: Any = self.sudo()
+        director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin"))
+        if not self or not director.partner_id or asked.search_count([("rang_at", ">", now - ONE_RING_WITHIN)], limit=1):
+            return
+        devices: Any = self.env["mail.push.device"].sudo().search([("partner_id", "=", director.partner_id.id)], order="id")
+        if not devices:
+            return
+        # Of questions filed at the same moment, one writes this row. The others start again and see that it rings.
+        self.env.cr.execute("UPDATE mail_push_device SET write_date = write_date WHERE id = %s", (devices.ids[0],))  # pyright: ignore[reportUnknownMemberType]
+        first = asked[0]
+        first.rang_at = now
+        asker = "Launchplane" if first.create_uid.id == api.SUPERUSER_ID else first.create_uid.name
+        # noinspection PyProtectedMember
+        payload = first._web_push_truncate_payload(
+            {
+                "title": self.env._("%s asks", asker),  # pyright: ignore[reportUnknownMemberType]
+                "options": {
+                    "body": first.subject,
+                    "icon": "/launchplane/app/icon-192.png",
+                    "data": {"model": "launchplane.question", "res_id": first.id},
+                },
+            }
+        )
+        waiting = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
+        self.env["mail.push"].sudo().create(waiting)
+        sender: Any = self.env.ref("mail.ir_cron_web_push_notification").sudo()
+        sender._trigger()
 
     def _check_replaces(self, number: object) -> None:
         decisions = records(self.env, Decision).sudo()
@@ -511,7 +547,9 @@ class Question(models.Model):
         # Messages on a question change only here, as the sender, once the checks above pass.
         post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         # noinspection PyUnnecessaryCast
-        return cast(models.BaseModel, post(**kwargs))
+        message = cast(models.BaseModel, post(**kwargs))
+        self._refresh_the_chat()
+        return message
 
     def _keep_words(self, message: models.BaseModel, text: str) -> None:
         said: datetime = message["date"]
@@ -538,7 +576,15 @@ class Question(models.Model):
 
     def _log(self, line: str) -> int:
         thread: Any = self.sudo()
-        return thread._message_log(body=plaintext2html(line), author_id=self.env.user["partner_id"].id).id
+        logged = thread._message_log(body=plaintext2html(line), author_id=self.env.user["partner_id"].id).id
+        self._refresh_the_chat()
+        return logged
+
+    def _tell_the_session(self, answer: str) -> None:
+        """A seat with a live conversation hears a pressed answer there. Without one it reads the question."""
+
+    def _refresh_the_chat(self) -> None:
+        """An open chat shows this question's buttons and has to know that it changed."""
 
     def withdraw(self, reason: object) -> bool:
         self.ensure_one()
@@ -619,6 +665,7 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, picked[0].label, replaces=not picked[0].keeps)  # pyright: ignore[reportPrivateUsage]
+        self._tell_the_session(picked[0].label)
         return True
 
     def action_confirm_reading(self) -> bool:
@@ -628,6 +675,7 @@ class Question(models.Model):
             # noinspection PyProtectedMember
             raise UserError(self.env._("This changed. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
         records(self.env, Decision)._decide(self, str(reading.reading), reading, replaces=bool(reading["replaces"]))  # pyright: ignore[reportPrivateUsage]
+        self._tell_the_session(str(reading.reading))
         return True
 
     def action_write_back(self, text: object) -> bool:
@@ -728,7 +776,12 @@ class Decision(models.Model):
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        told = self.env._("Answered in the terminal: %s", reading) if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        answered_in = {
+            "claude_code": self.env._("Answered in the terminal: %s", reading),  # pyright: ignore[reportUnknownMemberType]
+            "launchplane": self.env._("Answered in the chat: %s", reading),  # pyright: ignore[reportUnknownMemberType]
+        }
+        # noinspection PyProtectedMember
+        told = answered_in[str(typed.harness)] if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
         line = told + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:

@@ -16,12 +16,13 @@ from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase, TransactionCase
 from requests import Response
 
+from launchplane.git_host import Change, MergeHost, MergeReadiness, RepositoryIdentity
 from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY, Verdict
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 from launchplane.secret_boundary import JsonValue
 
-from .. import moves, operations
+from .. import moves, operations, pressed_merges
 from ..boundary import process_secrets
 from ..cli.launchplane_seat import manage_seat, seat_parameters
 from ..decisions import Decision, Question, Turn
@@ -119,6 +120,40 @@ class TestSeats(HttpCase):
         self.assertEqual((ask["product_id"], ask["actor_id"], ask["change"]), (self.first, self.seat, 7))
         shown = self.url_open("/lanes/sample-one/changes/7/ask", headers=self.headers).json()  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual((shown["did"], shown["next_actor"], shown["head"]), ("Not asked yet", "Launchplane", "a" * 40))
+
+    def test_a_seats_key_says_ready_only_for_a_product_it_holds_whose_client_is_the_director(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        self.env["ir.config_parameter"].create({"key": "launchplane.production_admin", "value": str(admin.ids[0])})
+        for product, name in ((self.first, "one"), (self.second, "two")):
+            repository = {"repository": f"owner/{name}", "workflow": ".github/workflows/build.yml", "image": f"example.com/{name}"}
+            product.write({"client_id": admin["partner_id"].id, "merges_finished": True, "description": {"publisher": repository}})
+        host = Mock(spec=MergeHost, identity=RepositoryIdentity(repository="owner/one", repository_id=7))
+        host.change.return_value = Change(7, "Fix", "main", "b" * 40, "a" * 40, "open", MergeReadiness.CHECKS, "", False, "main")
+        host.merge_base.return_value = "b" * 40
+
+        def say(site: str, key: dict[str, str], version: str = "a" * 40) -> Response:
+            with patch.object(pressed_merges, "review_host", return_value=nullcontext(host)):
+                return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                    f"/lanes/{site}/changes/7/ready", headers=key, json={"head": version}, method="POST"
+                )
+
+        for name, headers, head, status in (
+            ("sample-one", self.headers, "main", HTTPStatus.UNPROCESSABLE_ENTITY),
+            ("sample-one", self.headers, "c" * 40, HTTPStatus.CONFLICT),
+            ("sample-two", self.headers, "a" * 40, HTTPStatus.FORBIDDEN),
+            ("sample-one", self.empty_headers, "a" * 40, HTTPStatus.FORBIDDEN),
+            ("sample-one", {}, "a" * 40, HTTPStatus.UNAUTHORIZED),
+        ):
+            self.assertEqual(say(name, headers, head).status_code, status)
+        self.assertFalse(self.env["launchplane.pressed.merge"].search_count([]))
+        said = say("sample-one", self.headers)
+        self.assertEqual((said.status_code, said.json()["head"]), (HTTPStatus.ACCEPTED, "a" * 40))
+        shown = self.url_open("/lanes/sample-one/changes/7/ready", headers=self.headers).json()  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual((shown["did"], shown["next_actor"], shown["head"]), ("Ready", "Launchplane", "a" * 40))
+        client = self.env["res.partner"].create({"name": "Client"})
+        for change in ({"merges_finished": False}, {"merges_finished": True, "client_id": client.id}):
+            self.first.write(change)
+            self.assertEqual(say("sample-one", self.headers).status_code, HTTPStatus.FORBIDDEN)
 
     def test_a_live_site_and_a_copy_each_take_one_kind_of_key_and_say_which(self) -> None:
         live, test = ({"Authorization": f"Bearer {api_key(self.seat, scope)}"} for scope in (SEAT_SCOPE, TEST_KEY))
