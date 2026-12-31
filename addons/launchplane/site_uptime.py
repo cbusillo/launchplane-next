@@ -125,8 +125,8 @@ class SiteUptime(models.Model):
 
     @api.model
     @api.readonly
-    def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
-        shown: dict[str, Any] = cast(Any, super()).home_dashboard(last_look)
+    def home_dashboard(self) -> dict[str, Any]:
+        shown: dict[str, Any] = cast(Any, super()).home_dashboard()
         if request and current.session.uid != self.env.uid:
             return shown
         now = (copied_at(self.env) or datetime.now(UTC)).replace(tzinfo=None)

@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import nullcontext
 from dataclasses import replace
@@ -6,20 +7,20 @@ from http import HTTPStatus
 from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 from odoo import fields, models
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.container_host import PreviewRoom
-from launchplane.git_host import Change, Commit, GitHostError, MergeReadiness, MergeRefused, NoMergeKey, OpenChange
+from launchplane.git_host import Change, Commit, GitHostError, MergeReadiness, MergeRefused, MovedBase, NoMergeKey, OpenChange
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import ProxySeen
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import SITE_ARCHIVED, Gate, Stands
 
-from .. import approved_merges, client_asks, event_intake, merges, preview_idle
+from .. import approved_merges, client_asks, event_intake, merges, pressed_merges, preview_idle
 from ..people import SEAT
 from ..preview_idle import PreviewReading
 from ..requests import LaneRegistration, MoveRequest, records
@@ -30,17 +31,23 @@ UPDATED = "f" * 40
 BEHIND = replace(CHANGE, readiness=MergeReadiness.BEHIND)
 
 
+def same_or_default(reviewed: str, head: str, _target: str) -> object:
+    return True if head == reviewed else DEFAULT
+
+
 class TestApprovedMerges(MergeFixture):
     def setUp(self) -> None:
         super().setUp()
         self.host.checks_running.return_value = False
         self.host.was_only_updated.return_value = False
+        self.host.was_only_updated.side_effect = same_or_default
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.now = {CHANGE.number: CHANGE}
         self.host.change.side_effect = self._read_change
         self.host.open_changes.side_effect = self._open_changes
         self.host.submit_merge.side_effect = self._land
         TestCase.enterContext(self, patch.object(approved_merges, "merge_host", Mock(return_value=nullcontext(self.host))))
+        TestCase.enterContext(self, patch.object(pressed_merges, "review_host", Mock(return_value=nullcontext(self.host))))
 
     def _read_change(self, number: int) -> Change:
         return self.now[number]
@@ -152,6 +159,169 @@ class TestApprovedMerges(MergeFixture):
         self.host.submit_merge.assert_called_once_with(ready)
         self.host.same_change.assert_called_with(BASE, HEAD, TREE, UPDATED, strict=False)
         self.assertEqual(review.landed, LANDED)
+
+    def _waiting(self) -> pressed_merges.PressedMerge:
+        return pressed_merges.waiting_presses(self.env, self.product)
+
+    def _press(self) -> merges.Result:
+        return merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, HEAD, "Only agents see it.")
+
+    def _show_updated(self, readiness: MergeReadiness) -> Change:
+        self.host.was_only_updated.return_value = True
+        self.host.merge_base.return_value = TREE
+        self.host.commit.return_value = Commit(CHANGE.candidate, TREE, (TREE, UPDATED))
+        self.host.landed.return_value = Commit(LANDED, TREE, (TREE, UPDATED))
+        self.now[CHANGE.number] = updated = replace(CHANGE, base=TREE, head=UPDATED, readiness=readiness)
+        return updated
+
+    def test_one_press_on_a_change_behind_main_updates_it_and_merges_it_once_its_checks_pass(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self.assertEqual(self._press().outcome, "updating")
+        self.host.update_branch.assert_not_called()
+        self.assertTrue(event_intake.pending_wakes(self.env.registry))
+        self.assertTrue(self._work())
+        self.host.update_branch.assert_called_once_with(BEHIND)
+        self._show_updated(MergeReadiness.CHECKS)
+        self.host.checks_running.return_value = True
+        self.assertTrue(self._work())
+        self.host.submit_merge.assert_not_called()
+        ready = self._show_updated(MergeReadiness.READY)
+        self.assertFalse(self._work())
+        self.assertFalse(self._work())
+        self.host.submit_merge.assert_called_once_with(ready)
+        receipt = self.receipts.search([("landed", "=", LANDED)])
+        self.assertEqual((receipt.reason, receipt["actor_id"]), ("Only agents see it.", self.admin))
+        self.assertFalse(self._waiting())
+
+    def test_a_change_that_lands_while_a_pressed_one_is_checked_does_not_lose_the_press(self) -> None:
+        self.host.confirm_change.side_effect = MovedBase("The default branch moved.")
+        self.assertEqual(self._press().outcome, "updating")
+        self.now[CHANGE.number] = BEHIND
+        self._work()
+        self.host.update_branch.assert_called_once_with(BEHIND)
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_press_never_merges_what_somebody_pushed_afterward(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self._show_updated(MergeReadiness.READY)
+        self.host.same_change.return_value = False
+        self.assertFalse(self._work())
+        self.assertFalse(self._waiting())
+        self.host.submit_merge.assert_not_called()
+
+    def _assert_press_is_dropped(self, what: str) -> None:
+        self.assertFalse(self._work())
+        self.assertFalse(self._waiting(), what)
+        self.host.submit_merge.assert_not_called()
+        self.host.update_branch.assert_not_called()
+
+    def test_a_press_counts_only_for_the_content_target_and_repository_it_was_made_on(self) -> None:
+        self.host.was_only_updated.return_value = True
+        self.now[CHANGE.number] = BEHIND
+        self.assertEqual(self._press().outcome, "updating")
+        self.host.merge_base.return_value = TREE
+        self.host.same_change.return_value = False
+        self._assert_press_is_dropped("The same version can carry other content once its base moved.")
+        self.host.same_change.assert_called_with(BASE, HEAD, TREE, HEAD, strict=True)
+        self.host.same_change.return_value = True
+        self.assertEqual(self._press().outcome, "updating")
+        self.now[CHANGE.number] = replace(CHANGE, target="next", default_branch="next")
+        self._assert_press_is_dropped("The change now goes somewhere else.")
+        self.now[CHANGE.number] = BEHIND
+        self.assertEqual(self._press().outcome, "updating")
+        self.now[CHANGE.number] = CHANGE
+        self.host.identity = FIXTURE.model_copy(update={"repository_id": 99})
+        self._assert_press_is_dropped("Another repository took over the name.")
+
+    def test_a_press_survives_a_comparison_github_could_not_answer(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self._show_updated(MergeReadiness.READY)
+
+        def fail_to_compare(*_versions: str, strict: bool = False) -> bool:
+            if strict:
+                raise GitHostError("GitHub did not answer.")
+            return False
+
+        self.host.same_change.side_effect = fail_to_compare
+        self.assertTrue(self._work())
+        self.host.submit_merge.assert_not_called()
+        self.host.same_change.side_effect = None
+        self.assertFalse(self._work())
+        self.host.submit_merge.assert_called_once()
+
+    def test_an_older_look_never_ends_a_newer_press(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        newer = replace(BEHIND, head=UPDATED)
+
+        def press_again(*_versions: str, **_options: bool) -> bool:
+            self.now[CHANGE.number] = newer
+            merges.run(self.env(user=self.admin.ids[0], su=False), PRODUCT, CHANGE.number, UPDATED, "Pressed again.")
+            return False
+
+        self.host.same_change.side_effect = press_again
+        self._work()
+        self.assertEqual(self._waiting().reason, "Pressed again.")
+
+    def test_a_bot_gets_the_regular_look_too(self) -> None:
+        with (
+            patch.object(event_intake.RequestStore, "is_bot", return_value=True),
+            patch.object(event_intake.git_host, "has_reader", return_value=True),
+            patch.object(event_intake.git_host, "reader", return_value=nullcontext(None)),
+            patch.object(event_intake.git_host, "repository_id", return_value=FIXTURE.repository_id),
+            patch.object(event_intake, "keep_wake") as wake,
+        ):
+            event_intake.wake_previews(self.env.registry, self.product.ids[0])
+            wake.assert_called_once()
+
+    def test_a_press_never_stands_in_for_a_client(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._assign_client()
+        self.assertEqual(self._press().reason, merges.ASK_FIRST)
+        self.assertFalse(self._waiting())
+        self.product["client_id"] = self.admin["partner_id"].id
+        self.assertEqual(self._press().outcome, "updating")
+        self.product["client_id"] = self.env.ref("base.public_user")["partner_id"].id
+        self._show_updated(MergeReadiness.READY)
+        self._work()
+        self.host.submit_merge.assert_not_called()
+
+    def test_asking_the_client_ends_an_earlier_press(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self._assign_client()
+        self._open_review()
+        self.now[CHANGE.number] = CHANGE
+        self._work()
+        self.assertFalse(self._waiting())
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_press_is_kept_while_github_works_out_again_whether_the_change_can_merge(self) -> None:
+        self.now[CHANGE.number] = replace(CHANGE, readiness=MergeReadiness.UNKNOWN)
+        with patch.object(merges, "MERGEABILITY_RECHECK_DELAY", 0):
+            self.assertEqual(self._press().outcome, "updating")
+            self.assertTrue(self._work())
+        self.host.submit_merge.assert_not_called()
+        self.now[CHANGE.number] = CHANGE
+        self._work()
+        self.host.submit_merge.assert_called_once_with(CHANGE)
+
+    def test_a_press_ends_with_the_right_to_merge_and_with_the_change(self) -> None:
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self._show_updated(MergeReadiness.READY)
+        with patch.object(pressed_merges, "can_say_ready", return_value=False):
+            self.assertFalse(self._work())
+        self.host.submit_merge.assert_not_called()
+        self.assertFalse(self._waiting())
+        self.now[CHANGE.number] = BEHIND
+        self._press()
+        self.assertTrue(self._waiting())
+        self.now[CHANGE.number] = replace(BEHIND, state="closed")
+        self.assertFalse(self._work())
+        self.assertFalse(self._waiting())
 
     def test_an_approved_change_merges_while_its_preview_makes_way_for_the_updated_version(self) -> None:
         name, lane = str(self.product.name), f"preview-{CHANGE.number}"
@@ -498,7 +668,7 @@ class TestApprovedMerges(MergeFixture):
             self.assertTrue(self._work())
         self.host.submit_merge.assert_not_called()
 
-    def test_a_wake_stays_while_a_merge_waits_and_home_does_not_call_it_unread(self) -> None:
+    def test_a_wake_stays_while_a_merge_waits(self) -> None:
         self._approved()
         stopped = Event()
 
@@ -513,7 +683,6 @@ class TestApprovedMerges(MergeFixture):
         ):
             event_intake.run_wakes(self.env.registry, stopped)
         self.assertEqual(event_intake.wake_reason(self.env, SOURCE.repository), event_intake.APPROVED_CHANGE)
-        self.assertIsNone(event_intake.oldest_wake(self.env))
 
     def _seat(self, products: list[int]) -> models.BaseModel:
         return self.env["res.users"].create(
@@ -524,6 +693,129 @@ class TestApprovedMerges(MergeFixture):
                 "launchplane_seat_product_ids": [fields.Command.set(products)],
             }
         )
+
+    def _say_ready(self, seat: models.BaseModel, head: str = HEAD) -> merges.Result:
+        env = self.env(user=seat.ids[0], su=False)
+        return pressed_merges.keep_press(env, PRODUCT, CHANGE.number, head, "Seat said it is ready.")
+
+    def test_a_change_the_seat_calls_ready_merges_once_its_checks_pass_and_nobody_presses(self) -> None:
+        self.product["merges_finished"] = True
+        seat = self._seat(self.product.ids)
+        self.now[CHANGE.number] = pending = replace(CHANGE, readiness=MergeReadiness.CHECKS)
+        self.assertEqual(self._say_ready(seat).outcome, "updating")
+        self.host.checks_running.return_value = False
+        self._work()
+        self.assertEqual(self._waiting().merge_wait, merges.CHECKS_PENDING, "A failed check that is run again still counts.")
+        self.host.submit_merge.assert_not_called()
+        self.now[CHANGE.number] = ready = replace(pending, readiness=MergeReadiness.READY)
+        self._work()
+        self.host.submit_merge.assert_called_once_with(ready)
+        receipt = self.receipts.search([("landed", "=", LANDED)])
+        self.assertEqual((receipt["actor_id"], receipt.reason), (seat, "Seat said it is ready."))
+        self.assertFalse(self._waiting())
+
+    def test_only_the_holding_seat_can_say_ready_and_only_when_the_director_is_the_client(self) -> None:
+        self.product["merges_finished"] = True
+        seat, other = self._seat(self.product.ids), self._seat([])
+        for who, may in ((seat, True), (other, False)):
+            self.assertEqual(pressed_merges.can_say_ready(self.env(user=who.ids[0], su=False), self.product), may)
+        self._say_ready(seat)
+        self._assign_client()
+        self.assertFalse(pressed_merges.can_say_ready(self.env(user=seat.ids[0], su=False), self.product))
+        self._work()
+        self.host.submit_merge.assert_not_called()
+        self.assertFalse(self._waiting(), "It ends when the product gets a Client of its own.")
+
+    def _offer_update(self) -> None:
+        self.host.open_changes.side_effect = None
+        self.host.open_changes.return_value = [OpenChange(CHANGE.number, CHANGE.title, "", HEAD, merges.RENOVATE)]
+        self.host.signed_messages.return_value = ['Renovate-Updates: [{"depName":"it","updateType":"digest"}]']
+
+    def test_nothing_is_saved_or_merged_by_itself_until_the_products_merges_are_switched_on(self) -> None:
+        seat = self._seat(self.product.ids)
+        self._offer_update()
+        self.assertFalse(pressed_merges.can_say_ready(self.env(user=seat.ids[0], su=False), self.product))
+        self._work()
+        self.assertFalse(pressed_merges.pressed_merges(self.env).search_count([]))
+        self.host.open_changes.assert_not_called()
+        self.product["merges_finished"] = True
+        self.host.checks_running.return_value = True
+        self.now[CHANGE.number] = replace(CHANGE, readiness=MergeReadiness.CHECKS)
+        self._work()
+        self.assertTrue(self._waiting())
+        self.product["merges_finished"] = False
+        self.now[CHANGE.number] = CHANGE
+        self._work()
+        self.assertEqual(pressed_merges.find_press(self.env, self.product, CHANGE.number).ended, "withdrawn")
+        self._work()
+        self.host.submit_merge.assert_not_called()
+        self.product["merges_finished"] = True
+        self._work()
+        self.host.submit_merge.assert_called_once_with(CHANGE)
+
+    def test_launchplanes_own_changes_never_merge_by_themselves_even_when_switched_on(self) -> None:
+        own = self.product.copy({"name": merges.CONTROL_PRODUCT, "description": self.product["description"]})
+        own.write({"client_id": self.admin["partner_id"].id, "merges_finished": True})
+        self._offer_update()
+        with patch.object(pressed_merges, "review_host", Mock(return_value=nullcontext(self.host))):
+            pressed_merges.press_updates(own, SOURCE)
+            env = self.env(user=self._seat(own.ids).ids[0], su=False)
+            said = pressed_merges.keep_press(env, merges.CONTROL_PRODUCT, CHANGE.number, HEAD, "Ready.")
+        self.assertEqual((said.outcome, said.status), ("waiting", HTTPStatus.CONFLICT))
+        self.assertFalse(pressed_merges.pressed_merges(self.env).search_count([]))
+
+    def test_a_push_or_a_refusal_needs_a_new_ready(self) -> None:
+        self.product["merges_finished"] = True
+        seat = self._seat(self.product.ids)
+        self._say_ready(seat)
+        self.now[CHANGE.number] = replace(CHANGE, head=UPDATED)
+        self._work()
+        self.assertFalse(self._waiting(), "The same content pushed by someone else still counts as a new version.")
+        self.now[CHANGE.number] = CHANGE
+        self._say_ready(seat)
+        self.host.submit_merge.side_effect = MergeRefused("GitHub refused the merge.")
+        self._work()
+        self._work()
+        self.host.submit_merge.assert_called_once()
+        self.assertEqual(pressed_merges.describe_press(self.product, CHANGE.number)["did"], "Stopped")
+        self.host.submit_merge.side_effect = self._land
+        self._say_ready(seat)
+        self._work()
+        self.assertEqual(self.host.submit_merge.call_count, 2)
+
+    def test_small_renovate_updates_merge_by_themselves_and_every_other_change_waits(self) -> None:
+        self.product["merges_finished"] = True
+
+        def update(kind: str, version: str = "2.1.0") -> str:
+            return "Update it\n\nRenovate-Updates: " + json.dumps([{"depName": "it", "updateType": kind, "currentVersion": version}])
+
+        for messages, small in (
+            ([update("digest")], True),
+            ([update("minor")], True),
+            ([update("minor", "0.4.1")], False),
+            ([update("major")], False),
+            ([update("patch"), "Fix the update"], False),
+            ([update("patch").replace("[{", "{")], False),
+            ([update("patch"), "Renovate-Updates: []"], False),
+            ([update("minor", "")], False),
+            ([], False),
+        ):
+            self.assertEqual(pressed_merges.is_small_update(messages), small, messages)
+        by_renovate = [OpenChange(CHANGE.number, CHANGE.title, "", HEAD, merges.RENOVATE)]
+        self.host.open_changes.side_effect = None
+        self.host.open_changes.return_value = [replace(by_renovate[0], author="someone")]
+        self.host.signed_messages.return_value = [update("digest")]
+        self._work()
+        self.host.open_changes.return_value = by_renovate
+        self.host.signed_messages.return_value = [update("major")]
+        self._work()
+        self.host.signed_messages.return_value = [update("digest")]
+        self._assign_client()
+        self._work()
+        self.host.submit_merge.assert_not_called()
+        self.product["client_id"] = self.admin["partner_id"].id
+        self._work()
+        self.host.submit_merge.assert_called_once_with(CHANGE)
 
     def test_the_seat_that_holds_a_product_asks_its_client_and_can_do_nothing_more(self) -> None:
         self._assign_client()

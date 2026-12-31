@@ -125,7 +125,7 @@ When the Client says a change looks right, the worker merges it by itself, with 
 - **Taken back:** the Client can press **Undo** on the change or under **Answers** until the merge is sent. The question then comes back.
 - **"Not right":** it stands for every version with the same content, also after an update from the default branch, until the Client takes it back or the content changes. Nobody can ask that Client about it before then.
 
-The merge record names the approval it rests on. To merge by hand, open the site and its **Changes** tab, and choose **Merge** beside the change. The window asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For any other change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Press **Merge** again after 30 seconds. If the change has left the list, it was merged or closed. Launchplane verifies a landing at the repository's next merge. An unchanged open change can be retried, and a verified landing reports **Already merged**.
+The merge record names the approval it rests on. To merge by hand, open the site and its **Changes** tab, and choose **Merge** beside the change. If the change is only behind the default branch, or another change lands while it is checked, one press is enough. Launchplane updates it, waits for its checks and build, and merges it with the reason you gave. If someone pushes something new first, press **Merge** again. The window asks the worker, which alone holds the merge credential. A signed-in administrator can also send a CSRF-protected form POST to `/products/<product>/changes/<number>/merge` with `head` and `reason`. For an internal change, include the reason it is internal. For any other change, supply only the current head. The reply reports the outcome, reason and next actor. After a dropped connection, an open change first shows **Merge outcome unknown**. Press **Merge** again after 30 seconds. If the change has left the list, it was merged or closed. Launchplane verifies a landing at the repository's next merge. An unchanged open change can be retried, and a verified landing reports **Already merged**.
 
 Launchplane reviews or merges a change only when one registered product owns the repository. Before it records a review or reserves a merge, it asks GitHub for the numeric ID behind every product's publisher. GitHub follows a renamed repository's old name, so two names for one repository count as one. Launchplane then locks the product list and checks that nothing changed since it asked. If GitHub can't find a product's repository, reviews and merges wait for every product, and the window names the repository to correct. The control product never qualifies. Merges without a Client, with a written reason, need [Prelaunch](../README.md#words) or a product whose Client is the Director. On any other product, a change merges without the Client only when [its notes say there is nothing to test](#changes-a-client-would-not-see).
 
@@ -133,8 +133,10 @@ Launchplane reviews or merges a change only when one registered product owns the
 
 For each new product:
 
-1. The Director installs the App on that repository.
+1. The Director installs the App on that repository. That alone merges nothing.
 2. An agent adds the App to the bypass list of the two rulesets that stop anyone else from updating the default branch: **Only the owner and automation update the default branch** and **Only the owner and automation change branches**. Leave **Code-owner review for DIRECTION.md** and the classic branch protection as they are. The second ruleset also covers deleting the merged branch.
+
+3. Once nothing else merges there, an administrator turns on **Merge finished changes** under **Administration**, **Registration**. It is off until then, and turning it off stops what still waits. It doesn't apply to Launchplane, which never merges its own changes.
 
 This fits a default branch with classic protection. A repository with rulesets only can't merge through Launchplane yet, because that check needs an empty bypass list.
 
@@ -147,6 +149,14 @@ GitHub calls a change blocked when a rule lets only named accounts update the de
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Either must require pull requests and strict up-to-date checks. Classic protection must include administrators. Rulesets read this way must have an empty bypass list.
+
+#### Say a change is ready
+
+Where the Director is the Client and **Merge finished changes** is on, a finished change needs no press. The seat that holds the product says it is ready with `POST /lanes/<product>/changes/<number>/ready` and `{"head":"<the 40-character head it reviewed>"}`. Say it after weighing the outside review of that head. Launchplane brings the change up to date if needed and merges it once every check below passes. `GET` on the same address answers `Ready`, `Merged` or `Stopped`, what it waits for and who acts next. This only merges. A release still needs its own acceptance.
+
+- **Say it again** after someone pushes to the change, after a conflict, after it was closed or made a draft, or after GitHub refused the merge. An update that only brings in the default branch doesn't need it, and neither does a failed check that later passes.
+- **Renovate's patch, minor and digest updates** need nobody. Launchplane takes them up by itself. A major update, a minor one before version 1, or one that anybody else changed waits until someone says it is ready.
+- **On a product with its own Client,** only an administrator can start a merge without that Client.
 
 #### Changes a Client would not see
 
@@ -340,7 +350,7 @@ See the [release interruption target](../README.md#decisions-for-the-rebuild) an
 
 ### Source-control events
 
-On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the open changes, the registered previews and the previews each attached server holds, with or without a record, using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview and deletes its data. Home shows the oldest pending wake's age. Another event during processing remains pending.
+On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the open changes, the registered previews and the previews each attached server holds, with or without a record, using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview and deletes its data. Home shows a wake only when [it is stuck](ui.md#rules). Another event during processing remains pending.
 
 The preview comment uses the same App's existing Pull requests write permission on the product repository. That token is scoped to the repository and the comment operation uses the pull request's conversation.
 
