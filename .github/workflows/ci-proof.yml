@@ -1,0 +1,226 @@
+name: Issue 1045 disposable CI proof
+
+on:
+  push:
+    branches: [work/1045-ci-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  # A pull request must pass this one. On main the hosted bed trial runs every practice, these two included.
+  checks:
+    needs: [odoo-browser, pytest, types, pages]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ODOO_BROWSER: ${{ needs.odoo-browser.result }}
+          PYTEST: ${{ needs.pytest.result }}
+          TYPES: ${{ needs.types.result }}
+          PAGES: ${{ needs.pages.result }}
+        run: |
+          echo "odoo-browser $ODOO_BROWSER, pytest $PYTEST, types $TYPES, pages $PAGES"
+          [[ $ODOO_BROWSER == success && $PYTEST == success && $TYPES == success && $PAGES == success ]]
+
+  pages:
+    uses: ./.github/workflows/odoo-bed-trial.yml
+    with:
+      practices: tests/test_bed_home.py tests/test_bed_stuck_site.py
+
+  odoo-browser:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - name: Install and test the addon on the house Odoo
+        run: |
+          command=$(jq -er '.qualityGate.test.ci | strings | select(test("\\S"))' .github/github.json)
+          bash -euo pipefail -c "$command"
+      - name: Check the installed Odoo
+        working-directory: deploy/odoo
+        run: |
+          docker compose up -d odoo
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
+          test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
+      - run: uv run playwright install chromium --only-shell
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
+      - name: Open a failed release and run the screens' browser tests
+        run: uv run python -m tests.home_release_browser
+
+  pytest:
+    # Release qualification reads the DNS report by this job name.
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run playwright install chromium --only-shell
+      - run: uv run pytest -v --ignore=tests/test_bed_dns.py
+      - name: Test the bed DNS wrapper
+        run: uv run pytest -v tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
+      - id: bed-report
+        continue-on-error: true
+        if: ${{ github.event_name == 'push' && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bed-report-dns-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports.jsonl
+          if-no-files-found: error
+      - name: Bed report ${{ steps.bed-report.outputs.artifact-id }}
+        if: ${{ !cancelled() && steps.bed-report.outputs.artifact-id != '' }}
+        run: ':'
+
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: ./scripts/check-types
+
+
+  odoo-browser-broken:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - name: Break one Odoo test on this machine
+        run: |
+          sed -i '/def test_home_draws_saved_facts_without_asking_a_server(self) -> None:/a\        self.fail("issue 1045 Odoo probe")' addons/launchplane/tests/test_home.py
+      - name: Install and test the addon on the house Odoo
+        run: |
+          command=$(jq -er '.qualityGate.test.ci | strings | select(test("\\S"))' .github/github.json)
+          bash -euo pipefail -c "$command"
+      - name: Check the installed Odoo
+        working-directory: deploy/odoo
+        run: |
+          docker compose up -d odoo
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
+          test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
+      - run: uv run playwright install chromium --only-shell
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
+      - name: Open a failed release and run the screens' browser tests
+        run: uv run python -m tests.home_release_browser
+
+  checks-odoo-browser-broken:
+    name: checks (odoo-browser broken)
+    needs: [odoo-browser-broken, pytest, types, pages]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ODOO_BROWSER: ${{ needs.odoo-browser-broken.result }}
+          PYTEST: ${{ needs.pytest.result }}
+          TYPES: ${{ needs.types.result }}
+          PAGES: ${{ needs.pages.result }}
+        run: |
+          echo "odoo-browser $ODOO_BROWSER, pytest $PYTEST, types $TYPES, pages $PAGES"
+          [[ $ODOO_BROWSER == success && $PYTEST == success && $TYPES == success && $PAGES == success ]]
+
+  pytest-broken:
+    # Release qualification reads the DNS report by this job name.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run playwright install chromium --only-shell
+      - run: uv run pytest -v --ignore=tests/test_bed_dns.py
+      - name: Break one pytest case on this machine
+        run: |
+          sed -i '/def test_dns_lookup_refuses_an_address_owned_by_an_alias(/a\    pytest.fail("issue 1045 pytest probe")' tests/test_bed_dns.py
+      - name: Test the bed DNS wrapper
+        run: uv run pytest -v tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
+
+  checks-pytest-broken:
+    name: checks (pytest broken)
+    needs: [odoo-browser, pytest-broken, types, pages]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ODOO_BROWSER: ${{ needs.odoo-browser.result }}
+          PYTEST: ${{ needs.pytest-broken.result }}
+          TYPES: ${{ needs.types.result }}
+          PAGES: ${{ needs.pages.result }}
+        run: |
+          echo "odoo-browser $ODOO_BROWSER, pytest $PYTEST, types $TYPES, pages $PAGES"
+          [[ $ODOO_BROWSER == success && $PYTEST == success && $TYPES == success && $PAGES == success ]]
+
+  types-broken:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - name: Plant one type error on this machine
+        run: |
+          printf '\n\ndef ci_type_probe() -> int:\n    return "issue 1045 type probe"\n' >> src/launchplane/__init__.py
+      - run: ./scripts/check-types
+
+  checks-types-broken:
+    name: checks (types broken)
+    needs: [odoo-browser, pytest, types-broken, pages]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ODOO_BROWSER: ${{ needs.odoo-browser.result }}
+          PYTEST: ${{ needs.pytest.result }}
+          TYPES: ${{ needs.types-broken.result }}
+          PAGES: ${{ needs.pages.result }}
+        run: |
+          echo "odoo-browser $ODOO_BROWSER, pytest $PYTEST, types $TYPES, pages $PAGES"
+          [[ $ODOO_BROWSER == success && $PYTEST == success && $TYPES == success && $PAGES == success ]]
+
+  serial:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - name: Install and test the addon on the house Odoo
+        run: |
+          command=$(jq -er '.qualityGate.test.ci | strings | select(test("\\S"))' .github/github.json)
+          bash -euo pipefail -c "$command"
+      - name: Check the installed Odoo
+        working-directory: deploy/odoo
+        run: |
+          docker compose up -d odoo
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
+          test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
+      - run: ./scripts/check-types
+      - run: uv run playwright install chromium --only-shell
+      - run: uv run pytest -v --ignore=tests/test_bed_dns.py
+      - name: Test the bed DNS wrapper
+        run: uv run pytest -v tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
+      - name: Open a failed release and run the screens' browser tests
+        run: uv run python -m tests.home_release_browser
+
+  focused-odoo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Run the declared focused Odoo command
+        env:
+          ODOO_TEST_TAGS: /launchplane:TestHome
+        run: |
+          command=$(jq -er '.qualityGate.test.local' .github/github.json)
+          env -u GITHUB_ACTIONS bash -euo pipefail -c "$command"
