@@ -1,0 +1,11 @@
+<odoo>
+    <!-- No payment service is connected, so the button would lead nowhere. -->
+    <function model="ir.config_parameter" name="set_bool" eval="['account_payment.enable_portal_payment', False]"/>
+    <!-- Odoo asks about paper on the first Send while these are empty. It prints the company's own name and address. -->
+    <data noupdate="1">
+        <record id="base.main_company" model="res.company">
+            <field name="paperformat_id" ref="base.paperformat_us"/>
+            <field name="external_report_layout_id" ref="web.external_layout_standard"/>
+        </record>
+    </data>
+</odoo>
