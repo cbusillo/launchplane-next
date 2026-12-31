@@ -142,3 +142,26 @@ def test_the_door_closes_again_when_a_signed_out_person_gets_in(
 
     assert emergency.CLOSED.exists() == closed
     assert docker.called == (closed and not obeys)
+
+
+@pytest.mark.parametrize("cut_off", [True, False])
+def test_the_proxy_that_worked_comes_back_from_a_release_cut_off_in_its_swap(
+    monkeypatch: pytest.MonkeyPatch, *, cut_off: bool
+) -> None:
+    server = {"launchplane-proxy": "new", **({"launchplane-proxy-before": "old"} if cut_off else {})}
+
+    def containers(wanted: str) -> list[emergency.Facts]:
+        name = wanted.removeprefix("name=^/").removesuffix("$")
+        return [{"Id": name}] if name in server else []
+
+    def docker(command: str, old: str, new: str) -> None:
+        assert command == "rename"
+        assert new not in server
+        server[new] = server.pop(old)
+
+    monkeypatch.setattr(emergency, "containers", containers)
+    monkeypatch.setattr(emergency, "docker", docker)
+    monkeypatch.setattr(emergency, "remove", server.pop)
+    emergency.return_proven_proxy()
+    emergency.return_proven_proxy()
+    assert server == {"launchplane-proxy": "old" if cut_off else "new"}

@@ -107,6 +107,7 @@ from launchplane.website_copy import refuse_what_was_left
 
 HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
+SECONDS_BETWEEN_REFUSALS: Final = 5.0
 PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
 DATA_UPDATE_EXIT: Final = "The update of the data, run in "
@@ -1143,7 +1144,7 @@ class Lanes:
                 requested_rollback=requested_rollback,
                 judged_work=Work.END_MAINTENANCE if placed_data else None,
             )
-            self.finish_control_barrier(write_barrier, result, original_instance)
+            self.finish_control_barrier(target, write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, None if source_stays_closed else deferred)
         return result
 
@@ -1319,8 +1320,9 @@ class Lanes:
             raise BarrierUnproven("The switched control database could not be identified.")
         return steps.OpenControlDatabase(data.databases[0].container)
 
-    @staticmethod
-    def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
+    def finish_control_barrier(
+        self, target: LaneBuild, barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None
+    ) -> None:
         if barrier is None:
             return
         if result.outcome is steps.Outcome.BACKGROUND_SERVICE_FAILED and barrier.receipt() is not None:
@@ -1335,17 +1337,29 @@ class Lanes:
             earlier is None or (result.container_receiving_visitors, result.data_set) != (earlier.container, earlier.data_set)
         ):
             raise BarrierUnproven("The release did not put the earlier control build back on current data.")
-        Lanes.open_control_door(barrier, result.container_receiving_visitors, earlier, returned=returned)
+        self.open_control_door(target, barrier, result.container_receiving_visitors, earlier, returned=returned)
 
-    @staticmethod
     def open_control_door(
-        barrier: ControlWriteBarrier, serving: str | None, earlier: RunningInstance | None = None, *, returned: bool = False
+        self,
+        target: LaneBuild,
+        barrier: ControlWriteBarrier,
+        serving: str | None,
+        earlier: RunningInstance | None = None,
+        *,
+        returned: bool = False,
     ) -> None:
         if serving is not None:
             try:
                 barrier.host.prove_control_roles(serving, earlier=earlier)
             except ContainerHostError as error:
                 raise RefreshWaiting(str(error), "Control administrator") from error
+        receipt, door = barrier.receipt(), self.control_door
+        # Without this release's receipt the door is open already, and people are on the site.
+        if not returned and receipt and receipt.phase == "checked" and door and door.update_proxy:
+            door.update_proxy()
+            # The door is proven through one exact proxy, now and for the rest of the release, and that may be another one now.
+            if renewed := self.control_barrier(target, barrier.generation, backed=True):
+                barrier.door = renewed.door
         barrier.open_door(returned=returned)
 
     @contextmanager
@@ -1431,8 +1445,9 @@ class Lanes:
             raise Stopped(f"Only one bot on a host may declare bridge, and {others[0]} already does. Nothing was started.")
         if not self.proxy.has_bridge_listener():
             raise RefreshWaiting(
-                "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
-                "starts it again; that briefly interrupts every lane on the host. Nothing was started.",
+                "The host's proxy has no port 8787 for bridge callers yet. The nightly proxy update opens it. To have it sooner, "
+                "remove the launchplane-proxy container so Launchplane starts it again; that briefly interrupts every lane on "
+                "the host. Nothing was started.",
                 HOST_OPERATOR,
             )
 
@@ -1852,7 +1867,7 @@ class Lanes:
         witness: Witness,
     ) -> None:
         if isinstance(action, steps.OpenControlDoor):
-            self.open_control_door(barrier, action.container)
+            self.open_control_door(target, barrier, action.container)
         else:
             self.disarm_control_barrier(action, barrier, target, witness)
 
@@ -2262,9 +2277,20 @@ class Lanes:
         result = TAKE[type(action)](self.host, self.proxy, action, witness)
         return result if isinstance(result, steps.Refused | steps.ReadOdooUpdate) else action
 
-    # Behind the back soon page Docker's no ends nothing: a copy refused is given up, and any other step is tried again
-    # from a later reading until the lane is back. While the routes file sends visitors elsewhere, a refusal fails the
-    # request as any does.
+    # Whether a step makes something for the copy of the update at work, before its switch is decided. The way back makes
+    # the same kinds of parts for the version that was serving, and after a switch the site itself runs on such a copy.
+    def makes_an_undecided_copy(self, web_address: str, action: Action, witness: Witness) -> bool:
+        if not isinstance(action, steps.CreateDataSetNetwork | steps.CreateDatabase) or not witness.generation:
+            return False
+        lane = self.read(Scope(lane=(action.product, action.lane), storage=False)).lane(action.product, action.lane)
+        copy = lane.data_set(action.data_set)
+        if copy is None or copy.copy_of is None or copy.generation != witness.generation:
+            return False
+        return self.gate(witness).verdict(web_address, witness.generation).verdict is Verdict.NONE
+
+    # Behind the back soon page Docker's no ends nothing: a copy refused is given up, as is one refused a part three times
+    # in a row, and any other step is tried again from a later reading until the lane is back. While the routes file sends
+    # visitors elsewhere, a refusal fails the request as any does.
     def take_behind_back_soon(self, web_address: str, action: Action, witness: Witness, *, with_logs: bool = False) -> Event:
         try:
             return self.take(action, witness, behind_back_soon=not with_logs)
@@ -2280,6 +2306,9 @@ class Lanes:
                 return steps.GiveUp(str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise
+            if self.makes_an_undecided_copy(web_address, action, witness):
+                time.sleep(SECONDS_BETWEEN_REFUSALS)
+                return steps.PartRefused(web_address, f"{updating.COPY_REFUSED} {error}")
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
     def connect_live(self, lane: Lane | None, container: str, *, private: bool = False) -> str | None:

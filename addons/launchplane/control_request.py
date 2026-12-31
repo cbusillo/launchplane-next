@@ -23,6 +23,8 @@ from .requests import SELF_RELEASE, MoveRequest, records
 from .reviews import review_lock
 from .store import RequestStore, active_lane_request_domain, is_host_control_request, lock_lane, lock_requests, try_lane_turn
 
+PROXY_WENT_BACK = "proxy_went_back"
+
 
 class ControlRequest(NamedTuple):
     number: int
@@ -191,6 +193,13 @@ def finish_control_request(
     return row.ids[0]
 
 
+# The request may have told about a wait before. This is something else, so it is told as well.
+def note_proxy_went_back(row: MoveRequest) -> None:
+    answer: dict[str, JsonValue] = row["saved_answer"] or {}
+    if PROXY_WENT_BACK not in answer:
+        row.write({"saved_answer": answer | {PROXY_WENT_BACK: True}, "failure_notified": False})
+
+
 def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) -> JsonValue:
     store = RequestStore(env.registry, Gate(process_secrets), default=True)
     if action in ("begin", "recover"):
@@ -230,6 +239,9 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
     if action == "finish":
         result = TypeAdapter(ControlResult).validate_python(data["result"])
         verdict = TypeAdapter(Verdict).validate_python(data["verdict"])
-        return {"request": finish_control_request(store, env, generation, result, verdict)}
+        number = finish_control_request(store, env, generation, result, verdict)
+        if number and data.get(PROXY_WENT_BACK) is True:
+            note_proxy_went_back(row)
+        return {"request": number}
     reason = "The host did not name a control release operation."
     raise Refused(reason)

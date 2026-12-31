@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from io import StringIO
 from os import EX_TEMPFAIL
@@ -10,15 +11,26 @@ import pytest
 from requests import Timeout
 
 from launchplane import control_entry
-from launchplane.act import Cancelled, NeedsOperator, RefreshWaiting, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, NeedsOperator, RefreshWaiting, Stopped, Waiting
+from launchplane.control_barrier import BarrierBusy
 from launchplane.control_entry import Publication, check_publication
 from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.down_alert import Door
-from launchplane.instance import InstanceState, RunningInstance, Verdict
+from launchplane.instance import (
+    InstanceState,
+    LoadedRoute,
+    PageFailure,
+    PageState,
+    ProxySeen,
+    RouteStatus,
+    RunningInstance,
+    Verdict,
+)
 from launchplane.product import Product
-from launchplane.proxy import ProxyError
+from launchplane.proxy import PROXY, ProxyError
+from launchplane.proxy_swap import Answers, SwapFailed
 from launchplane.record import RELEASE_HELD
 from launchplane.steps import MoveResult, Outcome, PutBack
 from launchplane.telling import Witness
@@ -350,3 +362,91 @@ def test_control_resume_restarts_its_existing_private_proxy(tmp_path: Path) -> N
         installed = control_entry.installed_control(host, resuming=True)
     host.start_part.assert_called_once()
     assert installed.proxy.control_port == port
+
+
+@pytest.mark.parametrize(
+    ("state", "swaps"),
+    [("due", True), ("current", False), ("failed before", False), ("no image", False), ("not answering", False)],
+)
+def test_the_own_proxy_is_replaced_only_when_it_can_be_judged(monkeypatch: pytest.MonkeyPatch, state: str, *, swaps: bool) -> None:
+    host, replaced = Mock(), Mock()
+    host.images.has_image.return_value = state != "no image"
+    bad = frozenset(["site"] if state == "not answering" else [])
+    for name, value in {
+        "wanted_proxy": Mock(return_value=PROXY),
+        "is_current": Mock(return_value=state == "current"),
+        "failed_proxy": Mock(return_value=Mock() if state == "failed before" else None),
+        "runs_as": Mock(return_value=True),
+        "read_own_answers": Mock(return_value=Answers({}, frozenset(), bad)),
+        "replace_proxy": replaced,
+    }.items():
+        monkeypatch.setattr(control_entry, name, value)
+    control_entry.update_own_proxy(host, Mock())
+    assert replaced.called == swaps
+
+
+@pytest.mark.parametrize("problem", [SwapFailed("no answer"), ContainerHostError("away"), ProxyError("no routes")])
+@pytest.mark.parametrize("serves", [True, False])
+def test_after_a_failed_proxy_update_the_release_goes_on_only_once_the_old_proxy_serves(
+    monkeypatch: pytest.MonkeyPatch, problem: Exception, *, serves: bool
+) -> None:
+    host = Mock()
+    host.secrets_seen.return_value = frozenset()
+    answers = Mock(return_value=Answers({}, frozenset(), frozenset([] if serves else ["site"])))
+    for name, value in {
+        "is_current": Mock(side_effect=problem),
+        "wanted_proxy": Mock(return_value=PROXY),
+        "settle": Mock(),
+        "sleep": Mock(),
+        "read_own_answers": answers,
+    }.items():
+        monkeypatch.setattr(control_entry, name, value)
+    with nullcontext() if serves else pytest.raises(BarrierBusy):
+        control_entry.update_own_proxy(host, Mock())
+
+
+@pytest.mark.parametrize("went_back", [True, False])
+def test_the_request_hears_once_that_the_proxy_went_back(*, went_back: bool) -> None:
+    control = Mock()
+    left = Mock() if went_back else None
+    control.host.find_container.return_value = left
+    move = MoveResult(
+        product="launchplane",
+        lane="production",
+        build="new",
+        web_address="site",
+        container_receiving_visitors="web",
+        outcome=Outcome.SWITCHED,
+    )
+    result = ControlResult(move, None)
+    control_entry.record_result(control, "generation", result, Verdict.COMMITTED)
+    [(_container, action, said)] = [call.args for call in control.request.call_args_list]
+    assert (action, said["proxy_went_back"]) == ("finish", went_back)
+    if left is not None:
+        left.rename.assert_called_once_with("launchplane-proxy-failed")
+
+
+def test_a_public_name_the_proxy_does_not_serve_counts_as_no_answer() -> None:
+    route = LoadedRoute("web", RouteStatus.ENABLED, public_host="own.example")
+
+    def why(name: str, _container: str) -> PageFailure | None:
+        return PageFailure(PageState.DOWN, "404") if name == "own.example" else None
+
+    proxy = Mock(read=Mock(return_value=ProxySeen(True, True, loaded={control_entry.ADDRESS: route})), why_control_health_fails=why)
+    answers = control_entry.read_own_answers(proxy)
+    assert (answers.good, answers.bad) == ({control_entry.ADDRESS}, {"own.example"})
+
+
+@pytest.mark.parametrize(("phase", "returned", "swaps"), [("checked", False, True), (None, False, False), ("checked", True, False)])
+def test_the_proxy_is_swapped_only_behind_back_soon_and_the_door_is_proven_again(
+    phase: str | None, *, returned: bool, swaps: bool
+) -> None:
+    update, renewed = Mock(), Mock()
+    lanes = Lanes(Mock(), Mock(), control_door=Mock(update_proxy=update))
+    lanes.control_barrier = Mock(return_value=renewed)
+    barrier = Mock(receipt=Mock(return_value=phase and Mock(phase=phase)))
+    lanes.open_control_door(Mock(), barrier, "web", returned=returned)
+    assert update.called == swaps
+    barrier.open_door.assert_called_once_with(returned=returned)
+    # What is asked of the door later in the release goes through the proxy that stands there now.
+    assert (barrier.door is renewed.door) == swaps

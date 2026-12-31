@@ -15,6 +15,19 @@
       "datasourceTemplate": "git-refs"
     },
     {
+      "customType": "regex",
+      "managerFilePatterns": ["/^src\\/launchplane\\/(control_adopt|job_egress|proxy)\\.py$/", "/^deploy\\/odoo\\/host_access\\.py$/"],
+      "matchStrings": ["\"(?<depName>busybox|caddy|postgres|traefik):(?<currentValue>[^@\"]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""],
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "\"{{{depName}}}:{{{newValue}}}{{#if newDigest}}@{{{newDigest}}}{{/if}}\""
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^src\\/launchplane\\/storage\\.py$/"],
+      "matchStrings": ["# renovate: python (?<currentValue>[a-z0-9.-]+)\\r?\\nOVERLAY_IMAGE: Final = \"(?<depName>python)@(?<currentDigest>sha256:[a-f0-9]{64})\""],
+      "datasourceTemplate": "docker"
+    },
+    {
       "description": "Every build reads the shared add-ons' commit from the Compose file, so it is pinned there. The devkit preset sets its pace.",
       "customType": "jsonata",
       "fileFormat": "yaml",
@@ -23,6 +36,38 @@
       "currentValueTemplate": "main",
       "packageNameTemplate": "https://github.com/{{{depName}}}",
       "datasourceTemplate": "git-refs"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["docker"],
+      "pinDigests": true
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Main holds only what live servers may take, so a big new Traefik waits here for the Director's yes.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["traefik"],
+      "matchUpdateTypes": ["major"],
+      "draftPR": true,
+      "prBodyNotes": ["**Waits for the Director.** Try it on a throwaway server from this branch. Mark it ready only after his yes."]
+    },
+    {
+      "description": "The base image comes with the dev kit as soon as it is there, as for the tenants. The weekly window can pass without a run.",
+      "matchManagers": ["dockerfile"],
+      "matchDepNames": ["ghcr.io/cbusillo/odoo-docker"],
+      "matchUpdateTypes": ["digest"],
+      "groupName": "Odoo devkit and base images",
+      "groupSlug": "cbusillo-odoo-devkit-digest",
+      "groupSingleUpdates": true,
+      "schedule": []
     }
   ]
 }

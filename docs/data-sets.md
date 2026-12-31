@@ -204,6 +204,7 @@ One judgement is made of a lane from one reading of it, what the product's descr
 | `parts` | For each container of the lane, its standing: `good`, `wrong`, `on purpose` or `could not be read`. It is the worst of what was found about that container. With nothing found it is good, or on purpose when it is stopped in a lane in maintenance. |
 | `in_maintenance` | The web address serves the back-soon page and the old site's writers have stopped. See [maintenance](maintenance.md). |
 | `in_maintenance_since` | When the route was written. This is `null` until maintenance is confirmed. |
+| `back_soon_since` | When the route was put on the back soon page, also while parts of the lane still run. |
 | `problems`, `release_under_way`, `left_unfinished` | The sentences of the findings shown as `conflicting`, `wrong` or `could not be read`, as `under way`, and as `left unfinished`. |
 | `unfit` | What is wrong with the instance receiving visitors, its data set, its background service or its route. A version is ready to release only when Testing has none. |
 

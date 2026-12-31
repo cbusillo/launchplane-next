@@ -1,4 +1,5 @@
 import json
+import shlex
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from itertools import groupby
@@ -99,6 +100,79 @@ def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None
     assert last["id"] > before
     assert (serving(), last["stands"]) in ((revision_of(name), "done"), (earlier, "failed")), last
     assert read_today() == [f"{WORDS} {name}"] * 2
+
+
+# As a build before a change of the proxy's settings would have left it.
+AGE_PROXY = """
+from dataclasses import replace
+import docker
+from launchplane.container_host import ContainerHost
+from launchplane.control_barrier import loopback_port
+from launchplane.proxy import PROXY_NAME, TraefikProxy
+from launchplane.proxy_swap import wanted_proxy
+
+address = "unix:///var/run/docker.sock"
+host = ContainerHost(docker.DockerClient(base_url=address), address)
+running = host.client.containers.get(PROXY_NAME)
+wanted, port = wanted_proxy(running), loopback_port(running)
+running.remove(force=True)
+host.ensure_helper(replace(wanted, command=[*wanted.command, "--log.level=INFO"]))
+TraefikProxy.on_control(host, port).start()
+"""
+# The new proxy dies as soon as it runs, before it could pass a check.
+KILL_NEW_PROXY = (
+    "until docker inspect launchplane-proxy-before >/dev/null 2>&1; do sleep 0.05; done; "
+    "until docker kill launchplane-proxy >/dev/null 2>&1; do sleep 0.02; done"
+)
+
+
+def proxies() -> dict[str, bool]:
+    said = on_control(
+        "docker ps -a --filter name=launchplane-proxy --format '{{.Names}}' | "
+        "xargs docker inspect -f '{{.Name}} {{json .Config.Cmd}}'"
+    )
+    return {line.split()[0].removeprefix("/"): "--log.level=INFO" in line for line in said.splitlines()}
+
+
+# Each proxy with whether it is the aged one.
+@pytest.mark.isolated_bed(shared_as="self_release")
+@pytest.mark.parametrize(
+    ("name", "drill", "left"),
+    [
+        ("new-proxy", "", {"launchplane-proxy": False}),
+        ("cut-proxy", "python3 -m tests.emergency_watch proxy goes-on", {"launchplane-proxy": False}),
+        ("bad-proxy", KILL_NEW_PROXY, {"launchplane-proxy": True, "launchplane-proxy-failed": False}),
+    ],
+    ids=["new-proxy", "cut-proxy", "bad-proxy"],
+)
+def test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works(name: str, drill: str, left: dict[str, bool]) -> None:
+    web = on_control(f"docker ps -q {LANE} --filter label=launchplane.part=web").strip()
+    image = on_control(f"docker inspect -f '{{{{.Image}}}}' {web}").strip()
+    socket = "-v /var/run/docker.sock:/var/run/docker.sock"
+    on_control(f"docker run --rm -i --user 0 --network host {socket} --entrypoint /venv/bin/python {image} -", given=AGE_PROXY)
+    assert proxies() == {"launchplane-proxy": True}
+    unit = f"drill-{name}"
+    if drill:
+        started = f"systemd-run --unit={unit} --property=RemainAfterExit=yes --working-directory={FIXTURE}/source.git"
+        on_control(f"{started} bash -c {shlex.quote(drill)}")
+    try:
+        release(name)
+        ends_by_itself()
+        if drill:
+            wait_for(lambda: on_control(f"systemctl show -P SubState {unit}").strip() in ("exited", "failed"), 60)
+            assert on_control(f"systemctl show -P Result {unit}").strip() == "success"
+    finally:
+        on_control(f"systemctl stop {unit} 2>/dev/null || true")
+    assert proxies() == left
+    assert serving() == revision_of(name)
+    assert last_request()["stands"] == "done"
+    told = in_site(
+        """
+row = env["launchplane.request"].search([("product", "=", "launchplane")], order="id desc", limit=1)
+print("TOLD", (row.saved_answer or {}).get("proxy_went_back"), sep="|")
+"""
+    )
+    assert told.rpartition("TOLD|")[2].strip() == str(True if name == "bad-proxy" else None)
 
 
 def running_parts() -> dict[str, str]:

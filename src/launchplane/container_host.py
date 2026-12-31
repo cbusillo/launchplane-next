@@ -15,7 +15,7 @@ from math import ceil
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Any, Final, Literal, NamedTuple
-from uuid import NAMESPACE_OID, uuid5
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
@@ -64,6 +64,7 @@ from launchplane.docker_answers import (
     GENERATION_LABEL,
     INSTANCE_LABEL,
     LANE_LABEL,
+    NO_PRIVATE_NETWORK,
     ODOO_PRIVATE_VOLUME,
     PART_LABEL,
     PRODUCT_LABEL,
@@ -127,6 +128,7 @@ from launchplane.instance import (
     bot_testing_volume,
     data_network_name,
     data_volume_name,
+    held_network,
     is_routine_lane,
     live_network,
     new_password,
@@ -153,7 +155,16 @@ from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
-from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
+from launchplane.storage import (
+    DATA,
+    OVERLAY_IMAGE,
+    SCRUB_PATH,
+    STORAGE_HELPERS,
+    STORAGE_PATHS,
+    Storage,
+    read_snapshot,
+    read_storage_on,
+)
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -376,6 +387,7 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
 # Docker's own name for being on no network at all.
 NO_NETWORK: Final = "none"
+ROOM_LABEL: Final = "launchplane.room"
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
@@ -841,11 +853,33 @@ class ContainerHost:
             return None
 
     def create_network(self, name: str, labels: dict[str, str] | None, *, quiet: bool) -> None:
-        if quiet:
-            options = {GATEWAY_MODE_OPTION: QUIET_GATEWAY_MODE}
-            self.client.networks.create(name, driver="bridge", internal=True, options=options, labels=labels)
-        else:
-            self.client.networks.create(name, driver="bridge", labels=labels)
+        options = {GATEWAY_MODE_OPTION: QUIET_GATEWAY_MODE} if quiet else None
+        try:
+            self.client.networks.create(name, driver="bridge", internal=quiet, options=options, labels=labels)
+        except APIError as error:
+            if "address pool" not in str(error):
+                raise
+            raise ContainerHostRefused(NO_PRIVATE_NETWORK) from error
+
+    # Only Docker knows what its address pools still hold, so these are made and taken away again.
+    def network_room(self, count: int) -> None:
+        with attempting("Looking for free private networks", self.address):
+            # What a cut-off look left goes first. Where that fails, no more are made.
+            self.clear_room_networks()
+            try:
+                for _ in range(count):
+                    self.create_network(f"launchplane-room-{uuid4().hex}", {ROOM_LABEL: ""}, quiet=True)
+            finally:
+                self.clear_room_networks()
+
+    def remove_network(self, name: str) -> None:
+        with suppress(NotFound):
+            self.client.networks.get(name).remove()
+
+    def clear_room_networks(self) -> None:
+        for network in self.client.networks.list(filters={"label": ROOM_LABEL}):  # pyright: ignore[reportUnknownMemberType]
+            with suppress(NotFound):
+                network.remove()
 
     def ensure_network(self, name: str, *, quiet: bool) -> None:
         try:
@@ -1017,6 +1051,10 @@ class ContainerHost:
     def prepare_build(self, target: LaneBuild) -> None:
         try:
             self.images.ensure(target.build, published=target.published)
+            # The move needs these once the old version has stopped, when a slow download would keep the site closed.
+            for needed, image in ((self.storage, OVERLAY_IMAGE), (target.run.files == BOT_STATE, TRAEFIK_IMAGE)):
+                if needed:
+                    self.images.ensure(image)
         except ImageUnreachable as error:
             raise ContainerHostError(str(error)) from None
         if target.run.files == BOT_STATE:
@@ -1207,6 +1245,7 @@ class ContainerHost:
             reader.remove()
 
     def run_on_bot_state(self, volume: str, command: list[str]) -> int:
+        self.images.ensure(TRAEFIK_IMAGE)
         with attempting(f"Preparing the bot state {volume}", self.address):
             helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
@@ -1668,6 +1707,7 @@ class ContainerHost:
     def create_data_set_network(self, product: str, lane: str, data_set: str, generation: str | None = None) -> None:
         with attempting(f"Making the network of the data set {data_set}", self.address):
             labels = data_set_labels(product, lane, data_set) | stamp_of(generation)
+            self.remove_network(held_network(data_set))
             self.create_network(data_network_name(data_set), labels, quiet=True)
 
     def open_guest_backup(self) -> GuestBackup | None:
@@ -1719,6 +1759,10 @@ class ContainerHost:
             volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
             if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
                 raise ContainerHostRefused(f"The existing volume {name} has another owner or backing directory.")
+            # A copy's own network says that its data is there, so it comes later, when the site is closed. A server can be
+            # out of networks by then, so one is held for a release's copy from here, while the site is still open.
+            if release_copy:
+                self.ensure_network(held_network(data_set), quiet=True)
 
     def require_idle_storage(
         self, data_set: str, volumes: tuple[str, ...], *, stopped_too: bool = False, files_only: bool = False
@@ -1734,13 +1778,12 @@ class ContainerHost:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
                 holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
-                if holds_parent and path == DATA and container.image == OVERLAY_IMAGE:
-                    scopes = container.labels.get(STORAGE_PATHS)
-                    if scopes:
-                        holds_parent = any(
-                            directory.is_relative_to(scope) or scope.is_relative_to(directory)
-                            for scope in map(PurePosixPath, scopes.split(":"))
-                        )
+                is_helper = path == DATA and container.image.startswith(STORAGE_HELPERS)
+                if holds_parent and is_helper and (scopes := container.labels.get(STORAGE_PATHS)):
+                    holds_parent = any(
+                        directory.is_relative_to(scope) or scope.is_relative_to(directory)
+                        for scope in map(PurePosixPath, scopes.split(":"))
+                    )
                 if mount.name in volumes or path.is_relative_to(directory) or holds_parent:
                     raise ContainerHostRefused(
                         f"{container.name} holds a mount on data set {data_set}; its storage is still in use."
@@ -1904,7 +1947,7 @@ class ContainerHost:
         filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
         with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
             for helper in self.client.containers.list(all=True, filters=filters):
-                if helper.attrs.get("Config", {}).get("Image") == OVERLAY_IMAGE:
+                if str(helper.attrs.get("Config", {}).get("Image")).startswith(STORAGE_HELPERS):
                     with suppress(NotFound):
                         helper.remove(force=True)
 
@@ -2069,9 +2112,8 @@ class ContainerHost:
                 self.retire_container(found.initializer)
             for part in found.databases:
                 self.retire_container(part.container)
-            for network in found.networks:
-                with suppress(NotFound):
-                    self.client.networks.get(network.name).remove()
+            for name in (held_network(found.data_set), *(network.name for network in found.networks)):
+                self.remove_network(name)
             if self.storage is not None:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
                 self.storage.remove(found)
@@ -2143,15 +2185,18 @@ class ContainerHost:
             found = self.find_container(container)
             return visible_log_tail(found, lines=lines) if found is not None else ""
 
+    def prepare_helper(self, helper: HelperContainer) -> None:
+        if helper.outside_network is not None:
+            self.ensure_network(helper.outside_network, quiet=False)
+        for network in helper.quiet_networks:
+            self.ensure_network(network, quiet=True)
+        self.images.ensure(helper.image)
+
     def ensure_helper(self, helper: HelperContainer) -> None:
         with attempting(f"Starting Launchplane's own container {helper.container}", self.address):
             found = self.find_container(helper.container)
             if found is None:
-                if helper.outside_network is not None:
-                    self.ensure_network(helper.outside_network, quiet=False)
-                for network in helper.quiet_networks:
-                    self.ensure_network(network, quiet=True)
-                self.images.ensure(helper.image)
+                self.prepare_helper(helper)
                 try:
                     found = self.create(helper_options(helper))
                 except APIError as error:

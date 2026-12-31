@@ -5,12 +5,10 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from enum import Enum, auto
 from http import HTTPStatus
-from pathlib import Path
-from typing import Literal, Self, cast
+from typing import Literal, Self
 
 from odoo import api, http, models
 from odoo.tools.mail import email_normalize_all  # pyright: ignore[reportUnknownVariableType]
-from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from .controllers import bearer_post, current, json_response
 from .people import is_seat
@@ -57,7 +55,7 @@ class Person:
     name: str
     nicknames: list[str]
     github: list[str]
-    people_ids: list[str]
+    discord: list[str]
 
     @classmethod
     def read(cls, contact: models.BaseModel) -> Self:
@@ -66,23 +64,22 @@ class Person:
             name=shown(contact["name"]),
             nicknames=[name for each in split_nicknames(contact[NICKNAMES]) if (name := shown(each))],
             github=outside_ids(contact, "github"),
-            people_ids=outside_ids(contact, "people"),
+            discord=outside_ids(contact, "discord"),
         )
 
     def is_identified_by(self, query: str) -> bool:
         asked = query.casefold()
-        people_ids = [f"people:{each}".casefold() for each in self.people_ids]
         github = [f"@{each}".casefold() for each in self.github]
         if "@" in asked.removeprefix("@"):
             emails = email_normalize_all(query)
             return len(emails) == 1 and emails[0] in email_normalize_all(self.contact["email"] or "")
-        return bool({asked, f"@{asked}", f"people:{asked}"}.intersection(people_ids + github))
+        return asked in self.discord or bool({asked, f"@{asked}"}.intersection(github))
 
     def fit(self, query: str) -> Fit | None:
         asked, name = words(query), words(self.name)
         if self.is_identified_by(query) or (asked and asked in (name, *map(words, self.nicknames))):
             return Fit.WHOLE if len(asked) > 1 else Fit.ONE_WORD
-        if not asked or "@" in query or query.casefold().startswith("people:"):
+        if not asked or "@" in query:
             return None
         if set(asked) <= set(name):
             return Fit.PART
@@ -102,6 +99,7 @@ class Person:
             "role": shown(self.contact["function"]),
             "company": shown(company["name"]) if company != self.contact else "",
             "github": next(map(whole_or_nothing, self.github), ""),
+            "discord": next(iter(self.discord), ""),
             "client_of": [whole_or_nothing(product["name"]) for product in products],
         }
 
@@ -141,46 +139,3 @@ class PeopleLookup(http.Controller):
         if other or not isinstance(who, str) or not who.strip():
             return json_response({"error": "Say who to look up, and nothing else."}, HTTPStatus.UNPROCESSABLE_ENTITY)
         return json_response(look_up(current.env, who.strip()))
-
-
-class ContactFacts(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    people_id: str
-    nicknames: list[str] = []
-    github: str = ""
-
-
-def fill_github(contact: models.BaseModel, handle: str) -> str:
-    entries = contact.env["external.id"].with_context(active_test=False).search([("system_id.code", "=", "github")])  # pyright: ignore[reportUnknownMemberType]
-    if entries.filtered(lambda entry: entry["res_model"] == contact._name and entry["res_id"] == contact.id):  # pyright: ignore[reportPrivateUsage]
-        return "GitHub name kept"
-    if any(str(entry["external_id"]).casefold() == handle.casefold() for entry in entries):
-        return "GitHub name is on another contact"
-    # noinspection PyUnresolvedReferences
-    contact.set_external_id("github", handle)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    return "GitHub name filled"
-
-
-def fill_nicknames(contact: models.BaseModel, nicknames: list[str]) -> str:
-    if contact[NICKNAMES]:
-        return "nicknames kept"
-    contact.write({NICKNAMES: ", ".join(nicknames)})
-    return "nicknames filled"
-
-
-def fill_contacts(env: api.Environment, path: Path | str) -> dict[str, list[str]]:
-    results: dict[str, list[str]] = {}
-    reader = TypeAdapter(list[ContactFacts], config=ConfigDict(hide_input_in_errors=True))
-    for facts in reader.validate_json(Path(path).read_bytes()):
-        # noinspection PyUnresolvedReferences,PyUnnecessaryCast
-        contact = cast(models.BaseModel, env["res.partner"].search_by_external_id("people", facts.people_id))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        if not contact:
-            results[facts.people_id] = ["no contact has this People ID"]
-            continue
-        done = results.setdefault(facts.people_id, [])
-        if nicknames := split_nicknames(",".join(facts.nicknames)):
-            done.append(fill_nicknames(contact, nicknames))
-        if handle := facts.github.removeprefix("@"):
-            done.append(fill_github(contact, handle))
-    return results

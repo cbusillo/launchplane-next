@@ -122,6 +122,7 @@ class HostRecord(models.Model):
     expiry = fields.Char(compute="_compute_card", depends_context=("uid",))
     issuer_expiry = fields.Char(string="Issuer expires", compute="_compute_card", depends_context=("uid",))
     problem = fields.Text(compute="_compute_card", depends_context=("uid",))
+    proxy = fields.Char(compute="_compute_card", depends_context=("uid",))
     _unique_name = models.Constraint("unique(name)", "A host can be attached only once.")
     _unique_address = models.Constraint("unique(address)", "A Docker endpoint can be attached only once.")
 
@@ -166,6 +167,7 @@ class HostRecord(models.Model):
             row.expiry = card.expiry
             row.issuer_expiry = card.issuer_expiry
             row.problem = card.problem
+            row.proxy = card.proxy
 
 
 def host_connection(host: HostRecord) -> Host:
