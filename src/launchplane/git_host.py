@@ -569,6 +569,10 @@ class ChangedCandidate(MergeRefused):
     pass
 
 
+class MovedBase(ChangedCandidate):
+    pass
+
+
 class ChangedTarget(ChangedCandidate):
     def __init__(self) -> None:
         super().__init__("Changed target. The change must target the current default branch.")
@@ -822,7 +826,7 @@ class MergeHost:
         branch_path = f"{self.path}/branches/{target}"
         branch = self.read(branch_path)
         if branch["commit"]["sha"] != base:
-            raise ChangedCandidate("The default branch moved. Read the current change before merging.")
+            raise MovedBase("The default branch moved. Read the current change before merging.")
         if branch["protected"] is not True:
             raise MergeRefused(STRICT_PROTECTION)
         classic = branch["protection"]["enabled"]
@@ -1106,7 +1110,7 @@ class MergeHost:
         if latest.head != change.head:
             raise ChangedCandidate("Changed head. Prepare the current candidate before merging.")
         if latest.base != change.base:
-            raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
+            raise MovedBase("The default branch moved. Prepare the current candidate before merging.")
         if latest.candidate != change.candidate:
             raise ChangedCandidate("The tested candidate changed. Prepare the current candidate before merging.")
         if latest.state != "open" or latest.merged:

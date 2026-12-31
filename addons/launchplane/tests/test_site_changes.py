@@ -15,7 +15,7 @@ from launchplane.judge import Work
 from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
-from .. import approved_merges, client_asks, merges, moves, site_changes
+from .. import approved_merges, client_asks, merges, moves, pressed_merges, site_changes
 from ..operations import Reply
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import PRELAUNCH
@@ -167,6 +167,26 @@ class TestSiteChanges(MergeFixture):
         self.site.invalidate_recordset()
         self.assertFalse(self.site["site_changes"])
 
+    def test_pressing_merge_on_a_change_that_is_only_behind_hands_it_to_launchplane(self) -> None:
+        late = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        self.host.change.return_value = late
+        self.assertEqual(self._shown(), ("ready_to_merge", "You", False, True))
+        row = self._row()
+        row.action_merge()
+        self.assertEqual((row.blocked, row.asks_reason, row.ready_head), (False, True, HEAD))
+        row.reason = "Only agents use this page."
+        with patch.object(pressed_merges, "merge_host", Mock(return_value=nullcontext(self.host))):
+            told = row.with_context(head=row.ready_head).action_confirm_merge()
+        self.assertEqual(told["params"]["message"], "Launchplane updates the change, then merges it.")
+        self.assertEqual(self._shown(), ("preparing", "Launchplane", False, False))
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.CONFLICT)
+        self.assertEqual(self._shown(), ("in_progress", "An agent", False, False))
+        self.host.change.return_value = CHANGE
+        press = pressed_merges.find_press(self.env, self.product, CHANGE.number)
+        press.write({"merge_wait": "GitHub refused the merge.", "merge_next_actor": "Administrator"})
+        self.assertEqual(self._shown(), ("stuck", "You", False, True))
+        self.host.submit_merge.assert_not_called()
+
     def test_a_change_with_nothing_to_test_says_why_nobody_is_asked_and_merges_without_a_reason(self) -> None:
         client = self._assign_client()
         name = self.product["client_id"].display_name
@@ -175,8 +195,8 @@ class TestSiteChanges(MergeFixture):
         told = f"{name} isn't asked. The notes say there's nothing to test."
         self.assertEqual((*self._shown(), self._row().detail), ("ready_to_merge", "You", True, True, told))
         self.host.change.return_value = replace(UNSEEN, readiness=MergeReadiness.BEHIND)
-        waits = f"{told} It has to be updated first."
-        self.assertEqual((*self._shown(), self._row().detail), ("in_progress", "An agent", False, False, waits))
+        waits = f"{told} Launchplane updates it first."
+        self.assertEqual((*self._shown(), self._row().detail), ("ready_to_merge", "You", False, True, waits))
         self.host.change.return_value = UNSEEN
         row = self._row()
         row.action_merge()
