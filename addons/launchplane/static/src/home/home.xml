@@ -9,7 +9,7 @@
         <xpath expr="//div[hasclass('o_kanban_renderer')]" position="before">
             <div class="lp_home_top p-2">
                 <p t-if="this.home.loading" role="status" class="text-muted">Checking…</p>
-                <p t-elif="this.home.failed" role="status" class="text-muted">Couldn't refresh<t t-if="this.home.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
+                <p t-elif="this.home.failed" role="status" class="text-muted">Couldn't refresh<t t-if="this.home.rows.length and this.lastRead"> · last read <t t-out="this.lastRead"/></t></p>
                 <p t-foreach="this.warnings" t-as="host" t-key="host.name" role="status" class="alert alert-warning py-2 mb-2">
                     <a href="/odoo/launchplane-hosts" t-out="host.name"/> · <t t-out="host.warning"/>
                 </p>

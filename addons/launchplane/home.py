@@ -1191,7 +1191,7 @@ def updated_line(move: MoveRequest, now: datetime) -> str:
 
 
 def updates_today(products: Product, now: datetime) -> dict[str, int]:
-    from .failed_releases import goes_on_by_itself
+    from .failed_releases import goes_on_by_itself, went_live_since
 
     live = products.filtered(lambda product: product["production_use"] == LIVE)
     ended = (
@@ -1209,7 +1209,7 @@ def updates_today(products: Product, now: datetime) -> dict[str, int]:
         )
     )
     done = ended.filtered(lambda row: row.stands == Stands.DONE)
-    failed = (ended - done).filtered(lambda row: not goes_on_by_itself(row))
+    failed = (ended - done).filtered(lambda row: not goes_on_by_itself(row) and not went_live_since(row))
     return {"sites": len(done["product_id"]), "failed": len(failed["product_id"])}
 
 

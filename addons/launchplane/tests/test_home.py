@@ -321,6 +321,8 @@ class TestHome(TransactionCase):
         again["replaced_by_id"] = self._move(twice, stands="waiting")
         products = records(self.env, Product).browse([site.ids[0] for site in (twice, earlier, failed, control)])
         self.assertEqual(home.updates_today(products, now), {"sites": 2, "failed": 1})
+        self._move(failed, ended_at=now.replace(tzinfo=None), release_verdict=Verdict.COMMITTED)
+        self.assertEqual(home.updates_today(products, now), {"sites": 3, "failed": 0}, "A later version settled it.")
 
     def test_a_preview_that_was_taken_away_is_not_listed(self) -> None:
         product = self._product("site")

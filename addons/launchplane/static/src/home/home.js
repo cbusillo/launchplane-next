@@ -39,8 +39,9 @@ function worst(cells) {
 
 function humanAge(ms) {
     const minutes = Math.max(0, Math.floor(ms / MINUTE));
+    // Fresh is what everything should be, so it says nothing.
     if (!minutes) {
-        return "just now";
+        return "";
     }
     if (minutes < 60) {
         return `${minutes} min ago`;
@@ -532,9 +533,8 @@ class HomeRows extends KanbanRenderer {
             tiles.push({ title: "Last 7 days", value: this.home.week });
         }
         if (today) {
-            const sites = today.sites ? `${today.sites} ${today.sites === 1 ? "site" : "sites"}` : "";
-            const value = [sites, today.failed && `${today.failed} failed`].filter(Boolean).join(" · ") || "None";
-            tiles.push({ title: "Updated today", value });
+            const sites = today.sites ? `${today.sites} ${today.sites === 1 ? "site" : "sites"}` : "None";
+            tiles.push({ title: "Updated today", ...(today.failed ? { value: `${today.failed} failed`, tone: "danger" } : { value: sites }) });
         }
         return tiles;
     }

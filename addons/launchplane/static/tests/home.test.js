@@ -101,7 +101,7 @@ test("each site says in a word what is there, and a site that hasn't moved says 
     await advanceFrame();
     await advanceFrame();
     const said = (name) => ["Preview", "Testing", "Live site"].map((column) => queryOne(
-        `.lp_home_product[data-product="${name}"] [data-column="${column}"] .lp_home_reading`).textContent.trim().replace(/ just now$/, "").trim());
+        `.lp_home_product[data-product="${name}"] [data-column="${column}"] .lp_home_reading`).textContent.trim());
     expect(said("Quick")).toEqual(["2 previews", "Dec 4, 9:00 AM", "Up"]);
     expect(said("Slow")).toEqual(["Not moved", "Not moved", "Up"]);
 
@@ -144,14 +144,14 @@ test("Home keeps reading fresh checks after removing the Refresh button", async 
     expect('.lp_home_product[data-state="Down"]').toHaveCount(1);
 });
 
-test("a tile counts the sites updated today, and a failed update shows in it", async () => {
+test("a tile counts the sites updated today, and gives way to an update that failed", async () => {
     let today = { sites: 2, failed: 0 };
     let clock = 0;
     patch(performance, { now: () => clock });
     onRpc("launchplane.product", "home_dashboard", () => ({ ...twoServers("2026-12-04T18:00:00Z"), hosts: [], today }));
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    for (const [next, said] of [[{ sites: 0, failed: 1 }, /Updated today\s*2 sites/], [{ sites: 0, failed: 0 }, /Updated today\s*1 failed/], [null, /Updated today\s*None/]]) {
+    for (const [next, said] of [[{ sites: 1, failed: 1 }, /Updated today\s*2 sites/], [{ sites: 0, failed: 0 }, /Updated today\s*1 failed$/], [null, /Updated today\s*None/]]) {
         expect("[aria-label=Overview]").toHaveText(said);
         today = next;
         clock += 31_000;
