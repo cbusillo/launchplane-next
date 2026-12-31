@@ -200,7 +200,8 @@ class SessionLine(models.Model):
             question = records(self.env(user=self._director().ids[0], su=False), Question)
             if answer.problem not in {"short", "unknown"}:
                 question = question.browse(answer.question)
-            if why := NOT_COUNTED.get(answer.problem) or self._why_closed(question.sudo()):
+            why = NOT_COUNTED.get(answer.problem) or self._why_closed(question.sudo())
+            if why:
                 told += self._not_counted(answer, question, why)
                 continue
             turn = turn or self._keep_as_a_turn(text)

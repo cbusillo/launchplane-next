@@ -45,7 +45,10 @@ def answer_at(number: re.Match[str], choices: Mapping[int, Sequence[str]]) -> tu
     is_short = not number[1] and asked < NEEDS_ITS_Q_BELOW
     is_known = asked in choices and not is_short
     said = label_at_the_start(words, choices[asked] if is_known else ("Yes", "No"))
-    return said and (Answer(asked, said[0], "short" if is_short else "" if is_known else "unknown"), said[1])
+    if said is None:
+        return None
+    label, left = said
+    return Answer(asked, label, "short" if is_short else "" if is_known else "unknown"), left
 
 
 # Words that are no choice may change the answers beside them, so then none of them counts.
@@ -56,8 +59,8 @@ def answers_in(text: str, choices: Mapping[int, Sequence[str]]) -> list[Answer]:
         found.append(read[0])
         rest = read[1]
     if rest:
-        reads = [read[0] for number in NUMBER.finditer(line) if (read := answer_at(number, choices))]
-        return list({answer.question: answer._replace(problem="unclear") for answer in reads if not answer.problem}.values())
+        reads = filter(None, (answer_at(number, choices) for number in NUMBER.finditer(line)))
+        return list({answer.question: answer._replace(problem="unclear") for answer, _ in reads if not answer.problem}.values())
     if all(answer.problem == "short" for answer in found):
         return []
     times = Counter(answer.question for answer in found if not answer.problem)

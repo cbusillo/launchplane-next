@@ -735,7 +735,7 @@ class Decision(models.Model):
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
             return proposal
-        values |= {"message_id": answered, "turn_id": typed.id if typed else False}
+        values |= {"message_id": answered, "turn_id": typed and typed.id}
         return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
     # The latest answer to another question that replaced this decision. Changing that answer to one that keeps this
