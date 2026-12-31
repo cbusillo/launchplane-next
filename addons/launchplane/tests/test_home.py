@@ -896,6 +896,56 @@ class TestHome(TransactionCase):
             self.assertEqual(paused.reason, home.PAUSED_CHECK)
             self.assertFalse(home.check_unread(paused.reason))
 
+    def test_a_live_site_that_its_update_keeps_on_back_soon_is_told_of(self) -> None:
+        product, now, host = self._product("stuck"), datetime.now(UTC), self._external_host()
+        number, page = product.ids[0], MagicMock(answers=False, shows_back_soon_page=True)
+        move = self._move(product, stands="working")
+
+        def check(minutes: int | None, *, began: int = 60, stopped: bool = True, **values: object) -> home.ManagedCheck:
+            closed = now - timedelta(minutes=minutes) if minutes else None
+            move.write(values)
+            self.env.flush_all()
+            started = [now.replace(tzinfo=None) - timedelta(minutes=began), move.id]
+            self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE request_id = %s", started)  # pyright: ignore[reportUnknownMemberType]
+            self.env.invalidate_all()
+            # Until everything has stopped, Launchplane doesn't call the lane in maintenance, though visitors see the page.
+            since = closed if stopped else None
+            lane = MagicMock(a_move_is_at_work=True, in_maintenance=stopped, in_maintenance_since=since, back_soon_since=closed)
+            seen = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
+            with (
+                patch.object(home, "host_connection"),
+                patch.object(home, "observe", return_value=home.Observed(checks={(number, "production"): seen})),
+                patch.object(inventory, "read_inventory"),
+            ):
+                return home.read_managed_checks(self.env, host.ids[0], [number])[number]
+
+        self.assertEqual(check(14).reason, home.WORK_UNDER_WAY, "An update may take this long.")
+        self.assertEqual(check(600, began=14).reason, home.WORK_UNDER_WAY, "Someone had closed the site before.")
+        self.assertEqual(check(None).reason, home.NEEDS_AGENT, "It switched, but the proxy never took the new route.")
+        page.shows_back_soon_page = False
+        self.assertEqual(check(16).reason, home.WORK_UNDER_WAY, "Visitors don't see Back soon.")
+        self.assertIsNone(check(16, stopped=False, waiting_for="Director").back_soon_since)
+        page.shows_back_soon_page = True
+        self.assertEqual(check(16, stopped=False, waiting_for=False).back_soon_since, now - timedelta(minutes=16))
+
+        records(self.env, LaneRegistration).create({"product_id": number, "name": "production", "host_id": host.id})
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        with (
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "read_alert_webhook", return_value="fixture-sender"),
+            patch.object(home, "post_notice", return_value=True) as post,
+        ):
+            # What the update says of itself changes with each try, and each try starts its own clocks again.
+            for minutes, waiting_for in enumerate([False, "Launchplane", False, "Launchplane", False]):
+                recent = datetime.now(UTC).replace(tzinfo=None)
+                found = check(16, error=f"No room {minutes}.", waiting_for=waiting_for, waiting_since=recent)
+                samples = {number: replace(found, at=now + timedelta(minutes=minutes))}
+                home.record_production_checks(registry, home.production_targets(self.env), samples, Event())
+        self.assertEqual(post.call_count, 1, "One message, however long it lasts.")
+        self.assertIn("has been on Back soon since", post.call_args.kwargs["message"])
+        self.assertIn(home.NEEDS_AGENT, post.call_args.kwargs["message"])
+
     def test_managed_bots_and_addressless_sites_keep_only_the_host_check(self) -> None:
         bot = self._product("private-bot")
         bot.write(

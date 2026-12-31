@@ -23,6 +23,7 @@ from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
 from launchplane.act import HOST_OPERATOR
+from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.down_alert import EASTERN, confirm_outcome, eastern_time, post_notice, production_notice
@@ -68,6 +69,7 @@ from .requests import (
 from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
+from .store import began
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -147,7 +149,7 @@ class ManagedTarget(Target):
 @dataclass(frozen=True)
 class ManagedCheck(Result):
     generation: str | None = None
-    # Set only while a release behind Back soon waits for a person.
+    # Set only while an update behind Back soon needs someone.
     back_soon_since: datetime | None = None
 
 
@@ -679,6 +681,14 @@ def jobs_off(check: LaneCheck) -> bool:
     )
 
 
+# Work on a site someone had closed before gets as long as work that closed it. Updates measured so far took seconds, and
+# Launchplane waits no longer than this for any one step. After a switch the page goes away at once.
+def is_closed_too_long(check: LaneCheck | None, started: datetime, now: datetime) -> bool:
+    if not (check and check.address and check.address.shows_back_soon_page):
+        return False
+    return now - max(check.lane.back_soon_since or started, started) > timedelta(seconds=RUN_ONCE_DEADLINE_SECONDS)
+
+
 def managed_check(
     snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime, *, waiting: str = ""
 ) -> ManagedCheck:
@@ -690,7 +700,8 @@ def managed_check(
     if not lane.a_move_is_at_work and (check.paused or (lane.in_maintenance and not stuck)):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
     if stuck:
-        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since)
+        closed = lane.back_soon_since if address and address.shows_back_soon_page else None
+        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since or closed)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:
@@ -729,10 +740,14 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             ("product_id", "in", list(lanes)),
             ("lane", "=", "production"),
             ("stands", "=", Stands.WORKING),
-            ("waiting_for", "in", ["Director", HOST_OPERATOR]),
         ]
     )
     for move in waiting:
+        check = observed.checks.get((move["product_id"].id, "production"))
+        if move.waiting_for not in ("Director", HOST_OPERATOR):
+            if is_closed_too_long(check, began(move).replace(tzinfo=UTC), now):
+                reasons[move["product_id"].id] = NEEDS_AGENT
+            continue
         if release_can_retry(move):
             reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:

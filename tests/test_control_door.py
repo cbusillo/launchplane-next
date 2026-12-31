@@ -128,6 +128,7 @@ QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question
 OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
+    ("GET", "/agent-session/connect"),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
@@ -146,13 +147,17 @@ CLOSED_CALLS = [
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),
-    ("GET", "/agent-session/connect"),
-    ("POST", "/agent-session/line"),
+    *(
+        ("GET", path)
+        for path in ("/agent-session/connect?key=1", "/agent-session/connect/", "/Agent-Session/connect", "/agent-session/line")
+    ),
+    *(("POST", f"/agent-session/{call}") for call in ("connect", "line")),
 ]
 
 
-def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "") -> str:
+def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "", stays: bool = False) -> str:
     headers = {"Host": SITE, "X-Forwarded-For": caller, "Authorization": key and f"Bearer {key}", "Cookie": cookie}
+    headers |= {"Upgrade": "websocket", "Connection": "Upgrade"} if stays else {}
     named = " ".join(f"-H '{name}: {value}'" for name, value in headers.items() if value)
     return f"curl -s --path-as-is -X {method} {named} -w ' %{{http_code}}\\n' 'http://127.0.0.1:8780{path}'"
 
@@ -173,6 +178,15 @@ def test_a_seat_key_opens_the_listed_calls_from_anywhere_and_nothing_else(tmp_pa
         f"{method} {path} host={SITE} cookie=[] key=[Bearer seat-key] 200" for method, path in OPEN_CALLS
     ]
     assert said[len(OPEN_CALLS) :] == ['{"error": "Seats cannot do that here."} 404'] * len(CLOSED_CALLS)
+
+
+def test_a_seats_session_arrives_as_a_live_connection_and_only_with_its_key(tmp_path: Path) -> None:
+    site = SEAT_ROUTE.replace("key=[$http_authorization]", "$http_upgrade $http_connection")
+    calls = [call_door("GET", "/agent-session/connect", key=key, stays=True) for key in ("seat-key", "person-key")]
+    said = ask_door(tmp_path, site, "\n".join(calls)).stdout.splitlines()
+
+    assert said[0].endswith("websocket upgrade 200")
+    assert said[1].endswith(" 403")
 
 
 def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_or_not(tmp_path: Path) -> None:
@@ -275,6 +289,7 @@ def test_the_site_gets_the_address_the_front_proxy_wrote_and_never_the_one_a_cal
             ("GET", "/authentik/login", ""),
             ("GET", "/launchplane/release-status?revision=1", ""),
             ("GET", "/decisions", "seat-key"),
+            ("GET", "/agent-session/connect", "seat-key"),
         )
     ]
     # The one page open to everyone, asked by someone who did not come through the front proxy.

@@ -1,3 +1,4 @@
+import json
 import re
 import sys
 from ast import literal_eval
@@ -96,6 +97,46 @@ class TestDecisions(TransactionCase):
             "senior": "Rename it, but keep the old name as an alias for a week so links still work.",
             "step": "41",
         } | values
+
+    def _device(self, name: str = "ipad") -> models.BaseModel:
+        parameters: Any = self.env["ir.config_parameter"].sudo()
+        parameters.set_int("launchplane.production_admin", self.director.ids[0])
+        device = {"partner_id": self.director["partner_id"].id, "endpoint": f"https://alerts.example/{name}", "keys": "{}"}
+        return self.env["mail.push.device"].create([device])
+
+    def _rings(self) -> list[dict[str, Any]]:
+        return [json.loads(row["payload"]) for row in self.env["mail.push"].search([], order="id")]
+
+    def test_a_filed_question_rings_once_on_each_device_and_opens_itself(self) -> None:
+        self._device()
+        self._device("phone")
+        asked = self.questions.create([self._question_values(), self._question_values(subject="Second?")])
+        rings = self._rings()
+        self.assertEqual(
+            [ring["options"]["data"] for ring in rings], [{"model": "launchplane.question", "res_id": asked.ids[0]}] * 2
+        )
+        self.assertEqual(rings[0]["title"], "decisions-test-agent asks")
+        self.assertEqual(rings[0]["options"]["body"], asked[0]["subject"])
+
+    def test_a_question_launchplane_files_itself_rings_in_its_own_name(self) -> None:
+        self._device()
+        self.questions.with_user(api.SUPERUSER_ID).create([self._question_values()])
+        self.assertEqual([ring["title"] for ring in self._rings()], ["Launchplane asks"])
+
+    def test_questions_within_a_minute_ring_once_and_a_later_one_rings_again(self) -> None:
+        self._device()
+        first = self.questions.create(self._question_values())
+        self.questions.create(self._question_values())
+        self.assertEqual(len(self._rings()), 1)
+        first.sudo().write({"rang_at": fields.Datetime.now() - timedelta(seconds=61)})  # pyright: ignore[reportUnknownMemberType]
+        self.questions.create(self._question_values())
+        self.assertEqual(len(self._rings()), 2)
+
+    def test_nothing_but_a_new_question_rings(self) -> None:
+        self._device()
+        self.question.message_post(body="Here is more.", message_type="comment")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.question.withdraw("It settled itself.")
+        self.assertEqual(self._rings(), [])
 
     def _user(self, role: str, *groups: str) -> models.BaseModel:
         login = f"decisions-test-{role}"
