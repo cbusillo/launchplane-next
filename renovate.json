@@ -13,22 +13,6 @@
     },
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^deploy\\/odoo\\/compose\\.yaml$/"],
-      "matchStrings": ["https://github\\.com/(?<depName>cbusillo/odoo-shared-addons)\\.git#(?<currentDigest>[0-9a-f]{40})"],
-      "currentValueTemplate": "main",
-      "packageNameTemplate": "https://github.com/{{{depName}}}",
-      "datasourceTemplate": "git-refs"
-    },
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^workspace\\.toml$/"],
-      "matchStrings": ["repository = \"(?<depName>cbusillo/odoo-devkit)\"\\nref = \"(?<currentDigest>[0-9a-f]{40})\""],
-      "currentValueTemplate": "main",
-      "packageNameTemplate": "https://github.com/{{{depName}}}",
-      "datasourceTemplate": "git-refs"
-    },
-    {
-      "customType": "regex",
       "managerFilePatterns": ["/^src\\/launchplane\\/(control_adopt|job_egress|proxy)\\.py$/", "/^deploy\\/odoo\\/host_access\\.py$/"],
       "matchStrings": ["\"(?<depName>busybox|caddy|postgres|traefik):(?<currentValue>[^@\"]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""],
       "datasourceTemplate": "docker",
