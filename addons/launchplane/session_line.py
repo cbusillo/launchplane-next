@@ -158,7 +158,7 @@ class SessionLine(models.Model):
     # What an earlier connection of the same session still sends is taken too. Only the connection that holds the line now
     # can confirm a message, keep the line or end it. Says whether the client may forget the event.
     def _hear(self, event: Event, connection: str) -> bool:
-        if (self.session, self.epoch) != (event.session_id, event.session_epoch):
+        if not self._is_from_its_session(event):
             return False
         if self._has_stored(event):
             return True
@@ -170,6 +170,9 @@ class SessionLine(models.Model):
             ended = {"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {}
             self.write({"heard_at": now()} | ended)
         return True
+
+    def _is_from_its_session(self, event: Event) -> bool:
+        return (self.session, self.epoch) == (event.session_id, event.session_epoch)
 
     # The number is kept together with the line, so a repeat after a lost confirmation shows once.
     def _has_stored(self, event: Event) -> bool:
@@ -280,10 +283,13 @@ class SessionLine(models.Model):
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
 
     # What was lost may be the Director's, so their next plain choice may answer something else.
-    def _say_it_was_not_copied(self, event: Event) -> None:
+    def _say_it_was_not_copied(self, event: Event) -> bool:
+        if not self._is_from_its_session(event):
+            return False
         if not self._has_stored(event):
             self["just_asked_id"] = False
             self._show(UNCHECKED)
+        return True
 
     def _next_message(self, connection: str) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:

@@ -199,6 +199,9 @@ class TestSessionLine(SessionLineCase):
         self.assertEqual([text for _, text in self._shown()], ["run-1 says 3", "run-1 says 7", "run-1 says 8", "run-2 says 1"])
         stale = Event(type="turn_complete", session_id="first", session_epoch="one", assistant_message="Late", event_seq=9)
         self.assertFalse(self.line._hear(stale, "now"))
+        self.assertFalse(self.line._say_it_was_not_copied(stale))
+        self.assertTrue(says(2, epoch="new", stream="run-2"))
+        self.assertEqual(self._shown()[-1][1], "run-2 says 2")
 
     def test_other_chats_are_left_alone(self) -> None:
         other: Any = self.env["discuss.channel"].create([{"name": "Other", "channel_type": "group"}])
@@ -469,9 +472,9 @@ class TestSessionSocket(TransactionCase):
         stored.json.return_value, refused.json.return_value = {"copied": True}, {"copied": False}
         self.assertEqual(self._hears_one(stored), ([confirmed], []))
         self.assertEqual(self._hears_one(stored, number=None), ([], []))
-        self.assertEqual(self._hears_one(refused), ([], []))
-        said, hung_up = self._hears_one(ConnectionError("The web part restarts."))
-        self.assertEqual((said, len(hung_up)), ([], 1))
+        for not_stored in (refused, ConnectionError("The web part restarts.")):
+            said, hung_up = self._hears_one(not_stored)
+            self.assertEqual((said, len(hung_up)), ([], 1))
         self.assertEqual(self._hears_one(ConnectionError("The web part restarts."), number=None), ([], []))
         self.assertEqual(self._hears_one(HTTPError("That line breaks it.")), ([confirmed], []))
 

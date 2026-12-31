@@ -104,12 +104,9 @@ class SessionSocket(Websocket):
             return bool(answer.json()["copied"])
         except requests.RequestException as problem:
             _logger.exception("A session's line could not be copied into its chat")
-            # A client that waits for the confirmation sends it again. It goes on from here only on a new connection.
             if event.event_seq is not None and not isinstance(problem, requests.HTTPError):
-                self.hang_up(CloseCode.TRY_LATER, "Launchplane can't take a line right now.")
                 return False
-            self.with_line(lambda line: line._say_it_was_not_copied(event))
-            return True
+            return bool(self.with_line(lambda line: line._say_it_was_not_copied(event)))
 
     def listen(self, line: SessionLine) -> None:
         bus: Any = line.env["bus.bus"].sudo()
@@ -122,7 +119,11 @@ class SessionSocket(Websocket):
             self.begin(event)
             return
         stored = self.copy(event) if event.type in TRANSCRIPT else self.with_line(lambda line: line._hear(event, self.name))
-        if stored and event.event_seq is not None:
+        if event.event_seq is not None:
+            if not stored:
+                # Confirming a later one would confirm this one too. On a new connection the client sends it again.
+                self.hang_up(CloseCode.TRY_LATER, "Launchplane can't take a line right now.")
+                return
             self.say({"type": "event_ack", **self.identity, "event_seq": event.event_seq})
         if event.type == "heartbeat":
             self.on_its_way = None
