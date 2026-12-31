@@ -34,7 +34,7 @@ class TestMonthlyInvoices(BillingCase):
 
     @staticmethod
     def _weeks(invoice: Any) -> list[str]:  # noqa: ANN401 Odoo's own record
-        return [WEEK.findall(line["name"])[0].removeprefix("week of ") for line in in_order(invoice)]
+        return [line["name"].removeprefix("Website care, week of ") for line in in_order(invoice)]
 
     def test_each_month_gets_one_line_for_each_of_its_mondays(self) -> None:
         january = self._january()
@@ -61,6 +61,37 @@ class TestMonthlyInvoices(BillingCase):
         names = [WEEK.sub("", line["name"]) for line in in_order(february)]
         self.assertEqual(names, ["Website care, "] * 4 + ["Hosting"] + ["Shop care, "] * 4)
         self.assertEqual(february.amount_total, 4 * 130 + 15 + 4 * 50)
+
+    def test_two_sites_with_the_same_words_keep_their_own_weeks_and_prices(self) -> None:
+        heading = {"display_type": "line_section", "name": "Second shop, week of January 4"}
+        shop = [{"name": f"Website care, week of January {day}, 2027", "price_unit": 50} for day in (4, 11, 18, 25)]
+        january = self._january(heading, *shop)
+        january.action_post()
+        february = self._next(january)
+        self.assertEqual(february.amount_total, 4 * 120 + 4 * 50)
+        self.assertEqual([line["price_unit"] for line in in_order(february)], [120] * 4 + [0] + [50] * 4)
+        self.assertEqual(in_order(february)[-1]["name"], "Website care, week of February 22")
+
+    def test_the_newest_week_sets_the_price_wherever_it_stands(self) -> None:
+        january = self._january()
+        lines = in_order(january)
+        lines[3]["price_unit"] = 130
+        lines[0]["sequence"] = 999
+        january.action_post()
+        self.assertEqual(self._next(january).amount_total, 4 * 130)
+
+    def test_only_a_customers_monthly_invoice_gets_weeks(self) -> None:
+        line = {"name": "Support, week of January 4", "price_unit": 100, "tax_ids": [Command.clear()]}
+        for kind, repeat in (("in_invoice", "monthly"), ("out_refund", "monthly"), ("out_invoice", "quarterly")):
+            with self.subTest(kind=kind, repeat=repeat):
+                paper = {"move_type": kind, "auto_post": repeat, "partner_id": self.clients["first"]["partner_id"].id}
+                dates = {"invoice_date": date(2027, 1, 31), "date": date(2027, 1, 31)}
+                move: Any = self.env["account.move"].create([paper | dates | {"invoice_line_ids": [Command.create(line)]}])
+                move.action_post()
+                following = self._next(move)
+                self.assertEqual((following.amount_total, following.invoice_line_ids.name), (100, line["name"]))
+                following.button_cancel()
+                self.assertFalse(self._drafts(move))
 
     def test_a_cancelled_month_does_not_stop_the_next_one(self) -> None:
         january = self._january()

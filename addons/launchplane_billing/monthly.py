@@ -7,8 +7,7 @@ from odoo import fields, models
 from odoo.fields import Command
 from odoo.tools import format_date
 
-REPEATS = ("monthly", "quarterly", "yearly")
-WEEK = re.compile(r"\bweek of [A-Z][a-z]+ [0-9]{1,2}\b")
+WEEK = re.compile(r"\bweek of [a-z]+ ([0-9]{1,2})(, [0-9]{4})?$", re.IGNORECASE)
 
 
 # A week belongs to the month its Monday is in.
@@ -20,6 +19,10 @@ def weeks_of(month: date) -> list[str]:
 def in_order(invoice: models.BaseModel) -> models.BaseModel:
     lines: models.BaseModel = invoice["invoice_line_ids"]
     return lines.sorted(lambda line: (line["sequence"], line.ids[0]))
+
+
+def is_monthly(move: models.BaseModel) -> bool:
+    return move["move_type"] == "out_invoice" and move["auto_post"] == "monthly"
 
 
 class MonthlyInvoice(models.Model):
@@ -56,7 +59,7 @@ class MonthlyInvoice(models.Model):
 
     # Odoo ends the series when a month is cancelled. Here only that month is skipped.
     def button_cancel(self) -> None:
-        repeating = self.filtered(lambda move: move["auto_post"] in REPEATS)
+        repeating = self.filtered(is_monthly)
         confirmed: Any = repeating.filtered(lambda move: move["state"] == "posted")
         confirmed.button_draft()
         repeating._copy_recurring_entries()
@@ -66,21 +69,33 @@ class MonthlyInvoice(models.Model):
     def copy(self, default: dict[str, Any] | None = None) -> models.BaseModel:
         copies = super().copy(default)
         if default and default.get("auto_post_origin_id"):
-            for invoice in copies:
+            for invoice in copies.filtered(is_monthly):
                 invoice._write_weeks()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         return copies
 
     # The last week's price is the newest one, so it's the one that carries on.
     def _write_weeks(self) -> None:
         lines = in_order(self)
-        weekly = {WEEK.sub("", line["name"]): line for line in lines if WEEK.search(line["name"] or "")}
-        changes: list[Any] = [Command.delete(line.ids[0]) for line in lines if WEEK.search(line["name"] or "")]
+        works: dict[int, tuple[object, ...]] = {}
+        newest: dict[tuple[object, ...], tuple[int, models.BaseModel]] = {}
+        section = ""
+        for line in lines:
+            if line["display_type"] == "line_section":
+                section = line["name"]
+            elif line["display_type"] == "product" and (week := WEEK.search(line["name"] or "")):
+                work = works[line.ids[0]] = (section, line["product_id"].id, line["name"][: week.start()])
+                newest[work] = max(newest.get(work, (0, line)), (int(week[1]), line), key=lambda known: known[0])
+        if not works:
+            return
+        changes: list[Any] = [Command.delete(line) for line in works]
         sequence = count(1)
         for line in lines:
-            if not WEEK.search(line["name"] or ""):
+            work = works.get(line.ids[0])
+            if work is None:
                 changes.append(Command.update(line.ids[0], {"sequence": next(sequence)}))
-            elif newest := weekly.pop(WEEK.sub("", line["name"]), None):
+            elif work in newest:
+                _day, last = newest.pop(work)
                 for week in weeks_of(self["invoice_date"] or self["date"]):
-                    written = {"name": WEEK.sub(week, newest["name"]), "sequence": next(sequence)}
-                    changes.append(Command.create(newest.copy_data()[0] | written))
+                    written = {"name": f"{work[-1]}{week}", "sequence": next(sequence)}
+                    changes.append(Command.create(last.copy_data()[0] | written))
         self.write({"invoice_line_ids": changes})
