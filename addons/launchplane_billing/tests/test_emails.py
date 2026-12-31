@@ -4,7 +4,7 @@ from pathlib import Path
 from smtplib import SMTPDataError, SMTPRecipientsRefused
 from tempfile import TemporaryDirectory
 from threading import Event
-from typing import Any
+from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -207,6 +207,27 @@ class TestBillingEmails(BillingCase):
         said = {"thread_model": "account.move", "thread_id": self.invoice.id, "post_data": words}
         self.assertNotIn("error", self._call("/mail/message/post", said | {"context": {"billing_sends": "statement"}}))
         self.assertFalse(self.env[emails.EMAIL].search_count([]))
+
+    def test_the_director_can_receive_a_paper_and_other_staff_can_not(self) -> None:
+        for group, goes in (
+            ("launchplane.group_director,base.group_system", True),
+            ("launchplane.group_staff,account.group_account_invoice", False),
+        ):
+            person = cast(Any, new_test_user(self.env, login=f"{group}-paper", groups=group, email="person@example.test"))
+            if goes:
+                parameters: Any = self.env["ir.config_parameter"]
+                parameters.set_int("launchplane.production_admin", person.id)
+            paper = self.invoice.copy({"partner_id": person.partner_id.id})
+            paper.action_post()
+            with self.subTest(group=group):
+                if goes:
+                    self._email_button(paper)
+                    self.assertEqual([message["To"] for message in self._work()], ["person@example.test"])
+                    self.authenticate(person.login, person.login)  # pyright: ignore[reportUnknownMemberType]
+                    self.assertTrue(self._shows(f"/my/invoices/{paper.id}", paper.name))
+                else:
+                    with TestCase.assertRaisesRegex(self, UserError, "can't sign in here"):
+                        paper.action_send_and_print()
 
     def test_a_paper_goes_only_to_its_own_client(self) -> None:
         agreement = self.papers["first"]["agreement"]

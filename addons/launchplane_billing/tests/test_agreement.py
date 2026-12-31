@@ -34,10 +34,28 @@ class TestAgreementWords(BillingCase):
             ([{"discount": 100}, {}], f"{full.replace('120', '240')} a week, less discounts: {full}, billed once a month"),
             ([page | {"discount": 100}, {}], f"{once} once, free of charge, and {WEEKLY}"),
             ([page | {"discount": 10}], f"{once}, 10% off: {once.replace('300', '270')}"),
+            (
+                [{"product_uom_qty": 4, "discount": 50}, {"price_unit": -60}],
+                f"{once.replace('300', '180')} in all, billed once a month",
+            ),
         ]
         for lines, words in cases:
             with self.subTest(words=words):
                 self.assertEqual(self._agreement(*lines).launchplane_price, words)
+
+    def test_the_price_includes_tax_before_and_after_a_discount(self) -> None:
+        for included, unit in (("tax_excluded", 100), ("tax_included", 110)):
+            tax = {"name": included, "amount": 10, "price_include_override": included}
+            taxes = self.env["account.tax"].create([tax])
+            for discount, words in (
+                (0, "110.00 a week, billed"),
+                (50, "110.00 a week, 50% off: "),
+                (100, "110.00 a week, free of charge"),
+            ):
+                agreement = self._agreement({"price_unit": unit, "discount": discount})
+                agreement.order_line.tax_ids = taxes
+                with self.subTest(included=included, discount=discount):
+                    self.assertIn(words, agreement.launchplane_price)
 
     def test_the_price_follows_an_edit_and_a_signature_is_asked_for_only_when_needed(self) -> None:
         agreement = self._agreement({})
