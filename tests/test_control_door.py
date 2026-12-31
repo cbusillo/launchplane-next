@@ -265,6 +265,41 @@ def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tm
     assert "set-cookie" not in door.stderr.lower()
 
 
+# It answers with the address it was given, and says which one the sign-in check was given.
+ADDRESS_ROUTE = """
+log_format visitor "$uri checked $http_x_forwarded_for";
+server {
+    listen 127.0.0.1:9000;
+    access_log off;
+    location ~ ^/launchplane/(?:session|seat)$ { access_log /dev/stderr visitor; return 200; }
+    location / { return 200 "$http_x_forwarded_for"; }
+}
+"""
+
+
+def test_the_site_gets_the_address_the_front_proxy_wrote_and_never_the_one_a_caller_chose(tmp_path: Path) -> None:
+    claimed, real = "198.51.100.77", "203.0.113.9"
+    calls = [
+        call_door(method, path, key=key, caller=f"{claimed}, {real}")
+        for method, path, key in (
+            ("GET", "/odoo", ""),
+            ("GET", "/websocket", ""),
+            ("GET", "/client-bar", ""),
+            ("POST", "/house-assistant", ""),
+            ("GET", "/authentik/login", ""),
+            ("GET", "/launchplane/release-status?revision=1", ""),
+            ("GET", "/decisions", "seat-key"),
+        )
+    ]
+    # The one page open to everyone, asked by someone who did not come through the front proxy.
+    around = call_door("GET", "/launchplane/release-status?revision=1", caller=claimed).replace("curl", "curl --interface 127.0.0.2")
+    ran = ask_door(tmp_path, ADDRESS_ROUTE, "\n".join([*calls, around]))
+
+    assert ran.stdout.splitlines() == [f"{real} 200"] * len(calls) + ["127.0.0.2 200"]
+    assert f"/launchplane/session checked {real}" in ran.stderr
+    assert claimed not in ran.stderr
+
+
 def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:
     # The front proxy adds the real address last.
     guess = call_door("GET", "/decisions", key="wrong-key", caller="198.51.100.$n, 203.0.113.9").replace(
