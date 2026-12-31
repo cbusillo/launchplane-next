@@ -1472,6 +1472,7 @@ class ContainerHost:
         options = self.instance_options(step.target, name, use, found.first_start_generation, "initializer")
         once = replace(options, networks={use.network: []}, command=list(step.command), restart=RUNS_ONCE)
         try:
+            self.images.ensure(step.target.build, published=step.target.published)
             writer = self.run_part(once, use, lambda on: self.logins.make(name, on, by), by)
         except AccessRulesMismatch:
             return None
