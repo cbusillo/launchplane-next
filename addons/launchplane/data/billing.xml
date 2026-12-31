@@ -1,0 +1,4 @@
+<odoo>
+    <!-- No payment service is connected, so the button would lead nowhere. -->
+    <function model="ir.config_parameter" name="set_bool" eval="['account_payment.enable_portal_payment', False]"/>
+</odoo>

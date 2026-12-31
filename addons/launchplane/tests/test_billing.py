@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from odoo import fields, models
 from odoo.addons.mail.tests.common import MockEmail  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
-from odoo.exceptions import AccessError
+from odoo.exceptions import AccessError, UserError
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 SIGNATURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -228,6 +228,43 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
                     self.assertTrue(paper.signature)
                 self._sign_in("second")
                 self.assertFalse(self._shows(button, paper.name))
+
+    def test_a_paper_nobody_could_open_is_not_sent(self) -> None:
+        company = self.env["res.partner"].create([{"name": "Invented company", "is_company": True, "email": "office@example.test"}])
+        for paper, send in (("agreement", "action_quotation_send"), ("invoice", "action_send_and_print")):
+            for contact, sends in ((company, False), (self.clients["first"]["partner_id"], True)):
+                contact["email"] = contact["email"] or "first@example.test"
+                sent = self._papers(contact, "sending")[paper]
+                with self.subTest(paper=paper, contact=contact["name"]):
+                    if sends:
+                        self.assertTrue(getattr(sent, send)())
+                    else:
+                        with TestCase.assertRaisesRegex(self, UserError, "Nobody could open this"):
+                            getattr(sent, send)()
+
+    def test_several_invoices_are_sent_at_once_without_a_scheduled_job(self) -> None:
+        invoices: Any = self.env["account.move"].union(*(papers["invoice"] for papers in self.papers.values()))
+        for user in self.clients.values():
+            user["partner_id"]["email"] = f"{user['login']}@example.test"
+        invoices.partner_id.invoice_sending_method = "email"
+        outbox: Any = self
+        with outbox.mock_mail_gateway():
+            self.env["account.move.send.batch.wizard"].create(
+                [{"move_ids": [fields.Command.set(invoices.ids)]}]
+            ).action_send_and_print()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertEqual((invoices.mapped("is_move_sent"), len(outbox._mails)), ([True, True], 2))
+
+    def test_an_invoice_offers_no_payment_while_nothing_is_connected(self) -> None:
+        self._sign_in("first")
+        invoice = self.papers["first"]["invoice"]
+        self.assertTrue(self._shows(f"/my/invoices/{invoice.id}", invoice.name))
+        for path in ("/my/invoices", f"/my/invoices/{invoice.id}"):
+            self.assertFalse(self._shows(path, "Pay Now"))
+
+    def test_the_director_can_bill(self) -> None:
+        director = cast(models.BaseModel, new_test_user(self.env, login="billing-director", groups="launchplane.group_director"))
+        for paper in self.papers["first"].values():
+            self.assertTrue(paper.with_user(director).has_access("write"))
 
     def test_a_seats_key_opens_no_billing_paper(self) -> None:
         seat = self.env["res.users"].create(

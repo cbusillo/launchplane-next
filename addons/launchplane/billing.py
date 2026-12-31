@@ -2,8 +2,10 @@ from typing import Any, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
+from odoo.exceptions import UserError
+from odoo.tools import config
 
-from .client import is_client
+from .client import client_address, is_client
 
 BILLING_PAPERS = ("sale.order", "account.move")
 BILLING_ROLES = "sales_team.group_sale_salesman,account.group_account_invoice"
@@ -18,6 +20,15 @@ def is_billing_file(attachment: models.BaseModel) -> bool:
     file = attachment.sudo()
     messages = file["helpdesk_scope_message_id"] | file["helpdesk_scope_message_ids"]
     return not {file["res_model"], *messages.mapped("model")}.isdisjoint(BILLING_PAPERS)
+
+
+def require_a_reader(papers: models.BaseModel) -> None:
+    for contact in papers["partner_id"]:
+        if not client_address(contact):
+            name = contact["display_name"]
+            raise UserError(
+                f"Nobody could open this: {name} can't sign in here. Address it to a site's Client, not to their company."
+            )
 
 
 class PortalPaper(models.AbstractModel):
@@ -45,6 +56,18 @@ class Agreement(models.Model):
 
     margin = fields.Monetary(groups=BILLING_ROLES)
     margin_percent = fields.Float(groups=BILLING_ROLES)
+
+    def action_quotation_send(self) -> dict[str, Any]:
+        require_a_reader(self)
+        return cast(dict[str, Any], super().action_quotation_send())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+
+
+class Invoice(models.Model):
+    _inherit = "account.move"
+
+    def action_send_and_print(self) -> dict[str, Any]:
+        require_a_reader(self)
+        return cast(dict[str, Any], super().action_send_and_print())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
 
 class AgreementLine(models.Model):
@@ -76,6 +99,22 @@ class PaperFile(models.Model):
         files = ("attachment_ids", "in", self.ids) if self else ("attachment_ids", "!=", False)
         sent = self.env["mail.message"].sudo().search([*own, *SENT, files])
         return allowed | fields.Domain("id", "in", sent["attachment_ids"].ids)
+
+
+class PaperPdf(models.Model):
+    _inherit = "ir.actions.report"
+
+    # The PDF maker runs beside the web part. At the public address the sign-in door would refuse it the styles.
+    def _get_report_url(self, layout: models.BaseModel | None = None) -> str:
+        return f"http://127.0.0.1:{config['http_port']}"
+
+
+class SendSeveral(models.TransientModel):
+    _inherit = "account.move.send.batch.wizard"
+
+    # The scheduled job Odoo hands these to has no web part beside it, so its PDFs would lose their styles.
+    def action_send_and_print(self, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
+        return super().action_send_and_print(**options | {"force_synchronous": True})  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
 
 class FilePreview(AttachmentController):  # pyright: ignore[reportUntypedBaseClass]

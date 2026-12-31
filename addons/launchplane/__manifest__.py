@@ -43,6 +43,7 @@
         "security/people.xml",
         "security/ir.access.csv",
         "data/launchplane.xml",
+        "data/billing.xml",
         "views/app_icon.xml",
         "views/running.xml",
         "views/reports.xml",
