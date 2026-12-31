@@ -330,8 +330,11 @@ class TestTypedAnswers(SessionLineCase):
             self._hears("turn_complete", assistant_message=answer)
 
     def test_a_plain_choice_answers_the_question_just_asked_through_ten_quiet_answers_and_a_reconnect(self) -> None:
-        forms = {"a colon": "Q%s: Should I paint it?", "the usual form": "Ready.\n\n**Q%s. Should I paint it?**\n\nI recommend yes."}
-        forms["a link"] = "**[Q%s](https://example.com/1): Should v3.5 go out?**"
+        forms = {
+            "a colon": "Q%s: Should I paint it?",
+            "the usual form": "Ready.\n\n**Q%s. Should I paint it?**\n\nI recommend yes.",
+            "a link": "**[Q%s](https://example.com/1): Should v3.5 go out?**",
+        }
         for name, ask in forms.items():
             with self.subTest(form=name):
                 paint = self._asks("Paint it?")

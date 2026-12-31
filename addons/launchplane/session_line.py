@@ -164,8 +164,9 @@ class SessionLine(models.Model):
             self._show(without_secrets(text))
         if event.type == "notice":
             self["just_asked_id"] = False
-        elif event.type == "turn_complete" and (asked := question_asked_in(event.assistant_message or "")) is not None:
-            self["just_asked_id"] = self._own_open_question(asked)
+        elif event.type == "turn_complete":
+            asked = question_asked_in(event.assistant_message or "")
+            self["just_asked_id"] = self["just_asked_id"] if asked is None else self._own_open_question(asked)
 
     # The client reports a message from another session as typed too.
     def _copy_what_was_typed(self, event: Event) -> None:
