@@ -10,7 +10,6 @@ import { getDefaultConfig, View } from "@web/views/view";
 
 const MINUTE = 60_000;
 const READ_EVERY = 20_000;
-const LOOK_DELAY = 10_000;
 const LIVE = "Live site";
 const statuses = {
     Down: { rank: 0, tone: "danger" },
@@ -101,6 +100,9 @@ class HomeFacts extends Component {
         if (this.props.part === "week") {
             return site?.week ? [{ text: site.week.label }] : [];
         }
+        if (this.props.part === "previews") {
+            return (site?.previews || []).map(({ href, name }) => href ? { href, link: name, outside: true } : { text: name });
+        }
         // The form's own release box and hold lines already tell about these.
         const { data } = this.props.record;
         const told = (fact) => (data["site_release"] && fact.request === data["site_release_request"]) || (fact.hold && "site_hold" in data);
@@ -146,7 +148,7 @@ class HomeRows extends KanbanRenderer {
         this.orm = useService("orm");
         this.home = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false, onlyMine: false,
-            questions: null, oldestWake: "", copied: "", look: null, week: "", hosts: {}, backups: {}, canEndHolds: false,
+            questions: null, stuckWake: "", copied: "", today: null, week: "", hosts: {}, backups: {}, canEndHolds: false,
         });
         this.rows = computed(() => this.home.rows.map((saved) => this.row(saved)).sort((a, b) => a.place - b.place));
         this.sites = computed(() => this.shownSites());
@@ -154,11 +156,7 @@ class HomeRows extends KanbanRenderer {
         this.readingBackups = new Set();
         this.changes = new Map();
         this.refreshes = 0;
-        useListener(document, "visibilitychange", () => {
-            this.visibleSince = undefined;
-            this.lookSaved = false;
-            this.update();
-        });
+        useListener(document, "visibilitychange", () => this.update());
         this.linkedProduct = Number(new URLSearchParams(window.location.search).get("product"));
         onPatched(() => {
             const linked = this.linkedProduct && this.home.at && document.getElementById(`lp_home_product_${this.linkedProduct}`);
@@ -172,10 +170,6 @@ class HomeRows extends KanbanRenderer {
         const unsubscribe = [
             // The next tick refreshes, so a burst of progress costs one read.
             bus.subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; }),
-            bus.subscribe("launchplane.wake", (since) => {
-                this.home.oldestWake = since;
-                this.wakeTold = clock();
-            }),
         ];
         onWillDestroy(() => {
             window.clearInterval(timer);
@@ -189,7 +183,6 @@ class HomeRows extends KanbanRenderer {
         if (document.hidden) {
             return;
         }
-        this.checkLook();
         this.tick();
         const waited = clock() - this.lastAttempt;
         if (this.refreshing && clock() - this.refreshing.at >= READ_EVERY) {
@@ -201,32 +194,12 @@ class HomeRows extends KanbanRenderer {
         }
     }
 
-    checkLook() {
-        if (document.hidden || !this.lookAt || this.home.failed || this.recordingLook || this.lookSaved) {
-            return;
-        }
-        const now = performance.now();
-        this.visibleSince ??= now;
-        if (now - this.visibleSince >= LOOK_DELAY) {
-            this.recordingLook = true;
-            this.lookSaved = true;
-            void this.orm.call("launchplane.product", "home_seen", [this.lookAt])
-                .catch(() => {
-                    this.lookSaved = false;
-                    this.visibleSince = undefined;
-                })
-                .finally(() => {
-                    this.recordingLook = false;
-                });
-        }
-    }
-
     tick() {
         this.home.now = clock();
     }
 
-    get oldestWake() {
-        return this.home.oldestWake ? this.ago(this.home.oldestWake) : "";
+    get stuckWake() {
+        return this.home.stuckWake ? this.ago(this.home.stuckWake) : "";
     }
 
     async refresh() {
@@ -236,23 +209,17 @@ class HomeRows extends KanbanRenderer {
         const attempt = this.refreshing = { at: clock() };
         this.lastAttempt = attempt.at;
         try {
-            const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
-            const data = await this.orm.call("launchplane.product", "home_dashboard", args);
+            const data = await this.orm.call("launchplane.product", "home_dashboard", []);
             if (this.refreshing !== attempt) {
                 return;
             }
-            this.lookBaseline ??= data.look?.at || false;
-            this.lookAt = data.lookAt;
-            this.home.look = data.look || null;
+            this.home.today = data.today || null;
             this.home.week = data.week;
             this.noteChanges(data.rows);
             this.home.rows = data.rows;
             this.home.questions = data.questions;
             this.home.canEndHolds = data.canEndHolds;
-            // A slow answer doesn't undo what a message said after it was asked for.
-            if (!(this.wakeTold >= attempt.at)) {
-                this.home.oldestWake = data.oldestWake || "";
-            }
+            this.home.stuckWake = data.stuckWake || "";
             this.home.copied = data.copied;
             this.home.at = Date.parse(data.at);
             // Counted from the question, so a slow answer never makes a check look newer.
@@ -276,14 +243,12 @@ class HomeRows extends KanbanRenderer {
             if (this.refreshing === attempt) {
                 this.refreshing = null;
             }
-            this.checkLook();
         }
     }
 
     missRefresh() {
         this.home.failed = true;
         this.home.loading = false;
-        this.visibleSince = undefined;
         this.tick();
     }
 
@@ -409,10 +374,6 @@ class HomeRows extends KanbanRenderer {
         ].filter(Boolean).join(" · ");
     }
 
-    get sinceTitle() {
-        return `Since ${timeOrDate(this.home.look.at)}`;
-    }
-
     age(value) {
         // A copy stands still at the moment it was taken.
         return this.home.at - Date.parse(value) + (this.home.copied ? 0 : this.home.now - this.home.received);
@@ -434,11 +395,11 @@ class HomeRows extends KanbanRenderer {
         const stale = value["observed"] && this.expired(value["observed"]);
         const label = stale ? "Unknown" : value.label;
         const chip = rank({ label }) <= 3;
-        const serving = label === "Release failed" && value.serving ? `Still up on ${value.serving}` : value.serving;
         const { text = label, tone } = statuses[label] || {};
         const reason = stale ? `Checked ${this.ago(value["observed"])}` : value.reason;
         const off = ["Not live", "Paused"].includes(label);
         const old = label === "Healthy" && !(value["observed"] && this.age(value["observed"]) < MINUTE);
+        const serving = value.serving && (column === "Testing" ? value.serving : label === "Release failed" && `Still up on ${value.serving}`);
         return {
             ...value,
             column,
@@ -447,9 +408,8 @@ class HomeRows extends KanbanRenderer {
             tone: tone && (old || this.home.failed) ? (chip ? "secondary" : "idle") : tone,
             chip,
             off,
-            // Nobody looked from a copy, which a dash would show as nothing there.
-            what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text || (this.home.copied ? "" : "—")),
-            why: reason,
+            what: (column === "Preview" ? value.name : serving) || (reason || chip || off ? "" : text),
+            why: reason === text ? "" : reason,
             age: value.checked && !stale && !off ? this.checked(value, label) : "",
         };
     }
@@ -465,10 +425,17 @@ class HomeRows extends KanbanRenderer {
     row(saved) {
         const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
         const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
-        const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
+        const first = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
+        const several = previews.length > 1 && !first.chip;
+        const preview = several ? { ...first, off: false, what: `${previews.length} previews`, why: "", age: "" } : first;
         const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(this.ownBackup(row.id) || { ...row, ...row.production }) } : row.production;
         const production = this.cell(live, LIVE);
+        // "Still up on Dec 26" already says when that version went live.
+        production.updated = production.label === "Release failed" ? "" : row.updated;
         const testing = this.cell(row.testing, "Testing");
+        for (const cell of row.moved === false ? [preview, testing] : []) {
+            cell.what ||= cell.label ? "" : "Not moved";
+        }
         const lanes = [preview, testing, production];
         for (const [cell, hold] of [[testing, holds.testing], [production, holds.production]]) {
             cell.why = [cell.why, hold && "On hold"].filter(Boolean).join(" · ");
@@ -485,10 +452,10 @@ class HomeRows extends KanbanRenderer {
             stage: row.stage,
             about: row.kind,
             client: row.client,
-            changed: row.changed && this.sinceTitle.replace("Since ", "Changed since "),
             lanes,
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
+            previews: previews.map(({ name, url, label, text }) => ({ href: url, name: label === "Healthy" ? name : `${name} · ${text}` })),
             production,
             week: production.label !== "Not live" && row.week,
             held: Boolean(holds.testing || holds.production),
@@ -562,14 +529,15 @@ class HomeRows extends KanbanRenderer {
         const allHealthy = checked.length && live.every(({ label }) => ["Healthy", "Not live"].includes(label));
         const value = [...count("Down", "down"), ...count("Unknown", "unknown")].join(" · ") || (allHealthy ? "All up" :
             state?.label === "Healthy" ? `${checked.length} up` : state?.text || "No check yet");
-        const { look } = this.home;
+        const { today } = this.home;
         const tiles = [{ title: "Live sites", value, tone: state?.tone }];
         if (this.home.week) {
             tiles.push({ title: "Last 7 days", value: this.home.week });
         }
-        if (look) {
-            const updates = `${look.releases} ${look.releases === 1 ? "update" : "updates"}`;
-            tiles.push({ title: this.sinceTitle, value: look.failed ? `${updates} · ${look.failed} failed` : updates });
+        if (today) {
+            const sites = today.sites ? `${today.sites} ${today.sites === 1 ? "site" : "sites"}` : "";
+            const value = [sites, today.failed && `${today.failed} failed`].filter(Boolean).join(" · ") || "None";
+            tiles.push({ title: "Updated today", value });
         }
         return tiles;
     }

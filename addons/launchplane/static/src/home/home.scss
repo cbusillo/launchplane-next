@@ -81,7 +81,6 @@
     .bg-success { background: var(--lp-green) !important; }
     .bg-secondary { background: var(--lp-idle) !important; }
     .bg-primary { background: var(--lp-link) !important; }
-    .lp_home_changed { position: absolute; inset: calc(50% - 3px) auto auto -23px; width: 6px; height: 6px; }
 
     .lp_home_cell { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 3px; font-size: 13px; line-height: 18px; }
     .lp_home_state { font-size: 12px; line-height: 22px; > .lp_home_dot { margin-inline-end: 2px; } }
@@ -89,7 +88,11 @@
     summary .rounded-pill { min-width: 40px; }
     .lp_home_reading { display: flex; align-items: baseline; gap: 6px; width: 100%; }
     // On an iPad the time goes under the words rather than over them.
-    @include media-breakpoint-between(md, xl) { .lp_home_reading { flex-wrap: wrap; row-gap: 0; } }
+    @include media-breakpoint-between(md, xl) {
+        .lp_home_reading { flex-wrap: wrap; row-gap: 0; }
+        // A date with its time needs more room than "5 previews".
+        .lp_home_grid { grid-template-columns: 200px minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1.4fr) 80px; gap: 10px; }
+    }
     .lp_home_what, .lp_home_reason { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     // The name gives way before the reason does.
     .lp_home_reason { flex: none; max-width: calc(100% - 84px); }
@@ -180,6 +183,7 @@
 
         .o_cell:has(.o_kanban_record), .o_cell:has(> .o_widget):not(:has(p)) { padding: 0 !important; border: 0 !important; }
         .o_cell > .o_field_widget { margin: 0; }
+        .lp_home_fact + .lp_home_fact { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--lp-divider); }
         .o_x2m_control_panel, .o_kanban_ghost { display: none; }
     }
 
@@ -206,14 +210,14 @@
         .lp_home_heading { padding: 14px 0 8px; font-size: 12px; line-height: 16px; }
         .lp_home_name { grid-template-columns: 1fr auto; align-items: baseline; a { font: 600 15px $lp-body-font; } }
         .lp_home_columns { display: none !important; }
-        .lp_home_changed, .lp_home_about, .lp_home_asks:not(.lp_home_waiting), .lp_home_cell:not(:has(.badge)) { display: none; }
+        .lp_home_updated, .lp_home_about, .lp_home_asks:not(.lp_home_waiting), .lp_home_cell:not(:has(.badge)) { display: none; }
         .lp_home_name .small > :last-child::before { content: none !important; }
         .lp_home_asks { order: 4; text-align: start !important; }
         .lp_home_grid { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px !important; }
         summary .lp_home_grid { min-height: 48px; }
 
         .o_widget_launchplane_home_site { padding: 0 12px 12px; .btn:not(.o_arrow_button) { flex: 1 1 120px; min-height: 44px; } --lp-title: 10px; }
-        .lp_home_facts > :last-child { display: flex; flex-wrap: wrap; gap: 0 16px !important; > :first-child { flex-basis: 100%; } .o_cell { border: 0 !important; } }
+        .lp_home_facts > :last-child { display: flex; flex-wrap: wrap; gap: 0 16px !important; > :first-child { flex-basis: 100%; } .o_cell { border: 0 !important; } .o_widget { display: flex; flex-wrap: wrap; gap: 5px 16px; } .lp_home_fact { margin: 0; padding: 0; border: 0; } }
 
         .lp_home_product {
             margin-bottom: 8px;

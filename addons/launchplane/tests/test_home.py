@@ -289,37 +289,29 @@ class TestHome(TransactionCase):
             unavailable = home.lane_surface(None, True, move, home.DataHealth(False, "", ""), move.browse())
             self.assertEqual(unavailable.label, home.UNKNOWN)
 
-    def test_last_look_follows_the_signed_in_person_and_keeps_the_open_views_baseline(self) -> None:
-        product = self._product("released")
-        untouched = self._product("unchanged")
-        admin = self.env.ref("base.user_admin")
-        second = self.env["res.users"].create(
-            {
-                "name": "Other administrator",
-                "login": "other-home-admin",
-                "group_ids": [fields.Command.set(self.env.ref("base.group_system").ids)],
-            }
-        )
-        home_model = records(self.env, home.HomeProduct)
-        dashboard = home_model.with_user(admin)
-        previous = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(hours=1)
-        self._move(product, ended_at=previous + timedelta(minutes=20))
-        self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
-        self._move(untouched, ended_at=previous - timedelta(minutes=1))
-        # One failed check is no news.
-        check = {"product_id": untouched.id, "address": "https://unchanged.example", "health_path": "/", "outcome": "Down"}
-        self.env["launchplane.public.check"].create([check | {"observed": previous + timedelta(minutes=5)}])
-        dashboard.home_seen(previous.replace(tzinfo=UTC).isoformat())
-        seen = dashboard.home_dashboard()
-        self.assertEqual(seen["look"]["releases"], 1)
-        self.assertEqual(seen["look"]["failed"], 1)
-        self.assertEqual({row["id"] for row in seen["rows"] if row["changed"]}, {product.id})
+    def test_home_says_when_each_live_version_went_live_and_counts_today_from_midnight_eastern(self) -> None:
+        def at(*moment: int) -> datetime:
+            return datetime(*moment, tzinfo=UTC).replace(tzinfo=None)  # pyright: ignore[reportArgumentType, reportCallIssue]
 
-        dashboard.home_seen(seen["lookAt"])
-        dashboard.home_seen(seen["look"]["at"])
-        self.assertEqual(dashboard.home_dashboard(seen["look"]["at"])["look"], seen["look"])
-        self.assertEqual(dashboard.home_dashboard()["look"]["releases"], 0)
-        self.assertIsNone(home_model.with_user(second).home_dashboard()["look"])
+        said = {
+            "today": (at(2026, 12, 30, 5, 0), "Updated 12:00 AM"),
+            "yesterday": (at(2026, 12, 30, 4, 59), "Updated yesterday"),
+            "older": (at(2026, 12, 27, 20), "Updated Dec 27"),
+            "last-year": (at(2025, 12, 27, 20), "Updated Dec 27, 2025"),
+        }
+        sites = {name: self._product(name) for name in (*said, "not-moved")}
+        for name, (ended, _) in said.items():
+            self._move(sites[name], ended_at=ended)
+        # New keys on the same version aren't another version, and a failed update brought none.
+        serving = self._move(sites["older"], ended_at=said["older"][0])
+        keys = self._move(sites["older"], ended_at=at(2026, 12, 30, 15))
+        keys["settings_source_id"] = serving
+        self._move(sites["yesterday"], stands="failed", ended_at=at(2026, 12, 30, 16))
+        products = records(self.env, Product).browse([site.ids[0] for site in sites.values()])
+        updated, today = home.live_updates(products, datetime(2026, 12, 30, 20, 30, tzinfo=UTC))
+        shown = {name: updated.get(site.ids[0]) for name, site in sites.items()}
+        self.assertEqual(shown, {name: line for name, (_, line) in said.items()} | {"not-moved": None})
+        self.assertEqual(today, {"sites": 1, "failed": 1})
 
     def test_home_rereads_the_host_allowance_and_shows_an_unread_report(self) -> None:
         product = self._product(PRODUCT)
@@ -566,7 +558,7 @@ class TestHome(TransactionCase):
             records(self.env, LaneRegistration).create({"product_id": product.id, "name": "testing"})
             self.assertNotIn(product.id, home.public_targets(self.env))
 
-    def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
+    def test_launchplane_is_up_for_whoever_reads_its_home_even_without_inventory(self) -> None:
         product = self._product(PRODUCT)
         product.label = "Control room"
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
@@ -575,31 +567,41 @@ class TestHome(TransactionCase):
         self.assertEqual(row["name"], product.label)
         self.assertEqual(product.name, PRODUCT)
         self.assertEqual(row["kind"], "Odoo")
-        self.assertEqual(row["production"]["label"], "")
-        self.assertIsNone(row["production"]["checked"])
+        self.assertEqual(row["production"]["label"], "Healthy")
+        with patch.object(home, "is_test_copy", return_value=True):
+            self.assertEqual(next(row for row in self._read_rows() if row["id"] == product.id)["production"]["label"], "")
         self.assertFalse(row["previews"])
         self.assertIsNone(row["production"]["request"])
 
-    def test_open_homes_are_told_how_long_the_oldest_change_has_waited(self) -> None:
-        wakes = records(self.env, event_intake.SourceWake)
+    def test_home_tells_of_a_github_change_only_when_launchplane_is_stuck_on_it(self) -> None:
         product = records(self.env, home.HomeProduct).with_user(self.env.ref("base.user_admin"))
-        bus = TestCase.enterContext(cast(TestCase, self), patch.object(type(self.env["bus.bus"]), "_sendone"))
+        wake = records(self.env, event_intake.SourceWake).create({"repository": "a/b", "repository_number": "1", "version": "1"})
+        now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+        for reason, minutes, stuck in (
+            (False, 1, False),
+            (False, 11, True),
+            ("Waiting for a readable host for preview-7.", 29, False),
+            ("Waiting for a readable host for preview-7.", 31, True),
+            (f"{event_intake.NO_BUILD_YET}preview-7.", 600, False),
+            (event_intake.SLEEPING_PREVIEW, 600, False),
+            (event_intake.APPROVED_CHANGE, 600, False),
+        ):
+            with self.subTest(reason=reason, minutes=minutes):
+                wake.write({"reason": reason})
+                wake.flush_recordset()
+                at = now - timedelta(minutes=minutes)
+                self.env.cr.execute("UPDATE launchplane_source_wake SET create_date = %s, write_date = %s", [at, at])  # pyright: ignore[reportUnknownMemberType]
+                wake.invalidate_recordset()
+                self.assertEqual(product.home_dashboard()["stuckWake"], at.replace(tzinfo=UTC).isoformat() if stuck else "")
 
-        def told() -> str:
-            [group, kind, since] = bus.call_args.args
-            self.assertEqual((group, kind), (self.env.ref("base.group_system"), "launchplane.wake"))
-            self.assertEqual(product.home_dashboard()["oldestWake"], since)
-            return since
-
-        first = wakes.create({"repository": "fixture/one", "repository_number": "1", "version": "one"})
-        self.assertTrue(told(), "A new change is told at once.")
-        second = wakes.create({"repository": "fixture/two", "repository_number": "2", "version": "two"})
-        first.write({"create_date": second["create_date"] - timedelta(minutes=2)})
-        self.assertEqual(told(), first["create_date"].replace(tzinfo=UTC).isoformat())
-        first.write({"reason": event_intake.SLEEPING_PREVIEW})
-        self.assertEqual(told(), second["create_date"].replace(tzinfo=UTC).isoformat())
-        second.unlink()
-        self.assertEqual(told(), "")
+    def test_a_site_that_has_not_moved_is_told_apart_from_one_that_runs_here(self) -> None:
+        elsewhere, here = self._product("still-elsewhere"), self._product("runs-here")
+        control = self._product(PRODUCT)
+        elsewhere.public_address = "https://example.com"
+        lanes = records(self.env, LaneRegistration)
+        lanes.create([{"product_id": elsewhere.id, "name": "preview-7"}, {"product_id": here.id, "name": "production"}])
+        rows = {row["id"]: row for row in self._read_rows()}
+        self.assertEqual([rows[each.id]["moved"] for each in (elsewhere, here, control)], [False, True, True])
 
     def test_client_cannot_read_the_dashboard_rpc(self) -> None:
         client = self.env["res.users"].create(
@@ -611,8 +613,6 @@ class TestHome(TransactionCase):
         )
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
-        with cast(TestCase, self).assertRaises(AccessError):
-            records(self.env, home.HomeProduct).with_user(client).home_seen(datetime.now(UTC).isoformat())
 
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")

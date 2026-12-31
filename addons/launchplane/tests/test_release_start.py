@@ -412,7 +412,7 @@ class TestReleaseStart(HttpCase):
             self.assertEqual(listed["site_note"], WHAT_CHANGED)
             self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])
             for later in (back, rekeyed):
-                self.assertEqual(home.serving_name(later), WRITTEN_FOR_A_RELEASE, "Home names the version that runs.")
+                self.assertEqual(home.serving_name(later), alone["site_title"], "Home names the version that runs.")
             refreshed = self._request(self.bot, "testing", work=Work.REFRESH, build=False)
             self.assertTrue(refreshed["site_title"])
 

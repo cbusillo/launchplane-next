@@ -498,7 +498,7 @@ class TestApprovedMerges(MergeFixture):
             self.assertTrue(self._work())
         self.host.submit_merge.assert_not_called()
 
-    def test_a_wake_stays_while_a_merge_waits_and_home_does_not_call_it_unread(self) -> None:
+    def test_a_wake_stays_while_a_merge_waits(self) -> None:
         self._approved()
         stopped = Event()
 
@@ -513,7 +513,6 @@ class TestApprovedMerges(MergeFixture):
         ):
             event_intake.run_wakes(self.env.registry, stopped)
         self.assertEqual(event_intake.wake_reason(self.env, SOURCE.repository), event_intake.APPROVED_CHANGE)
-        self.assertIsNone(event_intake.oldest_wake(self.env))
 
     def _seat(self, products: list[int]) -> models.BaseModel:
         return self.env["res.users"].create(

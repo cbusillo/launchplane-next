@@ -248,6 +248,7 @@
                         <field name="public_address" nolabel="1" colspan="2" widget="url" text="Live site" invisible="not public_address"/>
                         <field name="site_alias" nolabel="1" colspan="2" widget="url" text="Second address" groups="base.group_system" invisible="not site_alias"/>
                         <field name="testing_address" nolabel="1" colspan="2" widget="url" text="Testing" invisible="not testing_address"/>
+                        <widget name="launchplane_home_facts" part="previews" colspan="2"/>
                         <a colspan="2" href="/odoo/helpdesk-tickets">Helpdesk</a>
                     </group>
                 </group>

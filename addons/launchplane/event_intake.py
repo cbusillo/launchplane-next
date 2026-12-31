@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 from threading import Event
 from types import MappingProxyType
-from typing import Any, Literal, Self, cast
+from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -54,6 +54,8 @@ TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
 APPROVED_CHANGE = "Waiting to merge a change its Client approved."
+NO_BUILD_YET = "Waiting for current publishing evidence for "
+STUCK_AFTER = timedelta(minutes=30)
 _logger = logging.getLogger(__name__)
 
 
@@ -66,27 +68,6 @@ class SourceWake(models.Model):
     version = fields.Char(required=True)
     reason = fields.Char()
     _repository = models.Constraint("unique(repository)", "One wake per repository.")
-
-    @api.model_create_multi
-    def create(self, vals_list: list[dict[str, Any]]) -> Self:
-        made = super().create(vals_list)
-        tell_homes(self.env)
-        return made
-
-    def write(self, vals: dict[str, Any]) -> Literal[True]:
-        written = super().write(vals)
-        tell_homes(self.env)
-        return written
-
-    def unlink(self) -> Literal[True]:
-        gone = super().unlink()
-        tell_homes(self.env)
-        return gone
-
-
-# The message says it all, so an open Home asks nothing.
-def tell_homes(env: api.Environment) -> None:
-    cast(Any, env.ref("base.group_system").sudo())._bus_send("launchplane.wake", unread_since(env))
 
 
 def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publisher] | None:
@@ -173,17 +154,20 @@ def wake_reason(env: api.Environment, repository: str) -> str:
     return str(records(env(su=True), SourceWake).search([("repository", "=", repository)], limit=1).reason or "")
 
 
-def oldest_wake(env: api.Environment) -> datetime | None:
-    found = (
-        records(env, SourceWake)
-        .sudo()
-        .search([("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE])], order="create_date, id", limit=1)
-    )
-    return found["create_date"] if found else None
-
-
-def unread_since(env: api.Environment) -> str:
-    return wake.replace(tzinfo=UTC).isoformat() if (wake := oldest_wake(env)) else ""
+# A change normally waits for its own build or for a person. It is stuck when Launchplane itself can't get on:
+# nobody looked at it for two rounds, or half an hour of tries failed.
+def stuck_since(env: api.Environment) -> str:
+    now = datetime.now(UTC).replace(tzinfo=None)
+    unseen = [("reason", "=", False), ("write_date", "<", now - 2 * WAKE_RETRY)]
+    failing = [
+        ("reason", "!=", False),
+        ("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE]),
+        ("reason", "not =like", f"{NO_BUILD_YET}%"),
+        ("create_date", "<", now - STUCK_AFTER),
+    ]
+    stuck = fields.Domain.OR([unseen, failing])  # pyright: ignore[reportUnknownMemberType]
+    found = records(env, SourceWake).sudo().search(stuck, order="create_date, id", limit=1)
+    return cast(datetime, found["create_date"]).replace(tzinfo=UTC).isoformat() if found else ""
 
 
 def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
@@ -255,7 +239,7 @@ def open_preview_publication(
             reopen_preview(env, product, product_id, git.source, lane)
         return git.publication(change.head, change.number)
     except GitHostError, GitHubException, Refused, ValueError:
-        waiting.append(f"Waiting for current publishing evidence for {lane}.")
+        waiting.append(f"{NO_BUILD_YET}{lane}.")
         return None
 
 
