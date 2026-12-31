@@ -25,10 +25,22 @@ class TestAgreementWords(BillingCase):
             ([{"product_uom_qty": 4}], WEEKLY),
             ([{}, page], f"{once} once, and {WEEKLY}"),
             ([page], once),
+            ([page, {"product_uom_qty": 0}], once),
+            ([{"price_unit": 0.1}, {"price_unit": 0.2}], WEEKLY.replace("120.00", "0.30")),
         ]
         for lines, words in cases:
             with self.subTest(words=words):
                 self.assertEqual(self._agreement(*lines).launchplane_price, words)
+
+    def test_the_price_follows_an_edit_and_a_signature_is_asked_for_only_when_needed(self) -> None:
+        agreement = self._agreement({})
+        self.assertEqual(agreement.launchplane_price, WEEKLY)
+        agreement.order_line.price_unit = 130
+        self.assertEqual(agreement.launchplane_price, WEEKLY.replace("120", "130"))
+        for needed in (True, False):
+            agreement.require_signature = needed
+            self._email_button(agreement)
+            self.assertEqual("sign it" in str(agreement.launchplane_email_id.body), needed)
 
     def test_the_email_the_page_and_the_signing_window_name_the_same_price(self) -> None:
         agreement = self._agreement({})

@@ -59,13 +59,15 @@ class Agreement(models.Model):
     launchplane_price = fields.Char(compute="_compute_launchplane_price")
 
     # The total of an agreement for weekly work is one week, which reads as the whole price.
+    @api.depends("currency_id", "order_line.price_total", "order_line.product_uom_id", "order_line.product_uom_qty")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_launchplane_price(self) -> None:
         for order in self:
-            weekly = order["order_line"].filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
-            week = sum(line["price_total"] / (line["product_uom_qty"] or 1) for line in weekly)
-            once = order["amount_total"] - sum(weekly.mapped("price_total"))
+            lines = order["order_line"].filtered_domain([("product_uom_qty", "!=", 0)])
+            weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
+            once = sum((lines - weekly).mapped("price_total"))
             prices = [format_amount(self.env, once, order["currency_id"])] if once or not weekly else []
             if weekly:
+                week = sum(line["price_total"] / line["product_uom_qty"] for line in weekly)
                 prices.append(f"{format_amount(self.env, week, order['currency_id'])} a week, billed once a month")
             order["launchplane_price"] = " once, and ".join(prices)
 

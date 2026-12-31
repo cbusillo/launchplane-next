@@ -8,7 +8,7 @@
         <field name="body_html" type="html">
             <p>Hello,</p>
             <p>Your quotation <strong t-out="object.name"/> is ready: <strong t-out="object.launchplane_price"/>.</p>
-            <p>Please read it, and sign it if everything is right. If something isn't, reply to this email.</p>
+            <p>Please read it<t t-if="object.require_signature">, and sign it if everything is right</t>. If something isn't right, reply to this email.</p>
         </field>
     </record>
     <template id="agreement_page" inherit_id="sale.sale_order_portal_template">
