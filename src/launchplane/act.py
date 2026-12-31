@@ -1290,8 +1290,8 @@ class Lanes:
         data = lane.data_set(serving.data_set) if serving is not None else None
         if data is None or len(data.databases) != 1:
             raise NeedsOperator("The control release has no barrier receipt and its serving database could not be identified.")
-        if not barrier.is_open(data.databases[0].container):
-            raise Waiting(
+        if not barrier.await_open(partial(barrier.is_open, data.databases[0].container)):
+            raise NeedsOperator(
                 "The control release has no barrier receipt, and NGINX and PostgreSQL did not both confirm the site is open. "
                 "Nothing was changed. Asking again checks once more."
             )
@@ -1359,12 +1359,12 @@ class Lanes:
         except BarrierBusy as error:
             raise Waiting(str(error)) from error
         except DoorNotOpen as error:
-            raise RefreshWaiting(f"The control release switched. {error}", "Control administrator") from error
+            raise NeedsOperator(f"The control release finished. {error}") from error
         except (BarrierUnproven, Stopped, ContainerHostError, ProxyError) as error:
             if self.is_control_released(target, witness, barrier):
                 if not isinstance(error, BarrierUnproven):
                     raise
-                raise RefreshWaiting(f"The control site is open. {error}", "Control administrator") from error
+                raise NeedsOperator(f"The control site is open. {error}") from error
             if not isinstance(error, BarrierUnproven) and not is_door_closed_by(barrier):
                 raise
             # A wait or a host that did not answer is asked again and goes on from the same route; anything else leaves

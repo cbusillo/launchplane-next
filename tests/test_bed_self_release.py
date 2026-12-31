@@ -68,11 +68,11 @@ def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
-def cut_off(name: str, point: str) -> None:
+def cut_off(name: str, point: str, how: str = "goes-on") -> None:
     unit = f"drill-{name}"
     on_control(
         f"systemd-run --unit={unit} --property=RemainAfterExit=yes --working-directory={FIXTURE}/source.git "
-        f"python3 -m tests.emergency_watch {point} goes-on"
+        f"python3 -m tests.emergency_watch {point} {how}"
     )
     try:
         control_move(name)
@@ -154,4 +154,39 @@ def test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up(
     last = last_request()
     assert last["id"] > before and (last["stands"], last["outcome"]) == ("done", Outcome.SWITCHED)
     assert serving() == revision_of(name)
+    assert read_today() == [f"{WORDS} {name}"] * 2
+
+
+@pytest.mark.isolated_bed(shared_as="self_release")
+def test_an_opened_site_whose_door_never_answers_stops_for_a_person_and_is_told_down_from_outside() -> None:
+    name = "door-gone"
+    write_today(f"{WORDS} {name}")
+    state = f"{FIXTURE}/outside.json"
+
+    try:
+        cut_off(name, "opened", "door-gone")
+        # The check on the other server looks every 30 seconds. Its notice can't be delivered from here.
+        watch = f"{FIXTURE}/source.git/src/launchplane/down_alert.py"
+        look = f"SSL_CERT_FILE={FIXTURE}/ca.pem python3 {watch} {SITE}/ {state} {state}.webhook"
+        on_control(f"rm -f {state}; echo https://discord.invalid/ > {state}.webhook; for look in 1 2; do {look} || true; done")
+        assert json.loads(on_control(f"cat {state}"))["confirmed"] == "Down"
+
+        # It asks for a while and then stops. It doesn't go on by itself.
+        wait_for(lambda: on_control(f"systemctl show -P ActiveState {SERVICE}").strip() == "failed", 300)
+        assert on_control(f"systemctl show -P ExecMainStatus {SERVICE}").strip() == "1"
+        assert not shows_back_soon()
+    finally:
+        on_control("docker start launchplane-odoo-door-1")
+    waiting = in_site(
+        """
+row = env["launchplane.request"].search([("product", "=", "launchplane")], order="id desc", limit=1)
+print("WAITS", row.stands, row.waiting_for, row.error, sep="|")
+"""
+    ).rpartition("WAITS|")[2]
+    assert waiting.startswith("working|Control administrator|"), waiting
+
+    # A person asks for the same version again.
+    control_move(name)
+    ends_by_itself()
+    assert (serving(), last_request()["stands"]) == (revision_of(name), "done")
     assert read_today() == [f"{WORDS} {name}"] * 2

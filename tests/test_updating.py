@@ -468,6 +468,7 @@ class ControlRelease:
         self.opened: list[bool] = []
         self.barrier.open_door.side_effect = self.open_door
         self.barrier.is_open.side_effect = self.is_open
+        self.barrier.await_open.side_effect = self.ask_once
         monkeypatch.setattr(self.proxy, "why_web_address_fails", self.post_switch)
         monkeypatch.setattr(self.lanes, "control_barrier", Mock(return_value=self.barrier))
         self.read_log = Mock(wraps=host.read_log_tail)
@@ -492,6 +493,10 @@ class ControlRelease:
         if not self.proven:
             raise BarrierUnproven("The database opened during the failed switch.")
         self.receipt = self.receipt.model_copy(update={"phase": "returning" if returning else "checked"})
+
+    @staticmethod
+    def ask_once(is_open: Callable[[], bool]) -> bool:
+        return is_open()
 
     def is_open(self, _database: str) -> bool:
         return self.receipt is None
@@ -579,8 +584,8 @@ def test_visitors_are_back_before_anything_of_the_earlier_version_is_removed(mon
     ("problem", "expected"),
     [
         (LaunchplaneKilled(), LaunchplaneKilled),
-        (BarrierUnproven("The control write barrier could not be locked."), RefreshWaiting),
-        (DoorNotOpen("NGINX does not yet answer."), RefreshWaiting),
+        (BarrierUnproven("The control write barrier could not be locked."), NeedsOperator),
+        (DoorNotOpen("NGINX does not yet answer."), NeedsOperator),
         (ContainerHostError("Docker did not answer."), ContainerHostError),
     ],
 )
@@ -608,6 +613,22 @@ def test_a_release_cut_off_right_after_it_opened_stays_open_and_the_next_try_cle
     assert not left_behind(control)
     assert host.background_services == parts
     assert host.instances[str(serving)].state is InstanceState.RUNNING
+
+
+def test_a_new_version_with_a_problem_of_its_own_is_found_before_visitors_come_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    host = control.proxy.host
+
+    def join_a_network_it_must_not_have(database: str, *, returning: bool) -> None:
+        control.reopen(database, returning=returning)
+        serving = str(control.serving)
+        found = host.instances[serving]
+        host.instances[serving] = found.model_copy(update={"networks": (*found.networks, "somebody-elses")})
+
+    control.barrier.reopen_database.side_effect = join_a_network_it_must_not_have
+    with pytest.raises(NeedsOperator, match="somebody-elses"):
+        control.release()
+    assert not control.opened
 
 
 @pytest.mark.parametrize("stays_down", [False, True])
@@ -1044,7 +1065,7 @@ def test_rerunning_a_finished_control_release_does_not_close_the_live_site(monke
     if confirmed:
         assert control.release().outcome is Outcome.SWITCHED
     else:
-        with pytest.raises(Waiting, match="Nothing was changed"):
+        with pytest.raises(NeedsOperator, match="Nothing was changed"):
             control.release()
 
     assert control.serving == finished.container_receiving_visitors

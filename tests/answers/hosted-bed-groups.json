@@ -289,6 +289,7 @@
     "tests/test_bed_self_release.py::test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data",
     "tests/test_bed_self_release.py::test_an_update_that_is_cut_off_ends_by_itself[cut-before-before-switch]",
     "tests/test_bed_self_release.py::test_an_update_that_is_cut_off_ends_by_itself[cut-after-later]",
-    "tests/test_bed_self_release.py::test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up"
+    "tests/test_bed_self_release.py::test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up",
+    "tests/test_bed_self_release.py::test_an_opened_site_whose_door_never_answers_stops_for_a_person_and_is_told_down_from_outside"
   ]
 }
