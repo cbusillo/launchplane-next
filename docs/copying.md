@@ -58,7 +58,7 @@ Testing and its previews share one base. A refresh of an Odoo site first makes a
 
 The time is mostly the reading of the backup, so it depends on the link to the backup server and not on how much changed. Files share disk space only where the server's storage allows it, as ZFS on prox-main does. On other storage the copy is a full one.
 
-ZFS counts each copy in full against a dataset's quota, although shared files take no extra space on the disk. Give a Testing server's data a quota with room for every copy at its full size: the serving Testing and its saved base, the same two again during a refresh, and one for each preview. Or set no quota. A quota that is too small also stops new previews, which need 15% of the disk free.
+ZFS counts each copy in full against a dataset's quota, although shared files take no extra space on the disk. A quota therefore refuses work that would fit. With one, allow for every copy at its full size: the serving Testing and its saved base, the same two again during a refresh, and one for each preview. Without one, Launchplane sees the space that is really free on the disk, and starts no new preview with less than 15% of it free. A refresh and a check of a new version look at memory and processor only, not at the disk. On a disk shared with other servers, watch its free space.
 
 A [check of a new version](../README.md#check-a-version-on-fresh-data) restores the same way and takes every step up to the switch. It then deletes the copy, its database and its files, and records the pass once they are gone. Testing keeps serving its own data, and nothing is saved for previews. The check needs the same free room as a refresh.
 
