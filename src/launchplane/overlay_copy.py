@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Generator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,6 +19,8 @@ OVERLAY_METADATA: Final = ("user.overlay.", "trusted.overlay.")
 SUPPORTED_METADATA: Final = frozenset({"opaque", "origin", "whiteout", "impure", "uuid"})
 DATA_SET_NAME: Final = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 MOUNT_OPTIONS: Final = ("userxattr", "index=off", "redirect_dir=nofollow", "metacopy=off")
+STORED_FILE: Final = re.compile(r"[0-9a-f]{40}")
+SHARING_AT_ONCE: Final = 4
 type Operation = Literal["delete", "file", "directory", "opaque"]
 type Kind = Literal["file", "folder", "link", "other"]
 
@@ -26,6 +29,11 @@ class MergeReceipt(TypedDict):
     snapshot: str
     expected: str
     finished: bool
+
+
+class RestoredFiles(TypedDict):
+    files: dict[str, tuple[str, str]]
+    unused: list[str]
 
 
 class CopyError(RuntimeError):
@@ -539,7 +547,7 @@ def check_file_contents(destination: Path, expected: Iterable[tuple[str, tuple[s
         entries = {str(path.relative_to(destination)): path for path in file_entries(destination)}
         for name, content in expected:
             path = entries.pop(name, None)
-            if path is None or file_content(path) != content:
+            if path is None or (content[0] != "shared" and file_content(path) != content):
                 raise CopyError(mismatch)
         if entries:
             raise CopyError(mismatch)
@@ -555,9 +563,43 @@ def check_file_copy(source: Path, destination: Path) -> None:
 
 def check_restored_files(folder: Path) -> None:
     manifest = folder / "restore-files.json"
-    expected: dict[str, list[str]] = json.loads(manifest.read_text())
-    check_file_contents(folder / "plain", ((name, (kind, value)) for name, (kind, value) in expected.items()))
+    restored: RestoredFiles = json.loads(manifest.read_text())
+    for name in restored["unused"]:
+        (folder / "plain" / name).unlink()
+    check_file_contents(folder / "plain", ((name, (kind, value)) for name, (kind, value) in restored["files"].items()))
     manifest.unlink()
+
+
+def stored_name(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, lambda: hashlib.sha1(usedforsecurity=False)).hexdigest()
+
+
+def share_folder(saved: Path, target: Path) -> list[tuple[str, Path]]:
+    target.mkdir(parents=True)
+    run("cp", "-a", "--reflink=auto", "--", f"{saved}/.", str(target))
+    shared: list[tuple[str, Path]] = []
+    for path in list(target.iterdir()):
+        if kind_of(path) == "file" and STORED_FILE.fullmatch(path.name) and stored_name(path) == path.name:
+            info = path.lstat()
+            shared.append((f"{info.st_uid}:{info.st_gid}:{stat.S_IMODE(info.st_mode):o}", path))
+        else:
+            remove(path)
+    return shared
+
+
+# Odoo names a stored file by its contents, so a saved one that still matches its name need not be written again.
+def share_saved_files(source: Path, folder: Path, owner: str) -> dict[str, list[str]]:
+    require_owner(source, owner)
+    require_owner(folder, owner)
+    saved, plain = source / "preview" / "plain", folder / "incoming" / "plain"
+    folders = sorted((saved / "files" / "filestore").glob("*/[0-9a-f][0-9a-f]"))
+    shared: dict[str, list[str]] = {}
+    with ThreadPoolExecutor(SHARING_AT_ONCE) as copies:
+        for found in copies.map(share_folder, folders, [plain / each.relative_to(saved) for each in folders]):
+            for access, path in found:
+                shared.setdefault(access, []).append(str(path.relative_to(plain)))
+    return shared
 
 
 def save_preview(folder: Path, owner: str, receipt: str) -> None:
@@ -635,6 +677,7 @@ RESTORE_COMMANDS: Final = frozenset(
         "restore-prepare",
         "restore-finish",
         "restore-preview",
+        "restore-share",
         "check-restored-files",
     }
 )
@@ -741,6 +784,8 @@ def operate_restore(command: str, directory: Path, source: str, destination: str
             save_preview(folder, owner, receipt)
         case "restore-preview", [owner, receipt]:
             restore_preview(folder, directory / destination, owner, receipt)
+        case "restore-share", [owner]:
+            print(json.dumps(share_saved_files(folder, directory / destination, owner)))  # noqa: T201 the guest command's result
         case _:
             raise CopyError("The data set command or its arguments are invalid.")
 

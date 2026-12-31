@@ -1854,6 +1854,10 @@ class BedLanes(Lanes):
             self.refused_restore_check(request, action, replica, witness)
         return event
 
+    def serving_testing_data(self, product: str) -> str | None:
+        found = serving_data_set(self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing"))
+        return found if isinstance(found, str) else None
+
     def restore_refresh_data(self, request: Request, replica: Snapshot | None, action: RestoreDataSet) -> RestoreDataSet:
         if request.legacy_import is not None:
             try:
@@ -1863,8 +1867,9 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(str(error), "Storage operator") from error
             return action
         try:
+            sharing = self.serving_testing_data(request.product)
             with self.production_pbs(request.product) as guest:
-                self.scratch.restore_data_set(action, guest)
+                self.scratch.restore_data_set(action, guest, sharing=sharing)
         except ReplicaDamaged:
             if request.product_id is not None and replica is not None:
                 self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")

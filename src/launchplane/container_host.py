@@ -1785,7 +1785,12 @@ class ContainerHost:
             raise ContainerHostRefused(str(error)) from error
 
     def restore_data_set(
-        self, restore: RestoreDataSet, guest: GuestBackup | None = None, *, legacy: Iterable[bytes] | None = None
+        self,
+        restore: RestoreDataSet,
+        guest: GuestBackup | None = None,
+        *,
+        legacy: Iterable[bytes] | None = None,
+        sharing: str | None = None,
     ) -> None:
         self.check_restore_source(restore, legacy is not None)
         self.discard_restores(restore.product, restore.lane, restore.generation)
@@ -1799,8 +1804,11 @@ class ContainerHost:
             elif restore.snapshot.facts.lane == "production":
                 if guest is None:
                     raise ContainerHostRefused("The restore needs the production LXC's existing PBS connection.")
+                shared: dict[str, str] = {}
+                if sharing is not None and restore.snapshot.facts.files:
+                    shared = storage.share_saved_files(sharing, restore.data_set, f"{restore.product}/{restore.lane}")
                 with guest.restore_data(restore.snapshot) as archive:
-                    storage.restore(restore.snapshot, restore.lane, restore.data_set, archive)
+                    storage.restore(restore.snapshot, restore.lane, restore.data_set, archive, shared)
             else:
                 storage.restore(restore.snapshot, restore.lane, restore.data_set, None)
             if restore.scrub_odoo_files and restore.snapshot.facts.files:

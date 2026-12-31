@@ -1,11 +1,12 @@
+import hashlib
 import io
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
-from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -15,9 +16,10 @@ import pytest
 
 from launchplane import overlay_copy
 from launchplane import storage as lane_storage
+from launchplane.archive_files import ArchiveFiles
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.odoo import SCRUB_FILES
 from launchplane.steps import CloneDataSet, RestoreDataSet
 
@@ -148,8 +150,10 @@ def copy_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> lane_storag
             shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
 
     def overlay(*arguments: str) -> str:
-        overlay_copy.main(list(arguments[1:]))
-        return ""
+        output = io.StringIO()
+        with redirect_stdout(output):
+            overlay_copy.main(list(arguments[1:]))
+        return output.getvalue()
 
     monkeypatch.setattr(overlay_copy, "run", run)
     return lane_storage.Storage(str(tmp_path.resolve()), overlay)
@@ -222,6 +226,38 @@ def test_local_odoo_copy_requires_the_source_file_bytes(
         assert not published.exists()
 
 
+def receiving(
+    storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, received: Callable[[bytes], None]
+) -> lane_storage.Storage:
+    def receive(path: str, chunks: bytes | Iterable[bytes]) -> bool:
+        archive = chunks if isinstance(chunks, bytes) else b"".join(chunks)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            tar.extractall(path, filter="data")
+            if "plain" in tar.getnames():
+                received(archive)
+        return True
+
+    @contextmanager
+    def helper(_client: object, command: list[str], _folder: Path, **_details: object) -> Generator[MagicMock]:
+        container = MagicMock(put_archive=receive)
+
+        def start() -> None:
+            try:
+                overlay_copy.main(command[3:])
+            except overlay_copy.CopyError as error:
+                container.wait.return_value = {"StatusCode": 1}
+                container.logs.return_value = str(error).encode()
+            else:
+                container.wait.return_value = {"StatusCode": 0}
+                container.logs.return_value = b""
+
+        container.start.side_effect = start
+        yield container
+
+    monkeypatch.setattr(lane_storage, "storage_helper", helper)
+    return lane_storage.Storage(storage.root, storage.run, partial(lane_storage.receive_on, MagicMock(), "scratch"))
+
+
 @pytest.mark.parametrize("fault", ["missing", "damaged", "none"])
 @pytest.mark.parametrize(("file_path", "files"), [(ATTACHMENT, True), (RELATION, True), (RELATION, False)])
 def test_testing_restore_checks_file_bytes_before_finishing(
@@ -250,33 +286,7 @@ def test_testing_restore_checks_file_bytes_before_finishing(
         ),
     )
     folder = root / "target" / "incoming"
-
-    def receive(path: str, chunks: bytes | Iterable[bytes]) -> bool:
-        with tarfile.open(fileobj=io.BytesIO(chunks if isinstance(chunks, bytes) else b"".join(chunks))) as tar:
-            tar.extractall(path, filter="data")
-            if "plain" in tar.getnames():
-                break_copy(folder / "plain" / file_path, fault)
-        return True
-
-    @contextmanager
-    def helper(_client: object, command: list[str], _folder: Path, **_details: object) -> Generator[MagicMock]:
-        container = MagicMock(put_archive=receive)
-
-        def start() -> None:
-            try:
-                overlay_copy.main(command[3:])
-            except overlay_copy.CopyError as error:
-                container.wait.return_value = {"StatusCode": 1}
-                container.logs.return_value = str(error).encode()
-            else:
-                container.wait.return_value = {"StatusCode": 0}
-                container.logs.return_value = b""
-
-        container.start.side_effect = start
-        yield container
-
-    monkeypatch.setattr(lane_storage, "storage_helper", helper)
-    executor = lane_storage.Storage(copy_storage.root, copy_storage.run, partial(lane_storage.receive_on, MagicMock(), "scratch"))
+    executor = receiving(copy_storage, monkeypatch, lambda _: break_copy(folder / "plain" / file_path, fault))
     executor.prepare_restore(snapshot, "testing", "target", GENERATION)
     stream = iter(partial(archive.read, 997), b"")
     if fault == "none":
@@ -287,6 +297,125 @@ def test_testing_restore_checks_file_bytes_before_finishing(
             executor.restore(snapshot, "testing", "target", stream)
         assert not (root / "target" / "plain").exists()
         assert not (root / "target" / "restore.json").exists()
+
+
+PRODUCTION = Snapshot(
+    "fixture",
+    GENERATION,
+    datetime.now(UTC),
+    BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="live",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    ),
+)
+
+
+def store_file(plain: Path, content: bytes, *, holding: bytes | None = None) -> Path:
+    name = hashlib.sha1(content, usedforsecurity=False).hexdigest()
+    path = Path("files/filestore/odoo", name[:2], name)
+    (plain / path).parent.mkdir(parents=True, exist_ok=True)
+    (plain / path).write_bytes(content if holding is None else holding)
+    return path
+
+
+def archive_of(plain: Path) -> bytes:
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w", format=tarfile.PAX_FORMAT) as packed:
+        packed.add(plain, arcname="plain")
+    return archive.getvalue()
+
+
+def files_under(root: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.fixture
+def live_and_saved(copy_storage: lane_storage.Storage) -> tuple[Path, Path]:
+    root = Path(copy_storage.root)
+    live, saved = root / "live" / "plain", root / "serving" / "preview" / "plain"
+    for plain in (live, saved):
+        store_file(plain, b"unchanged " * 60_000)
+    store_file(live, b"new since the last refresh")
+    store_file(live, b"damaged where it was saved")
+    (live / "database").mkdir()
+    (live / "database" / "relation").write_bytes(b"live rows")
+    store_file(saved, b"damaged where it was saved", holding=b"other bytes")
+    store_file(saved, b"gone from production")
+    (root / "serving" / "owner").write_text("shop/testing")
+    return live, saved
+
+
+def test_a_refresh_writes_only_new_files_and_still_matches_the_backup(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path]
+) -> None:
+    live, saved = live_and_saved
+    kept = files_under(saved)
+    received: list[bytes] = []
+    executor = receiving(copy_storage, monkeypatch, received.append)
+    executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    shared = executor.share_saved_files("serving", "target", "shop/testing")
+    archive = archive_of(live)
+    executor.restore(PRODUCTION, "testing", "target", iter(partial(io.BytesIO(archive).read, 997), b""), shared)
+    assert files_under(Path(executor.root) / "target" / "plain") == files_under(live)
+    assert files_under(saved) == kept
+    [sent] = received
+    assert b"unchanged" not in sent
+    assert b"new since the last refresh" in sent
+
+
+def test_a_refresh_cut_off_halfway_can_be_started_again(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path]
+) -> None:
+    live, saved = live_and_saved
+    kept = files_under(saved)
+    executor = receiving(copy_storage, monkeypatch, lambda _: None)
+    archive = archive_of(live)
+
+    def cut_off() -> Generator[bytes]:
+        yield archive[: len(archive) // 2]
+        raise ConnectionError("The backup server went away.")
+
+    executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    with pytest.raises(ContainerHostError, match="went away"):
+        executor.restore(PRODUCTION, "testing", "target", cut_off(), executor.share_saved_files("serving", "target", "shop/testing"))
+    assert not (Path(executor.root) / "target" / "plain").exists()
+    assert files_under(saved) == kept
+    executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    shared = executor.share_saved_files("serving", "target", "shop/testing")
+    executor.restore(PRODUCTION, "testing", "target", iter([archive]), shared)
+    assert files_under(Path(executor.root) / "target" / "plain") == files_under(live)
+
+
+def test_a_shared_file_lost_before_the_restore_finishes_stops_it(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path]
+) -> None:
+    live, _ = live_and_saved
+    lost = store_file(live, b"unchanged " * 60_000)
+    incoming = Path(copy_storage.root) / "target" / "incoming" / "plain"
+    executor = receiving(copy_storage, monkeypatch, lambda _: (incoming / lost).unlink())
+    executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    shared = executor.share_saved_files("serving", "target", "shop/testing")
+    with pytest.raises(ContainerHostRefused, match="missing"):
+        executor.restore(PRODUCTION, "testing", "target", iter([archive_of(live)]), shared)
+
+
+def test_a_file_production_reads_with_other_access_is_written_again(tmp_path: Path) -> None:
+    path = store_file(tmp_path, b"same bytes")
+    archive = ArchiveFiles([archive_of(tmp_path)], {str(path): "5000:5000:600"})
+    assert b"same bytes" in b"".join(archive.stream())
+    assert archive.contents[str(path)][0] == "file"
+
+
+def test_the_first_refresh_has_nothing_to_share(copy_storage: lane_storage.Storage) -> None:
+    (Path(copy_storage.root) / "serving").mkdir()
+    (Path(copy_storage.root) / "serving" / "owner").write_text("shop/testing")
+    copy_storage.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    assert copy_storage.share_saved_files("serving", "target", "shop/testing") == {}
 
 
 @pytest.fixture
