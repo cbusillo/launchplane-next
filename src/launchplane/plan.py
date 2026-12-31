@@ -61,6 +61,7 @@ from launchplane.steps import (
     LoginsUnread,
     MoveResult,
     OpenControlDatabase,
+    OpenControlDoor,
     Outcome,
     OverlayStep,
     PutBack,
@@ -112,6 +113,7 @@ CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     CreateDatabase: lambda step: f"made the database server of the data set {step.data_set}",
     StartDatabase: lambda step: f"started the database {step.container}",
     OpenControlDatabase: lambda step: f"reopened the control database {step.database}",
+    OpenControlDoor: lambda step: f"opened the sign-in door to {step.container}",
     DisarmControlBarrier: lambda step: f"lifted the unfinished write barrier from {step.database}",
     EditRoute: lambda step: f"sent {step.web_address} to {step.to}" if step.to else f"removed the route of {step.web_address}",
     StopDatabase: lambda step: f"stopped {step.container}",
@@ -365,7 +367,7 @@ class Move:
     original: Product | None = None
     testing_settings_change: bool = False
     rollback_verified: bool = False
-    # Launchplane's own release opened its new database, so the earlier build cannot come back.
+    # Launchplane's own release opened its new database, so the earlier build cannot come back. Its door is still closed.
     open_to_new_writes: bool = False
     original_instance: RunningInstance | None = None
     public_address: str | None = None
@@ -642,6 +644,15 @@ def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | N
     return None
 
 
+# Visitors don't wait for what the earlier build left to be removed, so what serves them is judged before they come back.
+def open_control(move: Move, serving: RunningInstance) -> OpenControlDoor | Stop:
+    judged = move.judged
+    problems = [*judged.about_instance(serving), *judged.about_data_set(move.lane.data_set(serving.data_set))]
+    if problems:
+        return Stop(f"The site is not as it must be, so it stays closed: {sentences(problems)}. {changes_so_far(move.done)}")
+    return OpenControlDoor(serving.container)
+
+
 def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
     judged, done = move.judged, move.done
     if step := public_failure(move, serving):
@@ -680,7 +691,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
         return old_part_step(move, serving.container) or Done(
             move.answer(outcome=Outcome.BACKGROUND_SERVICE_FAILED, error=step.reason)
         )
-    step = step or old_part_step(move, serving.container)
+    step = step or (open_control(move, serving) if move.open_to_new_writes else old_part_step(move, serving.container))
     if step is not None:
         return step
     left = left_for_a_move(judged, serving)

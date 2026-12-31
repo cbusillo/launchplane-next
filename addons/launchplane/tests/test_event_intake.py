@@ -160,7 +160,6 @@ class TestSourceEvents(HttpCase):
                 wake = wakes.search([])
                 self.assertEqual(len(wake), 1)
                 self.assertEqual(wake.repository, "owner/event")
-                self.assertIsNotNone(event_intake.oldest_wake(self.env))
                 with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):
                     [first] = event_intake.pending_wakes(self.env.registry)
                     event_intake.finish_wake(self.env.registry, first, "Waiting for source")
@@ -186,7 +185,6 @@ class TestSourceEvents(HttpCase):
                         reason = event_intake.reconcile(self.env.registry, second, Event())
                         event_intake.finish_wake(self.env.registry, second, reason)
                         self.assertFalse(event_intake.pending_wakes(self.env.registry))
-                        self.assertIsNone(event_intake.oldest_wake(self.env))
                     wake = records(self.env, MoveRequest).create(
                         {"product": product.name, "product_id": product.id, "lane": "preview-7", "work": Work.END_MAINTENANCE}
                     )

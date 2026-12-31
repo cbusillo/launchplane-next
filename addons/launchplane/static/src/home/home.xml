@@ -9,11 +9,11 @@
         <xpath expr="//div[hasclass('o_kanban_renderer')]" position="before">
             <div class="lp_home_top p-2">
                 <p t-if="this.home.loading" role="status" class="text-muted">Checking…</p>
-                <p t-elif="this.home.failed" role="status" class="text-muted">Couldn't refresh<t t-if="this.home.rows.length"> · last read <t t-out="this.lastRead"/></t></p>
+                <p t-elif="this.home.failed" role="status" class="text-muted">Couldn't refresh<t t-if="this.home.rows.length and this.lastRead"> · last read <t t-out="this.lastRead"/></t></p>
                 <p t-foreach="this.warnings" t-as="host" t-key="host.name" role="status" class="alert alert-warning py-2 mb-2">
                     <a href="/odoo/launchplane-hosts" t-out="host.name"/> · <t t-out="host.warning"/>
                 </p>
-                <p t-if="this.oldestWake" class="lp_home_wake text-muted">Unread GitHub change · <t t-out="this.oldestWake"/></p>
+                <p t-if="this.stuckWake" class="lp_home_wake text-muted">A GitHub change is stuck · <t t-out="this.stuckWake"/></p>
                 <p t-if="this.home.questions?.total === null" role="status" class="text-muted">Questions unavailable</p>
                 <t t-if="this.home.at">
                     <t t-set="mine" t-value="this.rows().filter((row) => row.place &lt;= 1).length"/>
@@ -37,8 +37,8 @@
 
     <t t-name="launchplane.HomeFacts">
         <p t-foreach="this.facts" t-as="fact" t-key="fact_index" class="lp_home_fact mb-0" t-att-data-tone="fact.tone || 'secondary'">
-            <span t-out="fact.text"/>
-            <a t-if="fact.href" class="btn btn-secondary" t-att-href="fact.href" t-att-target="fact.outside ? '_blank' : undefined" t-att-rel="fact.outside ? 'noopener' : undefined" t-out="fact.link"/>
+            <span t-if="fact.text" t-out="fact.text"/>
+            <a t-if="fact.href" t-att-class="this.props.part === 'previews' ? '' : 'btn btn-secondary'" t-att-href="fact.href" t-att-target="fact.outside ? '_blank' : undefined" t-att-rel="fact.outside ? 'noopener' : undefined" t-out="fact.link"/>
             <button t-elif="fact.link" type="button" class="btn btn-secondary" t-on-click="this.openQuestions" t-out="fact.link"/>
         </p>
     </t>
