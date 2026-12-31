@@ -22,9 +22,7 @@ EMAIL: Final = "launchplane.billing.email"
 PAPER_FIELDS: Final = {"sale.order": "order_id", "account.move": "invoice_id"}
 MOST_TRIES: Final = 3
 NO_ANSWER: Final = "Resend didn't answer, so this may not have gone out. Try again can't send it twice."
-TOO_LATE: Final = (
-    "Launchplane can't tell if this went out, and it's too late to check. Ask the Client before you press Send again."
-)
+TOO_LATE: Final = "Launchplane can't tell if this went out, and it's too late to check. Ask the Client before you press Send again."
 BETWEEN_TRIES: Final = timedelta(minutes=1)
 # Resend knows a repeated email by its key for 24 hours.
 KNOWN_FOR: Final = timedelta(hours=23)
