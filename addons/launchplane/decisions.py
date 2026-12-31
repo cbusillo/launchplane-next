@@ -242,6 +242,7 @@ class Question(models.Model):
     _rec_name = "subject"
     _mail_post_access = "read"
 
+    number = fields.Char(compute="_compute_number", compute_sql="_number_sql", compute_sudo=False, help="How people name it.")
     subject = fields.Char(
         "Question",
         required=True,
@@ -358,6 +359,19 @@ class Question(models.Model):
     def _turn_sql(self, table: TableSQL, name: str) -> SQL:
         values = {question: getattr(turn, name) for question, turn in self._turns(None).items()}
         return SQL("(%s::jsonb ->> %s::text)", json.dumps(values), table.id)
+
+    def _compute_number(self) -> None:
+        for question in self:
+            question.number = f"Q{question.ids[0]}" if question.ids[0] else False
+
+    def _number_sql(self, table: TableSQL) -> SQL:
+        return SQL("'Q' || %s", table.id)
+
+    # As text, Q10000 would come before Q2005.
+    def _order_field_to_sql(self, table: TableSQL, field_expr: str, direction: SQL, nulls: SQL) -> SQL:
+        parent: Any = super()
+        # noinspection PyProtectedMember
+        return parent._order_field_to_sql(table, "id" if field_expr == "number" else field_expr, direction, nulls)
 
     def _waiting_on_sql(self, table: TableSQL) -> SQL:
         return self._turn_sql(table, "waiting_on")
