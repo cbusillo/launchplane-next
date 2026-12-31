@@ -10,6 +10,33 @@
       "depNameTemplate": "cbusillo/agent-catalog",
       "packageNameTemplate": "https://github.com/cbusillo/agent-catalog",
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^src\\/launchplane\\/(control_adopt|job_egress|proxy)\\.py$/", "/^deploy\\/odoo\\/host_access\\.py$/"],
+      "matchStrings": ["\"(?<depName>busybox|caddy|postgres|traefik):(?<currentValue>[^@\"]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""],
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "\"{{{depName}}}:{{{newValue}}}{{#if newDigest}}@{{{newDigest}}}{{/if}}\""
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^src\\/launchplane\\/storage\\.py$/"],
+      "matchStrings": ["# renovate: python (?<currentValue>[a-z0-9.-]+)\\r?\\nOVERLAY_IMAGE: Final = \"(?<depName>python)@(?<currentDigest>sha256:[a-f0-9]{64})\""],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["docker"],
+      "pinDigests": true
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
     }
   ]
 }
