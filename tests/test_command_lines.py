@@ -102,6 +102,27 @@ def test_parts_stop_beside_each_other_with_a_line_of_their_own_written_before_an
     assert told.credited == [Command(verb="stop", container=WEB)]
 
 
+@pytest.mark.parametrize("unanswered", [WEB, "worker"])
+def test_a_stop_without_an_answer_beside_a_refused_one_is_read_again_instead_of_ending_the_request(unanswered: str) -> None:
+    told = Told()
+    host, web = a_part_running(told)
+    host.start_instance(TARGET, "worker", None)
+    parts = {WEB: web, "worker": told.docker.containers.by_name["worker"]}
+
+    def refuse(timeout: int) -> None:
+        raise APIError(f"409 Conflict: cannot stop within {timeout} s")
+
+    def time_out(timeout: int) -> None:
+        raise ReadTimeout(f"no answer within {timeout} s")
+
+    for name, part in parts.items():
+        part.stop = time_out if name == unanswered else refuse
+    with pytest.raises(ContainerHostError) as failed:
+        host.stop_parts((WEB, "worker"), told.witness())
+    assert not isinstance(failed.value, ContainerHostRefused)
+    assert dict(told.lines) == {f"stop {name}": None if name == unanswered else Said.REFUSED for name in parts}
+
+
 # Docker's client makes a container and then reads it back, and gives its caller the error of whichever failed.
 def refusal_of(method: str) -> APIError:
     response = Response()

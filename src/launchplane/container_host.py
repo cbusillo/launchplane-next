@@ -2038,8 +2038,9 @@ class ContainerHost:
                         stop.result()
                 except NO_REPLY as error:
                     failures.append(error)
+            # A stop that got no answer is read again. A refusal beside it must not end the request before that.
             if failures:
-                raise failures[0]
+                raise next((error for error in failures if not isinstance(error, APIError)), failures[0])
 
     @staticmethod
     def stop_found(found: Container, grace_seconds: int = RETIRE_GRACE_SECONDS) -> None:
