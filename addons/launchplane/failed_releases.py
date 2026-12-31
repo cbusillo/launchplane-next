@@ -29,6 +29,7 @@ EARLIER = "The earlier version is still running."
 LATER = "Another version has gone live since."
 JOBS_OFF = "The new version is running, but its scheduled jobs are off."
 UNKNOWN = "Launchplane can't tell which version is running."
+OWN_UPDATE = "Launchplane is updated and working, but the update couldn't finish. Needs an agent."
 
 _logger = logging.getLogger(__name__)
 
@@ -48,6 +49,21 @@ def unreported_failures(env: api.Environment) -> MoveRequest:
     late = [("lane", "=", "production"), ("stands", "=", Stands.WAITING), ("failure_notified", "=", False)]
     unstarted = records(env, MoveRequest).search([*late, ("product_id.name", "!=", CONTROL_PRODUCT)], order="id")
     return rows.filtered(lambda row: not goes_on_by_itself(row)) | unstarted.filtered(was_set_aside)
+
+
+# Nobody else would say it: the site works, so the check from the other server finds nothing wrong.
+def unfinished_own_update(env: api.Environment) -> MoveRequest:
+    return records(env, MoveRequest).search(
+        [
+            ("product_id.name", "=", CONTROL_PRODUCT),
+            ("lane", "=", "production"),
+            ("stands", "=", Stands.WORKING),
+            ("release_switch_sent", "=", True),
+            ("waiting_for", "=", "Control administrator"),
+            ("failure_notified", "=", False),
+        ],
+        limit=1,
+    )
 
 
 def stopped_at(row: MoveRequest) -> datetime:
@@ -130,6 +146,12 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
         if cursor.fetchone() != (True,):
             return
         env = api.Environment(cursor, SUPERUSER_ID, {})
+        if own := unfinished_own_update(env):
+            link = urljoin(origin, product_form_path(env, own["product_id"].id)) if origin else ""
+            own.failure_notified = post_notice(webhook, "Launchplane", Outcome.STUCK, link=link, message=OWN_UPDATE)
+            if own.failure_notified:
+                return
+            _logger.warning("Could not deliver the notice about Launchplane's own update. Housekeeping will retry.")
         failures = unreported_failures(env)
         checks = latest_public_checks(env, failures["product_id"].ids)
         for row in failures:

@@ -565,7 +565,7 @@ def background_service_step(judged: Judgement, start: StartBackgroundService, do
     for event in done:
         if not isinstance(event, BackgroundServiceRefused) or event.container != name:
             continue
-        if start.target.run.jobs is None or start.target.run.jobs.lane != "production":
+        if not start.production_jobs:
             return Stop(event.report)
         if own and own.state != InstanceState.RUNNING:
             return Retire(own.container)
@@ -666,7 +666,12 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     if not (use is None or isinstance(use, DataSetUse)):
         return use
     start = StartBackgroundService(
-        move.target, serving.container, use, move.product.background_command(move.target.lane), move.generation
+        move.target,
+        serving.container,
+        use,
+        move.product.background_command(move.target.lane),
+        move.generation,
+        production_jobs=move.product.has_production_jobs(move.target.lane),
     )
     step = background_service_step(judged, start, done)
     if isinstance(step, Stop):
