@@ -158,11 +158,11 @@ def sign_in(context: BrowserContext, origin: str, password: str) -> Page:
     return context.new_page()
 
 
-def check_release_home(origin: str, password: str, fixture: dict[str, str | int]) -> None:
+def check_release_home(origin: str, password: str, fixture: dict[str, str | int], variant: str) -> None:
     wait_for_odoo(origin)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
-        page = sign_in(context_for(browser, origin, "desktop"), origin, password)
+        page = sign_in(context_for(browser, origin, variant), origin, password)
         page.goto(f"{origin}/odoo/{HOME}?product={fixture['product']}")
         row = page.locator(f'[data-product="{PRODUCT}"]')
         expect(row.locator(".lp_home_cell").first).to_be_in_viewport()
@@ -220,7 +220,8 @@ def main() -> None:
     with serve_fixture(command, ODOO / "tls", password) as fixture:
         # noinspection HttpUrlsUsage
         origin = f"http://{address}"
-        check_release_home(origin, password, fixture)
+        for variant in ("desktop", "ipad", "ipad-wide"):
+            check_release_home(origin, password, fixture, variant)
         check_screen_tests(origin, password)
 
 

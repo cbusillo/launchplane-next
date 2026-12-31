@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from launchplane import container_host
 from launchplane.act import Lanes
 from launchplane.container_host import DOCKER_API_VERSION, AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateAddressTaken, GateError
 from launchplane.instance import (
@@ -38,6 +39,7 @@ from launchplane.instance import (
     WrittenRoute,
     events_port_for,
     new_generation,
+    web_address_of,
 )
 from launchplane.judge import is_loaded_as_written
 from launchplane.prepare_serving_route import PreparationError, Site, stage_route
@@ -46,12 +48,14 @@ from launchplane.proxy import (
     BRIDGE,
     BRIDGE_LISTENER_URL,
     BRIDGE_SUFFIX,
+    EVENTS_SUFFIX,
     FROM_ROUTES_FILE,
     INSTANCE_HEADER,
     LOADED_ROUTES_URL,
     PROBE_SUFFIX,
     PROXY_NAME,
     ROUTES_FOLDER,
+    SESSION_PATH,
     VOLUME_FOLDER,
     CheckFailed,
     HelperHost,
@@ -59,6 +63,7 @@ from launchplane.proxy import (
     TraefikProxy,
     instance_url,
     public_page_failure,
+    route_body,
     route_file_of,
     route_text,
 )
@@ -1082,6 +1087,33 @@ def test_a_prefork_odoo_switch_waits_for_its_own_websocket_route() -> None:
     host.loaded = host.loaded.replace("http://new:8072", "http://old:8072")
     with pytest.raises(ProxyError, match="different instance"):
         lane_route(host)
+
+
+def events_rule_written_for(web_address: str) -> str:
+    routers = json.loads(route_body(web_address, "copy", web_address, 80, identified=True, events=True))["http"]["routers"]
+    return str(routers[web_address + EVENTS_SUFFIX]["rule"])
+
+
+def test_only_launchplanes_own_copies_let_a_seats_session_in() -> None:
+    opened = {
+        (product, lane): SESSION_PATH in events_rule_written_for(web_address_of(product, lane))
+        for product in (CONTROL_PRODUCT, "another")
+        for lane in ("testing", "preview-7", "production", "staging", "preview-0")
+    }
+    assert {lane for lane, is_open in opened.items() if is_open} == {(CONTROL_PRODUCT, "testing"), (CONTROL_PRODUCT, "preview-7")}
+
+
+def test_a_copy_opened_before_sessions_could_reach_it_stays_readable_until_its_next_switch() -> None:
+    address = web_address_of(CONTROL_PRODUCT, "testing")
+    before = route_body(address, "copy", address, 80, identified=True, events=True, noindex=True, sessions=False)
+    host = ProxyHost({})
+    host.files[route_file_of(address)] = before
+    host.load()
+    route = lane_route(host, address)
+    assert is_loaded_as_written(route) and route.sends_visitors_to == "copy"
+    TraefikProxy(host).switch(address, GENERATION, 1, "newer", events=True)
+    assert is_loaded_as_written(lane_route(host, address))
+    assert SESSION_PATH in host.files[route_file_of(address)]
 
 
 def test_an_existing_route_without_an_instance_header_can_be_read_and_upgraded() -> None:

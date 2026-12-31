@@ -100,7 +100,7 @@ The Director set the first four on December 26, 2026.
 3. **What will happen is said once, in the confirmation.** A page that acts with no confirmation says it beside the button.
 4. **Other text appears only when something is wrong or waiting.** Reassurance goes. How things work goes behind **Details** or in these docs. An error text written for agents also goes behind **Details**; the page says **Needs you** or **Needs an agent**.
 5. **Color only where there is news.** A healthy live site is one small green dot, and nothing says Healthy. Red: Down. Amber: Stuck, Update failed, Check problem, Backup problem. Blue: Updating. Gray: waiting on someone, on hold, or not known.
-6. **One fixed set of states, each with one meaning:** Up, Updating, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
+6. **One fixed set of states, each with one meaning:** Up, Updating, Back soon, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
 7. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
 9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. Truncate the title, never the age or the reason.
@@ -144,7 +144,7 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, iPad (upright and sideways), and dark-mode PNGs. The Director mostly works on an iPad. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
 To check a page on Launchplane's own Testing or a preview before the Director gets its link, open it as the agent:
 
@@ -152,7 +152,7 @@ To check a page on Launchplane's own Testing or a preview before the Director ge
 uv run python -m tests.screenshot_copy https://launchplane-testing.shinycomputers.com/odoo/launchplane-home --output /path/to/private/task-evidence
 ```
 
-It signs in through Authentik as `launchplane-watch-viewer` and saves the same three pictures. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
+It signs in through Authentik as `launchplane-watch-viewer` and saves the same pictures. It signs out at the end. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
 
 ## Launchplane theme
 

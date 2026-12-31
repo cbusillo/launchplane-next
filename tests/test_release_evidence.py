@@ -67,7 +67,7 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Actions:
     artifacts: dict[int, dict[str, Any]] = {}
     reports: dict[int, bytes] = {}
     for number, (workflow, name, node) in enumerate(
-        [(HOSTED_WORKFLOW, "hosted-bed-trial (ordinary)", HOSTED), (CI_WORKFLOW, "checks", DNS)], start=1
+        [(HOSTED_WORKFLOW, "hosted-bed-trial (ordinary)", HOSTED), (CI_WORKFLOW, "tests", DNS)], start=1
     ):
         run = answers()[RUN]["run"]
         repo = run["repository"] | {"full_name": REPOSITORY}
@@ -245,7 +245,7 @@ def test_only_the_latest_attempt_of_each_job_counts(actions: Actions, latest_pas
 
 def test_ordinary_ci_cannot_replace_a_dns_case_with_a_different_pass(actions: Actions) -> None:
     actions.reports[2] = archive(passed(HOSTED))
-    with pytest.raises(ValueError, match="checks") as refused:
+    with pytest.raises(ValueError, match="tests") as refused:
         qualifying(actions)
     assert DNS in str(refused.value)
 
