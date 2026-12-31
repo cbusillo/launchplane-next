@@ -517,6 +517,11 @@ class UpdateRefused(Refused):
     pass
 
 
+# A network or a database server for the copy of an update, refused while its site is closed.
+class PartRefused(Refused):
+    pass
+
+
 class StorageRefused(UpdateRefused):
     pass
 

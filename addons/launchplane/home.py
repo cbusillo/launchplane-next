@@ -730,11 +730,10 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             ("product_id", "in", list(lanes)),
             ("lane", "=", "production"),
             ("stands", "=", Stands.WORKING),
+            ("waiting_for", "in", ["Director", HOST_OPERATOR]),
         ]
     )
-    # A site can stay on Back soon with nobody named to wait for, while the same step is refused again and again.
-    overdue = {move["product_id"].id for move in waiting if move.overdue}
-    for move in waiting.filtered(lambda row: row.waiting_for in ("Director", HOST_OPERATOR)):
+    for move in waiting:
         if release_can_retry(move):
             reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
@@ -744,11 +743,10 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
-    checks = {number: observed.checks.get((number, "production")) for number in lanes}
-    for number in overdue - reasons.keys():
-        if (check := checks.get(number)) and check.lane.in_maintenance:
-            reasons[number] = NEEDS_AGENT
-    return {number: managed_check(snapshot, check, number, now, waiting=reasons.get(number, "")) for number, check in checks.items()}
+    return {
+        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now, waiting=reasons.get(number, ""))
+        for number in lanes
+    }
 
 
 def cancelled_with_earlier_problem(move: MoveRequest) -> bool:

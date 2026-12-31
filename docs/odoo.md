@@ -248,7 +248,7 @@ It reads the host and the proxy before every step, asks [the gate](the-move.md#t
 
 A clone with its network and no database server can still be prepared. The worker rereads its origin and volume bindings before creating the server. If an inventory reply is lost later, the working attempt rereads the host before updating, starting the candidate or switching. A lost reply to the update command itself still leaves its outcome unknown. Recovery keeps that copy offline and brings back the original. A new request makes a fresh copy.
 
-**While the original cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, and it is taken up again every 5 s. Docker's refusal of any step behind the back soon page does the same.
+**While the original cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, and it is taken up again every 5 s. Docker's refusal of a step behind the back soon page does the same, with one exception. If Docker refuses the copy a network or a database server three times in a row, the copy is given up and the original serves again: `not updated`, with Docker's reason in `error`. That holds only until the switch is decided. An answer that never came is not a refusal.
 
 ## The data set
 

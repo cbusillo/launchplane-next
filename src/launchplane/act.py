@@ -107,7 +107,6 @@ from launchplane.website_copy import refuse_what_was_left
 
 HOST_OPERATOR: Final = "Host operator"
 MOST_STEPS: Final = 50
-MOST_REFUSALS_OF_A_COPY: Final = 3
 SECONDS_BETWEEN_REFUSALS: Final = 5.0
 PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
@@ -2241,12 +2240,10 @@ class Lanes:
             return False
         return self.gate(witness).verdict(web_address, witness.generation).verdict is Verdict.NONE
 
-    # Behind the back soon page Docker's no ends nothing: a copy refused is given up, as is one whose network or database
-    # server is refused three times, and any other step is tried again from a later reading until the lane is back. While
-    # the routes file sends visitors elsewhere, a refusal fails the request as any does.
-    def take_behind_back_soon(
-        self, web_address: str, action: Action, witness: Witness, *, with_logs: bool = False, refusals: int = 1
-    ) -> Event:
+    # Behind the back soon page Docker's no ends nothing: a copy refused is given up, as is one refused a part three times
+    # in a row, and any other step is tried again from a later reading until the lane is back. While the routes file sends
+    # visitors elsewhere, a refusal fails the request as any does.
+    def take_behind_back_soon(self, web_address: str, action: Action, witness: Witness, *, with_logs: bool = False) -> Event:
         try:
             return self.take(action, witness, behind_back_soon=not with_logs)
         except ContainerHostError as error:
@@ -2262,10 +2259,8 @@ class Lanes:
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise
             if self.makes_an_undecided_copy(web_address, action, witness):
-                if refusals == MOST_REFUSALS_OF_A_COPY:
-                    return steps.GiveUp(str(error))
                 time.sleep(SECONDS_BETWEEN_REFUSALS)
-                return self.take_behind_back_soon(web_address, action, witness, with_logs=with_logs, refusals=refusals + 1)
+                return steps.PartRefused(web_address, str(error))
             raise Waiting(f"{error} The site is in maintenance. Launchplane will try again.") from error
 
     def connect_live(self, lane: Lane | None, container: str, *, private: bool = False) -> str | None:

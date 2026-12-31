@@ -16,6 +16,7 @@ from launchplane.product import Product
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 from launchplane.telling import PREVIOUS_RESTART_FAILED
 
+MOST_REFUSALS_OF_A_PART: Final = 3
 KEPT: Final = (
     "Nothing was switched, and the lane serves from its own data again. What was copied is kept offline, and asking "
     "again makes a new copy."
@@ -51,13 +52,27 @@ def updated_modules(product: str, installed: tuple[str, ...]) -> tuple[str, ...]
     return tuple(name for name in installed if name != "document_knowledge")
 
 
+# The server is read again between two tries, so three in a row are three answers about how it was each time. Once they
+# are there they stay, whatever the way back does after them.
+def refused_thrice(move: Move) -> str | None:
+    in_a_row = 0
+    for event in move.done:
+        if isinstance(event, steps.PartRefused):
+            in_a_row += 1
+            if in_a_row == MOST_REFUSALS_OF_A_PART:
+                return event.report
+        elif not isinstance(event, steps.Command):
+            in_a_row = 0
+    return None
+
+
 def given_up(move: Move) -> str | None:
     whys = (
         each.why if isinstance(each, GiveUp) else each.report
         for each in move.done
         if isinstance(each, GiveUp | steps.CopyRefused | steps.UpdateRefused)
     )
-    return move.destination_refusal or next(whys, None)
+    return move.destination_refusal or next(whys, None) or refused_thrice(move)
 
 
 # The copy has a network and a server only from here, where something is to run on it. The update runs once and to its
@@ -204,7 +219,8 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
     ):
         return seal_candidate(move, copy)
     if update_outcome_is_unknown(move, copy):
-        return GiveUp(NOT_FINISHED)
+        refusal = next((event.report for event in reversed(move.done) if isinstance(event, steps.PartRefused)), None)
+        return GiveUp(refusal or NOT_FINISHED)
     cloned = any(isinstance(step, steps.CloneDataSet) and step.destination == copy.data_set for step in move.done)
     if not cloned and not copy.databases:
         if not copy.networks:
