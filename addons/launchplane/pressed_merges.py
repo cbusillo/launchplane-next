@@ -12,7 +12,6 @@ from .merges import (
     NEWER_HEAD,
     NOT_OPEN,
     Result,
-    approved,
     change_source,
     check_unasked,
     current_review,
@@ -77,8 +76,8 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
     internal = merges_without_client(RequestStore.registration(env, name))
     product, source = change_source(env, name, internal=internal)
     # What a Client approved is brought up to date without a press.
-    if not internal and (review := current_review(env, product, number)):
-        return approved(review)
+    if not internal and current_review(env, product, number):
+        return waiting("The Client approved this change, so it merges by itself.", "Launchplane")
     with merge_host(source.repository, "inspect") as host:
         change = host.change(number)
         if change.head != head:
