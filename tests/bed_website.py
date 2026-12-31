@@ -723,10 +723,10 @@ def visitor_seen(site: Website) -> str:
     for _ in range(20):
         with suppress(requests.RequestException):
             answer = requests.get(f"{site.forms.origin}/visitor", headers={"Host": ADDRESS}, timeout=5, verify=False)  # noqa: S501
-            if answer.ok:
+            if answer.ok and INSTANCE_HEADER in answer.headers:
                 return answer.text
         sleep(1)
-    raise AssertionError("The site did not answer through the old proxy.")
+    raise AssertionError("The site did not answer through both proxies.")
 
 
 def staged_site(site: Website) -> tuple[str, Site]:
