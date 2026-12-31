@@ -1285,6 +1285,38 @@ class TestHome(TransactionCase):
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
 
+    def test_a_failed_release_waits_for_the_next_try_only_while_that_may_settle_what_runs(self) -> None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        at = now.replace(tzinfo=None)
+        earlier, unknown, later = failed_releases.EARLIER, failed_releases.UNKNOWN, failed_releases.LATER
+        waits, switched = {"waiting_for": "Storage operator"}, {"release_switch_sent": True}
+        jobs_off = {"answer": {"outcome": MoveOutcome.BACKGROUND_SERVICE_FAILED}}
+        failed = {"stands": "failed", "release_verdict": Verdict.COMMITTED}
+        # What the next request is, whether the failed one kept the earlier version, and what is said now and after 20 minutes.
+        cases: dict[str, tuple[dict[str, Any], bool, str | None, str | None]] = {
+            "under way": ({}, True, None, earlier),
+            "under way after an unclear try": ({}, False, None, unknown),
+            "cleaning up after its switch": (switched, True, None, unknown),
+            "cleaning up after a wait": (switched | waits, True, None, unknown),
+            "waiting before its switch": (waits, True, earlier, earlier),
+            "waiting before its switch after an unclear try": (waits, False, unknown, unknown),
+            "changing only keys": ({"settings_source_id": self._move(self._product("Keys")).id}, True, earlier, earlier),
+            "only a restart": ({"work": Work.RESTART}, True, earlier, earlier),
+            "live": ({"stands": "done", "release_verdict": Verdict.COMMITTED}, True, later, later),
+            "live without its jobs": (failed | jobs_off, True, later, later),
+            "gone back itself": (failed, True, earlier, earlier),
+        }
+        for name, (values, kept, at_once, after) in cases.items():
+            product = self._product(f"Site {name}")
+            row = self._move(product, stands="failed", ended_at=at - timedelta(seconds=30), release_verdict=Verdict.NONE)
+            self._move(product, **({"stands": "working", "release_verdict": False} | values))
+            with patch.object(failed_releases, "kept_the_old_version", return_value=kept):
+                for minutes, says in ((0, at_once), (20, after)):
+                    look = now + timedelta(minutes=minutes)
+                    check = cast(home.PublicCheck, SimpleNamespace(observed=look.replace(tzinfo=None), outcome=Outcome.HEALTHY))
+                    with self.subTest(next_try=name, minutes=minutes):
+                        self.assertEqual(failed_releases.what_runs(row, check, look), says)
+
     def test_an_own_update_that_could_not_finish_says_so_once_while_the_new_version_works(self) -> None:
         now = datetime.now(UTC)
         product = self._product("Own fixture")
