@@ -1128,6 +1128,20 @@ class TestHome(TransactionCase):
         site("Overtaken fixture")
         # Neither a later release that went back nor new keys replaced the failed one, so it still reports.
         expected |= {site(name): failed_releases.EARLIER for name in ("Went back fixture", "New keys fixture")}
+        # A next try has the word until it ends. One that waits before its switch changes nothing yet.
+        waits = {"waiting_for": "Storage operator"}
+        tries: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+            "Trying again fixture": ({}, {}),
+            "Unsure and trying again fixture": (committed, waits),
+            "Switched and waiting fixture": ({}, waits | {"release_switch_sent": True}),
+            "Waiting to try again fixture": ({}, waits),
+        }
+        trying: dict[str, MoveRequest] = {}
+        for name, (first, second) in tries.items():
+            said = site(name, **first)
+            product = records(self.env, Product).search([("name", "=", name)])
+            trying[said] = self._move(product, stands="working", ended_at=False, release_verdict=False, **second)
+        expected[next(said for said in trying if said.startswith("Waiting to try"))] = failed_releases.EARLIER
         products = {str(row["display_name"]): row for row in records(self.env, Product).search([])}
         overtaken = next(product for name, product in products.items() if name.startswith("Overtaken"))
         self._move(overtaken, release_verdict=Verdict.COMMITTED)
