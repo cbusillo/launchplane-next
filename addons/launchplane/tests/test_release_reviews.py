@@ -91,7 +91,7 @@ from launchplane.odoo import (
     READ_ADDON_SCOPE,
     SCRUB_LEGACY_RECORDS,
 )
-from launchplane.product import Database
+from launchplane.product import Database, ProductError
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import TraefikProxy, route_text
 from launchplane.record import (
@@ -7029,6 +7029,44 @@ class TestReleaseReviews(HttpCase):
         with patch.object(RequestStore, "rollback_target", side_effect=Refused("The records do not match.")):
             self.assertIn(BUILD, image_retention.needed_builds(self.env, self.product.ids[0]), "A way back in doubt must stay.")
 
+    def test_old_images_keep_the_way_back_of_the_build_a_failed_release_returned_to(self) -> None:
+        fixture = self._rollback_fixture()
+        fixture.original.record_end(Stands.DONE)
+        failed = f"fixture@sha256:{'d' * 64}"
+        proof = self._rollback_proof(fixture.active, failed, "third")
+        self._testing_request(failed, requested=False).stands = Stands.DONE
+        review = release_reviews.publish_review(self.env, self.product, replace(fixture.reading, proof=proof), "Third build")
+        self._checked_release(review, proof, "changed-data").record_end(
+            Stands.FAILED, {"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED}}
+        )
+        self.assertEqual(image_retention.needed_builds(self.env, self.product.ids[0]), {BUILD, BASELINE, failed})
+
+    def test_old_images_stay_when_the_records_cannot_be_read(self) -> None:
+        self._rollback_fixture()
+        for unread in (ProductError("Unreadable description."), ValueError("Unreadable address.")):
+            with patch.object(RequestStore, "rollback_target", side_effect=unread):
+                self.assertLessEqual({BUILD, BASELINE}, image_retention.needed_builds(self.env, self.product.ids[0]))
+
+    def test_old_images_stay_while_live_data_is_copied_and_for_an_archived_site(self) -> None:
+        writer = f"fixture@sha256:{'9' * 64}"
+        self.product.description = self.product["description"] | {
+            "publisher": {"repository": "example/shop", "workflow": ".github/workflows/build.yml", "image": "fixture"}
+        }
+
+        def is_needed(build: str) -> bool:
+            self.env.flush_all()
+            return image_retention.is_needed(self.env.registry, build)
+
+        self.assertFalse(is_needed(writer))
+        copy = self._testing_request(BUILD, refresh=True)
+        for work in (Work.REFRESH, Work.CHECK):
+            copy.write({"work": work, "stands": Stands.WORKING})
+            self.assertTrue(is_needed(writer))
+        copy.stands = Stands.DONE
+        self.assertFalse(is_needed(writer))
+        self.product.active = False
+        self.assertTrue(is_needed(BUILD))
+
     def test_old_images_keep_what_a_move_in_progress_needs(self) -> None:
         running, asked = (f"fixture@sha256:{letter * 64}" for letter in "de")
         self._testing_request(running, requested=False, lane="preview-7").stands = Stands.DONE
@@ -7064,8 +7102,12 @@ class TestReleaseReviews(HttpCase):
             images.unused.assert_not_called()
             self.env.flush_all()
             image_retention.remove_old_images(self.env.registry, Event())
-        self.assertIn("fixture", images.unused.call_args.args[0])
-        self.assertEqual(said, {BUILD: True, old: False})
+            self.assertIn("fixture", images.unused.call_args.args[0])
+            self.assertEqual(said, {BUILD: True, old: False})
+            images.remove.side_effect = ContainerHostError("No answer.")
+            images.remove.reset_mock()
+            image_retention.remove_old_images(self.env.registry, Event())
+        images.remove.assert_called_once()
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()

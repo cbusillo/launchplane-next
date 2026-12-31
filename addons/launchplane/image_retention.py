@@ -1,5 +1,4 @@
 import logging
-from collections.abc import Mapping
 from contextlib import closing
 from functools import partial
 from os import environ
@@ -11,7 +10,7 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import OperationalError
 
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -25,30 +24,42 @@ from .reviews import ReleaseReview
 from .store import NoEarlierAcceptance, RequestStore
 
 _logger = logging.getLogger(__name__)
-type Owners = Mapping[str, set[int]]
 
 
-def image_owners(env: api.Environment) -> Owners:
-    owners: dict[str, set[int]] = {}
-    for product in records(env, Product).search([]):
-        try:
-            source = RequestStore.description(product).publishing_source
-        except ProductError:
-            continue
-        if source is not None:
-            owners.setdefault(source.image, set()).add(product.ids[0])
-    return owners
+# An archived site keeps running, so its images are looked after too.
+def products(env: api.Environment) -> Product:
+    return records(env(context={"active_test": False}), Product).search([])
 
 
-def ways_back(released: MoveRequest) -> MoveRequest:
-    if not released:
-        return released
+def image_repository(product: Product) -> str | None:
     try:
-        return RequestStore.rollback_target(released[:1])
+        source = RequestStore.description(product).publishing_source
+    except ProductError:
+        return None
+    return source.image if source else None
+
+
+def way_back(release: MoveRequest, released: MoveRequest) -> MoveRequest:
+    try:
+        origin = RequestStore.build_origin(release)
+        if origin["rollback_to_id"] or not origin["release_review_id"]:
+            return release.browse()
+        return RequestStore.rollback_target(release)
     except NoEarlierAcceptance:
-        return released.browse()
-    except Refused:
+        return release.browse()
+    except (Refused, ProductError, ValueError) as error:
+        _logger.warning("The build %s would go back to is in doubt, so all it ran stay. %s", release.product, error)
         return released
+
+
+# A release that switched can have gone back by itself, so each one down to the last that worked may be what serves.
+def builds_that_can_serve(released: MoveRequest) -> MoveRequest:
+    kept = released.browse()
+    for release in released:
+        kept |= release | way_back(release, released)
+        if release.stands == Stands.DONE:
+            break
+    return kept
 
 
 # What containers use is read from each server. These are the builds only the records can name.
@@ -62,27 +73,34 @@ def needed_builds(env: api.Environment, product: int) -> set[str]:
         arrived = fields.Domain([own, move, ("lane", "=", lane), ("stands", "=", Stands.DONE)])
         needed |= requests.search(arrived, order="id desc", limit=1)
     switched = fields.Domain([own, move, ("lane", "=", "production"), ("release_verdict", "=", Verdict.COMMITTED)])
-    released = requests.search(switched, order="id desc")
-    needed |= released[:1] | ways_back(released)
+    needed |= builds_that_can_serve(requests.search(switched, order="id desc"))
     offered = records(env, ReleaseReview).search(fields.Domain([own]), order="id desc", limit=1)
     return {str(build) for row in needed for build in (row.build, row.accepted_build) if build} | {str(row.build) for row in offered}
 
 
-def is_needed(registry: Registry, products: set[int], build: str) -> bool:
+# A copy of live data is first read by the build that wrote it, and only the copy's own work knows which that is.
+def is_being_copied(env: api.Environment, repository: str) -> bool:
+    copies = fields.Domain([("work", "in", [Work.REFRESH, Work.CHECK]), ("stands", "=", Stands.WORKING)])
+    return any(image_repository(row["product_id"]) == repository for row in records(env, MoveRequest).search(copies))
+
+
+def is_needed(registry: Registry, build: str) -> bool:
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        return any(build in needed_builds(env, product) for product in products)
+        return is_being_copied(env, build.partition("@")[0]) or any(
+            build in needed_builds(env, product.ids[0]) for product in products(env)
+        )
 
 
-def remove_from(target: Host, registry: Registry, owners: Owners, stopped: Event) -> int:
+def remove_from(target: Host, registry: Registry, repositories: set[str], stopped: Event) -> int:
     removed = 0
     with closing(target.connect(process_secrets)) as host:
-        for build in host.images.unused(owners.keys()):
+        for build in host.images.unused(repositories):
             if stopped.is_set():
                 break
             try:
-                removed += host.images.remove(build, partial(is_needed, registry, owners[build.partition("@")[0]], build))
-            except ContainerHostError as error:
+                removed += host.images.remove(build, partial(is_needed, registry, build))
+            except ContainerHostRefused as error:
                 _logger.warning("An old image stays for now. %s", error)
     return removed
 
@@ -92,12 +110,12 @@ def remove_old_images(registry: Registry, stopped: Event) -> None:
     if environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1":
         return
     with registry.cursor() as cursor:
-        owners = image_owners(api.Environment(cursor, SUPERUSER_ID, {}))
+        found = {image_repository(product) for product in products(api.Environment(cursor, SUPERUSER_ID, {}))}
     for target in discover_hosts(registry, set(), set()):
         if stopped.is_set():
             return
         try:
-            if removed := remove_from(target, registry, owners, stopped):
+            if removed := remove_from(target, registry, {name for name in found if name}, stopped):
                 _logger.info("Removed %s images nothing needs from %s.", removed, target.name)
         except ContainerHostError, DockerException, OperationalError, OSError:
             _logger.warning("Could not look for old images on %s. The worker will retry.", target.name)
