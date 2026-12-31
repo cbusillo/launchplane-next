@@ -1332,6 +1332,21 @@ def clean_up(site: Website, needed: set[str]) -> list[str]:
     return [build for build, image in site.images.items() if image in gone]
 
 
+@contextmanager
+def image_lost_once_fetched(site: Website, build: str) -> Generator[list[str]]:
+    taken, lost = Lanes.take, list[str]()
+
+    def take(lanes: Lanes, action: steps.Action, witness: Witness, *, behind_back_soon: bool = False) -> steps.Event:
+        event = taken(lanes, action, witness, behind_back_soon=behind_back_soon)
+        if isinstance(event, steps.PrepareBuild) and not lost:
+            site.host.client.images.remove(site.images[build])
+            lost.append(build)
+        return event
+
+    with patch.object(Lanes, "take", take):
+        yield lost
+
+
 def exercise_way_back(base: str) -> None:
     host = ContainerHost.from_environment()
     client = host.client
@@ -1349,7 +1364,9 @@ def exercise_way_back(base: str) -> None:
                 client.images.remove(f"127.0.0.1:5000/{site.product}:{build}")
                 host.images.ensure(site.images[build])
             for build in ("one", "two"):
-                assert site.move(build, Product(), first=build == "one").outcome is Outcome.SWITCHED
+                with image_lost_once_fetched(site, build) as lost:
+                    assert site.move(build, Product(), first=build == "one").outcome is Outcome.SWITCHED
+                assert lost, "The image was never lost, so this proves nothing."
         finally:
             registry.remove(force=True)
 
