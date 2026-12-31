@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from odoo import api, http, models
-from odoo.addons.web.controllers.webmanifest import WebManifest
+from odoo.addons.mail.controllers.webmanifest import WebManifest
 from odoo.tools import file_path
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -48,6 +48,12 @@ class AppManifest(WebManifest):
                 for name, size, purpose in icons
             ],
         }
+
+    def _get_service_worker_content(self) -> str:
+        worker = cast(str, super()._get_service_worker_content())
+        if not http.request.env.user._is_internal():
+            return worker
+        return worker + Path(file_path("launchplane/static/worker/waiting_count.js")).read_text()
 
     @http.route(
         "/launchplane/app/<any('icon-180.png','icon-192.png','icon-512.png','icon-mask.png'):name>",

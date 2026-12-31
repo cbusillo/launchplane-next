@@ -1,8 +1,11 @@
 import os
+import re
 import struct
+from pathlib import Path
 from unittest.mock import patch
 
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import file_path
 from requests import Response
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -41,6 +44,15 @@ class TestAppIcon(HttpCase):
                 address = page.partition('rel="apple-touch-icon" href="')[2].partition('"')[0]
                 self.assertEqual(address, "/launchplane/app/icon-180.png", "The front door lets out only our own icons.")
                 self.assertEqual(self._png(address)[2], OPAQUE)
+
+    def test_the_icons_number_still_replaces_the_one_odoo_would_count(self) -> None:
+        new_test_user(self.env, login="app-icon-user", groups="base.group_user")
+        self.authenticate("app-icon-user", "app-icon-user")  # pyright: ignore[reportUnknownMemberType]
+        ours = Path(file_path("launchplane/static/worker/waiting_count.js")).read_text()
+        odoos, found, _after = self._get("/web/service-worker.js").text.partition(ours)
+        self.assertTrue(found)
+        for replaced in re.findall(r"^(\w+) = ", ours, re.MULTILINE):
+            self.assertRegex(odoos, rf"(?m)^(async )?function {replaced}\(")
 
     def test_a_copy_never_looks_like_the_live_site(self) -> None:
         seen: set[tuple[str, bytes]] = set()

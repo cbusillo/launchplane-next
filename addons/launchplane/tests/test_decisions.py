@@ -19,6 +19,7 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
+from freezegun import freeze_time
 from lxml import etree
 from markupsafe import Markup
 from odoo import api, fields, models, sql_db
@@ -113,7 +114,8 @@ class TestDecisions(TransactionCase):
         asked = self.questions.create([self._question_values(), self._question_values(subject="Second?")])
         rings = self._rings()
         self.assertEqual(
-            [ring["options"]["data"] for ring in rings], [{"model": "launchplane.question", "res_id": asked.ids[0]}] * 2
+            [ring["options"]["data"] for ring in rings],
+            [{"model": "launchplane.question", "res_id": asked.ids[0], "waiting": 3}] * 2,
         )
         self.assertEqual(rings[0]["title"], "decisions-test-agent asks")
         self.assertEqual(rings[0]["options"]["body"], asked[0]["subject"])
@@ -137,6 +139,46 @@ class TestDecisions(TransactionCase):
         self.question.message_post(body="Here is more.", message_type="comment")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         self.question.withdraw("It settled itself.")
         self.assertEqual(self._rings(), [])
+
+    def _on_the_clock(self) -> list[int]:
+        director: Any = self.director.with_user(self.director)
+        # noinspection PyProtectedMember
+        groups = [group for group in director._get_activity_groups() if group["model"] == "launchplane.question"]
+        activities = self.env["mail.activity"].browse([row for group in groups for row in group["activity_ids"]])
+        self.assertEqual(sum(group["total_count"] for group in groups), len(activities))
+        return sorted(activities.mapped("res_id"))
+
+    def test_the_directors_clock_counts_exactly_the_questions_that_wait_for_him(self) -> None:
+        self._device()
+        answered, withdrawn, talked = self.questions.create([self._question_values() for _ in range(3)])
+        first = self.question.ids[0]
+        self.assertEqual(self._on_the_clock(), [first, *answered.ids, *withdrawn.ids, *talked.ids])
+        self._press(answered, "action_choose", 0)
+        self.assertEqual(self._on_the_clock(), [first, *withdrawn.ids, *talked.ids])
+        withdrawn.withdraw("It settled itself.")
+        self._write(talked, "What does it cost?")
+        self.assertEqual(self._on_the_clock(), [first])
+        self._write(talked, "Nothing.", self.agent)
+        self.assertEqual(self._on_the_clock(), [first, *talked.ids])
+        self.assertEqual(self.env["mail.mail"].search_count([("model", "=", "launchplane.question")]), 0)
+
+    def test_an_answer_that_replaces_another_ones_decision_takes_that_question_off_the_clock(self) -> None:
+        self._device()
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        turn, _known = self._capture("Take the long one.")
+        self.decisions.create([{"question_id": self.question.ids[0], "reading": "The long one.", "turn_id": turn.id}])
+        self.assertEqual(self._on_the_clock(), self.question.ids)
+        newer = self._newer(older)
+        self._press_seen(newer, "action_choose", 0)
+        self.assertEqual(self._on_the_clock(), [])
+
+    def test_a_question_asked_late_in_the_directors_evening_counts_the_same_evening(self) -> None:
+        self._device()
+        self.director.write({"tz": "America/New_York"})
+        with freeze_time("2027-01-05 03:00:00"):
+            asked = self.questions.create(self._question_values())
+            self.assertIn(asked.ids[0], self._on_the_clock())
 
     def _user(self, role: str, *groups: str) -> models.BaseModel:
         login = f"decisions-test-{role}"

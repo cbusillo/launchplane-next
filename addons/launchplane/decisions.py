@@ -236,8 +236,8 @@ def refuse_secrets(env: api.Environment, *texts: str) -> None:
 
 class Question(models.Model):
     _name = "launchplane.question"
-    _inherit = "mail.thread"
-    _description = "Question for the Director"
+    _inherit = ("mail.thread", "mail.activity.mixin")
+    _description = "Question"
     _rec_name = "subject"
     _mail_post_access = "read"
 
@@ -457,6 +457,7 @@ class Question(models.Model):
         # The source line says who asked and when; Odoo's creation log would read the company as the seat.
         quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
         questions = super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+        questions._match_activities()  # pyright: ignore[reportPrivateUsage]
         questions._refresh_the_chat()  # pyright: ignore[reportPrivateUsage]
         questions._ring()  # pyright: ignore[reportPrivateUsage]
         return questions
@@ -475,6 +476,9 @@ class Question(models.Model):
         self.env.cr.execute("UPDATE mail_push_device SET write_date = write_date WHERE id = %s", (devices.ids[0],))  # pyright: ignore[reportUnknownMemberType]
         first = asked[0]
         first.rang_at = now
+        clock: Any = director.with_user(director)
+        # noinspection PyProtectedMember
+        waiting = sum(group["total_count"] for group in clock._get_activity_groups())
         asker = "Launchplane" if first.create_uid.id == api.SUPERUSER_ID else first.create_uid.name
         # noinspection PyProtectedMember
         payload = first._web_push_truncate_payload(
@@ -483,14 +487,30 @@ class Question(models.Model):
                 "options": {
                     "body": first.subject,
                     "icon": "/launchplane/app/icon-192.png",
-                    "data": {"model": "launchplane.question", "res_id": first.id},
+                    "silent": True,
+                    "data": {"model": "launchplane.question", "res_id": first.id, "waiting": waiting},
                 },
             }
         )
-        waiting = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
-        self.env["mail.push"].sudo().create(waiting)
+        pushes = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
+        self.env["mail.push"].sudo().create(pushes)
         sender: Any = self.env.ref("mail.ir_cron_web_push_notification").sudo()
         sender._trigger()
+
+    # Every question that waits for the Director is an activity of his, so Odoo's clock counts it on every page.
+    @api.model
+    def _match_activities(self) -> None:
+        director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin")).exists()
+        waiting: Any = self.sudo().search([("waiting_on", "=", "you")]) if director else self.sudo().browse()
+        kept: Any = self.env["mail.activity"].sudo().search([("res_model", "=", self._name), ("automated", "=", True)])
+        current = kept.filtered(lambda activity: activity.user_id == director and activity.res_id in waiting.ids)
+        (kept - current).unlink()
+        missing = waiting.filtered(lambda question: question.id not in current.mapped("res_id"))
+        # His own day: late in the evening it's already tomorrow for a seat, and the clock leaves out tomorrow.
+        today = fields.Date.context_today(director.with_context(tz=director.tz)) if director else None  # pyright: ignore[reportUnknownMemberType]
+        missing.with_context(mail_activity_quick_update=True).activity_schedule(
+            "mail.mail_activity_data_todo", today, user_id=director.id
+        )
 
     def _check_replaces(self, number: object) -> None:
         decisions = records(self.env, Decision).sudo()
@@ -548,6 +568,7 @@ class Question(models.Model):
         post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         # noinspection PyUnnecessaryCast
         message = cast(models.BaseModel, post(**kwargs))
+        self._match_activities()
         self._refresh_the_chat()
         return message
 
@@ -605,6 +626,7 @@ class Question(models.Model):
         # noinspection PyProtectedMember
         message = self._log(self.env._("Withdrawn: %s", text))  # pyright: ignore[reportUnknownMemberType]
         self.sudo().write({"withdrawn": text, "withdrawn_message_id": message})
+        self._match_activities()
         return True
 
     def _notify_thread(self, message: models.BaseModel, **kwargs: object) -> list[dict[str, object]]:
@@ -736,6 +758,7 @@ class Decision(models.Model):
             message = question._log(line)  # pyright: ignore[reportPrivateUsage]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
+            question._match_activities()  # pyright: ignore[reportPrivateUsage]
         return rows
 
     def _question_read(self, values: dict[str, Any]) -> Question:
@@ -787,9 +810,12 @@ class Decision(models.Model):
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
             super(Decision, proposal.sudo()).write(values)
-            return proposal
-        values |= {"message_id": answered, "turn_id": typed and typed.id}
-        return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
+            decision = proposal
+        else:
+            values |= {"message_id": answered, "turn_id": typed and typed.id, "question_id": question.ids[0]}
+            decision = super(Decision, self.sudo().with_context({})).create(values)  # pyright: ignore[reportUnknownMemberType]
+        question._match_activities()  # pyright: ignore[reportPrivateUsage]
+        return decision
 
     # The latest answer to another question that replaced this decision. Changing that answer to one that keeps this
     # decision puts it back in force.
