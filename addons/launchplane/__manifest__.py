@@ -7,6 +7,7 @@
     "license": "LGPL-3",
     "depends": [
         "mail",
+        "partner_autocomplete",
         "portal",
         "resource",
         "auth_oauth",
