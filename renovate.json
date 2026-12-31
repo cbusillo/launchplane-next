@@ -37,6 +37,14 @@
       "matchPackageNames": ["postgres"],
       "matchUpdateTypes": ["major"],
       "enabled": false
+    },
+    {
+      "description": "Main holds only what live servers may take, so a big new Traefik waits here for the Director's yes.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["traefik"],
+      "matchUpdateTypes": ["major"],
+      "draftPR": true,
+      "prBodyNotes": ["**Waits for the Director.** Try it on a throwaway server from this branch. Mark it ready only after his yes."]
     }
   ]
 }

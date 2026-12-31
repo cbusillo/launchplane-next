@@ -118,7 +118,7 @@ def private_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ContainerHos
             client.close()
 
 
-def test_a_move_pulls_its_build_and_every_helper_image_once_before_it_stops_anything(
+def test_a_move_pulls_its_build_and_the_storage_image_once_before_it_stops_anything(
     private_host: tuple[ContainerHost, Registry],
 ) -> None:
     host, registry = private_host
@@ -126,7 +126,7 @@ def test_a_move_pulls_its_build_and_every_helper_image_once_before_it_stops_anyt
     target = LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True)
     host.prepare_build(target)
     host.prepare_build(target)
-    assert registry.pulls == [(target.build, registry.password), (OVERLAY_IMAGE, ""), (TRAEFIK_IMAGE, "")]
+    assert registry.pulls == [(target.build, registry.password), (OVERLAY_IMAGE, "")]
 
 
 def read_data_folder(host: ContainerHost) -> object:

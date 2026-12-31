@@ -29,6 +29,8 @@ from launchplane.steps import CloneDataSet
 
 # renovate: python 3.14-slim-trixie
 OVERLAY_IMAGE: Final = "python@sha256:899ff50f6b1ef40ab90e5e2007005f73a36ffc4d40bfcfc47f650a211447dc5c"
+# A helper made before an update has another digest, and is still one.
+STORAGE_HELPERS: Final = f"{OVERLAY_IMAGE.partition('@')[0]}@"
 FOLDER_READER: Final = "launchplane-folder-reader"
 DATA: Final = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS: Final = "launchplane.storage-paths"

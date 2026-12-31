@@ -153,7 +153,16 @@ from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
-from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
+from launchplane.storage import (
+    DATA,
+    OVERLAY_IMAGE,
+    SCRUB_PATH,
+    STORAGE_HELPERS,
+    STORAGE_PATHS,
+    Storage,
+    read_snapshot,
+    read_storage_on,
+)
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -1018,8 +1027,9 @@ class ContainerHost:
         try:
             self.images.ensure(target.build, published=target.published)
             # The move needs these once the old version has stopped, when a slow download would keep the site closed.
-            for image in (*([OVERLAY_IMAGE] if self.storage else []), TRAEFIK_IMAGE):
-                self.images.ensure(image)
+            for needed, image in ((self.storage, OVERLAY_IMAGE), (target.run.files == BOT_STATE, TRAEFIK_IMAGE)):
+                if needed:
+                    self.images.ensure(image)
         except ImageUnreachable as error:
             raise ContainerHostError(str(error)) from None
         if target.run.files == BOT_STATE:
@@ -1738,7 +1748,8 @@ class ContainerHost:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
                 holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
-                if holds_parent and path == DATA and (scopes := container.labels.get(STORAGE_PATHS)):
+                is_helper = path == DATA and container.image.startswith(STORAGE_HELPERS)
+                if holds_parent and is_helper and (scopes := container.labels.get(STORAGE_PATHS)):
                     holds_parent = any(
                         directory.is_relative_to(scope) or scope.is_relative_to(directory)
                         for scope in map(PurePosixPath, scopes.split(":"))
@@ -1887,8 +1898,9 @@ class ContainerHost:
         filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
         with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
             for helper in self.client.containers.list(all=True, filters=filters):
-                with suppress(NotFound):
-                    helper.remove(force=True)
+                if str(helper.attrs.get("Config", {}).get("Image")).startswith(STORAGE_HELPERS):
+                    with suppress(NotFound):
+                        helper.remove(force=True)
 
     def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
         from launchplane.odoo import SCRUB_FILES
