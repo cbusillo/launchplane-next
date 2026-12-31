@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import pytest
 from docker.errors import APIError
 
-from launchplane import control_handoff, refreshing, steps, updating
+from launchplane import act, control_handoff, refreshing, steps, updating
 from launchplane.act import (
     Cancelled,
     HostBackupWaiting,
@@ -265,6 +266,129 @@ def test_a_refused_gate_and_failed_restart_leave_the_unswitched_build_available(
     assert result.outcome is Outcome.CHECK_FAILED
     assert proxy.gate.verdict(result.web_address, GENERATION).verdict is Verdict.NONE
     assert proxy.loaded_to(result.web_address) == BACK_SOON
+
+
+# Going back takes steps of its own. None of them may make the update forget that it was given up.
+@pytest.mark.parametrize("part", ["create_data_set_network", "create_database", "a server that is made but not started"])
+@pytest.mark.parametrize("answers", [True, False], ids=["Docker says no", "no answer"])
+def test_a_copy_refused_a_part_brings_the_old_version_back(monkeypatch: pytest.MonkeyPatch, part: str, answers: bool) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    mount_release_overlays(monkeypatch, proxy)
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    host, why = proxy.host, "The server has no room for another one."
+    made_only, make = part == "a server that is made but not started", host.create_database
+    refused = Mock(side_effect=ContainerHostRefused(why) if answers else ContainerHostError(why))
+
+    def make_and_refuse(*args: object, **kwargs: object) -> None:
+        make(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        for data in [each for each in host.data_sets.values() if each.copy_of]:
+            stopped = tuple(server.model_copy(update={"state": InstanceState.STOPPED}) for server in data.databases)
+            host.data_sets[data.data_set] = data.model_copy(update={"databases": stopped})
+        refused()
+
+    monkeypatch.setattr(host, "create_database" if made_only else part, make_and_refuse if made_only else refused)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    address = web_address_of(target.product, target.lane)
+    if not answers:
+        with pytest.raises(ContainerHostError, match=why):
+            lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+        assert (refused.call_count, proxy.loaded_to(address)) == (1, BACK_SOON), "It may have done what was asked."
+        return
+    result = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    # A second server can't be made beside the first, so there is nothing left to try.
+    assert (result.outcome, refused.call_count) == (Outcome.NOT_UPDATED, 1 if made_only else 3)
+    assert str(result.error).startswith(f"{updating.COPY_REFUSED} {why}")
+    assert (proxy.loaded_to(address), host.instances[web].state) == (web, InstanceState.RUNNING)
+
+
+class Crash(BaseException):
+    pass
+
+
+# A new attempt doesn't know that the last one gave up. Whatever the old version's server could have saved by then must be
+# in the copy that goes live, also what a scheduled job wrote before the site opened.
+@pytest.mark.parametrize("part", ["create_data_set_network", "create_database"])
+@pytest.mark.parametrize("crash_at", range(8))
+def test_after_a_crash_on_the_way_back_the_site_keeps_everything_written(
+    monkeypatch: pytest.MonkeyPatch, part: str, crash_at: int
+) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    mount_release_overlays(monkeypatch, proxy)
+    monkeypatch.setattr(act.time, "sleep", Mock())
+    host, address = proxy.host, web_address_of(old.product, old.lane)
+    [original] = host.data_sets
+    make, take = getattr(host, part), lanes.take_behind_back_soon
+    refused = Mock(side_effect=ContainerHostRefused("No room."))
+    monkeypatch.setattr(host, part, refused)
+    way_back: list[steps.Action] = []
+    saved = {original: 0}
+
+    def take_and_save(web_address: str, action: steps.Action, witness: Witness, *, with_logs: bool = False) -> steps.Event:
+        if refused.call_count == 3 and getattr(host, part) is refused:
+            if len(way_back) == crash_at:
+                raise Crash
+            way_back.append(action)
+        used = None
+        if isinstance(action, steps.OverlayStep) and action.operation == "merge":
+            used = action.source if action.source != original else action.destination
+        elif isinstance(action, steps.Switch):
+            used = host.instances[action.container].data_set
+        assert used is None or saved[used] == saved[original], "The site goes on without something the old version saved."
+        event = take(web_address, action, witness, with_logs=with_logs)
+        if isinstance(action, steps.CloneDataSet):
+            saved[action.destination] = saved[action.source]
+        if any(server.state is InstanceState.RUNNING for server in host.data_sets[original].databases):
+            saved[original] += 1
+        return event
+
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    writes = ReleaseWriteCheck(Mock(return_value=None), Mock())
+    monkeypatch.setattr(lanes, "take_behind_back_soon", take_and_save)
+    with pytest.raises(Crash) if crash_at < 7 else nullcontext():
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()), writes=writes)
+    if crash_at == 7:
+        assert proxy.loaded_to(address) == web, "The way back has no more steps than these."
+        return
+    monkeypatch.setattr(host, part, make)
+    result = lanes.move_with_backup(target, GENERATION, 2, first(), backup=(1, Mock()), writes=writes)
+    assert result.outcome is Outcome.SWITCHED or proxy.loaded_to(address) == web
+
+
+@pytest.mark.parametrize("whose", ["the version that was serving", "another update", "a switched update"])
+def test_only_the_copy_of_an_undecided_update_is_given_up_on(monkeypatch: pytest.MonkeyPatch, whose: str) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    address, data = web_address_of(old.product, old.lane), next(iter(proxy.host.data_sets))
+    if whose != "the version that was serving":
+        made_by = GENERATION if whose == "a switched update" else LATER
+        copy = proxy.host.data_sets[data].model_copy(update={"data_set": "copy", "copy_of": data, "generation": made_by})
+        proxy.host.data_sets["copy"] = copy
+        data = "copy"
+    if whose == "a switched update":
+        monkeypatch.setattr(proxy.gate, "verdict", Mock(return_value=GateAnswer(Verdict.COMMITTED, web)))
+    lanes.begin_maintenance(old.product, old.lane)
+    refused = Mock(side_effect=ContainerHostRefused("No room."))
+    monkeypatch.setattr(proxy.host, "create_data_set_network", refused)
+    step = steps.CreateDataSetNetwork(old.product, old.lane, data, GENERATION)
+    with pytest.raises(Waiting, match="Launchplane will try again"):
+        lanes.take_behind_back_soon(address, step, first())
+    refused.assert_called_once()
+
+
+def test_a_server_without_a_free_network_leaves_the_old_version_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = BUILD_A.model_copy(update={"lane": "production", "run": TK.run})
+    lanes, proxy, web = serving(old, product=TK)
+    target = old.model_copy(update={"build": BUILD_B.build, "settings_revision": TK.settings_revision})
+    refused = Mock(side_effect=ContainerHostRefused("The server has no private network left."))
+    monkeypatch.setattr(proxy.host, "create_data_set_volume", refused)
+    with pytest.raises(ContainerHostRefused, match="no private network"):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(1, Mock()))
+    refused.assert_called()
+    assert proxy.loaded_to(web_address_of(target.product, target.lane)) == web
+    assert proxy.host.instances[web].state == InstanceState.RUNNING
 
 
 def test_a_hold_during_preparation_keeps_the_old_writer_running(live_release: LiveRelease) -> None:
@@ -2366,6 +2490,13 @@ def refuse_connections(host: PretendHost, _container: str) -> None:
             host.change_database(database.container, accepts_connections=False)
 
 
+def refuse_a_part_of_the_copy(monkeypatch: pytest.MonkeyPatch, host: PretendHost, how: str) -> None:
+    parts = {"its copy is refused a network": "create_data_set_network", "its copy is refused a database server": "create_database"}
+    if how in parts:
+        monkeypatch.setattr(act.time, "sleep", Mock())
+        monkeypatch.setattr(host, parts[how], Mock(side_effect=ContainerHostRefused("No room.")))
+
+
 def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, removed: bool) -> None:
     answers = iter(['["orders","Order",{"amount":"Amount"}]', '["orders","",{"id":""}]'])
     read = host.run_in
@@ -2380,6 +2511,8 @@ def report_order_fields(monkeypatch: pytest.MonkeyPatch, host: PretendHost, *, r
     "how",
     [
         "its update would erase saved values",
+        "its copy is refused a network",
+        "its copy is refused a database server",
         "its check fails after the merge",
         "its backup cannot be read",
         "it is cancelled after its backup could not be read",
@@ -2438,6 +2571,7 @@ def test_a_failed_replacement_never_reopens_the_site_it_replaces(monkeypatch: py
 
     proxy.while_checking = fail_after_the_merge
     losing_data = how == "its update would erase saved values"
+    refuse_a_part_of_the_copy(monkeypatch, proxy.host, how)
     report_order_fields(monkeypatch, proxy.host, removed=losing_data)
     fix = candidate.model_copy(update={"build": "fixture@sha256:" + "c" * 64})
 

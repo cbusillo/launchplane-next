@@ -133,8 +133,10 @@ Launchplane reviews or merges a change only when one registered product owns the
 
 For each new product:
 
-1. The Director installs the App on that repository.
+1. The Director installs the App on that repository. That alone merges nothing.
 2. An agent adds the App to the bypass list of the two rulesets that stop anyone else from updating the default branch: **Only the owner and automation update the default branch** and **Only the owner and automation change branches**. Leave **Code-owner review for DIRECTION.md** and the classic branch protection as they are. The second ruleset also covers deleting the merged branch.
+
+3. Once nothing else merges there, an administrator turns on **Merge finished changes** under **Administration**, **Registration**. It is off until then, and turning it off stops what still waits. It doesn't apply to Launchplane, which never merges its own changes.
 
 This fits a default branch with classic protection. A repository with rulesets only can't merge through Launchplane yet, because that check needs an empty bypass list.
 
@@ -147,6 +149,14 @@ GitHub calls a change blocked when a rule lets only named accounts update the de
 If the numbered preview records a failed module update for that build, the merge waits. Open the preview request for the error, fix the update, and rerun the preview before merging.
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Either must require pull requests and strict up-to-date checks. Classic protection must include administrators. Rulesets read this way must have an empty bypass list.
+
+#### Say a change is ready
+
+Where the Director is the Client and **Merge finished changes** is on, a finished change needs no press. The seat that holds the product says it is ready with `POST /lanes/<product>/changes/<number>/ready` and `{"head":"<the 40-character head it reviewed>"}`. Say it after weighing the outside review of that head. Launchplane brings the change up to date if needed and merges it once every check below passes. `GET` on the same address answers `Ready`, `Merged` or `Stopped`, what it waits for and who acts next. This only merges. A release still needs its own acceptance.
+
+- **Say it again** after someone pushes to the change, after a conflict, after it was closed or made a draft, or after GitHub refused the merge. An update that only brings in the default branch doesn't need it, and neither does a failed check that later passes.
+- **Renovate's patch, minor and digest updates** need nobody. Launchplane takes them up by itself. A major update, a minor one before version 1, or one that anybody else changed waits until someone says it is ready.
+- **On a product with its own Client,** only an administrator can start a merge without that Client.
 
 #### Changes a Client would not see
 
@@ -248,7 +258,7 @@ It reads the host and the proxy before every step, asks [the gate](the-move.md#t
 
 A clone with its network and no database server can still be prepared. The worker rereads its origin and volume bindings before creating the server. If an inventory reply is lost later, the working attempt rereads the host before updating, starting the candidate or switching. A lost reply to the update command itself still leaves its outcome unknown. Recovery keeps that copy offline and brings back the original. A new request makes a fresh copy.
 
-**While the original cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, and it is taken up again every 5 s. Docker's refusal of any step behind the back soon page does the same.
+**While the original cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, and it is taken up again every 5 s. Docker's refusal of a step behind the back soon page does the same, with one exception. If Docker refuses the copy a network or a database server three times in a row, the copy is given up and the original serves again: `not updated`, with Docker's reason in `error`. That holds only until the switch is decided. An answer that never came is not a refusal.
 
 ## The data set
 

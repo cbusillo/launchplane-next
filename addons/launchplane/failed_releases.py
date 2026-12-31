@@ -25,6 +25,7 @@ from .requests import LATE, MoveRequest, records, was_set_aside, why_not_started
 
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
 CHECK_GRACE = timedelta(minutes=3)
+RELEASE_GRACE = timedelta(minutes=15)
 EARLIER = "The earlier version is still running."
 LATER = "Another version has gone live since."
 JOBS_OFF = "The new version is running, but its scheduled jobs are off."
@@ -91,33 +92,54 @@ def goes_on_by_itself(row: MoveRequest) -> bool:
     return bool(row["replaced_by_id"] and not row.release_retry and str(row["saved_error"] or "").startswith(NOT_FINISHED))
 
 
-# A later release that switched and went back, or that only changed keys, put no other version live.
-def went_live_since(row: MoveRequest) -> bool:
-    live = [
-        ("stands", "=", Stands.DONE),
-        ("release_verdict", "=", Verdict.COMMITTED),
-        ("settings_source_id", "=", False),
-        ("product_id", "=", row["product_id"].id),
-        ("lane", "=", "production"),
-    ]
-    return bool(row.search_count([*live, ("id", ">", row.id)], limit=1))
+def later_releases(row: MoveRequest) -> MoveRequest:
+    return row.search(
+        [
+            ("id", ">", row.id),
+            ("product_id", "=", row["product_id"].id),
+            ("lane", "=", "production"),
+            ("work", "=", Work.MOVE.value),
+            ("settings_source_id", "=", False),
+        ]
+    )
 
 
-# None while the site's next check may still settle it, or while a Down message is on its way instead.
-def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
+def jobs_are_off(row: MoveRequest) -> bool:
     answer: dict[str, object] = row["saved_answer"] or {}
+    return answer.get("outcome") == MoveOutcome.BACKGROUND_SERVICE_FAILED
+
+
+# A later release that switched and went back put no other version live. One whose jobs didn't start did.
+def went_live_since(row: MoveRequest) -> bool:
+    switched = later_releases(row).filtered(lambda later: later.release_verdict == Verdict.COMMITTED)
+    return any(later.stands == Stands.DONE or (later.stands == Stands.FAILED and jobs_are_off(later)) for later in switched)
+
+
+# After its switch a release serves visitors and still cleans up. One that waits before its switch, or that takes far longer
+# than a release does, is not about to settle anything.
+def is_about_to_settle(later: MoveRequest, now: datetime) -> bool:
+    waits = later.waiting_for and not later.release_switch_sent
+    began = min(later["attempt_ids"].mapped("create_date"), default=None)
+    return bool(began and not waits and now.replace(tzinfo=None) - began < RELEASE_GRACE)
+
+
+# None while the site's next check or its next try may still settle it, or while a Down message is on its way instead.
+def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
     if went_live_since(row):
         return LATER
+    next_try = later_releases(row).filtered(lambda later: later.stands == Stands.WORKING)[:1]
+    if is_about_to_settle(next_try, now):
+        return None
     ended = stopped_at(row)
     observed = check.observed if check else None
     outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
     if outcome == Outcome.DOWN:
         return None
-    if answer.get("outcome") == MoveOutcome.BACKGROUND_SERVICE_FAILED:
+    if jobs_are_off(row):
         return JOBS_OFF
     kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
     if outcome == Outcome.HEALTHY:
-        return EARLIER if kept else UNKNOWN
+        return EARLIER if kept and not next_try.release_switch_sent else UNKNOWN
     return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else UNKNOWN
 
 

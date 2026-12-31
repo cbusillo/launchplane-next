@@ -436,6 +436,8 @@ Supply one `--product` per initial assignment. Keys go to new owner-readable fil
 
 A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. `product_id` takes the name of a product the seat holds, or its number. When an answer would change a decision made under another question, send that decision's `id` from `GET /decisions` as `replaces_id`, say what changed and what it costs in `replaces_why`, and add `"keeps": true` to each choice that leaves the older decision as it is. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
+A new question rings on each device where the Director allowed notifications, with the seat's name and the subject. A tap opens it. Questions within a minute of a ring don't ring again. Nothing else about a question rings. On an iPad or iPhone, add Launchplane to the home screen, open it there and choose **Enable** beside **Turn on notifications** in the chat menu. Testing and previews never ring, because a copy runs only approved jobs.
+
 The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
 If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
@@ -444,7 +446,7 @@ The question page shows him what his answer would replace: the older answer, its
 
 A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable under **Withdrawn** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Withdrawn**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
 
-A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
+A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director can answer: in a signed-in browser session, or with a numbered answer typed in [the seat's own terminal](#a-live-conversation-with-one-seat). Confirming a seat's reading takes the signed-in page. Clients do not see questions or decisions.
 
 ### A live conversation with one seat
 
@@ -455,15 +457,18 @@ odoo launchplane_seat chat example-seat -c /etc/odoo.conf
 odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
 ```
 
-This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. The live site's front door doesn't pass that address on yet, so from outside it works only on a copy without that door.
+This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. From outside, the live site takes only a seat's own key there, and a copy only a test key.
 
-- What is typed in the terminal, and each finished answer, shows in the chat. A line from the terminal says so, because it rests on the seat's key. It decides nothing.
+- What is typed in the terminal, and each finished answer, shows in the chat. A typed line comes from the seat and starts with "Typed in the terminal:", so the Director's name stands only on what they wrote signed in. A message from another session isn't shown.
+- The Director answers the seat's open questions in its terminal, and it counts at once. The choice alone is enough, such as `yes`, for the question the seat asked last, when that question starts with its Q number, such as `Q2001: Should it ship?` or `Q2001: Keep a month of backups.`. It stays asked through later answers that ask nothing, messages from other sessions and scheduled checks. It ends when the seat asks anything else, in the same answer or a later one, when the session waits for something in the terminal, or when the Director writes. Otherwise the line is nothing but numbers and choices, such as `Q2001 yes` or `2001 yes, 2002 keep 14 days`. A number below 100 needs its Q, because `5 yes` may answer a point in the seat's own list.
+- The question says it was answered in the terminal and quotes the words. The chat says what was settled and which older decision that replaced, and links to **Change answer**. When one answer in a line can't count, the others still do, and the chat and that question say why. When a numbered answer comes with other words, none of the line counts, and they say that too. Nothing typed in a session that an agent started answers a question.
+- Questions in Launchplane start at 2001, so no number is also that of a decision recorded on GitHub.
 - Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
 - Permission prompts stay in the terminal, and the chat says that the session waits there.
 
-Known limits of the client: it cuts a line at 32,000 characters. It counts a line as delivered once it is sent, so lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
+Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
@@ -512,6 +517,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, and `read` or `search_read` every answer. |

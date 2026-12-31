@@ -98,11 +98,6 @@ class TestAssistantAnswers(AssistantCase):
 class TestAnswerInOdoo(ChatCase):
     def setUp(self) -> None:
         super().setUp()
-        assistant = self.env["res.users"].create([{"login": "house-assistant", "partner_id": self.helper.id}])
-        self.env["ir.model.data"].create(
-            [{"module": "house_standard", "name": "user_house_assistant", "model": "res.users", "res_id": assistant.id}]
-        )
-        assistant["active"] = False
         self.chat = self._chat(self.helper, self.people[0])
 
     def _answer(self, read: int, text: str, lane: str = "testing") -> str:

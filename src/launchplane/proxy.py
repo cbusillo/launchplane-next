@@ -253,13 +253,13 @@ def events_rule(host: str, *, sessions: bool = False) -> str:
     return f"{host} && (PathPrefix(`/websocket`) || Path(`{SESSION_PATH}`))" if sessions else f"{host} && PathPrefix(`/websocket`)"
 
 
-# A seat's running session reaches Launchplane's own Testing and previews. The live site has its own door, which stays closed.
+# A seat's running session reaches Launchplane itself, and no other product.
 def takes_sessions(web_address: str) -> bool:
     lane = lane_at_address(web_address)
-    return bool(lane) and lane[0] == CONTROL_PRODUCT and is_routine_lane(lane[1])
+    return bool(lane) and lane[0] == CONTROL_PRODUCT and (lane[1] == "production" or is_routine_lane(lane[1]))
 
 
-# A copy that was opened before sessions could reach it keeps its route until its next switch.
+# A lane that was opened before sessions could reach it keeps its route until its next switch.
 def session_forms(web_address: str) -> set[bool]:
     return {False, takes_sessions(web_address)}
 
