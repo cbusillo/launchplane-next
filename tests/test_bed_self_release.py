@@ -166,7 +166,8 @@ def test_an_opened_site_whose_door_never_answers_stops_for_a_person_and_is_told_
     try:
         cut_off(name, "opened", "door-gone")
         # The check on the other server looks every 30 seconds. Its notice can't be delivered from here.
-        look = f"SSL_CERT_FILE={FIXTURE}/ca.pem python3 {FIXTURE}/source.git/src/launchplane/down_alert.py {SITE}/ {state} {state}.webhook"
+        watch = f"{FIXTURE}/source.git/src/launchplane/down_alert.py"
+        look = f"SSL_CERT_FILE={FIXTURE}/ca.pem python3 {watch} {SITE}/ {state} {state}.webhook"
         on_control(f"rm -f {state}; echo https://discord.invalid/ > {state}.webhook; for look in 1 2; do {look} || true; done")
         assert json.loads(on_control(f"cat {state}"))["confirmed"] == "Down"
 

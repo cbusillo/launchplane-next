@@ -46,7 +46,7 @@ def main() -> None:
             sys.exit("The release never got there.")
         time.sleep(0.05)
     if sys.argv[2:] == ["door-gone"]:
-        subprocess.run(["/usr/bin/docker", "stop", "launchplane-odoo-door-1"], check=True)  # noqa: S603
+        subprocess.run(["/usr/bin/docker", "stop", "launchplane-odoo-door-1"], check=True)
         return
     goes_on = sys.argv[2:] == ["goes-on"]
     subprocess.run(["/usr/bin/docker", "kill", DRIVER], check=goes_on)  # noqa: S603
