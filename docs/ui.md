@@ -100,7 +100,7 @@ The Director set the first four on December 26, 2026.
 3. **What will happen is said once, in the confirmation.** A page that acts with no confirmation says it beside the button.
 4. **Other text appears only when something is wrong or waiting.** Reassurance goes. How things work goes behind **Details** or in these docs. An error text written for agents also goes behind **Details**; the page says **Needs you** or **Needs an agent**.
 5. **Color only where there is news.** A healthy live site is one small green dot, and nothing says Healthy. Red: Down. Amber: Stuck, Update failed, Check problem, Backup problem. Blue: Updating. Gray: waiting on someone, on hold, or not known.
-6. **One fixed set of states, each with one meaning:** Up, Updating, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
+6. **One fixed set of states, each with one meaning:** Up, Updating, Back soon, Down, Update failed, Stuck, Check problem, Backup problem, Unknown, Backup unknown, Checking, Scheduled, Waiting, Awaiting approval, Not live, Paused. **On hold** is not a state. It sits beside one, so a paused site that answers still says Up. A warning means the problem is known now. Add a state here before using it on a screen. A change has [its own eight labels](#sites).
 7. **Down and Update failed are different.** Down means the site is not answering. Update failed means the previous version still serves; say which version is live.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
 9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. Truncate the title, never the age or the reason.
@@ -129,6 +129,12 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - CI runs every test in `addons/launchplane/static/tests` in a browser, at desktop and phone size.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
+
+## The icon on a phone's home screen
+
+Add to Home Screen gives Launchplane's own icon and name, and opens it as an app at Home. Testing and previews are called LP Testing and LP Preview, and their icons carry a yellow band with TEST or PREVIEW. The name and the icon come from which site it is, because a copy is made from the live site's data.
+
+All sizes are drawn from one plane by `scripts/draw-icons`, which needs `rsvg-convert`. Phones often ask for these files without the sign-in, so [the front door](../deploy/odoo/production/door.conf) lets out the manifest and the icons it lists, and nothing beside them. It never passes a sign-in along with them.
 
 ## Capture a screen
 
