@@ -280,9 +280,9 @@ Launchplane is the product `launchplane`. Its Testing and previews are ordinary 
 
 The Director bills Clients with Odoo's own Sales and Invoicing. They install with Launchplane.
 
-**A Client signs in to see a paper.** Odoo's emails lead to the sign-in and then to that agreement or invoice, also on a Client's first visit. Only the Client it is addressed to can open or sign it ([Chris, December 31, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8255061920)). A link that is passed on opens nothing for anyone else. The email itself still shows the amount, and an invoice email carries the PDF. A Client finds the rest at `/my/quotes`, `/my/orders` and `/my/invoices`. A Client needs their sign-in before they can sign a first agreement: they must be recorded on a product and be in the `Launchplane Clients` group.
+**A Client signs in to see a paper.** Odoo's emails lead to the sign-in and then to that agreement or invoice, also on a Client's first visit. Only the Client it is addressed to can open or sign it, so address it to them and not to their company ([Chris, December 31, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8255061920)). A link that is passed on opens nothing for anyone else. The email itself still shows the amount, and an invoice email carries the PDF. A Client finds the rest at `/my/quotes`, `/my/orders` and `/my/invoices`. A Client needs their sign-in before they can sign a first agreement: they must be recorded on a product and be in the `Launchplane Clients` group.
 
-**Where to put things.** File a statement on the invoice, as a PDF. A Client can't open plain text or a zip file sent in an invoice's messages. Every Client can look up the names of all payment plans, so keep names and amounts out of them.
+**Where to put things.** Send a statement as a PDF in a message on the invoice. A Client doesn't see a file attached without a message or in an internal note, and can't open plain text or a zip file there. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them. A Client can also look up the cost on their own agreement's lines, so leave it empty.
 
 ## Known and not fixed
 

@@ -21,6 +21,7 @@ from launchplane.judge import Work
 from launchplane.record import SITE_ARCHIVED, Kept, Refused, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
+from .billing import is_billing_file
 from .executor import executor_running
 
 # Only Launchplane's own code can hand this over. A caller can send its name, never the object.
@@ -798,7 +799,7 @@ class RequestBinary(models.AbstractModel):
     ) -> models.BaseModel:
         # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
         record = cast(models.BaseModel, super()._find_record(xmlid, res_model, res_id, access_token, field))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        if isinstance(record, RequestAttachment) and is_request_file(record):
+        if isinstance(record, RequestAttachment) and (is_request_file(record) or is_billing_file(record)):
             record = record.sudo(False)
             record.check_access("read")
             if http.request:

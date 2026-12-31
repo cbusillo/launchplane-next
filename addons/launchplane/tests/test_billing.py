@@ -62,7 +62,10 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
         for paper in (agreement, invoice):
             files = [("statement.pdf", f"%PDF-1.4\nStatement for {name}".encode()), ("notes.txt", b"Invented notes")]
             paper.message_post(body=f"Note to {name}", message_type="comment", subtype_xmlid="mail.mt_comment", attachments=files)
-            paper.message_post(body=f"Internal about {name}", message_type="comment", subtype_xmlid="mail.mt_note")
+            costs = [("costs.pdf", f"%PDF-1.4\nCosts for {name}".encode())]
+            paper.message_post(
+                body=f"Internal about {name}", message_type="comment", subtype_xmlid="mail.mt_note", attachments=costs
+            )
         return {"agreement": agreement, "invoice": invoice}
 
     def _call(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -108,22 +111,42 @@ class TestBillingPapers(HttpCase, MockEmail):  # pyright: ignore[reportUntypedBa
             own["agreement"].write({"signature": False, "state": "sent"})
             own["agreement"].flush_recordset()
 
-    def test_no_link_to_a_paper_or_its_files_opens_for_whoever_holds_it(self) -> None:
-        links: list[str] = []
+    def test_a_client_sees_neither_a_draft_nor_a_colleagues_papers(self) -> None:
+        company = self.env["res.partner"].create([{"name": "Shared company", "is_company": True}])
+        colleague = self._client("colleague")
+        (self.clients["first"]["partner_id"] | colleague["partner_id"]).write({"parent_id": company.ids[0]})
+        theirs = self._papers(colleague["partner_id"], "colleague")
+        draft = self.papers["first"]["agreement"].copy()
         self._sign_in("first")
-        for paper in self.papers["first"].values():
-            links += [paper.get_portal_url(), paper._get_share_url(redirect=True), paper._get_share_url(pid=paper.partner_id.id)]
-            files = paper.message_ids.attachment_ids
-            self.assertFalse([file.name for file in files if file._get_raw_access_token() or file._get_thumbnail_token()])
-            statement = next(file.id for file in files if file.name == "statement.pdf")
-            links.append(f"/web/content/{statement}")
-            self.assertTrue(self._shows(links[-1], "Statement for first"))
-            self.assertNotRegex(self._messages(paper), r"(raw|thumbnail)_access_token': '[^']")
+        for path in (f"/my/orders/{draft.id}", f"/my/orders/{theirs['agreement'].id}", f"/my/invoices/{theirs['invoice'].id}"):
+            with self.subTest(path=path):
+                self.assertEqual(urlsplit(str(self.url_open(path).url)).path, "/my")  # pyright: ignore[reportUnknownMemberType]
+        draft.action_quotation_sent()
+        self.env.flush_all()
+        self.assertTrue(self._shows(f"/my/orders/{draft.id}", draft.name))
+
+    def _opened(self, files: dict[str, tuple[str, str]]) -> set[tuple[str, str]]:
+        return {file for link, file in files.items() if self.url_open(link).ok}  # pyright: ignore[reportUnknownMemberType]
+
+    def test_no_link_to_a_paper_or_its_files_opens_for_whoever_holds_it(self) -> None:
+        papers: list[str] = []
+        files: dict[str, tuple[str, str]] = {}
+        for kind, paper in self.papers["first"].items():
+            papers += [paper.get_portal_url(), paper._get_share_url(redirect=True), paper._get_share_url(pid=paper.partner_id.id)]
             self.assertFalse(paper.access_token)
+            for file in paper.message_ids.attachment_ids:
+                for key in (file._get_raw_access_token(), file.generate_access_token()[0]):
+                    files[f"/web/content/{file.id}?access_token={key}"] = (kind, file.name)
+        self.env.flush_all()
+        self._sign_in("first")
+        sent = {("agreement", "statement.pdf"), ("agreement", "notes.txt"), ("invoice", "statement.pdf")}
+        self.assertEqual(self._opened(files), sent)
         self._sign_in("second")
-        for link in links:
-            with self.subTest(link=link):
-                self.assertFalse(self._shows(link, "Week for first") or self._shows(link, "Statement for first"))
+        self.assertFalse([link for link in papers if self._shows(link, "Week for first")])
+        self.assertFalse(self._opened(files))
+        self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
+        self.assertFalse([link for link in papers if self._shows(link, "Week for first")])
+        self.assertFalse(self._opened(files))
 
     def test_a_paper_with_a_pdf_opens_without_an_error_for_its_client_alone(self) -> None:
         files = self.papers["first"]["agreement"].message_ids.attachment_ids

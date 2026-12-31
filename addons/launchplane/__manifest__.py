@@ -15,7 +15,6 @@
         "helpdesk_mgmt_team_portal_scope",
         "external_ids",
         "launchplane_readonly",
-        "account",
         "sale_management",
         "web",
         "rpc",
