@@ -680,20 +680,16 @@ def jobs_off(check: LaneCheck) -> bool:
     )
 
 
-# No step of an update may take this long, so by then it is stuck, whatever its own records say it is doing.
-def is_closed_too_long(check: LaneCheck | None, since: datetime | None, now: datetime) -> bool:
-    closed = check and check.address and check.address.shows_back_soon_page
-    return bool(closed and since and now - since > timedelta(seconds=RUN_ONCE_DEADLINE_SECONDS))
+# Work on a site someone had closed before gets as long as work that closed it. Updates measured so far took seconds, and
+# Launchplane waits no longer than this for any one step.
+def is_closed_too_long(check: LaneCheck | None, began: datetime | None, now: datetime) -> bool:
+    if not (check and check.address and check.address.shows_back_soon_page and check.lane.back_soon_since and began):
+        return False
+    return now - max(check.lane.back_soon_since, began) > timedelta(seconds=RUN_ONCE_DEADLINE_SECONDS)
 
 
 def managed_check(
-    snapshot: inventory.Snapshot,
-    check: LaneCheck | None,
-    number: int,
-    now: datetime,
-    *,
-    waiting: str = "",
-    closed_since: datetime | None = None,
+    snapshot: inventory.Snapshot, check: LaneCheck | None, number: int, now: datetime, *, waiting: str = ""
 ) -> ManagedCheck:
     if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
@@ -703,7 +699,8 @@ def managed_check(
     if not lane.a_move_is_at_work and (check.paused or (lane.in_maintenance and not stuck)):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
     if stuck:
-        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since or closed_since)
+        closed = lane.back_soon_since if address and address.shows_back_soon_page else None
+        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since or closed)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:
@@ -744,12 +741,12 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
             ("stands", "=", Stands.WORKING),
         ]
     )
-    closed = {
-        move["product_id"].id: at.replace(tzinfo=UTC)
-        for move in waiting
-        if isinstance(at := move.sudo().release_pause_observed_at, datetime)
-    }
-    for move in waiting.filtered(lambda row: row.waiting_for in ("Director", HOST_OPERATOR)):
+    for move in waiting:
+        check = observed.checks.get((move["product_id"].id, "production"))
+        if move.waiting_for not in ("Director", HOST_OPERATOR):
+            if is_closed_too_long(check, move["create_date"].replace(tzinfo=UTC), now):
+                reasons[move["product_id"].id] = NEEDS_AGENT
+            continue
         if release_can_retry(move):
             reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
@@ -759,12 +756,9 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
-    checks = {number: observed.checks.get((number, "production")) for number in lanes}
-    stuck = {number: NEEDS_AGENT for number in lanes if is_closed_too_long(checks[number], closed.get(number), now)}
-    reasons = stuck | reasons
     return {
-        number: managed_check(snapshot, check, number, now, waiting=reasons.get(number, ""), closed_since=closed.get(number))
-        for number, check in checks.items()
+        number: managed_check(snapshot, observed.checks.get((number, "production")), number, now, waiting=reasons.get(number, ""))
+        for number in lanes
     }
 
 

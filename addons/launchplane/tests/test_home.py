@@ -901,11 +901,16 @@ class TestHome(TransactionCase):
         number, page = product.ids[0], MagicMock(answers=False, shows_back_soon_page=True)
         move = self._move(product, stands="working")
 
-        def check(minutes: int | None, *, stopped: bool = True, **values: object) -> home.ManagedCheck:
-            closed = now - timedelta(minutes=minutes) if minutes else None
-            move.write({"release_pause_observed_at": closed.replace(tzinfo=None) if closed else False} | values)
+        def check(minutes: int, *, began: int = 60, stopped: bool = True, **values: object) -> home.ManagedCheck:
+            closed = now - timedelta(minutes=minutes)
+            move.write(values)
+            self.env.flush_all()
+            started = [now.replace(tzinfo=None) - timedelta(minutes=began), move.id]
+            self.env.cr.execute("UPDATE launchplane_request SET create_date = %s WHERE id = %s", started)  # pyright: ignore[reportUnknownMemberType]
+            self.env.invalidate_all()
             # Until everything has stopped, Launchplane doesn't call the lane in maintenance, though visitors see the page.
-            lane = MagicMock(a_move_is_at_work=True, in_maintenance=stopped, in_maintenance_since=closed if stopped else None)
+            since = closed if stopped else None
+            lane = MagicMock(a_move_is_at_work=True, in_maintenance=stopped, in_maintenance_since=since, back_soon_since=closed)
             seen = home.LaneCheck(lane, page, None, now, serving=False, paused=False)
             with (
                 patch.object(home, "host_connection"),
@@ -915,11 +920,12 @@ class TestHome(TransactionCase):
                 return home.read_managed_checks(self.env, host.ids[0], [number])[number]
 
         self.assertEqual(check(14).reason, home.WORK_UNDER_WAY, "An update may take this long.")
-        self.assertEqual(check(None).reason, home.WORK_UNDER_WAY, "It didn't close the site.")
+        self.assertEqual(check(600, began=14).reason, home.WORK_UNDER_WAY, "Someone had closed the site before.")
         page.shows_back_soon_page = False
-        self.assertEqual(check(16).reason, home.WORK_UNDER_WAY, "The site is open again.")
+        self.assertEqual(check(16).reason, home.WORK_UNDER_WAY, "Visitors don't see Back soon.")
+        self.assertIsNone(check(16, stopped=False, waiting_for="Director").back_soon_since)
         page.shows_back_soon_page = True
-        self.assertEqual(check(16, stopped=False).back_soon_since, now - timedelta(minutes=16))
+        self.assertEqual(check(16, stopped=False, waiting_for=False).back_soon_since, now - timedelta(minutes=16))
 
         records(self.env, LaneRegistration).create({"product_id": number, "name": "production", "host_id": host.id})
         registry = MagicMock(spec=Registry)
