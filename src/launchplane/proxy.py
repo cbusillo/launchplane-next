@@ -97,7 +97,8 @@ PROXY: Final = HelperContainer(
         "--providers.file.watch=true",
         *PREVIEW_ACCESS_LOG,
     ],
-    ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT, BRIDGE_PORT: BRIDGE_PORT},
+    # Docker gives any IPv6 caller its own private address, so one from the internet would pass for a door.
+    ports={PRODUCT_HTTPS_PORT: ("0.0.0.0", PRODUCT_HTTPS_PORT), BRIDGE_PORT: BRIDGE_PORT},  # noqa: S104
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
     quiet_networks=[LANE_NETWORK],
     outside_network=PROXY_UPLINK,

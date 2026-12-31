@@ -301,13 +301,7 @@ def open_proxy(
     if existing is not None:
         host.client.networks.get(PROXY_UPLINK)
     helper = proxy.helper()
-    trust = "--entrypoints.web.forwardedheaders.trustedips="
-    # Docker gives the ingress another address when the server restarts, so trust the network it stays on.
-    addresses = ",".join(row["Subnet"] for row in overlay.attrs["IPAM"]["Config"])
-    command = [f"{flag},{addresses}" if flag.startswith(trust) else flag for flag in helper.command]
-    helper = replace(helper, command=[*command, "--entrypoints.web.forwardedheaders.notappendxforwardedfor=true"])
     if existing is None:
-        host.ensure_helper(helper)
         proxy.start()
         existing = host.client.containers.get(PROXY_NAME)
     config = existing.attrs["Config"]
