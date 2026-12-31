@@ -515,7 +515,7 @@ class HomeRows extends KanbanRenderer {
     }
 
     showMine() {
-        if (!this.home.onlyMine && this.needsYou && this.needsYou === this.questionsAboutNoSite) {
+        if (!this.home.onlyMine && this.questionsAboutNoSite && !this.rows().some(({ asks }) => asks)) {
             return this.openQuestions();
         }
         this.home.onlyMine = !this.home.onlyMine;

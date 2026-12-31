@@ -598,7 +598,7 @@ test("questions about no site count under Needs you, and pressing it leads to th
     await settle();
     expect(opens).toEqual(["launchplane.action_needs_you"]);
     expect(order()).toHaveLength(2);
-    bySite = { 2: { count: 1, first: 7 } };
+    bySite = { 2: { count: 2, first: 7 } };
     await settle(21);
     expect("[aria-label=Overview] button").toHaveText(/3$/);
     await click("[aria-label=Overview] button");
