@@ -1354,7 +1354,7 @@ def exercise_way_back(base: str) -> None:
             registry.remove(force=True)
 
         def serving() -> str:
-            return requests.get(origin, headers={"Host": site.forms.address}, timeout=10, verify=False).text  # noqa: S501
+            return requests.get(site.forms.origin, headers={"Host": site.forms.address}, timeout=10, verify=False).text  # noqa: S501
 
         assert serving() == "two"
         assert clean_up(site, {site.images["one"]}) == ["leaky"]

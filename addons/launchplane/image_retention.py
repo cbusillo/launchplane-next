@@ -110,12 +110,13 @@ def remove_old_images(registry: Registry, stopped: Event) -> None:
     if environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1":
         return
     with registry.cursor() as cursor:
-        found = {image_repository(product) for product in products(api.Environment(cursor, SUPERUSER_ID, {}))}
+        managed = products(api.Environment(cursor, SUPERUSER_ID, {}))
+        repositories = {name for product in managed if (name := image_repository(product)) is not None}
     for target in discover_hosts(registry, set(), set()):
         if stopped.is_set():
             return
         try:
-            if removed := remove_from(target, registry, {name for name in found if name}, stopped):
+            if removed := remove_from(target, registry, repositories, stopped):
                 _logger.info("Removed %s images nothing needs from %s.", removed, target.name)
         except ContainerHostError, DockerException, OperationalError, OSError:
             _logger.warning("Could not look for old images on %s. The worker will retry.", target.name)

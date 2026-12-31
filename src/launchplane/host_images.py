@@ -69,16 +69,16 @@ class HostImages:
         return [name for name in names if name.partition("@")[0] in repositories]
 
     def remove(self, image: str, is_needed: Callable[[], bool]) -> bool:
+        removed = False
         with attempting(f"Removing image {image}", self.address), suppress(ImageNotFound):
             found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
             if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
                 return False
             with self.turn:
-                if is_needed():
-                    return False
-                self.client.images.remove(image)
-            return True
-        return False
+                if not is_needed():
+                    self.client.images.remove(image)
+                    removed = True
+        return removed
 
     def ensure(self, image: str, *, published: bool = False) -> None:
         if self.has_image(image):

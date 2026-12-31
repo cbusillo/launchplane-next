@@ -90,7 +90,8 @@ def test_a_move_never_counts_on_an_image_that_is_being_removed() -> None:
 
     def find(_image: str) -> MagicMock:
         if not present.is_set():
-            raise ImageNotFound("gone")
+            missing = "gone"
+            raise ImageNotFound(missing)
         return MagicMock()
 
     answers: list[bool] = []

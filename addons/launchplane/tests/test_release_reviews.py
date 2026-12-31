@@ -7091,7 +7091,8 @@ class TestReleaseReviews(HttpCase):
 
         def remove(build: str, is_needed: Callable[[], bool]) -> bool:
             if build == failing:
-                raise ContainerHostRefused("Docker keeps it.")
+                reason = "Docker keeps it."
+                raise ContainerHostRefused(reason)
             said[build] = is_needed()
             return not said[build]
 
