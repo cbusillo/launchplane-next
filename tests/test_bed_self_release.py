@@ -150,6 +150,7 @@ def test_an_update_brings_its_own_proxy_or_keeps_the_one_that_works(name: str, d
         release(name)
         ends_by_itself()
         if drill:
+            wait_for(lambda: on_control(f"systemctl show -P SubState {unit}").strip() in ("exited", "failed"), 60)
             assert on_control(f"systemctl show -P Result {unit}").strip() == "success"
     finally:
         on_control(f"systemctl stop {unit} 2>/dev/null || true")

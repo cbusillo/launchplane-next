@@ -10,6 +10,7 @@ from functools import partial
 from os import EX_TEMPFAIL
 from pathlib import Path
 from socket import gethostname
+from time import sleep
 from typing import Final
 
 import docker
@@ -17,7 +18,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
 from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSION, ContainerHost
-from launchplane.control_barrier import BarrierUnproven, ControlDoor, loopback_port, loopback_proxy, nginx_door
+from launchplane.control_barrier import BarrierBusy, BarrierUnproven, ControlDoor, loopback_port, loopback_proxy, nginx_door
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlBackupState, ControlResult
 from launchplane.control_release import PRODUCT, TESTING_COPIES, save_control_file
@@ -400,6 +401,22 @@ def read_own_answers(proxy: TraefikProxy) -> Answers:
     return Answers(seen.loaded, good, names - good)
 
 
+# The door opens next, so one proxy must stand alone and serve Launchplane by now. Until it does, the release keeps Back
+# soon up and asks again. Nothing else is stopped for it.
+def await_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
+    reason = "The proxy does not serve the control site yet after its update."
+    try:
+        settle(host)
+        proxy.start()
+        for _ in range(20):
+            if not read_own_answers(proxy).bad:
+                return
+            sleep(0.5)
+    except (ContainerHostError, ProxyError) as error:
+        raise BarrierBusy(reason) from error
+    raise BarrierBusy(reason)
+
+
 # The running build brings its own proxy, so each one arrives with the update after the build that made it. One that did
 # not work is not tried again until there is another. The release goes on either way, but never past a half-finished swap.
 def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
@@ -414,11 +431,10 @@ def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
             replace_proxy(host, before, partial(read_own_answers, proxy))
     except SwapFailed as failure:
         sys.stderr.write(f"The proxy update went back: {cleaned(str(failure), host.secrets_seen())}\n")
-        proxy.start()
+        await_own_proxy(host, proxy)
     except (ContainerHostError, ProxyError) as error:
         sys.stderr.write(f"The proxy could not be updated this time: {cleaned(str(error), host.secrets_seen())}\n")
-        settle(host)
-        proxy.start()
+        await_own_proxy(host, proxy)
 
 
 # Before the first attempt the site is open, so a slow download keeps nobody waiting. Without the image the old proxy stays.

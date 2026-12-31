@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from io import StringIO
 from os import EX_TEMPFAIL
@@ -11,6 +12,7 @@ from requests import Timeout
 
 from launchplane import control_entry
 from launchplane.act import Cancelled, Lanes, NeedsOperator, RefreshWaiting, Stopped, Waiting
+from launchplane.control_barrier import BarrierBusy
 from launchplane.control_entry import Publication, check_publication
 from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
@@ -384,18 +386,23 @@ def test_the_own_proxy_is_replaced_only_when_it_can_be_judged(monkeypatch: pytes
 
 
 @pytest.mark.parametrize("problem", [SwapFailed("no answer"), ContainerHostError("away"), ProxyError("no routes")])
-def test_a_failed_proxy_update_never_stops_the_release(monkeypatch: pytest.MonkeyPatch, problem: Exception) -> None:
+@pytest.mark.parametrize("serves", [True, False])
+def test_after_a_failed_proxy_update_the_release_goes_on_only_once_the_old_proxy_serves(
+    monkeypatch: pytest.MonkeyPatch, problem: Exception, *, serves: bool
+) -> None:
     host = Mock()
     host.secrets_seen.return_value = frozenset()
-    settled = Mock()
-    monkeypatch.setattr(control_entry, "settle", settled)
-    monkeypatch.setattr(control_entry, "is_current", Mock(side_effect=problem))
-    monkeypatch.setattr(control_entry, "wanted_proxy", Mock(return_value=PROXY))
-    proxy = Mock()
-    control_entry.update_own_proxy(host, proxy)
-    # The door opens next, so the proxy must stand alone and answer by now.
-    proxy.start.assert_called_once_with()
-    assert settled.called == (not isinstance(problem, SwapFailed))
+    answers = Mock(return_value=Answers({}, frozenset(), frozenset([] if serves else ["site"])))
+    for name, value in {
+        "is_current": Mock(side_effect=problem),
+        "wanted_proxy": Mock(return_value=PROXY),
+        "settle": Mock(),
+        "sleep": Mock(),
+        "read_own_answers": answers,
+    }.items():
+        monkeypatch.setattr(control_entry, name, value)
+    with nullcontext() if serves else pytest.raises(BarrierBusy):
+        control_entry.update_own_proxy(host, Mock())
 
 
 @pytest.mark.parametrize("went_back", [True, False])

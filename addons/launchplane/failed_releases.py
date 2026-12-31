@@ -29,10 +29,7 @@ EARLIER = "The earlier version is still running."
 LATER = "Another version has gone live since."
 JOBS_OFF = "The new version is running, but its scheduled jobs are off."
 UNKNOWN = "Launchplane can't tell which version is running."
-OWN_PROXY = (
-    "Launchplane is updated and working, but its new proxy didn't work, so the old one is back. "
-    "It stays until there is another. Needs an agent."
-)
+OWN_PROXY = "Launchplane's update worked, but the new proxy it brought didn't, so the old one came back. Needs an agent."
 OWN_UPDATE = "Launchplane is updated and working, but the update couldn't finish. Needs an agent."
 
 _logger = logging.getLogger(__name__)
@@ -72,7 +69,7 @@ def unfinished_own_update(env: api.Environment) -> MoveRequest:
 
 # The update itself worked, so only its answer knows that the proxy went back.
 def own_proxy_went_back(env: api.Environment) -> MoveRequest:
-    recent = records(env, MoveRequest).search(
+    done = records(env, MoveRequest).search(
         [
             ("product_id.name", "=", CONTROL_PRODUCT),
             ("lane", "=", "production"),
@@ -81,9 +78,8 @@ def own_proxy_went_back(env: api.Environment) -> MoveRequest:
             ("failure_notified", "=", False),
         ],
         order="id desc",
-        limit=20,
     )
-    return recent.filtered(lambda row: PROXY_WENT_BACK in (row["saved_answer"] or {}))[:1]
+    return done.filtered(lambda row: PROXY_WENT_BACK in (row["saved_answer"] or {}))[:1]
 
 
 def stopped_at(row: MoveRequest) -> datetime:
