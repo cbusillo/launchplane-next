@@ -21,7 +21,7 @@ const SHOWN = {
 
 class SeatQuestions {
     constructor(orm, seat) {
-        Object.assign(this, { orm, seat, state: proxy({ rows: [] }) });
+        Object.assign(this, { orm, seat, loads: 0, state: proxy({ rows: [] }) });
     }
 
     get waiting() {
@@ -32,8 +32,11 @@ class SeatQuestions {
     async load({ fresh = false } = {}) {
         const kept = fresh ? [] : this.state.rows.map((row) => row.id);
         const domain = [["create_uid", "=", this.seat], "|", ["waiting_on", "=", "you"], ["id", "in", kept]];
+        const load = ++this.loads;
         const found = await this.orm.webSearchRead("launchplane.question", domain, { specification: SHOWN, order: "id" });
-        this.state.rows = found.records;
+        if (load === this.loads) {
+            this.state.rows = found.records;
+        }
     }
 
     recordOf(row) {

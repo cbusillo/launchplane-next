@@ -513,7 +513,9 @@ class Question(models.Model):
         # Messages on a question change only here, as the sender, once the checks above pass.
         post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         # noinspection PyUnnecessaryCast
-        return cast(models.BaseModel, post(**kwargs))
+        message = cast(models.BaseModel, post(**kwargs))
+        self._refresh_the_chat()
+        return message
 
     def _keep_words(self, message: models.BaseModel, text: str) -> None:
         said: datetime = message["date"]
