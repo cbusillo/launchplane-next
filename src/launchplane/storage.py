@@ -14,7 +14,7 @@ import docker
 import requests
 from docker.errors import NotFound
 from docker.models.containers import Container
-from docker.types import Mount
+from docker.types import LogConfig, Mount
 from pydantic import TypeAdapter, ValidationError
 
 from launchplane.archive_files import ArchiveFiles
@@ -49,6 +49,8 @@ INVENTORY_FOLDERS_PER_READ: Final = 64
 FOLDER_READS: Final = TypeAdapter(list[FolderRead])
 SHARED_FILES: Final = TypeAdapter(dict[str, list[str]])
 ODOO_COPY_VOLUME_COUNT: Final = 2
+# A helper answers through its log. A size limit set on the host would drop the start of a long answer.
+WHOLE_ANSWER: Final = LogConfig(type=LogConfig.types.JSON, config={"max-size": "-1"})
 
 
 @contextmanager
@@ -69,6 +71,7 @@ def storage_helper(
         command,
         labels=labels,
         network_mode="none",
+        log_config=WHOLE_ANSWER,
         read_only=True,
         cap_drop=["ALL"],
         cap_add=["DAC_OVERRIDE"] if reading else ["CHOWN", "FOWNER", "DAC_OVERRIDE", "FSETID", "SETFCAP"],
@@ -130,7 +133,7 @@ def receive_on(
         if not helper.put_archive(str(folder), archive.stream()):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not confirm extraction of the checked data set."
             raise ContainerHostRefused(reason)
-        restored = RestoredFiles(files=archive.contents, unused=archive.unused)
+        restored = RestoredFiles(files=archive.contents, placed=archive.placed)
         manifest = tar_of("restore-files.json", json.dumps(restored).encode(), mode=0o600)
         if not helper.put_archive(str(folder), manifest):  # pyright: ignore[reportUnknownMemberType]
             reason = "Docker did not receive the file list for the restored data set."

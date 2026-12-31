@@ -33,7 +33,7 @@ class MergeReceipt(TypedDict):
 
 class RestoredFiles(TypedDict):
     files: dict[str, tuple[str, str]]
-    unused: list[str]
+    placed: dict[str, str]
 
 
 class CopyError(RuntimeError):
@@ -564,8 +564,11 @@ def check_file_copy(source: Path, destination: Path) -> None:
 def check_restored_files(folder: Path) -> None:
     manifest = folder / "restore-files.json"
     restored: RestoredFiles = json.loads(manifest.read_text())
-    for name in restored["unused"]:
-        (folder / "plain" / name).unlink()
+    for name, saved in restored["placed"].items():
+        path = folder / "plain" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.link(folder / "shared" / saved, path)
+    remove(folder / "shared")
     check_file_contents(folder / "plain", ((name, (kind, value)) for name, (kind, value) in restored["files"].items()))
     manifest.unlink()
 
@@ -592,13 +595,13 @@ def share_folder(saved: Path, target: Path) -> list[tuple[str, Path]]:
 def share_saved_files(source: Path, folder: Path, owner: str) -> dict[str, list[str]]:
     require_owner(source, owner)
     require_owner(folder, owner)
-    saved, plain = source / "preview" / "plain", folder / "incoming" / "plain"
+    saved, staged = source / "preview" / "plain", folder / "incoming" / "shared"
     folders = sorted((saved / "files" / "filestore").glob("*/[0-9a-f][0-9a-f]"))
     shared: dict[str, list[str]] = {}
     with ThreadPoolExecutor(SHARING_AT_ONCE) as copies:
-        for found in copies.map(share_folder, folders, [plain / each.relative_to(saved) for each in folders]):
+        for found in copies.map(share_folder, folders, [staged / each.relative_to(saved) for each in folders]):
             for access, path in found:
-                shared.setdefault(access, []).append(str(path.relative_to(plain)))
+                shared.setdefault(access, []).append(str(path.relative_to(staged)))
     return shared
 
 

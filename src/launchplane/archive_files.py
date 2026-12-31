@@ -32,10 +32,7 @@ class ArchiveFiles(io.RawIOBase):
         self.skipped_to = 0
         self.shared = shared or {}
         self.contents: dict[str, tuple[str, str]] = {}
-
-    @property
-    def unused(self) -> list[str]:
-        return [name for name in self.shared if name not in self.contents]
+        self.placed: dict[str, str] = {}
 
     def readable(self) -> bool:
         return True
@@ -77,37 +74,47 @@ class ArchiveFiles(io.RawIOBase):
         access = f"{member.uid}:{member.gid}:{stat.S_IMODE(member.mode):o}"
         return member.size <= LARGEST_SHARED and self.shared.get(name) == access
 
-    def compare_shared(self, name: str, content: bytes, end: int) -> None:
-        self.contents[name] = ("file", hashlib.sha256(content).hexdigest())
-        if hashlib.sha1(content, usedforsecurity=False).hexdigest() == PurePosixPath(name).name:
-            self.skipped_to = end
-
     def read_member(self, archive: tarfile.TarFile, member: tarfile.TarInfo) -> Iterator[bytes]:
         path = PurePosixPath(member.name)
         in_data_set = path.is_relative_to(DATA_SET) and path != DATA_SET
-        name = str(path.relative_to(DATA_SET)) if in_data_set else ""
+        name = str(path.relative_to(DATA_SET)) if in_data_set else None
         if member.isfile():
-            content = archive.extractfile(member)
-            if content is None:
-                reason = "The source archive did not provide a file's contents."
-                raise GuestArchiveDamaged(reason)
-            with content:
-                if self.is_shared(name, member):
-                    self.compare_shared(name, content.read(), archive.offset)
-                    return
-                digest = hashlib.sha256()
-                while block := content.read(BLOCK_SIZE):
-                    if in_data_set:
-                        digest.update(block)
-                    yield from self.forward(archive.offset)
-            if in_data_set:
-                self.contents[name] = ("file", digest.hexdigest())
-        elif in_data_set and member.issym():
+            yield from self.read_file(archive, member, name)
+        elif name is not None and member.issym():
             self.contents[name] = ("link", member.linkname)
-        elif in_data_set and member.islnk():
-            target = PurePosixPath(member.linkname)
-            linked = self.contents.get(str(target.relative_to(DATA_SET))) if target.is_relative_to(DATA_SET) else None
-            if linked is None:
-                reason = "The copy could not check a hard link to a file outside the restored data set or missing from the archive."
-                raise ContainerHostRefused(reason)
-            self.contents[name] = linked
+        elif name is not None and member.islnk():
+            self.read_hard_link(name, PurePosixPath(member.linkname), archive.offset)
+
+    def read_file(self, archive: tarfile.TarFile, member: tarfile.TarInfo, name: str | None) -> Iterator[bytes]:
+        content = archive.extractfile(member)
+        if content is None:
+            reason = "The source archive did not provide a file's contents."
+            raise GuestArchiveDamaged(reason)
+        with content:
+            if name is not None and self.is_shared(name, member):
+                self.compare_shared(name, content.read(), archive.offset)
+                return
+            digest = hashlib.sha256()
+            while block := content.read(BLOCK_SIZE):
+                if name is not None:
+                    digest.update(block)
+                yield from self.forward(archive.offset)
+        if name is not None:
+            self.contents[name] = ("file", digest.hexdigest())
+
+    def compare_shared(self, name: str, content: bytes, end: int) -> None:
+        self.contents[name] = ("file", hashlib.sha256(content).hexdigest())
+        if hashlib.sha1(content, usedforsecurity=False).hexdigest() == PurePosixPath(name).name:
+            self.placed[name] = name
+            self.skipped_to = end
+
+    def read_hard_link(self, name: str, path: PurePosixPath, end: int) -> None:
+        target = str(path.relative_to(DATA_SET)) if path.is_relative_to(DATA_SET) else ""
+        linked = self.contents.get(target)
+        if linked is None:
+            reason = "The copy could not check a hard link to a file outside the restored data set or missing from the archive."
+            raise ContainerHostRefused(reason)
+        self.contents[name] = linked
+        if saved := self.placed.get(target):
+            self.placed[name] = saved
+            self.skipped_to = end

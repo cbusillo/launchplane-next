@@ -398,12 +398,38 @@ def test_a_shared_file_changed_before_the_restore_finishes_stops_it(
 ) -> None:
     live, _ = live_and_saved
     changed = store_file(live, b"unchanged " * 60_000)
-    incoming = Path(copy_storage.root) / "target" / "incoming" / "plain"
-    executor = receiving(copy_storage, monkeypatch, lambda _: break_copy(incoming / changed, fault))
+    staged = Path(copy_storage.root) / "target" / "incoming" / "shared"
+    executor = receiving(copy_storage, monkeypatch, lambda _: break_copy(staged / changed, fault))
     executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
     shared = executor.share_saved_files("serving", "target", "shop/testing")
-    with pytest.raises(ContainerHostRefused, match="missing or has different bytes"):
+    with pytest.raises((ContainerHostRefused, FileNotFoundError)):
         executor.restore(PRODUCTION, "testing", "target", iter([archive_of(live)]), shared)
+    assert not (Path(executor.root) / "target" / "plain").exists()
+
+
+def test_saved_files_never_stand_in_for_files_the_backup_lost(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path]
+) -> None:
+    live, _ = live_and_saved
+    shutil.rmtree(live / "files")
+    executor = receiving(copy_storage, monkeypatch, lambda _: None)
+    executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    shared = executor.share_saved_files("serving", "target", "shop/testing")
+    with pytest.raises(overlay_copy.CopyError, match="database and file directories"):
+        executor.restore(PRODUCTION, "testing", "target", iter([archive_of(live)]), shared)
+
+
+def test_a_hard_link_to_a_shared_file_is_restored(
+    copy_storage: lane_storage.Storage, monkeypatch: pytest.MonkeyPatch, live_and_saved: tuple[Path, Path]
+) -> None:
+    live, _ = live_and_saved
+    linked = live / "files" / "zz-linked"
+    linked.hardlink_to(live / store_file(live, b"unchanged " * 60_000))
+    executor = receiving(copy_storage, monkeypatch, lambda _: None)
+    executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
+    shared = executor.share_saved_files("serving", "target", "shop/testing")
+    executor.restore(PRODUCTION, "testing", "target", iter([archive_of(live)]), shared)
+    assert (Path(executor.root) / "target" / "plain" / "files" / "zz-linked").read_bytes() == linked.read_bytes()
 
 
 def test_a_saved_copy_that_cannot_be_used_never_stops_the_refresh() -> None:
