@@ -378,7 +378,8 @@ def test_a_refresh_cut_off_halfway_can_be_started_again(
 
     def cut_off() -> Generator[bytes]:
         yield archive[: len(archive) // 2]
-        raise ConnectionError("The backup server went away.")
+        reason = "The backup server went away."
+        raise ConnectionError(reason)
 
     executor.prepare_restore(PRODUCTION, "testing", "target", GENERATION)
     with pytest.raises(ContainerHostError, match="went away"):

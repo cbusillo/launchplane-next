@@ -15,7 +15,7 @@ from uuid import uuid4
 import requests
 
 from launchplane import odoo
-from launchplane.backup import BackupFacts, Snapshot
+from launchplane.backup import BackupFacts
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.guest_backup import RELEASE_NOTES, GuestArchiveDamaged, GuestBackup
@@ -164,24 +164,24 @@ test -f /files/sessions/unexpected || {{
     )
 
 
-def receive(
-    host: ContainerHost, guest: GuestBackup, facts: BackupFacts, name: str, payload: bytes, *, sharing: str | None = None
-) -> Snapshot:
-    row = archive_of(guest, facts)
-    with patch.object(guest, "ask", return_value=[row]):
+def refresh_of(guest: GuestBackup, facts: BackupFacts) -> RestoreDataSet:
+    with patch.object(guest, "ask", return_value=[archive_of(guest, facts)]):
         [checked] = guest.restorable_archives(1)
+    generation = new_generation()
+    return RestoreDataSet(checked, facts.product, "testing", f"refresh-{generation}-1", generation, scrub_odoo_files=True)
+
+
+def receive(host: ContainerHost, guest: GuestBackup, action: RestoreDataSet, payload: bytes, sharing: str | None = None) -> None:
     response = requests.Response()
     response.status_code = 200
     response.headers["Content-Type"] = "application/octet-stream"
     response.raw = BytesIO(payload)
-    generation = name.removeprefix("refresh-").removesuffix("-1")
-    action = RestoreDataSet(checked, facts.product, "testing", name, generation, scrub_odoo_files=True)
+    listed = [archive_of(guest, action.snapshot.facts) | {"ctime": int(action.snapshot.created.timestamp())}]
     with (
-        patch.object(guest, "ask", side_effect=[[row], [{"text": "root.mpxar.didx", "leaf": 0}]]),
+        patch.object(guest, "ask", side_effect=[listed, [{"text": "root.mpxar.didx", "leaf": 0}]]),
         patch.object(guest.session, "get", return_value=response),
     ):
         host.restore_data_set(action, guest, sharing=sharing)
-    return checked
 
 
 def stored_names(host: ContainerHost, name: str) -> list[str]:
@@ -190,31 +190,30 @@ def stored_names(host: ContainerHost, name: str) -> list[str]:
 
 def refresh_again(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, serving: str) -> None:
     host.lane_storage().save_preview(facts.model_copy(update={"lane": "testing", "data_set": serving}))
-    generation = new_generation()
-    name = f"refresh-{generation}-1"
+    action = refresh_of(guest, facts)
     payload = archive_payload(KEPT, NEW)
+    restored = True
     try:
         try:
-            receive(host, guest, facts, name, payload[: len(payload) // 2], sharing=serving)
+            receive(host, guest, action, payload[: len(payload) // 2], serving)
         except GuestArchiveDamaged:
-            assert host.lane_storage().restored_snapshot(name) is None
-        else:
-            raise AssertionError("A backup that stopped half way was restored.")
-        receive(host, guest, facts, name, payload, sharing=serving)
-        assert stored_names(host, name) == sorted(map(stored, (KEPT, NEW)))
+            restored = host.lane_storage().restored_snapshot(action.data_set) is not None
+        assert not restored, "A backup that stopped half way was restored."
+        receive(host, guest, action, payload, serving)
+        assert stored_names(host, action.data_set) == sorted(map(stored, (KEPT, NEW)))
     finally:
-        host.discard_restores(facts.product, "testing", generation)
+        host.discard_restores(facts.product, "testing", action.generation)
 
 
 def restore(host: ContainerHost, guest: GuestBackup, facts: BackupFacts) -> None:
-    generation = new_generation()
-    name = f"refresh-{generation}-1"
+    action = refresh_of(guest, facts)
+    generation, name = action.generation, action.data_set
     try:
-        checked = receive(host, guest, facts, name, archive_payload(KEPT, GONE))
+        receive(host, guest, action, archive_payload(KEPT, GONE))
         [pair] = [pair for pair in host.read_for_move((facts.product, "testing")).data_sets if pair.data_set == name]
         assert pair.storage_ready and pair.testing_copy, pair
         assert len(pair.networks) == 1 and pair.networks[0].is_quiet
-        assert host.lane_storage().restored_snapshot(name) == checked
+        assert host.lane_storage().restored_snapshot(name) == action.snapshot
         assert_pair(host, name, ORIGINAL)
         assert in_pair(host, name, "test ! -e /files/sessions") == b""
         interrupt_neutralization(host, name)

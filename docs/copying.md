@@ -56,7 +56,7 @@ Launchplane selects the newest PBS archive of the serving production build and d
 
 Testing and its previews share one base. A refresh of an Odoo site first makes a copy-on-write copy of the files the serving Testing saved for previews, and keeps those whose bytes still match their names. It then reads the whole backup, compares each of those files with it and writes only the files that are new or different. A file production no longer has is removed. The first refresh on a server has nothing to share and writes everything. Testing serves its own data until the switch, and a refresh that stops part way can be asked for again.
 
-The time is mostly the reading of the backup, so it depends on the link to the backup server and not on how much changed. Files share disk space only where the server's storage allows it, as ZFS on prox-main does. Elsewhere the copy is a full one.
+The time is mostly the reading of the backup, so it depends on the link to the backup server and not on how much changed. Files share disk space only where the server's storage allows it, as ZFS on prox-main does. On other storage the copy is a full one.
 
 ZFS counts each copy in full against a dataset's quota, although shared files take no extra space on the disk. Give a Testing server's data a quota with room for every copy at its full size: the serving Testing and its saved base, the same two again during a refresh, and one for each preview. Or set no quota. A quota that is too small also stops new previews, which need 15% of the disk free.
 
