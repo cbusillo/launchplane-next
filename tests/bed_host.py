@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 import requests
 from pydantic import BaseModel
 
-from launchplane.guest_backup import GuestBackup
+from launchplane.guest_backup import GuestBackup, GuestTask
 from launchplane.storage import DATA
 from tests.backup_fixture import ALLOCATION
 from tests.bed_dns import write_guest_wrapper
@@ -92,8 +92,18 @@ class Pool:
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"Proxmox did not finish {task.type} for CT {task.id} in time.")
                 time.sleep(0.3)
-            if task.exitstatus != "OK":
+            if task.exitstatus != "OK" and not self.runs_after_all(task):
                 raise RuntimeError(f"Proxmox could not finish {task.type} for CT {task.id}: {task.exitstatus}")
+
+    # Proxmox can lose track of a server it just started, and then reports a failed start while the server runs.
+    def runs_after_all(self, task: GuestTask) -> bool:
+        if task.type != "vzstart" or not str(task.exitstatus).startswith("unable to get PID for CT"):
+            return False
+        time.sleep(3)
+        runs = self.ask("GET", f"{self.node}/lxc/{task.id}/status/current")["status"] == "running"
+        if runs:
+            sys.stderr.write(f"Proxmox reported a failed start for CT {task.id}, but it runs: {task.exitstatus} Check the host.\n")
+        return runs
 
     def log(self, job: str) -> list[str]:
         return [line["t"] for line in self.ask("GET", f"{self.node}/tasks/{job}/log", limit=500)]

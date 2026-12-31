@@ -4,6 +4,9 @@
         <field name="model">res.partner</field>
         <field name="inherit_id" ref="base.view_partner_form"/>
         <field name="arch" type="xml">
+            <xpath expr="//sheet/group//field[@name='function']" position="after">
+                <field name="launchplane_nicknames" placeholder="e.g. Sam, Sammy"/>
+            </xpath>
             <xpath expr="//page[@name='internal_notes']" position="after">
                 <page name="launchplane_release_hours" string="Release hours" groups="base.group_system">
                     <group>

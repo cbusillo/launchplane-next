@@ -41,7 +41,7 @@ from .release_reviews import (
 )
 from .reports import Product, release_hold_revision
 from .requests import MoveRequest, RequestKey, records
-from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock
+from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock, standing_yes
 from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
 from .store import RequestStore, lock_lane, lock_request_key, lock_requests, try_lane_turn
 
@@ -107,6 +107,10 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int, h
         review = publish_review(env, product, reading, reason, hotfix_actor=actor)
         row = admit_accepted(store, review, proof, actor, hold_revision=hold_revision, closed_handover=bool(source))
         if source:
+            tried = records(env, MoveRequest).search(
+                [("product_id", "=", product.id), ("generation", "=", reading.closed_generation)], limit=1
+            )
+            review["first_review_id"] = standing_yes(tried)
             row.release_original = source
             closed: MoveRequest = review["baseline_id"]
             if closed.stands == Stands.REPLACED:

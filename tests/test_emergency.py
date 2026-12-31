@@ -76,6 +76,17 @@ def test_merge_records_that_cannot_be_read_count_as_half_merged(tmp_path: Path, 
     assert emergency.may_be_half_merged(tmp_path)
 
 
+def test_a_release_that_docker_is_already_removing_does_not_stop_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = [emergency.EmergencyError("removal of container driver is already in progress"), ""]
+    docker = Mock(side_effect=answers)
+    monkeypatch.setattr(emergency, "run", Mock())
+    monkeypatch.setattr(emergency, "containers", Mock(return_value=[{"Id": "driver"}]))
+    monkeypatch.setattr(emergency, "docker", docker)
+    monkeypatch.setattr(emergency.time, "sleep", Mock())
+    emergency.stop_release()
+    assert docker.call_count == len(answers)
+
+
 def test_only_a_build_that_passed_the_full_suite_is_named_however_long_ago(tmp_path: Path) -> None:
     git(tmp_path, "init", "-b", "main")
     (tmp_path / "tests").mkdir()

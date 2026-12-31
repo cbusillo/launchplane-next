@@ -1214,6 +1214,19 @@ def review_note(review: MergeReceipt) -> str | None:
         return None
 
 
+# The first page the change's notes link to. A look still opens the front page when GitHub can't say.
+def page_to_look_at(product: Product, number: int) -> str:
+    try:
+        source = RequestStore.description(product).publishing_source
+        if source is None:
+            return "/"
+        with review_host(source.repository) as host:
+            note = client_note(host.change(number).body, keep_links=True)
+    except GitHostError, ProductError:
+        return "/"
+    return next(filter(None, (change.path for change in read_changes(note))), "/")
+
+
 def first_line(note: str) -> str:
     return without_form_words(note.strip()).partition("\n")[0].strip()
 
@@ -1227,7 +1240,7 @@ def read_title(host: MergeHost, change: Change) -> str:
 
 
 def note_title(note: str | None) -> str:
-    return read_change(first_line(note or "")).text
+    return read_change(LIST_MARKER.sub("", first_line(note or ""))).text
 
 
 def change_label(review: MergeReceipt) -> str:

@@ -1,4 +1,5 @@
 import { Component, onWillDestroy, proxy, t, useProps } from "@odoo/owl";
+import { isMobileOS } from "@web/core/browser/feature_detection";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
@@ -10,6 +11,13 @@ const SETTLE_TIME = 1_500;
 // The answer and the box are two placements of this widget; they share one state per form.
 const shared = new WeakMap();
 
+const SMALLEST_TABLET = 700;
+
+// Odoo counts a tablet as a phone, and a narrow window says nothing about the device.
+function isPhone() {
+    return isMobileOS() && Math.min(screen.width, screen.height) < SMALLEST_TABLET;
+}
+
 // Holds the answer and the box to write back. A native form cannot keep "Change answer" open
 // without storing a status, and it saves the record before a button runs, which the Director cannot do.
 export class AnswerBox extends Component {
@@ -18,7 +26,6 @@ export class AnswerBox extends Component {
 
     setup() {
         this.orm = useService("orm");
-        this.ui = useService("ui");
         const model = this.props.record.model;
         shared.set(model, shared.get(model) || proxy({ drafts: {}, changing: {}, newest: {}, busy: false, settling: false }));
         this.state = shared.get(model);
@@ -123,6 +130,7 @@ export class AnswerBox extends Component {
         const context = {
             current_id: this.data.current_id?.id || false,
             reading_id: this.data.reading_id?.id || false,
+            older_id: this.data.older_id?.id || false,
             changing: this.changing,
         };
         return this.run(method, { ...kwargs, context });
@@ -137,14 +145,14 @@ export class AnswerBox extends Component {
         await this.run("action_write_back", { text: sent }, () => (this.state.drafts[resId] = left()));
     }
 
-    // On a computer Enter sends and Shift+Enter or Alt+Enter starts a line; on a phone return starts a line.
+    // On a computer or tablet Enter sends and Shift+Enter or Alt+Enter starts a line; on a phone return starts a line.
     onKeydown(ev) {
         if (ev.key !== "Enter") {
             return;
         }
         ev.stopPropagation();
         const command = (ev.metaKey || ev.ctrlKey) && !ev.altKey;
-        if (ev.isComposing || ev.keyCode === 229 || (!command && (ev.shiftKey || ev.altKey || this.ui.isSmall))) {
+        if (ev.isComposing || ev.keyCode === 229 || (!command && (ev.shiftKey || ev.altKey || isPhone()))) {
             return;
         }
         ev.preventDefault();

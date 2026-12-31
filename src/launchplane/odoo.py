@@ -5,7 +5,7 @@ from typing import Final, Self
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import DataSetUse, LaneBuild, Run
+from launchplane.instance import TEST_KEY, DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
 from launchplane.test_settings import (
     CREDENTIAL,
@@ -51,6 +51,27 @@ SETTINGS: Final = {
     "ODOO_LIST_DB": "False",
     "ODOO_MAX_CRON_THREADS": "0",
 }
+# A sign-in callback carries its tokens in the address, and Odoo adds the start of a key or session. Of each request the
+# web writes only what the slow-site check reads. Every other line keeps Odoo's own layout.
+REQUEST_LINE: Final = (
+    '%(asctime)s %(process)d %(levelname)s %(dbname)s %(name)s: - "- HTTP/?" %(http_response_status)s %(http_response_body)s'
+    " %(query_count)s %(query_time).3f %(remaining_time).3f %(cursor_mode)s"
+)
+LOG_LAYOUT: Final = json.dumps(
+    {
+        "version": 1,
+        "keep_odoo_default": True,
+        "formatters": {"request": {"format": REQUEST_LINE}},
+        "handlers": {"request": {"class": "logging.StreamHandler", "formatter": "request"}},
+        "loggers": {"odoo.http.server": {"handlers": ["request"], "propagate": False}},
+    }
+)
+# Odoo refuses to start when the layout it is told to read is missing. So each start writes it, and starts without it when
+# that fails.
+START: Final = (
+    f"if printf %s {shlex.quote(LOG_LAYOUT)} > /tmp/launchplane-log.json; "
+    'then export ODOO_LOG_CONFIG=/tmp/launchplane-log.json; fi; exec "$0" "$@"'
+)
 # How long an update may take. Its lane shows the back soon page for that long.
 UPDATE_DEADLINE_SECONDS: Final = 600
 READ_ADDON_SCOPE: Final = r"""import json
@@ -297,10 +318,17 @@ def approved_fields(declarations):
     return approved
 
 
+# People sign in to a copy with their own password and second factor. Each is let through only as Odoo stores it.
+peoples_sign_in = {
+    ("res_users", "password"): r"^[$]pbkdf2-sha512[$][0-9]+[$][A-Za-z0-9./]+[$][A-Za-z0-9./]+$",
+    ("res_users", "totp_secret"): r"^[A-Z2-7]+=*$",
+}
+
+
 def check_model_credentials(credential, declarations=None, *, restored=True, parameter_problem=False):
     blocked = {"ir.config_parameter"} if parameter_problem else set()
     approved = approved_fields(declarations or {})
-    if env["res.users.apikeys"].sudo().search_count([], limit=1):
+    if env["res.users.apikeys"].sudo().search_count([("scope", "!=", TEST_KEY)], limit=1):
         blocked.add("res.users.apikeys")
     mapped = stored_model_columns()
     model_names = {}
@@ -333,6 +361,8 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             tests.setdefault(table, []).append(SQL(
                 "access_token IS DISTINCT FROM coalesce(partner_id::text, substring(access_token from '^[0-9a-f]{32}$'))"
             ))
+        elif pair in peoples_sign_in:
+            tests.setdefault(table, []).append(SQL("(%s <> '' AND %s !~ %s)", column, column, peoples_sign_in[pair]))
         elif pair not in approved and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
@@ -348,7 +378,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
     if blocked:
         models = ", ".join(sorted(blocked))
         raise SystemExit(f"A credential field or unclassified column is still populated in {models} on the testing copy.")
-"""
+""".replace("TEST_KEY", repr(TEST_KEY))
 
 DATABASE_SCAN: Final = r"""
 import sys
@@ -500,15 +530,14 @@ if "website.visitor" in env:
 
 # Only credentials and transient delivery data are disposable on an existing testing copy.
 CLEAR_TEST_ACCESS: Final = """\
-env["res.users.apikeys"].sudo().search([])._remove()
+env["res.users.apikeys"].sudo().search([("scope", "!=", TEST_KEY)])._remove()
 if "auth.passkey.key" in env:
     env["auth.passkey.key"].sudo().search([]).unlink()
 if "mail.push.device" in env:
     env["mail.push.device"].sudo().search([]).unlink()
     parameters.search([("key", "in", ["mail.web_push_vapid_private_key", "mail.web_push_vapid_public_key"])]).unlink()
 env.cr.flush()
-env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
-for name in ("totp_secret", "oauth_access_token", "authentik_session_key"):
+for name in ("oauth_access_token", "authentik_session_key"):
     if ("res_users", name) in columns:
         column = SQL.identifier(name)
         env.cr.execute(SQL("UPDATE res_users SET %s = NULL WHERE %s IS NOT NULL", column, column))
@@ -527,7 +556,7 @@ if ("bus_bus", "message") in columns:
 if ("mail_guest", "access_token") in columns:
     env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
 env.cr.commit()
-"""
+""".replace("TEST_KEY", repr(TEST_KEY))
 
 APPLY_TEST_SETTINGS: Final = """\
 parameters = env["ir.config_parameter"].sudo()
@@ -951,7 +980,8 @@ ODOO
 
     @property
     def run(self) -> Run:
-        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}, USER, FILES_PATH)
+        environment = SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}
+        return Run(("sh", "-c", START, SERVER), environment, USER, FILES_PATH)
 
     @property
     def addon_paths(self) -> str:
@@ -978,6 +1008,10 @@ ODOO
     def without_anonymization(self) -> Self:
         return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}})})
 
+    # What a product declares is about the columns of its newest build, which an earlier build may not have or may still use.
+    def without_declarations(self) -> Self:
+        return self.model_copy(update={"testing": self.testing.model_copy(update={"anonymize": {}, "retired_columns": {}})})
+
     @property
     def scrub(self) -> tuple[str, ...]:
         neutralize = shlex.join((SERVER, "neutralize", f"--addons-path={self.addon_paths}", "-d", DATABASE_NAME))
@@ -1003,8 +1037,8 @@ if any(not paired_file(item.store_fname) for item in attachments.search([("store
         commit = "" if check else "env.cr.commit()\n"
         return "sh", "-ec", f"exec {self.shell} <<'ODOO'\n{script}{commit}ODOO\n"
 
-    def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.shell_for_testing(decisions, MODEL_CREDENTIALS + APPLY_TEST_SETTINGS + CLEAR_TEST_ACCESS)
+    def apply_testing(self, decisions: dict[str, object], lane: str = "testing") -> tuple[str, ...]:
+        return self.shell_for_testing(decisions, lane, MODEL_CREDENTIALS + APPLY_TEST_SETTINGS + CLEAR_TEST_ACCESS)
 
     def verify_test_service(self, name: str, service: TestService) -> tuple[str, ...]:
         proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
@@ -1034,9 +1068,9 @@ env.cr.rollback()
         self, target: LaneBuild, container: str, use: DataSetUse, generation: str, settings: dict[str, object], *, restored: bool
     ) -> tuple[Update, ...]:
         references = self.testing.private_references(settings)
-        scrub_check = self.check_testing_data(settings, restored=restored)
+        scrub_check = self.check_testing_data(settings, target.lane, restored=restored)
         steps = (
-            Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
+            Update(target, f"{container}-settings", use, self.apply_testing(settings, target.lane), generation, references),
             Update(target, f"{container}-scrub-check", use, scrub_check, generation, references, secret_scan=True),
         )
         if target.lane != "testing":
@@ -1053,14 +1087,14 @@ env.cr.rollback()
             for number, (command, endpoints) in enumerate(self.service_proofs(settings))
         )
 
-    def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+    def check_testing_data(self, decisions: dict[str, object], lane: str = "testing", *, restored: bool = False) -> tuple[str, ...]:
         clock = "from time import monotonic\nscan_deadline = monotonic() + 840\n"
         files = TESTING_FILES_CHECK if restored else ""
         checks = TESTING_CHECK.replace("{restored}", repr(restored))
-        return self.shell_for_testing(decisions, clock + files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
+        return self.shell_for_testing(decisions, lane, clock + files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
 
-    def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
-        rules = setting_rules(self.testing, decisions)
+    def shell_for_testing(self, decisions: dict[str, object], lane: str, script: str) -> tuple[str, ...]:
+        rules = setting_rules(self.testing, decisions, lane)
         return (
             "sh",
             "-c",

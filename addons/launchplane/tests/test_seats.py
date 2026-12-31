@@ -1,3 +1,4 @@
+import os
 import runpy
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -15,7 +16,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase, TransactionCase
 from requests import Response
 
-from launchplane.instance import Verdict
+from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY, Verdict
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
 from launchplane.secret_boundary import JsonValue
@@ -118,6 +119,26 @@ class TestSeats(HttpCase):
         self.assertEqual((ask["product_id"], ask["actor_id"], ask["change"]), (self.first, self.seat, 7))
         shown = self.url_open("/lanes/sample-one/changes/7/ask", headers=self.headers).json()  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual((shown["did"], shown["next_actor"], shown["head"]), ("Not asked yet", "Launchplane", "a" * 40))
+
+    def test_a_live_site_and_a_copy_each_take_one_kind_of_key_and_say_which(self) -> None:
+        live, test = ({"Authorization": f"Bearer {api_key(self.seat, scope)}"} for scope in (SEAT_SCOPE, TEST_KEY))
+        unknown = {"Authorization": "Bearer " + "0" * 40}
+        for lane, accepted, refused, why in (
+            ("prod", live, test, "Send the seat's own key here"),
+            ("testing", test, live, "only a seat's test key"),
+            ("preview", test, live, "only a seat's test key"),
+        ):
+            with self.subTest(lane), patch.dict(os.environ, {SITE_LANE_VARIABLE: lane}):
+                self.assertEqual(self._rpc("launchplane.product", "search", headers=accepted, domain=[]).status_code, HTTPStatus.OK)
+                self.assertEqual(self.url_open("/decisions", headers=accepted).status_code, HTTPStatus.OK)  # pyright: ignore[reportUnknownMemberType]
+                for headers, said in ((refused, why), (unknown, "doesn't take this key")):
+                    for answer in (
+                        self._rpc("launchplane.product", "search", headers=headers, domain=[]),
+                        self.url_open("/decisions", headers=headers),  # pyright: ignore[reportUnknownMemberType]
+                        self.url_open("/requests", headers=headers),  # pyright: ignore[reportUnknownMemberType]
+                    ):
+                        self.assertEqual(answer.status_code, HTTPStatus.UNAUTHORIZED)
+                        self.assertIn(said, answer.json()["error"])
 
     def test_one_key_reads_only_the_seats_products_and_related_records(self) -> None:
         held, outside = (self._related(product) for product in (self.first, self.second))
@@ -382,10 +403,14 @@ class TestSeats(HttpCase):
             )
             self.assertEqual(created.status_code, HTTPStatus.OK, created.text)
             [number] = created.json()
-            hidden = self._rpc("launchplane.question", "read", ids=[number], fields=["subject"])
-            self.assertEqual(hidden.status_code, HTTPStatus.FORBIDDEN)
+            for headers, mine in ((self.empty_headers, True), (self.headers, False)):
+                for asked in (True, False):
+                    rows = self._rpc(
+                        "launchplane.question", "search_read", headers=headers, domain=[["mine", "=", asked]], fields=["mine"]
+                    ).json()
+                    self.assertEqual(rows, [{"id": number, "mine": mine}] if asked is mine else [])
             missing = self._rpc("launchplane.question", "read", ids=[number + 100000], fields=["subject"])
-            self.assertEqual(hidden.json(), missing.json())
+            self.assertEqual(missing.status_code, HTTPStatus.FORBIDDEN)
             note = self._rpc(
                 "launchplane.question",
                 "message_post",
@@ -406,6 +431,9 @@ class TestSeats(HttpCase):
                     f"/json/2/launchplane.question/{method}", headers=self.headers, json={"ids": [number]} | arguments
                 )
                 self.assertEqual(refusal.status_code, HTTPStatus.FORBIDDEN, refusal.text)
+            outside = {"question_id": number, "reading": "Outside the Seat."}
+            refused = self._rpc("launchplane.decision", "create", vals_list=[outside])
+            self.assertEqual(refused.status_code, HTTPStatus.FORBIDDEN, refused.text)
             answer = self._rpc(
                 "launchplane.question", "read", headers=self.empty_headers, ids=[number], fields=["waiting_on", "checked"]
             )
@@ -413,6 +441,12 @@ class TestSeats(HttpCase):
             product_question = payload | {"step": False, "product_id": self.second.id}
             denied = self._rpc("launchplane.question", "create", vals_list=[product_question])
             self.assertEqual(denied.status_code, HTTPStatus.FORBIDDEN)
+            for name in ("sample-two", "no-such-product"):
+                unheld = self._rpc("launchplane.question", "create", vals_list=[product_question | {"product_id": name}])
+                self.assertEqual((unheld.status_code, unheld.json()), (denied.status_code, denied.json()))
+            named = self._rpc("launchplane.question", "create", vals_list=[product_question | {"product_id": "sample-one"}])
+            self.assertEqual(named.status_code, HTTPStatus.OK, named.text)
+            self.assertEqual(records(self.env, Question).browse(named.json())["product_id"], self.first)
         question = records(self.env, Question).browse(number)
         # noinspection PyProtectedMember
         decision = records(self.env, Decision)._decide(question, "Use the short name.")  # pyright: ignore[reportPrivateUsage]
@@ -428,10 +462,135 @@ class TestSeats(HttpCase):
             }
         )
         for model, record in (("launchplane.decision", decision), ("launchplane.turn", turn)):
-            self.assertEqual(self._rpc(model, "search", domain=[("question_id", "=", number)]).json(), [])
-            self.assertEqual(self._rpc(model, "read", ids=record.ids).status_code, HTTPStatus.FORBIDDEN)
-            own = self._rpc(model, "search", headers=self.empty_headers, domain=[("question_id", "=", number)])
-            self.assertEqual(own.json(), record.ids)
+            for headers in (self.headers, self.empty_headers):
+                found = self._rpc(model, "search", headers=headers, domain=[("question_id", "=", number)])
+                self.assertEqual(found.json(), record.ids)
+
+    def test_every_seat_reads_each_decision_in_force_and_nothing_else_about_its_question(self) -> None:
+        about = {
+            "why": "The private reason.",
+            "senior": "The private advice.",
+            "choices": [
+                {"label": "Shorten it", "outcome": "Use the short name.", "recommended": True, "reason": "It is clearer."},
+                {"label": "Keep it", "outcome": "Keep the long name."},
+            ],
+        }
+        questions = records(self.env, Question).with_user(self.seat)
+        with patch("odoo.addons.launchplane.decisions.transcript_matches", return_value=False):
+            changed, settled, _still_open = questions.create(
+                [
+                    {"subject": "Which name?", "product_id": self.first.id} | about,
+                    {"subject": "Which day?", "step": "Fixture"} | about,
+                    {"subject": "Still open?", "step": "Fixture"} | about,
+                ]
+            )
+        for minute, question, answer in ((1, changed, "Keep it"), (2, settled, "Friday"), (3, changed, "Shorten it")):
+            with patch.object(
+                fields.Datetime, "now", return_value=datetime(2026, 12, 29, 21, minute, tzinfo=UTC).replace(tzinfo=None)
+            ):
+                # noinspection PyProtectedMember
+                records(self.env, Decision)._decide(question.sudo(), answer)  # pyright: ignore[reportPrivateUsage]
+            question.invalidate_recordset()
+
+        for headers in (self.headers, self.empty_headers):
+            read = self.url_open("/decisions", headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(read.status_code, HTTPStatus.OK, read.text)
+            found = read.json()["decisions"]
+            self.assertEqual([row.pop("id") for row in found], [row["current_id"].id for row in (changed, settled)])
+            self.assertEqual(
+                found,
+                [
+                    {
+                        "question": "Which name?",
+                        "answer": "Shorten it",
+                        "decided_at": "2026-12-29T21:03:00+00:00",
+                        "product": "sample-one",
+                        "step": None,
+                        "replaced": {
+                            "question": "Which name?",
+                            "answer": "Keep it",
+                            "decided_at": "2026-12-29T21:01:00+00:00",
+                            "why": None,
+                        },
+                    },
+                    {
+                        "question": "Which day?",
+                        "answer": "Friday",
+                        "decided_at": "2026-12-29T21:02:00+00:00",
+                        "product": None,
+                        "step": "Fixture",
+                        "replaced": None,
+                    },
+                ],
+            )
+
+    def test_a_seat_names_only_a_decision_in_force_on_a_product_it_holds(self) -> None:
+        choices = [
+            {"label": "Two hours", "outcome": "People stay signed in.", "recommended": True, "reason": "It is asked for."},
+            {"label": "Keep it", "outcome": "Nothing changes."},
+        ]
+        about: dict[str, object] = {"why": "It matters.", "senior": "Check it.", "choices": choices}
+        newer = about | {
+            "subject": "Raise the timeout?",
+            "step": "Fixture",
+            "replaces_why": "People complain.",
+            "choices": [choices[0], choices[1] | {"keeps": True}],
+        }
+
+        def ask(older: object) -> Response:
+            return self._rpc("launchplane.question", "create", vals_list=[newer | {"replaces_id": older}])
+
+        with patch("odoo.addons.launchplane.decisions.transcript_matches", return_value=False):
+            questions = records(self.env, Question).create(
+                [
+                    about | {"subject": "Held?", "product_id": self.first.id},
+                    about | {"subject": "Not held?", "product_id": self.second.id},
+                ]
+            )
+            # noinspection PyProtectedMember
+            held, unheld = (records(self.env, Decision)._decide(question, "Yes") for question in questions)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(ask(held.id).status_code, HTTPStatus.OK)
+            hidden, missing = ask(unheld.id), ask(held.ids[0] + 100000)
+            self.assertEqual((hidden.status_code, hidden.json()), (missing.status_code, missing.json()))
+            self.assertEqual(hidden.status_code, HTTPStatus.FORBIDDEN)
+            questions.invalidate_recordset()
+            # noinspection PyProtectedMember
+            records(self.env, Decision)._decide(questions[0], "No")  # pyright: ignore[reportPrivateUsage]
+            late = ask(held.id)
+        self.assertEqual(late.status_code, HTTPStatus.UNPROCESSABLE_ENTITY)
+        self.assertIn("not in force", late.text)
+
+    def test_only_a_seats_own_key_opens_the_seat_address_or_the_decisions(self) -> None:
+        role = self.env.ref("launchplane.group_client")
+        client = self.env["res.users"].create(
+            {"name": "Client", "login": "seat-address-client", "group_ids": [fields.Command.set(role.ids)]}
+        )
+        people = [{"Authorization": f"Bearer {api_key(user)}"} for user in (self.env.ref("base.user_admin"), client)]
+        for path, opened in (("/launchplane/seat", HTTPStatus.NO_CONTENT), ("/decisions", HTTPStatus.OK)):
+            for headers, status in (
+                (self.empty_headers, opened),
+                *((person, HTTPStatus.FORBIDDEN) for person in people),
+                ({"Authorization": "Bearer invented"}, HTTPStatus.UNAUTHORIZED),
+                ({}, HTTPStatus.UNAUTHORIZED),
+            ):
+                with self.subTest(path=path, status=status):
+                    self.assertEqual(self.url_open(path, headers=headers).status_code, status)  # pyright: ignore[reportUnknownMemberType]
+
+    def test_a_replaced_or_disabled_key_is_refused_on_the_very_next_call(self) -> None:
+        def status(key: str) -> int:
+            return self.url_open("/launchplane/seat", headers={"Authorization": f"Bearer {key}"}).status_code  # pyright: ignore[reportUnknownMemberType]
+
+        with TemporaryDirectory() as folder:
+            Path(folder).chmod(0o700)
+            keys: list[str] = []
+            for name in ("first", "second"):
+                path = Path(folder) / name
+                manage_seat(self.env, seat_parameters().parse_args(["rotate", "sample-empty", "--key-file", str(path)]))
+                keys.append(path.read_text().strip())
+                self.assertEqual(status(keys[-1]), HTTPStatus.NO_CONTENT)
+        self.assertEqual(status(keys[0]), HTTPStatus.UNAUTHORIZED)
+        manage_seat(self.env, seat_parameters().parse_args(["disable", "sample-empty"]))
+        self.assertEqual(status(keys[1]), HTTPStatus.UNAUTHORIZED)
 
 
 class TestSeatLifecycle(TransactionCase):
@@ -448,33 +607,48 @@ class TestSeatLifecycle(TransactionCase):
                     seat_role.write({"user_ids": [fields.Command.link(user.ids[0])]})
                 self.assertNotIn(seat_role, user["all_group_ids"])
 
-    def test_create_rotate_and_disable_use_private_files_and_revoke_old_keys(self) -> None:
+    def test_each_key_command_changes_only_the_key_it_names_and_disabling_ends_both(self) -> None:
         parser = seat_parameters()
         keys = cast(Keys, cast(object, self.env["res.users.apikeys"]))
+
+        def opens(path: Path, scope: str) -> int | None:
+            # noinspection PyProtectedMember
+            return keys._check_credentials(scope=scope, key=path.read_text().strip())  # pyright: ignore[reportPrivateUsage]
+
         with TemporaryDirectory() as directory:
-            first = Path(directory) / "first"
-            next_key = Path(directory) / "next"
+            first, second = (Path(directory) / name for name in ("first", "second"))
+            first_test, second_test = (path.with_name(f"{path.name}.test") for path in (first, second))
             manage_seat(self.env, parser.parse_args(["create", "fixture-seat", "Fixture Seat", "--key-file", str(first)]))
             seat = self.env["res.users"].search([("login", "=", "fixture-seat")], limit=1)
             self.assertEqual(seat["all_group_ids"], self.env.ref(SEAT)["all_implied_ids"])
             self.assertFalse(seat["launchplane_seat_product_ids"])
-            self.assertEqual(first.stat().st_mode & 0o777, 0o600)
-            # noinspection PyProtectedMember
-            self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=first.read_text().strip()), seat.id)  # pyright: ignore[reportPrivateUsage]
+            self.assertFalse(self.env["res.users.apikeys"].search([("user_id", "=", seat.id), ("expiration_date", "!=", False)]))
+            self.assertEqual({path.stat().st_mode & 0o777 for path in (first, first_test)}, {0o600})
+            self.assertEqual((opens(first, SEAT_SCOPE), opens(first_test, TEST_KEY)), (seat.id, seat.id))
+            self.assertEqual((opens(first, TEST_KEY), opens(first_test, SEAT_SCOPE)), (None, None))
             with cast(TestCase, self).assertRaises(FileExistsError), self.env.cr.savepoint():
                 manage_seat(self.env, parser.parse_args(["rotate", "fixture-seat", "--key-file", str(first)]))
-            # noinspection PyProtectedMember
-            self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=first.read_text().strip()), seat.id)  # pyright: ignore[reportPrivateUsage]
-            manage_seat(self.env, parser.parse_args(["rotate", "fixture-seat", "--key-file", str(next_key)]))
-            # noinspection PyProtectedMember
-            self.assertIsNone(keys._check_credentials(scope=SEAT_SCOPE, key=first.read_text().strip()))  # pyright: ignore[reportPrivateUsage]
-            # noinspection PyProtectedMember
-            self.assertEqual(keys._check_credentials(scope=SEAT_SCOPE, key=next_key.read_text().strip()), seat.id)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(opens(first, SEAT_SCOPE), seat.id)
+
+            manage_seat(self.env, parser.parse_args(["rotate", "fixture-seat", "--key-file", str(second)]))
+            self.assertFalse(second_test.exists())
+            self.assertEqual((opens(first, SEAT_SCOPE), opens(second, SEAT_SCOPE)), (None, seat.id))
+            self.assertEqual(opens(first_test, TEST_KEY), seat.id, "Replacing the live key locked the seat out of every copy.")
+
+            manage_seat(self.env, parser.parse_args(["test-key", "fixture-seat", "--key-file", str(second)]))
+            self.assertEqual((opens(first_test, TEST_KEY), opens(second_test, TEST_KEY)), (None, seat.id))
+            self.assertEqual(opens(second, SEAT_SCOPE), seat.id)
+
+            blocked = Path(directory) / "blocked"
+            blocked.with_name("blocked.test").touch()
+            with cast(TestCase, self).assertRaises(FileExistsError), self.env.cr.savepoint():
+                manage_seat(self.env, parser.parse_args(["create", "half-seat", "Half Seat", "--key-file", str(blocked)]))
+            self.assertFalse(blocked.exists())
+
             seat.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_turn_capture").ids[0])]})
             manage_seat(self.env, parser.parse_args(["disable", "fixture-seat"]))
             self.assertFalse(seat["active"])
-            # noinspection PyProtectedMember
-            self.assertIsNone(keys._check_credentials(scope=SEAT_SCOPE, key=next_key.read_text().strip()))  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual((opens(second, SEAT_SCOPE), opens(second_test, TEST_KEY)), (None, None))
 
     def test_upgrade_keeps_the_shared_user_and_key_and_assigns_its_existing_products(self) -> None:
         admin = self.env.ref("base.user_admin")

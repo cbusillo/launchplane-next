@@ -13,6 +13,7 @@ from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
+from launchplane.instance import is_test_copy
 
 from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
@@ -23,6 +24,8 @@ from .reports import ARCHIVED_TOO
 HOME = "/odoo/launchplane-home"
 # Where Odoo opens when nobody asked for a page.
 STARTS = (HOME, "/odoo", "/web")
+# The Authentik group whose account a copy lets in with the Director's roles, and production refuses.
+TEST_AGENTS = "Launchplane Watch Viewers"
 
 
 class SignInRequest(Protocol):
@@ -108,7 +111,8 @@ class Users(models.Model):
         return super().auth_oauth(provider, params)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
     def _authentik_published_keys(self, url: str) -> object:
-        if production_id(self.env, "provider"):
+        # A copy signs in through its own application, and the token must already name that one.
+        if production_id(self.env, "provider") and not is_test_copy():
             parameters = cast(Configuration, cast(object, self.env["ir.config_parameter"].sudo()))
             issuer = parameters.get_str("launchplane.production_issuer")
             if not issuer or url != f"{issuer}jwks/":
@@ -134,13 +138,37 @@ class Users(models.Model):
     @api.model
     def _auth_oauth_signin(self, provider: int, validation: dict[str, Any], params: dict[str, Any]) -> str | None:
         # The shared callback refreshes the token before it reconciles groups.
-        users = self.with_context(launchplane_client_sign_in=self._signs_in_as_client(provider, validation))  # pyright: ignore[reportUnknownMemberType]
         with self.env.cr.savepoint() as attempt:
+            self._admit_test_agent(provider, validation)
+            users = self.with_context(launchplane_client_sign_in=self._signs_in_as_client(provider, validation))  # pyright: ignore[reportUnknownMemberType]
             # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
             login = cast(str | None, super(Users, users)._auth_oauth_signin(provider, validation, params))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             if not login:
                 attempt.rollback()
             return login
+
+    # Production refuses an agent outright: it matches people by address, and an agent's could be somebody's there.
+    # On a copy it always gets its own account, whoever held its sign-in on the live site.
+    def _admit_test_agent(self, provider: int, validation: dict[str, Any]) -> None:
+        configured = self.env["auth.oauth.provider"].sudo().browse(provider)
+        claims = self._normalize_authentik_validation(validation)
+        # noinspection PyUnresolvedReferences
+        if configured["name"] != self._authentik_provider_name() or TEST_AGENTS not in self._extract_authentik_groups(claims):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            return
+        if not is_test_copy():
+            raise AccessDenied()
+        users = self.sudo().with_context({"active_test": False, "no_reset_password": True})  # pyright: ignore[reportUnknownMemberType]
+        director = users.browse(production_id(self.env, "admin")).exists()
+        identity = {"oauth_provider_id": provider, "oauth_uid": claims.get("user_id")}
+        linked = users.search([(name, "=", value) for name, value in identity.items()])
+        if not director or linked["login"] == claims["preferred_username"]:
+            return
+        linked.write({"oauth_uid": False})
+        linked.flush_recordset()
+        roles = {"group_ids": [fields.Command.set(director["group_ids"].ids)], "action_id": director["action_id"].id}
+        users.create(identity | roles | {"name": claims["name"], "login": claims["preferred_username"]})
+        # Left for later, the new account's picture would be saved as nobody, which fails.
+        users.env.flush_all()
 
     def _normalize_authentik_validation(self, validation: dict[str, Any]) -> dict[str, Any]:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast

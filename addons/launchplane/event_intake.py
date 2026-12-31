@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 from threading import Event
 from types import MappingProxyType
-from typing import cast
+from typing import Any, Literal, Self, cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -20,7 +20,6 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 
 import launchplane.git_host as git_host
-from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
 from launchplane.git_host import EventSource, GitHostError, PreviewChange, PreviewChanges, Publication
@@ -68,10 +67,31 @@ class SourceWake(models.Model):
     reason = fields.Char()
     _repository = models.Constraint("unique(repository)", "One wake per repository.")
 
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        made = super().create(vals_list)
+        tell_homes(self.env)
+        return made
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        written = super().write(vals)
+        tell_homes(self.env)
+        return written
+
+    def unlink(self) -> Literal[True]:
+        gone = super().unlink()
+        tell_homes(self.env)
+        return gone
+
+
+# The message says it all, so an open Home asks nothing.
+def tell_homes(env: api.Environment) -> None:
+    cast(Any, env.ref("base.group_system").sudo())._bus_send("launchplane.wake", unread_since(env))
+
 
 def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publisher] | None:
     matches: list[tuple[Product, Publisher]] = []
-    for product in records(env, Product).search([("name", "!=", CONTROL_PRODUCT)]):
+    for product in records(env, Product).search([]):
         source = RequestStore.description(product).publishing_source
         if source and source.repository == repository:
             matches.append((product, source))
@@ -160,6 +180,10 @@ def oldest_wake(env: api.Environment) -> datetime | None:
         .search([("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE])], order="create_date, id", limit=1)
     )
     return found["create_date"] if found else None
+
+
+def unread_since(env: api.Environment) -> str:
+    return wake.replace(tzinfo=UTC).isoformat() if (wake := oldest_wake(env)) else ""
 
 
 def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
@@ -432,7 +456,7 @@ def was_just_edited(product: Product) -> bool:
 
 def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
     with registry.cursor() as cr:
-        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([("name", "!=", CONTROL_PRODUCT)]).ids
+        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([]).ids
     for number in products:
         if stopped.is_set():
             return

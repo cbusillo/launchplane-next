@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from hashlib import sha256
 from ipaddress import IPv4Address
-from typing import Self
+from typing import Any, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -11,6 +11,7 @@ from launchplane.instance import (
     BOT_SETTINGS_NAME,
     BOT_STATE,
     DEFAULT_HTTP_PORT,
+    PREVIEW,
     SITE_LANE_VARIABLE,
     OdooJobs,
     Run,
@@ -100,6 +101,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
             raise ProductError("The product already has a background service.")
         return self.model_copy(update={"testing_settings": settings})
 
+    # A preview keeps only the sign-in the product still declares, so a changed description never strands one.
+    def with_lane_settings(self, lane: str, settings: dict[str, object]) -> Product:
+        if PREVIEW.fullmatch(lane):
+            settings = self.odoo.testing.preview_sign_in(settings) if self.odoo else {}
+        return self.with_testing_settings(settings)
+
     @property
     def cleans_copies(self) -> bool:
         return self.database is not None and (self.odoo is not None or self.database.testing is not None)
@@ -187,9 +194,11 @@ class Product(BaseModel, extra="forbid", frozen=True):
         )
 
     def revision(self, *, exclude_unset: bool, lane: str = "production") -> str:
-        facts = self.model_dump(
-            mode="json", exclude={"publisher", "bridge", "production_alias", SIZE_SETTING}, exclude_unset=exclude_unset
-        )
+        exclude: dict[str, Any] = dict.fromkeys(("publisher", "bridge", "production_alias", SIZE_SETTING), True)
+        # Only a preview uses its own sign-in application, so adding one leaves what Testing and production already passed.
+        if not PREVIEW.fullmatch(lane):
+            exclude["odoo"] = {"testing": {"sign_in_providers": {"__all__": {"preview_client_id"}}}}
+        facts = self.model_dump(mode="json", exclude=exclude, exclude_unset=exclude_unset)
         if self.jobs_for("testing") is not None:
             facts["background_service"] = {"command": list(JOBS_COMMAND)}
         if self.odoo is not None and (not exclude_unset or "earlier_update" in self.odoo.model_fields_set):

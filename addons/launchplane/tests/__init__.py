@@ -1,4 +1,5 @@
 from . import (
+    test_app_icon,
     test_approved_merges,
     test_assistant_answers,
     test_assistant_waits,
@@ -13,7 +14,9 @@ from . import (
     test_home,
     test_late_client,
     test_merges,
+    test_pages,
     test_people,
+    test_people_lookup,
     test_placement,
     test_preview_idle,
     test_production_secrets,
@@ -26,6 +29,7 @@ from . import (
     test_reports,
     test_running,
     test_seats,
+    test_session_line,
     test_signin,
     test_site_changes,
     test_site_uptime,
@@ -34,6 +38,7 @@ from . import (
 )
 
 __all__ = [
+    "test_app_icon",
     "test_approved_merges",
     "test_assistant_answers",
     "test_assistant_waits",
@@ -48,7 +53,9 @@ __all__ = [
     "test_home",
     "test_late_client",
     "test_merges",
+    "test_pages",
     "test_people",
+    "test_people_lookup",
     "test_placement",
     "test_preview_idle",
     "test_production_secrets",
@@ -61,6 +68,7 @@ __all__ = [
     "test_reports",
     "test_running",
     "test_seats",
+    "test_session_line",
     "test_signin",
     "test_site_changes",
     "test_site_uptime",

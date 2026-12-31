@@ -20,13 +20,15 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
-from githubkit.exception import RequestFailed
+from githubkit.exception import RequestError, RequestFailed
+from httpx import Request
 
 from launchplane import git_host
 from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     BuildNotPublished,
+    CannotComment,
     GitHostError,
     NotABuild,
     ProductionBuild,
@@ -186,7 +188,7 @@ def test_the_retired_control_command_cannot_start_a_separate_production_lookup(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def lookup() -> None:
-        pytest.fail("The retired selector contacted the git host without the timer's bed pass.")
+        pytest.fail("The retired selector contacted the git host without a bed pass.")
 
     monkeypatch.setattr("launchplane.git_host.public_reader", lookup)
     command = Path(__file__).resolve().parents[1] / "src/launchplane/control_release.py"
@@ -262,25 +264,17 @@ def test_no_image_lookup_for_an_unsuccessful_run(public_actions: PublicActions) 
     ("fault", "reason"),
     [("no run", "no CI push run"), ("queued", "queued"), ("failed", "failure"), ("no digest", "no image digest")],
 )
-def test_lookup_explains_why_the_image_is_unavailable(
-    fault: str, reason: str, no_app: PublicActions, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_lookup_explains_why_the_image_is_unavailable(fault: str, reason: str, public_actions: PublicActions) -> None:
     if fault == "no run":
-        no_app.run.clear()
+        public_actions.run.clear()
     elif fault == "queued":
-        no_app.run.update(status="queued", conclusion=None)
+        public_actions.run.update(status="queued", conclusion=None)
     elif fault == "failed":
-        no_app.run["conclusion"] = "failure"
+        public_actions.run["conclusion"] = "failure"
     else:
-        no_app.job["steps"] = []
-    monkeypatch.setattr(sys, "argv", ["git_host", REPOSITORY, IMAGE, TIP])
-    monkeypatch.setattr(git_host, "Publisher", MagicMock(return_value=PUBLISHER))
-
-    git_host.print_production_build()
-
-    captured = capsys.readouterr()
-    assert not captured.out
-    assert TIP in captured.err and reason in captured.err
+        public_actions.job["steps"] = []
+    with pytest.raises(BuildNotPublished, match=reason):
+        main_build(public_actions.client, PUBLISHER, TIP)
 
 
 @pytest.mark.parametrize("change", [{"run_attempt": 1}, {"head_sha": "0" * 40}, {"conclusion": "failure"}])
@@ -470,6 +464,15 @@ def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeyp
     pull.head.repo = SimpleNamespace(id=43, full_name=FORK)
     assert not publish_preview_comment(REPOSITORY, pull.number, "Awake")
     assert issues.update_comment.call_count == 1
+
+
+def test_an_app_that_can_only_read_is_told_apart_from_a_git_host_that_did_not_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    token, comment = "/app/installations/1/access_tokens", "/repos/example/site/issues/7/comments"
+    for path, status, expected in ((token, 422, CannotComment), (token, 502, RequestError), (comment, 422, RequestError)):
+        failed = RequestFailed(MagicMock(status_code=status, raw_request=Request("POST", f"https://api.github.com{path}")))
+        monkeypatch.setattr("launchplane.git_host.app_client", MagicMock(side_effect=RequestError(failed)))
+        with pytest.raises(expected):
+            publish_preview_comment(REPOSITORY, 7, "Awake")
 
 
 def test_publication_rechecks_the_exact_repository_head_attempt_and_change(

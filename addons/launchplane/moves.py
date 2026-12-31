@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from launchplane.act import ROUTES_ONLY, Cancelled, Lanes, Scope, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.control_release import RELEASES_ITSELF, is_control
+from launchplane.control_release import RELEASES_ITSELF
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, TEST_COPY_ONLY, Unread, Verdict, is_test_copy, web_address_of
@@ -133,7 +133,7 @@ def unchanged(lanes: Lanes, kept: Kept, *, cancelled: bool = False) -> bool:
 def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept | None) -> http.Response:
     if kept is None:
         return error_response(f"No request {number} exists.", HTTPStatus.NOT_FOUND)
-    if kept.stands != Stands.WORKING or kept.cancel_asked_at or is_control(kept.product, kept.lane):
+    if kept.stands != Stands.WORKING or kept.cancel_asked_at:
         return error_response("Only an unfinished lane operation without a cancel can be given up.", HTTPStatus.CONFLICT)
     lane = (kept.product, kept.lane)
     with store.turn(*lane) as held:
@@ -193,7 +193,7 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
 def lane_refusal(asked: Asked) -> str | None:
     if is_test_copy():
         return TEST_COPY_ONLY
-    return RELEASES_ITSELF if is_control(asked.product, asked.lane) else None
+    return RELEASES_ITSELF if asked.product == CONTROL_PRODUCT and asked.release_changes else None
 
 
 def admit_request(env: api.Environment, asked: Asked, key: str, *, shown_build: str | None = None) -> http.Response:
@@ -373,12 +373,7 @@ def operator_request(env: api.Environment, number: int) -> MoveRequest:
 
 
 def owns_disposable_request(env: api.Environment, row: MoveRequest) -> bool:
-    return (
-        is_disposable_copy_operation(str(row.work), str(row.lane))
-        and not is_control(str(row.product), str(row.lane))
-        and row["asked_by_id"].id == env.uid
-        and not release_bound(row)
-    )
+    return is_disposable_copy_operation(str(row.work), str(row.lane)) and row["asked_by_id"].id == env.uid and not release_bound(row)
 
 
 def cancel_request(
@@ -597,7 +592,7 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
     if not env.is_admin():
         if owns_disposable_request(env, row):
             return ""
-        if row.work != Work.MOVE.value or is_control(str(row.product), str(row.lane)) or release_bound(row):
+        if row.work != Work.MOVE.value or release_bound(row):
             return "Only the administrator can cancel this operation."
         if row.run and (not is_routine_lane(str(row.lane)) or row["asked_by_id"].id != env.uid):
             return "Only the administrator or the agent that requested this move can cancel it."
@@ -688,7 +683,7 @@ class Moves(http.Controller):
             return error_response("Only an administrator can change these lane settings.", HTTPStatus.FORBIDDEN)
         if not can_work_on(current.env, product):
             return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
-        if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane) or is_control(product, lane):
+        if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane):
             return error_response("Name a product lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
         if lane == "production" and changes.keys() != {SIZE_SETTING}:
             return error_response("A production settings change needs a verified backup and private check.", HTTPStatus.FORBIDDEN)
@@ -732,7 +727,7 @@ class Moves(http.Controller):
         if not can_hold_testing(current.env, keep=keep):
             message = "Only staff can set a testing hold." if keep else "This account cannot clear a testing hold."
             return error_response(message, HTTPStatus.FORBIDDEN)
-        if not SLUG.fullmatch(product) or is_control(product, "testing"):
+        if not SLUG.fullmatch(product):
             return error_response("Name a product testing lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
         product_row = product_named(current.env, product)
         if not product_row:

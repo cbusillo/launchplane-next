@@ -16,14 +16,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import TypedDict, Unpack
 from unittest.mock import AsyncMock
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 from docker import DockerClient
 from pydantic import ValidationError
 
 from launchplane import container_host
+from launchplane.act import Lanes
 from launchplane.container_host import DOCKER_API_VERSION, AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateAddressTaken, GateError
 from launchplane.instance import (
@@ -37,6 +39,7 @@ from launchplane.instance import (
     WrittenRoute,
     events_port_for,
     new_generation,
+    web_address_of,
 )
 from launchplane.judge import is_loaded_as_written
 from launchplane.prepare_serving_route import PreparationError, Site, stage_route
@@ -45,12 +48,14 @@ from launchplane.proxy import (
     BRIDGE,
     BRIDGE_LISTENER_URL,
     BRIDGE_SUFFIX,
+    EVENTS_SUFFIX,
     FROM_ROUTES_FILE,
     INSTANCE_HEADER,
     LOADED_ROUTES_URL,
     PROBE_SUFFIX,
     PROXY_NAME,
     ROUTES_FOLDER,
+    SESSION_PATH,
     VOLUME_FOLDER,
     CheckFailed,
     HelperHost,
@@ -58,10 +63,11 @@ from launchplane.proxy import (
     TraefikProxy,
     instance_url,
     public_page_failure,
+    route_body,
     route_file_of,
     route_text,
 )
-from tests.pretend_host import EARLIER, GENERATION
+from tests.pretend_host import EARLIER, GENERATION, PretendHost
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
 WEB_ADDRESS = "testing.site.test"
@@ -769,6 +775,49 @@ wget() { echo "  HTTP/1.1 $STATUS" >&2; printf '%s' "$BODY"; test "$STATUS" = 20
     assert len(pages) == 1
 
 
+def sign_in_at(returns_to: str) -> str:
+    return "https://sign-in.example/authorize?" + urlencode({"client_id": "site", "redirect_uri": returns_to})
+
+
+@pytest.mark.parametrize(
+    ("health", "location", "accepted"),
+    [
+        ("/health", sign_in_at("http://candidate:80/auth_oauth/signin"), True),
+        ("/", sign_in_at("http://candidate:80/auth_oauth/signin"), False),
+        ("/health", sign_in_at("https://another-site.example/auth_oauth/signin"), False),
+        ("/health", "https://another-site.example/", False),
+    ],
+)
+def test_a_homepage_may_send_a_visitor_only_to_its_own_sign_in(
+    monkeypatch: pytest.MonkeyPatch, health: str, location: str, *, accepted: bool
+) -> None:
+    host = ProxyHost({})
+    stub = """
+timeout() { shift; "$@"; }
+wget() { printf '  HTTP/1.1 303 SEE OTHER\\n  location: /login\\n  HTTP/1.1 303 SEE OTHER\\n  location: %s\\n' "$TO" >&2; return 1; }
+"""
+
+    def answer(_container: str, command: list[str]) -> CommandResult:
+        if command[0] == "wget":
+            return CommandResult(0, "")
+        response = subprocess.run(  # noqa: S603
+            ["/bin/bash", "-ec", stub + command[2], *command[3:]],
+            env=os.environ | {"TO": location},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return CommandResult(response.returncode, response.stdout)
+
+    monkeypatch.setattr(host, "run_in", answer)
+    proxy = ticking(host)
+    if accepted:
+        proxy.check_instance("candidate", health)
+    else:
+        with pytest.raises(CheckFailed, match="own page"):
+            proxy.check_instance("candidate", health)
+
+
 def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ProxyHost({}, answers=[True, True, True])
     http_checked = threading.Event()
@@ -1040,6 +1089,33 @@ def test_a_prefork_odoo_switch_waits_for_its_own_websocket_route() -> None:
         lane_route(host)
 
 
+def events_rule_written_for(web_address: str) -> str:
+    routers = json.loads(route_body(web_address, "copy", web_address, 80, identified=True, events=True))["http"]["routers"]
+    return str(routers[web_address + EVENTS_SUFFIX]["rule"])
+
+
+def test_only_launchplanes_own_copies_let_a_seats_session_in() -> None:
+    opened = {
+        (product, lane): SESSION_PATH in events_rule_written_for(web_address_of(product, lane))
+        for product in (CONTROL_PRODUCT, "another")
+        for lane in ("testing", "preview-7", "production", "staging", "preview-0")
+    }
+    assert {lane for lane, is_open in opened.items() if is_open} == {(CONTROL_PRODUCT, "testing"), (CONTROL_PRODUCT, "preview-7")}
+
+
+def test_a_copy_opened_before_sessions_could_reach_it_stays_readable_until_its_next_switch() -> None:
+    address = web_address_of(CONTROL_PRODUCT, "testing")
+    before = route_body(address, "copy", address, 80, identified=True, events=True, noindex=True, sessions=False)
+    host = ProxyHost({})
+    host.files[route_file_of(address)] = before
+    host.load()
+    route = lane_route(host, address)
+    assert is_loaded_as_written(route) and route.sends_visitors_to == "copy"
+    TraefikProxy(host).switch(address, GENERATION, 1, "newer", events=True)
+    assert is_loaded_as_written(lane_route(host, address))
+    assert SESSION_PATH in host.files[route_file_of(address)]
+
+
 def test_an_existing_route_without_an_instance_header_can_be_read_and_upgraded() -> None:
     host = ProxyHost({})
     host.files[route_file_of(WEB_ADDRESS)] = route_text(WEB_ADDRESS, "old", identified=False)
@@ -1058,6 +1134,21 @@ def test_a_running_process_does_not_prove_a_fresh_heartbeat() -> None:
         proxy.heartbeat("candidate", "/health", 8787, wait=False)
     discord.update(gateway={"reason": "recent_ack"})
     proxy.heartbeat("candidate", "/health", 8787, wait=False)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        CommandResult(1, ""),
+        CommandResult(0, json.dumps({"status": "ok", "components": {"discord": {"gateway": {"reason": "stale"}}}})),
+    ],
+    ids=["hangs or crashed", "lost Discord"],
+)
+def test_a_live_bot_that_stops_answering_is_down_and_never_only_unread(answer: CommandResult) -> None:
+    host = ProxyHost({})
+    host.run_in = lambda container, command: answer
+    failure = Lanes(PretendHost(), TraefikProxy(host)).check_heartbeat("bot", "/health", 8787, time.monotonic() + 60)
+    assert failure is not None and failure.answers is False
 
 
 def test_a_private_route_round_trips_and_a_public_listener_cannot_satisfy_the_wait() -> None:

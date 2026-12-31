@@ -15,6 +15,11 @@ from launchplane.guest_backup import Archive, Verification
 from launchplane.instance import BACK_SOON
 from launchplane.judge import Work
 
+from ..home import PAUSED_CHECK, WORK_UNDER_WAY
+from ..reports import LIVE, PRELAUNCH
+from ..requests import LaneRegistration, records
+from . import test_home
+
 
 class TestSites(TransactionCase):
     def setUp(self) -> None:
@@ -38,6 +43,11 @@ class TestSites(TransactionCase):
             ]
         )
         self.now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+
+    def _own_server(self) -> models.BaseModel:
+        host = test_home.TestHome._external_host(cast(test_home.TestHome, self), "own-server")  # pyright: ignore[reportPrivateUsage]
+        records(self.env, LaneRegistration).create([{"product_id": self.site.id, "name": "production", "host_id": host.id}])
+        return host
 
     def test_initial_read_is_local_and_does_not_present_old_success_as_current(self) -> None:
         site = self.site.with_user(self.admin)
@@ -66,6 +76,16 @@ class TestSites(TransactionCase):
             self.assertFalse(row["site_live"])
             self.assertIn(self.recovery.eastern(self.now).removesuffix(" ET"), row["site_check"])
             up = row["site_check"].split()[0]
+            check.write({"outcome": Outcome.STUCK, "reason": "Server didn't answer."})
+            unread = site._last_check()
+            for reason in (self.sites.SHOWS_BACK_SOON, self.sites.NEEDS_YOU):
+                check.reason = reason
+                self.assertIn(site._last_check().partition(" ·")[0], reason)
+            # A paused site shows visitors nothing, and a restart is no update.
+            for reason in (PAUSED_CHECK, WORK_UNDER_WAY):
+                check.reason = reason
+                self.assertEqual(site._last_check(), unread)
+            check.outcome = Outcome.HEALTHY
             check.observed = self.now - timedelta(days=1)
             self.assertNotIn(up, site._last_check())
             check.observed = self.now
@@ -186,13 +206,40 @@ class TestSites(TransactionCase):
                 guest.archives.side_effect = self.sites.GuestBackupError("No answer")
                 unread = self.sites.site_backups(self.env, self.site.id)
                 source.attached.connect.return_value.close.assert_called()
+        self.site.production_use = LIVE
+        host = self._own_server()
         lines: list[str] = []
+        warned: list[bool] = []
         for reply in (found, failed, overdue, empty, unread):
-            with patch.multiple(self.sites, call_operation=MagicMock(return_value=reply)):
+            with patch.multiple(
+                self.sites,
+                call_operation=MagicMock(return_value=reply),
+                is_director_session=MagicMock(return_value=True),
+                default_host_record=MagicMock(return_value=host.browse()),
+            ):
                 lines.append(self.sites.last_backup(self.site, None))
+                [shown] = self.site.home_backups(host.id).values()
+            self.assertEqual(shown["backup_reason"], f"{lines[-1]}.", "Home and the site's page disagree.")
+            warned.append(bool(shown["backup_status"]))
+        self.assertEqual(warned, [False, True, True, True, True])
         at = datetime.fromtimestamp(newest.ctime, UTC)
         self.assertIn(self.recovery.eastern(at).removesuffix(" ET"), lines[0])
         self.assertEqual(len({line.split(" at ")[0].split(" today")[0] for line in lines}), len(lines))
+
+    def test_home_asks_for_backups_only_for_the_director_a_live_site_and_a_server_of_its_own(self) -> None:
+        own, main = self._own_server(), self.env["launchplane.host"]
+        asked = MagicMock(return_value={"backup_status": "", "backup_reason": "Backed up today"})
+        shown: list[bool] = []
+        for director, live, default in ((True, True, main), (False, True, main), (True, False, main), (True, True, own)):
+            self.site.production_use = LIVE if live else PRELAUNCH
+            with patch.multiple(
+                self.sites,
+                read_guest_backup=asked,
+                is_director_session=MagicMock(return_value=director),
+                default_host_record=MagicMock(return_value=default),
+            ):
+                shown.append(self.site.id in self.site.home_backups(own.id))
+        self.assertEqual(shown, [True, False, False, False])
 
     def test_practice_refresh_uses_normal_admission_and_preserves_the_hold(self) -> None:
         job = self.env["launchplane.request"].create(
@@ -443,6 +490,7 @@ class TestSites(TransactionCase):
             ]
         )
         old, live, failed = jobs
+        shown = live.id, failed.id
         site = self.site.with_user(self.admin).with_context(site_reading=self.site.id)
         with (
             patch.multiple(self.sites, request=True, signed_in_director=lambda: True, last_backup=MagicMock(return_value="")),
@@ -450,9 +498,35 @@ class TestSites(TransactionCase):
             patch.object(type(site), "_director_reading", MagicMock(return_value={"site_running": live.id})),
         ):
             states = {row.id: row.site_state for row in site.site_updates}
+            self.assertTrue(site.site_has_states)
+            failed.unlink()
+            with patch.object(type(site), "_director_reading", MagicMock(return_value={})):
+                site.invalidate_recordset()
+                self.assertFalse(site.site_has_states, "The column has nothing to say.")
         self.assertFalse(states[old.id])
-        self.assertTrue(states[live.id] and states[failed.id])
-        self.assertNotEqual(states[live.id], states[failed.id])
+        self.assertTrue(all(states[number] for number in shown))
+        self.assertNotEqual(*(states[number] for number in shown))
+
+    def test_a_release_that_waits_for_a_person_says_so_in_the_list(self) -> None:
+        job: Any = self.env["launchplane.request"].create(
+            {"product_id": self.site.id, "product": self.site.name, "work": Work.MOVE, "lane": "production", "stands": "working"}
+        )
+        cast(Any, self.env["ir.config_parameter"].sudo()).set_str("launchplane.production_admin", str(self.admin.id))
+
+        def readable(_row: object, values: dict[str, object], _checks: object) -> dict[str, object]:
+            return values
+
+        director, client = job.with_user(self.admin), job.with_user(self.client)
+        with (
+            patch("odoo.addons.launchplane.requests.executor_running", return_value=True),
+            patch("odoo.addons.launchplane.boundary.mask_history", side_effect=readable),
+        ):
+            running = director.site_state
+            job.write({"needs_operator": True, "waiting_for": "Director", "error": "The previous version couldn't start."})
+            job.invalidate_recordset()
+            self.assertNotEqual(director.site_state, running)
+            self.assertIn(director.site_state, self.recovery.waiting_line(director))
+            self.assertEqual(client.site_state, running)
 
     def test_a_bots_progress_never_talks_about_a_site_or_visitors(self) -> None:
         self.site.description = {"single_instance": True, "health_path": "/health"}

@@ -400,8 +400,19 @@ class TestReleaseStart(HttpCase):
         with patch.multiple(sites, request=True, signed_in_director=lambda: True):
             self.assertEqual(alone["site_note"], WRITTEN_FOR_A_RELEASE)
             self.assertEqual(early["site_note"], WHAT_CHANGED)
-            self.assertIn(WRITTEN_FOR_A_RELEASE, back["site_note"])
+            self.assertIn(alone["site_title"], back["site_note"])
+            self.assertNotIn(WRITTEN_FOR_A_RELEASE, back["site_note"])
+            self.assertIn("Dec 30", back["site_title"])
+            done = back["site_note"]
+            back.write({"stands": Stands.FAILED})
+            back.invalidate_recordset(["site_note"])
+            self.assertIn(alone["site_title"], back["site_note"])
+            self.assertNotEqual(back["site_note"], done, "A release that failed didn't go back.")
+            listed = self._request(self.bot, "production", saved_release_changes=f"- {WHAT_CHANGED}\n- More", ended_at=noon)
+            self.assertEqual(listed["site_note"], WHAT_CHANGED)
             self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])
+            for later in (back, rekeyed):
+                self.assertEqual(home.serving_name(later), WRITTEN_FOR_A_RELEASE, "Home names the version that runs.")
             refreshed = self._request(self.bot, "testing", work=Work.REFRESH, build=False)
             self.assertTrue(refreshed["site_title"])
 
@@ -543,6 +554,7 @@ class TestReleaseStart(HttpCase):
             store.set_testing_hold(self.env, self.site, True)
             shown["on hold"] = self._not_ready(self.site)
             store.set_testing_hold(self.env, self.site, False)
+            self.assertEqual(self._not_ready(self.site), shown["not there yet"], "The page repeats a refusal from the hold.")
             automatic = {"build": BUILD, "asked_by": EVENT_ACTOR, "agent_move": True}
             move = self._request(self.site, "testing", stands="waiting", **automatic)
             with patch.object(requests, "executor_running", return_value=True):

@@ -20,6 +20,7 @@ type Facts = dict[str, Any]
 
 CLOSED: Final = Path("private/release-status/closed")
 SAVED: Final = Path("private/control-release.json")
+SERVING: Final = Path("private/host-backups/launchplane.serving.json")
 RECEIPTS: Final = Path("private/control-release-source.git")
 DATA: Final = Path("/srv/launchplane/data")
 DRIVER: Final = "launchplane-control-move"
@@ -97,7 +98,17 @@ def wait_for(what: str, ready: Callable[[], bool], seconds: int = 90) -> None:
         time.sleep(1)
 
 
+# Docker refuses to remove a container that is already on its way out, as one started with --rm is once it stops.
+def remove(container: str) -> None:
+    def is_gone() -> bool:
+        docker("rm", "--force", container)
+        return True
+
+    wait_for(f"Docker to remove {container}", is_gone)
+
+
 def close_site() -> None:
+    SERVING.unlink(missing_ok=True)
     CLOSED.touch()
     run("sync", "-f", str(CLOSED.parent))
 
@@ -188,7 +199,7 @@ def may_be_half_merged(copy: Path) -> bool:
 def stop_release() -> None:
     run("systemctl", "stop", SERVICE)
     for driver in containers(f"name=^/{DRIVER}$"):
-        docker("rm", "--force", driver["Id"])
+        remove(driver["Id"])
 
 
 def is_held(lock: TextIO) -> bool:
@@ -219,7 +230,7 @@ def releases_held_off() -> Generator[None]:
 def wait_for_storage() -> None:
     for helper in containers("label=launchplane.storage-paths"):
         docker("wait", helper["Id"])
-        docker("rm", "--force", helper["Id"])
+        remove(helper["Id"])
 
 
 def refuse_half_merged_data() -> None:
@@ -362,7 +373,7 @@ def start_web(site: Facts, image: str) -> Facts:
         docker("rename", name, name + TEMPLATE)
     for part in lane():
         if label(part, "part") != "database" and part["Id"] != site["Id"]:
-            docker("rm", "--force", part["Id"])
+            remove(part["Id"])
     start(name, body)
     try:
         health = f"http://127.0.0.1:{PORT}/web/health"

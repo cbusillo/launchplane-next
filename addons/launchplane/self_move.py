@@ -1,9 +1,10 @@
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hmac import compare_digest
+from pathlib import Path
 from typing import Any, NamedTuple, Never, override
 
 from docker.errors import APIError
@@ -48,7 +49,8 @@ from launchplane.adoption import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, can_reopen_database
-from launchplane.control_release import RELEASES_ITSELF, is_control
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_source import ControlSource, control_backup, read_control_source
 from launchplane.docker_answers import (
     NO_REPLY,
     ContainerHostError,
@@ -134,7 +136,11 @@ from .backups import (
 from .preview_idle import takes_its_place
 from .reports import PRELAUNCH
 from .requests import BACKING_UP, PREVIEW, MoveRequest, records
-from .store import RequestStore, check_retirement
+from .store import RequestStore, active_lane_request_domain, check_retirement
+
+# Mounted in the worker alone, with the key to its own server's backups.
+EXECUTOR_FILES = Path("/run/launchplane/executor-tls")
+TESTING_IS_CHANGING = "Testing is changing. The preview will retry from the current checked copy."
 
 
 class InvitationCheck(RefreshWaiting):
@@ -234,7 +240,7 @@ class BedLanes(Lanes):
         with self.store.open_attempt(witness.attempt) as attempt:
             row: MoveRequest = attempt["request_id"]
             plan = Restart.model_validate(row["applied_settings"])
-            if row.lane != "production" or row["lane_id"]["host_id"] != row["host_id"] or is_control(request.product, request.lane):
+            if row.lane != "production" or row["lane_id"]["host_id"] != row["host_id"]:
                 reason = "Check the website's production host before restarting."
                 raise Stopped(reason)
 
@@ -347,8 +353,42 @@ class BedLanes(Lanes):
         backup, settings = passed
         return InvitationBackup(registration, testing.product, build, settings, backup, at)
 
+    # Launchplane is not connected to its own server. That server says what it runs instead.
+    def own_production(self) -> ControlSource:
+        with self.store.transaction() as env:
+            if records(env, MoveRequest).search_count(active_lane_request_domain(CONTROL_PRODUCT, "production"), limit=1):
+                raise RefreshWaiting("Launchplane is updating itself. Testing is next.", "Launchplane")
+        source = read_control_source(datetime.now(UTC))
+        if source is None:
+            raise RefreshWaiting("Launchplane's own server hasn't said what it runs.", "Control administrator")
+        return source
+
+    @contextmanager
+    def own_backup(self) -> Generator[GuestBackup]:
+        source = self.own_production()
+        try:
+            self.require_another_server(source.docker)
+            guest = control_backup(EXECUTOR_FILES, source.hostname)
+            guest.bind_data_volume(source.filesystem)
+        except RefreshWaiting:
+            raise
+        except (GuestBackupError, ContainerHostError, OSError, ValueError, Stopped) as error:
+            raise RefreshWaiting(str(error), "Storage operator") from error
+        with closing(guest.session):
+            yield guest
+
     @contextmanager
     def production_pbs(self, product: str) -> Generator[GuestBackup]:
+        with self.own_backup() if product == CONTROL_PRODUCT else self.attached_backup(product) as guest:
+            try:
+                yield guest
+            except GuestArchiveDamaged as error:
+                raise ReplicaDamaged(str(error)) from error
+            except GuestBackupError as error:
+                raise RefreshWaiting(str(error), "Storage operator") from error
+
+    @contextmanager
+    def attached_backup(self, product: str) -> Generator[GuestBackup]:
         source = ProductionStorage.for_product(self.store, product)
         if source is None:
             raise RefreshWaiting("Connect the production LXC and its PBS backup storage.", "Storage operator")
@@ -363,21 +403,23 @@ class BedLanes(Lanes):
                 guest.bind_data_volume(host.lane_storage().filesystem())
             except (GuestBackupError, ContainerHostError, OSError) as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
-            try:
-                yield guest
-            except GuestArchiveDamaged as error:
-                raise ReplicaDamaged(str(error)) from error
-            except GuestBackupError as error:
-                raise RefreshWaiting(str(error), "Storage operator") from error
+            yield guest
+
+    @staticmethod
+    def docker_id(host: ContainerHost) -> object:
+        return TypeAdapter(dict[str, object]).validate_python(host.system_information()).get("ID")
 
     def require_separate_production(self, host: ContainerHost) -> None:
-        info = TypeAdapter(dict[str, object])
-        production_id = info.validate_python(host.system_information()).get("ID")
-        testing_id = info.validate_python(self.scratch.system_information()).get("ID")
+        self.require_another_server(self.docker_id(host))
+
+    def require_another_server(self, production_id: object) -> None:
+        testing_id = self.docker_id(self.scratch)
         if not production_id or not testing_id or production_id == testing_id:
             raise RefreshWaiting("Testing and production must identify separate Docker hosts.", "Storage operator")
 
     def production_for_testing(self, product: str) -> RunningInstance:
+        if product == CONTROL_PRODUCT:
+            return self.own_production().serving
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise RefreshWaiting("Connect the production host to confirm the testing data source.", "Storage operator")
@@ -1326,8 +1368,6 @@ class BedLanes(Lanes):
     def move(
         self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
     ) -> MoveResult:
-        if is_control(target.product, target.lane):
-            raise Stopped(RELEASES_ITSELF)
         if PREVIEW.fullmatch(target.lane):
             return self.move_preview(target, generation, attempt, witness)
         self.store.check_writer_host(target.product)
@@ -1383,7 +1423,16 @@ class BedLanes(Lanes):
                 lane = self.preview_lane(target, generation, witness)
                 if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
                     return result
-            return super().move(target, generation, attempt, witness, recover_first=target.published)
+            before = self.before_new_sign_in(target, generation)
+            return self.move_with_backup(
+                target,
+                generation,
+                attempt,
+                witness,
+                recover_first=target.published,
+                original=before,
+                testing_settings_change=before is not None,
+            )
         except LoginRemovalRefused as error:
             problems = self.start_old_copy(target.product, target.lane, witness)
             raise LoginRemovalRefused(" ".join((str(error), *problems))) from error
@@ -1473,8 +1522,14 @@ class BedLanes(Lanes):
             if not isinstance(action, RestoreDataSet):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
-                if held is None or self.preview_source(target.product, witness) != source or not held():
-                    raise RefreshWaiting("Testing is changing. The preview will retry from the current checked copy.", "Launchplane")
+                # A refresh may have given Testing another copy or another sign-in since this preview was asked for.
+                if (
+                    held is None
+                    or self.preview_source(target.product, witness) != source
+                    or not held()
+                    or self.store.take_testing_sign_in(generation)
+                ):
+                    raise RefreshWaiting(TESTING_IS_CHANGING, "Launchplane")
                 self.scratch.restore_data_set(action)
                 if not held():
                     raise RefreshWaiting("Testing changed during the copy. The preview will retry.", "Launchplane")
@@ -1504,6 +1559,18 @@ class BedLanes(Lanes):
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
+    # A preview that began as a new site has no copied sign-in to change.
+    def before_new_sign_in(self, target: LaneBuild, generation: str) -> Product | None:
+        if (before := self.store.product_before_new_sign_in(generation)) is None:
+            return None
+        lane = self.read(Scope(lane=(target.product, target.lane))).lane(target.product, target.lane)
+        found = lane.data_set(lane.active.data_set) if lane.active else None
+        return before if found is not None and self.scratch.inspect_data(found).testing_copy else None
+
+    def testing_is_changing(self, product: str) -> bool:
+        with self.store.transaction() as env:
+            return bool(records(env, MoveRequest).search_count(active_lane_request_domain(product, "testing"), limit=1))
+
     def preview_source(self, product: str, witness: Witness = NOBODY) -> Snapshot | None:
         from .hosts import lane_host
 
@@ -1512,9 +1579,13 @@ class BedLanes(Lanes):
         if host is not None and host.address != self.scratch.address:
             raise Stopped("Place this preview on the testing host to use its checked data.")
         self.gate(witness)
+        changing = self.testing_is_changing(product)
         testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
         data_set = serving_data_set(testing)
         if isinstance(data_set, Unread):
+            # While a move or refresh switches Testing, it serves nothing to copy from. It may also have ended since the reading.
+            if changing or self.testing_is_changing(product):
+                raise RefreshWaiting(TESTING_IS_CHANGING, "Launchplane")
             raise Stopped(str(data_set))
         if data_set is not None:
             return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), data_set)
@@ -1522,7 +1593,7 @@ class BedLanes(Lanes):
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
-        if request.lane != "testing" or is_control(request.product, request.lane):
+        if request.lane != "testing":
             raise Stopped("Only a product testing lane can refresh from a replica.")
         try:
             return self.refresh_testing(request, attempt, witness)
@@ -1704,6 +1775,9 @@ class BedLanes(Lanes):
             archives = guest.restorable_archives(registration)
             since = self.store.live_since(registration)
             found = [copy for copy in archives if copy.is_from_production(production) and (since is None or copy.created >= since)]
+            # A seat's test key reaches a copy only through its data, so an earlier backup would lock out a new key.
+            if request.product == CONTROL_PRODUCT and request.work is Work.REFRESH:
+                found = [copy for copy in found if copy.created >= request.asked_at or copy.facts.generation == request.generation]
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1872,8 +1946,6 @@ class BedLanes(Lanes):
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:
-        if is_control(product, lane):
-            return None
         if lane == "production":
             with self.production_lane(product, generation) as production:
                 return production.abandon(product, lane, generation) if production else None
@@ -1881,8 +1953,6 @@ class BedLanes(Lanes):
 
     @override
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY) -> Answer:
-        if is_control(product, lane):
-            return Answer(Verdict.NONE)
         if lane == "production":
             with self.production_lane(product, generation) as production:
                 return production.fence(product, lane, generation, attempt, by) if production else Answer(Verdict.NONE)
@@ -1900,8 +1970,6 @@ class BedLanes(Lanes):
         logins: bool,
         first_production: bool = False,
     ) -> list[str]:
-        if is_control(product, lane):
-            return []
         if lane == "production":
             accepted = self.store.accepted_release(generation)
             with self.production_lane(product, generation) as production:

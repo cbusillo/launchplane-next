@@ -111,6 +111,9 @@ PUBLIC_REREADS: Final = 4
 LOG_TAIL_LINES: Final = 20
 DATA_UPDATE_EXIT: Final = "The update of the data, run in "
 INVENTORY_SECONDS: Final = 15
+# About a minute. After that the attempt ends with the reason, and the next one goes on or brings the site back.
+MOST_STORAGE_READS: Final = 12
+MOST_READS_OF_LEFTOVERS: Final = 3
 INVENTORY_RESULT_SECONDS: Final = 1
 type Lane = tuple[str, str]
 
@@ -279,6 +282,10 @@ class NeedsOperator(Waiting):
 
 
 class ReleaseRecoveryWaiting(NeedsOperator):
+    pass
+
+
+class StorageUnreadError(Exception):
     pass
 
 
@@ -531,6 +538,34 @@ def stopped_at(step: Stop, unread: list[str]) -> Stopped:
     return (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
 
 
+# No step of a release is decided from a storage of its own that did not answer. What an earlier release left is asked a few
+# times, and never keeps a site closed.
+def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[MoveResult]:
+    asked_of_others = 0
+
+    def decided(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
+        nonlocal asked_of_others
+        unread = [found for found in judged.lane.data_sets if found.storage_error]
+        own = next((found for found in unread if updating.is_rested_on(judged.lane, found, generation)), None)
+        if own is None and asked_of_others < MOST_READS_OF_LEFTOVERS:
+            own = next(iter(unread), None)
+            asked_of_others += own is not None
+        return steps.Reread(updating.storage_problem(own)) if own else decide(judged, done, cancel)
+
+    return decided
+
+
+def wait_to_read_again(step: steps.Reread, witness: Witness, unread_in_a_row: int) -> int:
+    witness.hold()
+    if unread_in_a_row == MOST_STORAGE_READS:
+        raise RefreshWaiting(step.reason, "Launchplane")
+    if not unread_in_a_row:
+        witness.tell("read the storage", step.reason)
+    if witness.wait_for_read is not None:
+        witness.wait_for_read()
+    return unread_in_a_row + 1
+
+
 def require_step_budget(lane: LaneReading, done: list[Event], rereads: int, step: Action | str) -> None:
     if rereads + sum(not isinstance(each, steps.Command) for each in done) >= MOST_STEPS:
         raise Waiting(
@@ -552,7 +587,7 @@ def settle[Answer](
     done: list[Event] = []
     witness = replace(witness, credit=done.append)
     cancel: Cancel | None = None
-    last_read_error: str | None = None
+    unread_in_a_row = 0
     rereads = 0
     while True:
         lane = read()
@@ -564,13 +599,9 @@ def settle[Answer](
         judged = judged_as(lane, back)
         step = next_step(judged, tuple(done), cancel)
         if isinstance(step, steps.Reread) and witness.wait_for_read is not None:
-            witness.hold()
-            if step.reason != last_read_error:
-                witness.tell("read the clone storage", step.reason)
-                last_read_error = step.reason
-            witness.wait_for_read()
+            unread_in_a_row = wait_to_read_again(step, witness, unread_in_a_row)
             continue
-        last_read_error = None
+        unread_in_a_row = 0
         if isinstance(step, TooLate):
             witness.refuse_cancel(step.reason)
             cancel = Cancel(refused=True)
@@ -727,6 +758,15 @@ def writer_generations(barrier: ControlWriteBarrier | None, witness: Witness, ea
     if receipt is None or receipt.phase != "returning" or earlier is None or not isinstance(earlier.generation, str):
         return {witness.generation}
     return {witness.generation, earlier.generation}
+
+
+def is_open_to_new_writes(barrier: ControlWriteBarrier | None) -> bool:
+    try:
+        receipt = barrier.receipt() if barrier is not None else None
+    # A receipt that can't be read may say it is open, and the door is closed either way.
+    except BarrierUnproven:
+        return True
+    return receipt is not None and receipt.phase == "checked"
 
 
 # A receipt another release left, or one that cannot be read, still means the door is closed.
@@ -1004,7 +1044,8 @@ class Lanes:
             nonlocal reserved
             move = self.release(judged, (*recovery, *done), *of, fresh=reserved)
             self.check_public_host(move, cancel)
-            open_database, rollback_verified = self.control_release_state(write_barrier, move, writes, original_instance)
+            receipt = write_barrier.receipt() if write_barrier is not None else None
+            open_database, rollback_verified = self.control_release_state(write_barrier, receipt, move, writes, original_instance)
             if open_database is not None:
                 return open_database
             protected = replace(
@@ -1021,6 +1062,7 @@ class Lanes:
                 testing_settings_change=testing_settings_change,
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
+                open_to_new_writes=receipt is not None and receipt.phase == "checked",
                 public_address=public_address,
                 previous_public_host=previous_public_host,
                 check_website=check_website,
@@ -1032,7 +1074,7 @@ class Lanes:
                 closed_generation=closed_generation,
                 source_stays_closed=source_stays_closed,
             )
-            step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
+            step = self.protect_first_start(self.decide_release(protected, cancel), witness)
             self.require_public_confirmation(protected, step)
             taking_closed = closed_generation and move.lane.route.installed_by.partition(" ")[0] == closed_generation
             if (
@@ -1089,7 +1131,7 @@ class Lanes:
             result = self.settle_move(
                 target,
                 product,
-                next_step,
+                once_storage_is_read(next_step, generation),
                 take_step,
                 witness,
                 ran=(generation, attempt),
@@ -1149,11 +1191,15 @@ class Lanes:
 
     @classmethod
     def control_release_state(
-        cls, barrier: ControlWriteBarrier | None, move: plan.Move, writes: ReleaseWriteCheck | None, earlier: RunningInstance | None
+        cls,
+        barrier: ControlWriteBarrier | None,
+        receipt: BarrierReceipt | None,
+        move: plan.Move,
+        writes: ReleaseWriteCheck | None,
+        earlier: RunningInstance | None,
     ) -> tuple[steps.OpenControlDatabase | steps.DisarmControlBarrier | steps.Check | None, bool]:
         if barrier is None:
             return None, bool(writes and writes.verified)
-        receipt = barrier.receipt()
         if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
             return cls.interrupted_control_switch(move, receipt, earlier), False
         if receipt is not None and receipt.phase == "arming" and move.gate.verdict is not Verdict.COMMITTED:
@@ -1305,11 +1351,11 @@ class Lanes:
             if not isinstance(error, BarrierUnproven) and not is_door_closed_by(barrier):
                 raise
             # A wait or a host that did not answer is asked again and goes on from the same route; anything else leaves
-            # the site in maintenance.
+            # the site in maintenance. Once the new build's database is open there is no way back, so the route stays on it.
             waiting = isinstance(error, Waiting | ContainerHostError | ProxyError)
             try:
                 writers = writer_generations(barrier, witness, earlier)
-                self.isolate_control_lane(target, witness, writers, close_route=not waiting)
+                self.isolate_control_lane(target, witness, writers, close_route=not (waiting or is_open_to_new_writes(barrier)))
             except (Stopped, ContainerHostError, ProxyError) as failure:
                 raise NeedsOperator(
                     f"The control site is behind its closed door, and its background service could not be confirmed stopped: "
@@ -1367,6 +1413,28 @@ class Lanes:
                 "starts it again; that briefly interrupts every lane on the host. Nothing was started.",
                 HOST_OPERATOR,
             )
+
+    def read_data(self, found: DataSet) -> DataSet:
+        read = self.host.inspect_data(found)
+        if read.storage_error:
+            raise StorageUnreadError(updating.storage_problem(read))
+        return read
+
+    def decide_release(self, move: plan.Move, cancel: Cancel | None) -> updating.Decided:
+        try:
+            step = updating.decide(move, cancel, self.read_data)
+        except StorageUnreadError as error:
+            return steps.Reread(str(error))
+        if move.open_to_new_writes and isinstance(step, steps.EditRoute) and step.to == BACK_SOON:
+            failure = move.lane.web_address_failure
+            why = failure.why if failure else "It did not pass its public check."
+            return steps.OperatorWait(f"The new site's database is open, so the earlier build can't come back. {why}")
+        if isinstance(step, Done) and (copy := updating.unmerged_copy_in_use(move)):
+            return steps.OperatorWait(
+                f"The live site runs on {copy}, a copy that was never merged into its own data. Don't release it again or "
+                "delete anything."
+            )
+        return step
 
     # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
     def settle_move(
@@ -1550,7 +1618,7 @@ class Lanes:
             and move.target.lane == "production"
             and move.target.product != CONTROL_PRODUCT
             and move.backup_registration is not None
-            and sum(isinstance(event, steps.ReadPageAgain) for event in move.done) >= PUBLIC_REREADS
+            and plan.page_rereads(move.done) >= PUBLIC_REREADS
         ):
             reason = f"{step.reason} The route stayed open."
             raise ReleaseRecoveryWaiting(reason)
@@ -1779,7 +1847,8 @@ class Lanes:
                 return steps.CheckRefused(action.to, refusal)
             closed = self.proxy.read().route_of(action.web_address)
             host = closed.public_host or action.web_address
-            if failure := self.proxy.why_web_address_fails(host, BACK_SOON):
+            # A refusal here stops a good site, so one missed answer is asked again.
+            if self.proxy.why_web_address_fails(host, BACK_SOON) and (failure := self.proxy.why_web_address_fails(host, BACK_SOON)):
                 return steps.CheckRefused(action.to, failure.why)
             if self.gate(witness).verdict(action.web_address, witness.generation) != GateAnswer(Verdict.COMMITTED, action.to):
                 return steps.CheckRefused(action.to, "The gate could not confirm the checked site. The route stays closed.")

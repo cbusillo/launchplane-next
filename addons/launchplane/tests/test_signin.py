@@ -7,16 +7,18 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 
-from odoo import models
+from odoo import api, models
 from odoo.addons.authentik_sso.tests.fixtures.id_tokens import AuthentikSigner, application_claims
 from odoo.exceptions import AccessDenied, AccessError
 from odoo.tests import HttpCase, TransactionCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Session
 
 from launchplane.down_alert import CHECKS_HEADER, CHECKS_STOPPED
+from launchplane.instance import SITE_LANE_VARIABLE
 
-from .. import controllers, home
+from .. import controllers, home, signin
 from ..client import is_client
+from ..people import is_director
 
 
 class TestProductionRoot(HttpCase):
@@ -102,9 +104,11 @@ class TestClientSignin(TransactionCase):
     def _signin(self, invitation: str | None = None, /, **claims: object) -> str:
         users: Any = self.env["res.users"]
         validation = {"sub": "new-company-subject", "name": "Provider display name", "groups": ["Launchplane Clients"], **claims}
-        return users._auth_oauth_signin(
-            self.provider.id, validation, {"access_token": "fixture-only", "state": json.dumps({"t": invitation})}
-        )
+        state = {"access_token": "fixture-only", "state": json.dumps({"t": invitation})}
+        # On the real page nobody is signed in, and what is still to be saved when a savepoint ends is saved as nobody.
+        nobody: Any = api.Environment
+        with patch.object(self.env.transaction, "default_env", nobody(self.env.cr, None, {})):
+            return users._auth_oauth_signin(self.provider.id, validation, state)
 
     def test_first_verified_signin_uses_one_named_contact_across_products(self) -> None:
         partners = self.env["res.partner"]
@@ -211,6 +215,40 @@ class TestClientSignin(TransactionCase):
         self.assertEqual(self._signin(**claims), "director@example.test")
         self.assertEqual((director["group_ids"].ids, director["active"]), (before, True))
 
+    def test_only_a_copy_lets_a_test_agent_in_and_gives_it_the_directors_roles(self) -> None:
+        self._production()
+        users = self.env["res.users"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
+        roles = "base.group_system,launchplane.group_director"
+        director = cast(models.BaseModel, new_test_user(self.env, login="director@example.test", groups=roles))  # pyright: ignore[reportUnknownArgumentType]
+        parameters: Any = self.env["ir.config_parameter"]
+        parameters.set_int("launchplane.production_admin", director.ids[0])
+        address: dict[str, object] = {"email": "agent@example.test", "email_verified": True}
+        named: dict[str, object] = {"sub": "agent", "preferred_username": "test-agent", "groups": [signin.TEST_AGENTS]}
+        agent = named | address
+        # Its address, and even its sign-in, already belong to somebody on the live site.
+        clients = "base.group_user,launchplane.group_client"
+        someone = cast(models.BaseModel, new_test_user(self.env, login="agent@example.test", groups=clients))  # pyright: ignore[reportUnknownArgumentType]
+        before = users.search_count([])
+        linked = {"oauth_provider_id": self.provider.id, "oauth_uid": "agent"}
+        for shape in ({"active": True}, {"active": True} | linked, {"active": False} | linked):
+            someone.write(shape)
+            for claims in (agent, named, agent | {"groups": [signin.TEST_AGENTS, "Launchplane Clients"]}):
+                with self.subTest(shape=shape, claims=claims), TestCase.assertRaises(self, AccessDenied):
+                    self._signin(**claims)
+            self.assertEqual((someone["active"], bool(someone["oauth_access_token"])), (shape["active"], False))
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
+            for groups in ([], ["Launchplane Staff"], ["Somebody else"]):
+                with self.subTest(groups=groups), TestCase.assertRaises(self, AccessDenied):
+                    self._signin(**(named | {"groups": groups}))
+            self.assertEqual(users.search_count([]), before)
+            self.assertEqual([self._signin(**agent), self._signin(**agent)], ["test-agent", "test-agent"])
+            account = users.search([("login", "=", "test-agent")])
+            self.assertEqual((account["group_ids"], users.search_count([])), (director["group_ids"], before + 1))
+            self.assertFalse(someone["active"])
+            self.assertTrue(is_director(self.env(user=account.ids[0], su=False)))
+        self.assertTrue(is_director(self.env(user=director.ids[0], su=False)))
+        self.assertFalse(is_director(self.env(user=account.ids[0], su=False)))
+
     def test_production_refuses_another_provider_before_lookup(self) -> None:
         alternate = self.env["auth.oauth.provider"].create(
             {
@@ -254,3 +292,26 @@ class TestClientSignin(TransactionCase):
             validate.assert_called_once_with(self.provider.id, access)
             outbound.assert_called_once()
             self.assertEqual(outbound.call_args_list[0].kwargs["url"], f"{issuer}jwks/")
+
+    def test_a_copy_signs_in_through_its_own_application_and_no_other(self) -> None:
+        site = "https://issuer.example.test/application/o/"
+        access, signer = "fixture-only", AuthentikSigner("fixture-signing-key")
+        self.provider.write({"auth_endpoint": f"{site}authorize/", "client_id": "copies"})
+        self.env["ir.config_parameter"].create(
+            [
+                {"key": "launchplane.production_provider", "value": str(self.provider.id)},
+                {"key": "launchplane.production_issuer", "value": f"{site}live/"},
+            ]
+        )
+        users: Any = self.env["res.users"]
+        with (
+            patch.dict(os.environ, {SITE_LANE_VARIABLE: "preview"}),
+            patch.object(Session, "request") as outbound,
+            patch.object(type(users), "_auth_oauth_validate", side_effect=AccessDenied) as validate,
+        ):
+            outbound.return_value.json.return_value = signer.published_keys()
+            for application, reaches_the_site in (("live", False), ("copies", True)):
+                token = signer.id_token(application_claims(f"{site}{application}/", application, access))
+                with TestCase.assertRaises(self, AccessDenied):
+                    users.auth_oauth(self.provider.id, {"id_token": token, "access_token": access})
+                self.assertEqual(validate.called, reaches_the_site)

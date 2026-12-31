@@ -14,13 +14,16 @@ fi
 scratch_dir=$(mktemp -d)
 control=lp-tb300
 scratch=lp-tb300-host
+# A live site with a database keeps Testing on another server.
+second=
+if grep -qE "test_bed_(stuck_site|home)" "$out/reports.args"; then second=lp-tb302-host; fi
 mirror=launchplane-hosted-image-mirror
 started=$SECONDS
 cleanup() {
-    for guest in "$control" "$scratch"; do
+    for guest in "$control" "$scratch" $second; do
         { sudo lxc exec "$guest" -- sh -c 'systemctl --failed --no-pager; docker ps -a'; } > "$out/$guest-status.log" 2>&1 || true
     done
-    sudo lxc delete --force "$control" "$scratch" >/dev/null 2>&1 || true
+    sudo lxc delete --force "$control" "$scratch" $second >/dev/null 2>&1 || true
     sudo docker logs "$mirror" > "$out/image-mirror.log" 2>&1 || true
     sudo docker rm --force "$mirror" >/dev/null 2>&1 || true
     printf 'Total seconds: %d\n' "$((SECONDS - started))" >> "$out/timing.txt"
@@ -68,6 +71,7 @@ prepare_status=0
 wait "$control_pid" || prepare_status=$?
 wait "$scratch_pid" || prepare_status=$?
 ((prepare_status == 0)) || exit "$prepare_status"
+if [[ -n $second ]]; then prepare "$second"; fi
 
 address() {
     sudo lxc exec "$1" -- ip -4 -o addr show dev eth0 scope global | awk 'NR==1 { split($4, value, "/"); print value[1] }'
@@ -77,7 +81,14 @@ scratch_ip=$(address "$scratch")
 test -n "$control_ip" && test -n "$scratch_ip" && test "$control_ip" != "$scratch_ip"
 printf '%s %s.shiny\n%s %s.shiny\n' "$control_ip" "$control" "$scratch_ip" "$scratch" | sudo tee -a /etc/hosts >/dev/null
 printf '%s %s.shiny\n' "$scratch_ip" "$scratch" | sudo lxc exec "$control" -- tee -a /etc/hosts >/dev/null
-for guest in "$control" "$scratch"; do
+if [[ -n $second ]]; then
+    second_ip=$(address "$second")
+    test -n "$second_ip"
+    printf '%s %s.shiny\n' "$second_ip" "$second" | sudo tee -a /etc/hosts >/dev/null
+    # Containers ask the bridge's name server, which knows the guests under another ending.
+    sudo lxc network set lxdbr0 raw.dnsmasq "address=/$second.shiny/$second_ip"
+fi
+for guest in "$control" "$scratch" $second; do
     printf '%s.shiny %s\n' "$guest" "$(sudo lxc exec "$guest" -- cut -d ' ' -f 1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
 done > "$scratch_dir/known_hosts"
 
@@ -90,6 +101,17 @@ folder = Path(sys.argv[1])
 for role, name, address in zip(("control", "scratch"), ("lp-tb300", "lp-tb300-host"), sys.argv[2:], strict=True):
     write_guest_wrapper(folder / f"lp-{role}-tb300", f"{name}.shiny", address, folder / "key", folder / "known_hosts")
 PY
+if [[ -n $second ]]; then
+    uv run python - "$scratch_dir" "$second" "$second_ip" <<'PY'
+import sys
+from pathlib import Path
+from tests.bed_dns import write_guest_wrapper
+
+folder, name, address = Path(sys.argv[1]), *sys.argv[2:]
+write_guest_wrapper(folder / "lp-scratch-tb302", f"{name}.shiny", address, folder / "key", folder / "known_hosts")
+PY
+    export LAUNCHPLANE_SECOND_SHELL="$scratch_dir/lp-scratch-tb302" LAUNCHPLANE_SECOND_ADDRESS="$second.shiny" LAUNCHPLANE_SECOND_IP="$second_ip"
+fi
 export LAUNCHPLANE_URL="http://$control.shiny:8701"
 export LAUNCHPLANE_SCRATCH_ADDRESS="$scratch.shiny"
 export LAUNCHPLANE_CONTROL_SHELL="$scratch_dir/lp-control-tb300"
@@ -102,11 +124,22 @@ test_started=$SECONDS
 status=0
 plugins=()
 if [[ $group == public-odoo-* ]]; then plugins=(-p tests.hosted_odoo_fixture); fi
+if [[ -n $second ]]; then
+    uv run playwright install --with-deps chromium
+    export LAUNCHPLANE_PICTURES=$out
+fi
 ./scripts/setup-bed-tests --public-fixtures -- uv run pytest -q -ra --durations=0 \
     --report-log "$out/reports.jsonl" "${plugins[@]}" "@$out/reports.args" 2>&1 | tee "$out/pytest.log" || status=$?
 printf 'Test setup and pytest seconds: %d\n' "$((SECONDS - test_started))" >> "$out/timing.txt"
 if ((status == 0)); then
-    uv run python -c 'from pathlib import Path; from tests.nightly_results import shard_results; import sys; shard_results(Path(sys.argv[1]))' \
-        "$out/reports.args" || status=$?
+    uv run python - "$out/reports.args" <<'PY' || status=$?
+import os
+import sys
+from pathlib import Path
+from tests.nightly_results import shard_results
+skipped = [case for case, reason in shard_results(Path(sys.argv[1])).items() if reason is not None]
+if skipped and os.environ.get("NOTHING_SKIPS"):
+    raise SystemExit(f"These must run here, not skip: {skipped}")
+PY
 fi
 ((status == 0))

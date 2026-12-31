@@ -53,9 +53,8 @@ services:
       dockerfile: deploy/odoo/Dockerfile
       target: ${LAUNCHPLANE_BUILD_TARGET:-bed}
       additional_contexts:
-        authentik: https://github.com/cbusillo/odoo-shared-addons.git#7c6aec2b6ad3db6a75bbdc1b8accfcdf05fb8f65
-        shared: https://github.com/cbusillo/odoo-shared-addons.git#04ca79e4c4b27a2839d7f9cef79ff96f04e948a0
-    command: ["/bin/sh", "-ec", 'exec odoo -c /etc/odoo.conf --workers="$$((2 * $$(nproc) + 1))" $${ODOO_HTTP_LOGGER:+--log-handler="$$ODOO_HTTP_LOGGER"}']
+        shared: https://github.com/cbusillo/odoo-shared-addons.git#6641898168ae24d5a5782ab9aa8f0cbc576d39e5
+    command: ["/bin/sh", "-ec", 'exec odoo -c /etc/odoo.conf --workers="$$((2 * $$(nproc) + 1))"']
     ports:
       - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"
   worker:

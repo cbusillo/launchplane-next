@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ SITE = "control.example"
 ROUTE = """
 server {
     listen 127.0.0.1:9000;
+    access_log off;
     location = /launchplane/session { %s; }
     location / { return %s "from the site"; }
 }
@@ -27,24 +29,7 @@ SITES = {
 }
 
 
-@pytest.mark.parametrize(
-    ("site", "path", "answer"),
-    [
-        ("releasing", "/", "503 Back soon"),
-        ("releasing", "/odoo/a-page", "503 Back soon"),
-        ("releasing", "/websocket", "503 Back soon"),
-        ("releasing", "/web/session/logout", "503 Back soon"),
-        ("door closed", "/", "503 Back soon"),
-        ("out of order", "/", "500"),
-        ("sign-in check fails", "/", "500"),
-        ("signed in", "/", "200 from the site"),
-        ("page fails", "/", "500 from the site"),
-        ("signed out", "/running", "401"),
-    ],
-)
-def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_broken(
-    tmp_path: Path, site: str, path: str, answer: str
-) -> None:
+def ask_door(tmp_path: Path, site: str, ask: str, *, closed: bool = False) -> subprocess.CompletedProcess[str]:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("requires Docker to run the sign-in door")
@@ -52,7 +37,7 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
     status = tmp_path / "release-status"
     status.mkdir()
     status.chmod(0o755)
-    if site == "door closed":
+    if closed:
         (status / "closed").touch()
     settings = tmp_path / "settings.json"
     settings.write_text(
@@ -74,22 +59,213 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
         check=True,
     ).stdout
     config = tmp_path / "default.conf"
-    config.write_text(door.replace("https://127.0.0.1:19443", "http://127.0.0.1:9000") + ROUTE % SITES[site])
-    ask = f"nginx && curl -s -H 'Host: {SITE}' -w '\\n%{{http_code}}' http://127.0.0.1:8780{path}"
-    said = subprocess.run(  # noqa: S603
+    # The limit gives calls back so slowly here that a slow machine can't earn one during a test. Above ten a second, the
+    # real one would no longer slow a guesser.
+    door, limits = re.subn(r"rate=(?:[1-9]|10)r/s", "rate=1r/m", door)
+    assert limits == 1
+    config.write_text(door.replace("https://127.0.0.1:19443", "http://127.0.0.1:9000") + site)
+    return subprocess.run(  # noqa: S603
         [
             *(docker, "run", "--rm", "--network", "none", "--entrypoint", "sh"),
             *("-v", f"{config}:/etc/nginx/conf.d/default.conf:ro"),
             *("-v", f"{DEPLOY}/production/session-headers.conf:/etc/nginx/launchplane-session-headers.conf:ro"),
             *("-v", f"{status}:/run/launchplane-release:ro"),
-            *("nginx:stable-alpine", "-ec", ask),
+            *("nginx:stable-alpine", "-ec", f"nginx\n{ask}"),
         ],
         capture_output=True,
         text=True,
         check=True,
-    ).stdout
+    )
+
+
+@pytest.mark.parametrize(
+    ("site", "path", "answer"),
+    [
+        ("releasing", "/", "503 Back soon"),
+        ("releasing", "/odoo/a-page", "503 Back soon"),
+        ("releasing", "/websocket", "503 Back soon"),
+        ("releasing", "/web/session/logout", "503 Back soon"),
+        ("door closed", "/", "503 Back soon"),
+        ("out of order", "/", "500"),
+        ("sign-in check fails", "/", "500"),
+        ("signed in", "/", "200 from the site"),
+        ("page fails", "/", "500 from the site"),
+        ("signed out", "/running", "401"),
+    ],
+)
+def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_broken(
+    tmp_path: Path, site: str, path: str, answer: str
+) -> None:
+    ask = f"curl -s -H 'Host: {SITE}' -w '\\n%{{http_code}}' http://127.0.0.1:8780{path}"
+    said = ask_door(tmp_path, ROUTE % SITES[site], ask, closed=site == "door closed").stdout
     body, _, code = said.rpartition("\n")
     expected, _, words = answer.partition(" ")
     assert code == expected
     assert words in body
     assert words == "Back soon" or "Back soon" not in body
+
+
+SEAT_ROUTE = """
+server {
+    listen 127.0.0.1:9000;
+    access_log off;
+    location = /launchplane/session {
+        if ($http_cookie = "session_id=person") { return 204; }
+        return 401;
+    }
+    location = /launchplane/seat {
+        if ($http_authorization = "Bearer seat-key") { return 204; }
+        if ($http_authorization = "Bearer person-key") { return 403; }
+        return 401;
+    }
+    location / {
+        add_header Set-Cookie "session_id=nobody";
+        return 200 "$request_method $request_uri host=$host cookie=[$http_cookie] key=[$http_authorization]";
+    }
+}
+"""
+QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
+OPEN_CALLS = [
+    ("GET", "/decisions"),
+    ("POST", "/people"),
+    *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
+    *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
+    *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
+]
+CLOSED_CALLS = [
+    *(
+        ("GET", path)
+        for path in ("/odoo", "/running", "/requests", "/launchplane/seat", "/people", "/web/dataset/call_kw", "/made-up")
+    ),
+    *(("GET", path) for path in ("/decisions?all=1", "/decisions/", "/people/../decisions", "//decisions")),
+    *(("POST", f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
+    *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
+    *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
+    ("POST", "/json/2/launchplane.request/search_read"),
+    ("POST", "/json/2/launchplane%2Equestion/create"),
+    ("POST", "/decisions"),
+    ("PUT", "/decisions"),
+    ("DELETE", "/people"),
+    ("GET", "/agent-session/connect"),
+    ("POST", "/agent-session/line"),
+]
+
+
+def call_door(method: str, path: str, *, key: str = "", caller: str = "", cookie: str = "") -> str:
+    headers = {"Host": SITE, "X-Forwarded-For": caller, "Authorization": key and f"Bearer {key}", "Cookie": cookie}
+    named = " ".join(f"-H '{name}: {value}'" for name, value in headers.items() if value)
+    return f"curl -s --path-as-is -X {method} {named} -w ' %{{http_code}}\\n' 'http://127.0.0.1:8780{path}'"
+
+
+# Quicker than the door allows one caller, so each call comes from its own address.
+def from_everywhere(calls: list[tuple[str, str]], key: str, cookie: str = "") -> list[str]:
+    return [
+        call_door(method, path, key=key, caller=f"203.0.113.{number}", cookie=cookie)
+        for number, (method, path) in enumerate(calls, start=1)
+    ]
+
+
+def test_a_seat_key_opens_the_listed_calls_from_anywhere_and_nothing_else(tmp_path: Path) -> None:
+    calls = from_everywhere(OPEN_CALLS + CLOSED_CALLS, "seat-key", "session_id=person")
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls)).stdout.splitlines()
+
+    assert said[: len(OPEN_CALLS)] == [
+        f"{method} {path} host={SITE} cookie=[] key=[Bearer seat-key] 200" for method, path in OPEN_CALLS
+    ]
+    assert said[len(OPEN_CALLS) :] == ['{"error": "Seats cannot do that here."} 404'] * len(CLOSED_CALLS)
+
+
+def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_or_not(tmp_path: Path) -> None:
+    every = OPEN_CALLS + CLOSED_CALLS
+    calls = [call for key in ("wrong-key", "person-key") for call in from_everywhere(every, key)]
+    posts = [call for call in every if call[0] == "POST"]
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls)).stdout.splitlines()
+    (tmp_path / "again").mkdir()
+    keyless = ask_door(tmp_path / "again", SEAT_ROUTE, "\n".join(from_everywhere(posts, ""))).stdout
+
+    (refusal,) = set(said[: len(every)])
+    assert refusal.endswith(" 401")
+    assert "test key" in json.loads(refusal.removesuffix(" 401"))["error"]
+    assert set(said[len(every) :]) == {'{"error": "Only a Seat key can call this."} 403'}
+    refusals = keyless.split(" 401\n")
+    assert len(refusals) == len(posts) + 1
+    assert len(set(refusals[:-1])) == 1
+
+
+def test_a_seat_call_is_no_larger_than_it_needs_to_be(tmp_path: Path) -> None:
+    call = call_door("POST", "/people", key="seat-key").replace("curl -s", "head -c 1100000 /dev/zero | curl -s --data-binary @-")
+    assert ask_door(tmp_path, SEAT_ROUTE, call).stdout.strip().endswith("413")
+
+
+def test_a_signed_in_person_uses_the_same_paths_without_a_key_as_before(tmp_path: Path) -> None:
+    paths = [("GET", "/decisions"), ("POST", "/people"), ("POST", f"{QUESTION}/create"), ("GET", "/odoo?a=1"), ("POST", "/running")]
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(from_everywhere(paths, "", "session_id=person"))).stdout.splitlines()
+
+    assert said == [f"{method} {path} host={SITE} cookie=[session_id=person] key=[] 200" for method, path in paths]
+
+
+@pytest.mark.parametrize(
+    ("site", "answer"),
+    [("releasing", "503 Back soon"), ("door closed", "503 Back soon"), ("out of order", "500"), ("sign-in check fails", "500")],
+)
+def test_seats_hear_back_soon_during_a_release_and_an_error_when_the_site_is_broken(tmp_path: Path, site: str, answer: str) -> None:
+    route = (ROUTE % SITES[site]).replace("/launchplane/session", "/launchplane/seat")
+    said = ask_door(tmp_path, route, call_door("GET", "/decisions", key="seat-key"), closed=site == "door closed").stdout
+    code, _, words = answer.partition(" ")
+    assert said.strip().endswith(code)
+    assert ("Back soon" in said) == bool(words)
+
+
+def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tmp_path: Path) -> None:
+    files = {
+        "/web/manifest.webmanifest": "/web/manifest.webmanifest",
+        "/apple-touch-icon.png": "/launchplane/app/icon-180.png",
+        "/favicon.ico": "/launchplane/app/icon-192.png",
+        # Another spelling still gets the listed file, never what was typed.
+        "/x/../Favicon%2eico": "/launchplane/app/icon-192.png",
+        **{path: path for path in (f"/launchplane/app/icon-{name}.png" for name in ("180", "192", "512", "mask"))},
+    }
+    beside = [
+        *(
+            "/web/manifest.scoped_app_manifest",
+            "/web/manifest.webmanifest/",
+            "/web/service-worker.js",
+            "/web/static/img/favicon.ico",
+        ),
+        *("/launchplane/app/icon-999.png", "/launchplane/app/", "/launchplane/app/icon-180.png/x", "/_launchplane_app"),
+        *("/launchplane/static/app/icon.svg", "/scoped_app_icon_png?app_id=web"),
+    ]
+    calls = [
+        *(call_door("GET", f"{path}?debug=1", cookie="session_id=person").replace("-s", "-s -D /dev/stderr", 1) for path in files),
+        *(call_door("GET", path) for path in beside),
+        call_door("POST", "/favicon.ico"),
+    ]
+    door = ask_door(tmp_path, SEAT_ROUTE, "\n".join(calls))
+    answers = [line for line in door.stdout.splitlines() if re.search(r" \d{3}$", line)]
+
+    assert answers[: len(files)] == [f"GET {path} host={SITE} cookie=[] key=[] 200" for path in files.values()]
+    assert {line.rpartition(" ")[2] for line in answers[len(files) : -1]} <= {"401", "404"}
+    assert answers[-1].endswith("405")
+    # A new sign-in cookie here would sign the person out.
+    assert door.stderr.count("HTTP/1.1 200") == len(files)
+    assert "set-cookie" not in door.stderr.lower()
+
+
+def test_wrong_keys_are_slowed_for_their_own_caller_whatever_address_they_claim_and_no_key_is_logged(tmp_path: Path) -> None:
+    # The front proxy adds the real address last.
+    guess = call_door("GET", "/decisions", key="wrong-key", caller="198.51.100.$n, 203.0.113.9").replace(
+        "'X-Forwarded-For: 198.51.100.$n, 203.0.113.9'", '"X-Forwarded-For: 198.51.100.$n, 203.0.113.9"'
+    )
+    twice = call_door("GET", "/decisions", key="seat-key", caller="198.51.100.77' -H 'X-Forwarded-For: 203.0.113.9")
+    seat = call_door("GET", "/decisions", key="seat-key", caller="203.0.113.9, 192.0.2.7")
+    in_the_address = call_door("GET", "/decisions?key=seat-key", caller="192.0.2.8")
+    ran = ask_door(tmp_path, SEAT_ROUTE, f"for n in $(seq 60); do {guess}; done\n{twice}\n{seat}\n{in_the_address}")
+    *guesses, same_caller, other_caller = [
+        line.rpartition(" ")[2] for line in ran.stdout.splitlines() if line.startswith(("{", "GET"))
+    ]
+
+    assert set(guesses) == {"401", "429"}
+    assert guesses.count("401") < len(guesses) / 2
+    assert (same_caller, other_caller) == ("429", "200")
+    assert "-key" not in ran.stderr
+    assert "203.0.113" not in ran.stderr

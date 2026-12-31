@@ -103,6 +103,7 @@ from .reviews import (
     has_standing_acceptance,
     open_rejection_incidents,
     review_lock,
+    standing_yes,
     uses_standing_acceptance,
     was_told,
 )
@@ -869,8 +870,22 @@ def own_origin(env: api.Environment) -> str:
     return str(env(su=True)["ir.config_parameter"].get_str("web.base.url")).rstrip("/")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
 
 
+# The Client may have changed that answer while the second try ran, so it counts only as it stands now.
+def keeps_first_yes(row: MoveRequest) -> bool:
+    review: ReleaseReview = row["release_review_id"]
+    if not review["first_review_id"]:
+        return False
+    first = standing_yes(row)
+    review["first_review_id"] = first
+    if first:
+        review.write({name: first[name] for name in ("decision", "reason", "decided_by_id", "decided_at")})
+    return bool(first)
+
+
 def tell_hotfix_client(row: MoveRequest) -> None:
     review: ReleaseReview = row["release_review_id"]
+    if keeps_first_yes(row):
+        return
     if (
         review.temporary_hotfix
         and not review["notice_id"]
@@ -1886,7 +1901,7 @@ def release_details(review: ReleaseReview) -> str:
         ("Answered by", str(review["decided_by_id"]["name"] or "")),
         ("Asked for by", human_name(review["asked_by_id"])),
         ("Sent by", human_name(review["relayed_by_id"])),
-        ("Sent", at(review["create_date"])),
+        ("Sent", at((review["first_review_id"] or review)["create_date"])),
         ("Answered", at(review["decided_at"])),
         ("Tested on a copy of your data", at(checked_at(review)) if refreshes else ""),
         ("Release", str(review.ids[0])),

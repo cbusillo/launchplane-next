@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import re
 from collections import defaultdict
@@ -45,13 +44,13 @@ from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
-from .event_intake import oldest_wake
+from .event_intake import unread_since
 from .executor import executor_running
 from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, is_watch_viewer, visible_products, who_acts, who_is_needed
+from .people import has_group, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import (
@@ -74,6 +73,8 @@ PUBLIC_CHECK_INTERVAL = 30
 CHECK_FRESHNESS = timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
 CHECK_GAP_GRACE = timedelta(seconds=10 * PUBLIC_CHECK_INTERVAL)
 UNREAD_NOTICE_AFTER = timedelta(minutes=2)
+NEEDS_YOU = "Needs you. Open the site."
+NEEDS_AGENT = "Needs an agent."
 PAUSED_CHECK = "Production is intentionally paused."
 WORK_UNDER_WAY = "Update or maintenance."
 SHOWS_BACK_SOON = "Back soon page."
@@ -89,7 +90,6 @@ RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
 WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
-WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
@@ -143,6 +143,8 @@ class ManagedTarget(Target):
 @dataclass(frozen=True)
 class ManagedCheck(Result):
     generation: str | None = None
+    # Set only while a release behind Back soon waits for a person.
+    back_soon_since: datetime | None = None
 
 
 def production_targets(env: api.Environment, public: dict[int, Target] | None = None) -> dict[int, Target]:
@@ -169,6 +171,14 @@ def same_target(row: PublicCheck | None, target: Target) -> bool:
     return bool(row and row.address == target.address and row.health_path == target.health_path)
 
 
+# The live site checks all the time, so its last check is when a copy was taken. A copy shows every site as it was then.
+def copied_at(env: api.Environment) -> datetime | None:
+    if not is_test_copy():
+        return None
+    last = records(env, PublicCheck).sudo().search([], order="observed desc", limit=1).observed
+    return last.replace(tzinfo=UTC) if isinstance(last, datetime) else None
+
+
 def fresh_observation(at: datetime, now: datetime) -> bool:
     return now - (at if at.tzinfo else at.replace(tzinfo=UTC)) < CHECK_FRESHNESS
 
@@ -183,14 +193,14 @@ def checked_live_sites(env: api.Environment) -> set[int]:
     return {lane["product_id"].id for lane in lanes} | {product.ids[0] for product in live if product.public_address}
 
 
-# None for a planned pause or an update, which says nothing about the worker.
+# None for a planned pause, an update or a site that waits for a person, which says nothing about the worker.
 def check_finished(row: PublicCheck | None, now: datetime) -> bool | None:
     at = row.observed if row else None
     if row is None or not isinstance(at, datetime) or not fresh_observation(at, now):
         return False
     if row.outcome != Outcome.STUCK or row.reason == JOBS_OFF:
         return True
-    return False if check_unread(row.reason) else None
+    return False if check_unread(row.reason) and row.reason not in (NEEDS_YOU, NEEDS_AGENT) else None
 
 
 def checks_have_stopped(env: api.Environment, now: datetime) -> bool:
@@ -384,8 +394,12 @@ def notified_outcomes(row: PublicCheck) -> set[str]:
     return set((row.notified_outcome or "").split(",")) & {Outcome.DOWN, Outcome.STUCK}
 
 
+# Names the version that runs, not the step back or key change that put it there.
 def serving_name(move: MoveRequest) -> str:
-    return move["site_note"] or f"the {move['site_title']} version"
+    from .recovery import first_release
+
+    version = first_release(move)
+    return version["site_note"] or f"the {version['site_title']} version"
 
 
 def live_release_title(env: api.Environment, number: int, generation: str | None) -> str:
@@ -424,7 +438,14 @@ def deliver_production_notice(
         reason = result.reason or ""
     since = (row.previous_observed or result.at).replace(tzinfo=UTC)
     message = production_notice(
-        product.display_name, result.outcome, since, datetime.now(UTC), reason=reason, title=title, down_for=down_for
+        product.display_name,
+        result.outcome,
+        since,
+        datetime.now(UTC),
+        reason=reason,
+        title=title,
+        down_for=down_for,
+        back_soon_since=result.back_soon_since if isinstance(result, ManagedCheck) else None,
     )
     if managed and result.reason == JOBS_OFF:
         message = f"{product.display_name} is up, but scheduled jobs are off."
@@ -618,10 +639,12 @@ def managed_check(
     if check is None or not fresh_observation(check.at, now):
         return ManagedCheck(Outcome.STUCK, waiting or LANE_UNVERIFIED, at=now)
     lane, address, active = check.lane, check.address, check.active
-    if not lane.a_move_is_at_work and (check.paused or lane.in_maintenance):
+    stuck = waiting and not address_down(check)
+    # A release runs under Testing's server. When production has its own, it shows only Back soon, as for a planned pause.
+    if not lane.a_move_is_at_work and (check.paused or (lane.in_maintenance and not stuck)):
         return ManagedCheck(Outcome.STUCK, PAUSED_CHECK, check.at)
-    if waiting and not address_down(check):
-        return ManagedCheck(Outcome.STUCK, waiting, check.at)
+    if stuck:
+        return ManagedCheck(Outcome.STUCK, waiting, check.at, back_soon_since=lane.in_maintenance_since)
     if not waiting and lane.a_move_is_at_work:
         return ManagedCheck(Outcome.STUCK, WORK_UNDER_WAY, check.at)
     if not waiting and address and address.shows_back_soon_page:
@@ -665,11 +688,11 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: Collection[in
     )
     for move in waiting:
         if release_can_retry(move):
-            reason = "Needs you. Open the site."
+            reason = NEEDS_YOU
         elif move.waiting_for == HOST_OPERATOR:
-            reason = "Needs an agent."
+            reason = NEEDS_AGENT
         else:
-            reason = "Needs you. Open the site."
+            reason = NEEDS_YOU
         reasons[move["product_id"].id] = reason
     if snapshot is None:
         return {number: ManagedCheck(Outcome.STUCK, reasons.get(number, HOST_UNREAD), now) for number in lanes}
@@ -872,7 +895,7 @@ def lane_card(product: Product, name: str, check: LaneCheck | None, surface: Sur
 
 
 def check_surface(check: PublicCheck) -> Surface:
-    if not check.observed or not fresh_observation(check.observed, datetime.now(UTC)):
+    if not check.observed or not fresh_observation(check.observed, copied_at(check.env) or datetime.now(UTC)):
         return Surface(UNKNOWN, "Last check too old")
     if check.outcome != Outcome.STUCK:
         return Surface(str(check.outcome), check.reason or "")
@@ -896,29 +919,13 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     }
 
 
-def copied_state(check: PublicCheck | None) -> str:
-    if not check or not check.observed or check.outcome == Outcome.STUCK:
-        return "Not checked when copied"
-    seen = "Up" if check.outcome == Outcome.HEALTHY else "Down"
-    return f"{seen} when copied, {eastern_time(check.observed.replace(tzinfo=UTC), datetime.now(UTC), show_date=True)}"
+# A copy has no server to ask, so what only a server knows stays empty.
+def copied_row(row: dict[str, Any]) -> dict[str, Any]:
+    def recorded(card: dict[str, Any]) -> dict[str, Any]:
+        return card | {"label": "" if card["label"] == CHECKING else card["label"]}
 
-
-# A copy asks no server, so nothing on it may look checked.
-def copied_row(row: dict[str, Any], check: PublicCheck | None) -> dict[str, Any]:
-    unread = {"label": "", "reason": "", "checked": None, "observed": None}
-    live = unread | ({"label": copied_state(check)} if row["production"]["label"] else {})
-    return row | {
-        "testing": row["testing"] | unread,
-        "production": row["production"] | live,
-        "previews": [card | unread for card in row["previews"]],
-        "preview": row["preview"] | unread,
-        "backup_status": "",
-    }
-
-
-def copied_rows(products: Product, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    checks = latest_public_checks(products.env, products.ids)
-    return [copied_row(row, checks.get(row["id"])) for row in rows]
+    lanes = {name: recorded(row[name]) for name in ("testing", "production", "preview")}
+    return row | lanes | {"previews": [recorded(card) for card in row["previews"]], "backup_status": ""}
 
 
 def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
@@ -984,16 +991,15 @@ def product_row(
         cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
-    details = product.sudo() if is_watch_viewer(product.env) else product
-    host = details["host_id"]
+    host = product["host_id"]
     if observed.pending:
         down = public and public.outcome == Outcome.DOWN and production["label"] not in {"Paused", "Deploying"}
         if saved_target and (down or production["label"] in {"", CHECKING}):
             production = public_card(production, saved_target, public)
     elif (
         not description.single_instance
-        and (details.production_use == LIVE or not checks)
-        and (target := public_target(details, registered))
+        and (product.production_use == LIVE or not checks)
+        and (target := public_target(product, registered))
         and (
             "production" not in registered
             or production["label"] == Outcome.HEALTHY
@@ -1001,6 +1007,9 @@ def product_row(
         )
     ):
         production = public_card(production, target, public)
+    if production["label"] == Outcome.DOWN and public and check_surface(public).label == Outcome.DOWN and public.previous_observed:
+        # When it went down says more than when it was last looked at.
+        production |= {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING
@@ -1008,16 +1017,16 @@ def product_row(
         preview |= {"label": UNKNOWN, "reason": HOST_UNREAD}
     backup = (
         describe_backup(
-            details.backup_binding or "",
+            product.backup_binding or "",
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
         if product.name == CONTROL_PRODUCT
         or (
             not data.before_production
             and not (observed.pending and "production" in registered)
-            and (details.backup_binding or description.database is not None)
+            and (product.backup_binding or description.database is not None)
             and (
-                details.production_use != LIVE
+                product.production_use != LIVE
                 or not registered.get("production")
                 or registered["production"] == environ.get("LAUNCHPLANE_DEFAULT_HOST")
             )
@@ -1028,7 +1037,7 @@ def product_row(
         "id": product_id,
         "name": product.display_name,
         "kind": "Bot" if description.single_instance else kind,
-        "stage": "" if details.production_use == LIVE else dict(PRODUCTION_USES).get(str(details.production_use), ""),
+        "stage": "" if product.production_use == LIVE else dict(PRODUCTION_USES).get(str(product.production_use), ""),
         "client": product["client_id"].name or "",
         "testing": testing,
         "production": production,
@@ -1110,15 +1119,10 @@ def host_rows(products: Product, host: HostRecord, snapshot: inventory.Snapshot 
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    viewer = is_watch_viewer(env)
-    if not (is_director_session(env) or viewer):
+    if not is_director_session(env):
         return None
     try:
         with env.cr.savepoint(flush=False):
-            action_model = env.ref("launchplane.action_needs_you")
-            if viewer:
-                action_model = action_model.sudo()
-            action = action_model.read(["context", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
             domain = fields.Domain("waiting_on", "=", "you") & scope
             # noinspection PyProtectedMember
@@ -1128,11 +1132,10 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
             )
     except (AccessError, MissingError, ProgrammingError, QueryCanceled, ValueError, SyntaxError) as error:
         _logger.warning("Could not read open questions for Home (%s)", type(error).__name__)
-        return {"total": None, "by_product": {}, "action": None}
+        return {"total": None, "by_product": {}}
     return {
         "total": sum(count for _, count, _ in groups),
         "by_product": {product.id: {"count": count, "first": first} for product, count, first in groups if product},
-        "action": {**action, "domain": list(scope)},
     }
 
 
@@ -1143,24 +1146,6 @@ def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[
     for review in open_rejection_incidents(env, products):
         incidents[review["product_id"].id].append(review["testing_id"].id)
     return incidents
-
-
-def watch_home() -> dict[str, Any] | None:
-    if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN:
-        return None
-    try:
-        day = WATCH_DAY.read_text().strip()
-    except FileNotFoundError:
-        return None
-    if day not in {"good", "bad"}:
-        return None
-    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("home.json").read_text())
-    overrides: dict[str, dict[str, Any]] = fixture["overrides"] if day == "bad" else {}
-    return {
-        "at": datetime.now(UTC).isoformat(),
-        "watch": fixture[day],
-        "rows": [fixture["defaults"] | row | overrides.get(row["id"], {}) for row in fixture["rows"]],
-    }
 
 
 class HomeUser(models.Model):
@@ -1206,26 +1191,13 @@ def _changes_since(env: api.Environment, products: list[int], since: datetime | 
             aggregates=["__count"],
         ),
     )
-    changed = {product_id for product_id, _, _, _ in moves}
-    checks = (
-        records(env, PublicCheck)
-        .sudo()
-        .search(
-            [
-                ("product_id", "in", products),
-                ("latest", "=", False),
-                ("observed", ">=", since),
-            ]
-        )
-    )
-    changed.update(checks["product_id"].ids)
     production = [(stands, count) for _, lane, stands, count in moves if lane == "production"]
     look = {
         "at": since.replace(tzinfo=UTC).isoformat(),
         "releases": sum(count for stands, count in production if stands == Stands.DONE),
         "failed": sum(count for stands, count in production if stands == Stands.FAILED),
     }
-    return look, changed
+    return look, {product_id for product_id, _, _, _ in moves}
 
 
 class HomeProduct(models.Model):
@@ -1236,7 +1208,7 @@ class HomeProduct(models.Model):
         return request_restart(records(self.env, Product).browse(self.ids), workers, memory_mib)
 
     def _check_home_access(self) -> None:
-        if not (has_group(self.env, "base.group_system") or is_watch_viewer(self.env)):
+        if not has_group(self.env, "base.group_system"):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
 
@@ -1247,18 +1219,15 @@ class HomeProduct(models.Model):
             and (not request or current_request.session.uid == self.env.uid)
         )
 
-    @api.model
-    @api.readonly
-    def home_wake(self) -> str:
-        self._check_home_access()
-        return wake.replace(tzinfo=UTC).isoformat() if (wake := oldest_wake(self.env)) else ""
+    def action_questions(self) -> dict[str, Any]:
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        action = cast(Any, self.env["ir.actions.actions"])._for_xml_id("launchplane.action_needs_you")
+        return action | {"context": {"search_default_you": True, "search_default_product_id": self.id}}
 
     @api.model
     @api.readonly
     def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
         self._check_home_access()
-        if fixture := watch_home():
-            return fixture
         read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
         can_record_look = self._can_record_look()
@@ -1267,10 +1236,16 @@ class HomeProduct(models.Model):
         incidents = open_incidents(self.env, products.ids)
         holds = product_holds(products)
         waits = product_waits(products) if is_director_session(self.env) else {}
-        copied = is_test_copy()
         rows = home_rows(products, None, Observed(pending=True))
-        hosts = [] if copied else inventory.inventory_hosts(self.env, visible_products(self.env))
-        return {
+        shown: dict[str, Any]
+        copied = copied_at(self.env)
+        if is_test_copy():
+            when = eastern_time(copied, read_started, show_date=True) if copied else ""
+            shown = {"rows": [copied_row(row) for row in rows], "copied": when, "hosts": []}
+        else:
+            hosts = inventory.inventory_hosts(self.env, visible_products(self.env))
+            shown = {"rows": rows, "copied": "", "hosts": [host.ids[0] for host in hosts]}
+        return shown | {
             "rows": [
                 row
                 | {
@@ -1279,15 +1254,14 @@ class HomeProduct(models.Model):
                     "holds": holds[row["id"]],
                     "waits": waits.get(row["id"], {}),
                 }
-                for row in (copied_rows(products, rows) if copied else rows)
+                for row in shown["rows"]
             ],
-            "hosts": [host.ids[0] for host in hosts],
             "canEndHolds": is_director_session(self.env),
             "look": look,
             "lookAt": read_started.isoformat() if can_record_look else None,
-            "at": datetime.now(UTC).isoformat(),
+            "at": (copied or read_started).isoformat(),
             "questions": _open_questions(self.env, products.ids),
-            "oldestWake": self.home_wake(),
+            "oldestWake": unread_since(self.env),
         }
 
     @api.model

@@ -19,6 +19,7 @@ from launchplane.host_images import PULL_SECONDS
 from launchplane.odoo import FILES_PATH, SERVER, UPDATE_DEADLINE_SECONDS, USER
 from launchplane.product import Product
 from launchplane.proxy import INSTANCE_HEADER, PROXY_NAME, RETRY_AFTER_SECONDS
+from launchplane.slowness import Traffic
 from tests import bed
 from tests.bed import (
     ask,
@@ -490,6 +491,18 @@ def prove_website_changes(door: str, site: str) -> None:
     assert visit_door(door, f"testing.{site}.test", "/")[2] == first
 
 
+def prove_quiet_log(odoo: str, instance: str) -> None:
+    bed.read_page(f"testing.{odoo}.test", "/auth_oauth/signin?access_token=drill-token&id_token=drill-identity")
+    bed.read_page(f"testing.{odoo}.test", "/web/login", headers={"Authorization": "Bearer drill-key"})
+    written = on_scratch(f"docker logs --since 1m {shlex.quote(instance)} 2>&1")
+    traffic = Traffic()
+    for line in written.splitlines():
+        traffic.count(line.encode())
+    assert traffic.requests >= 2 and not traffic.unreadable, written[-2000:]
+    leaked = [line for line in written.splitlines() if "drill-" in line or "auth_oauth/signin" in line]
+    assert not leaked, leaked[:3]
+
+
 @pytest.mark.isolated_bed
 @pytest.mark.parametrize("odoo", [(*MODULES, "auth_oauth")], indirect=True)
 def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest) -> None:
@@ -526,6 +539,7 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     assert any(int(word.split("=")[1]) > 0 for word in on_scratch(command).split() if word.startswith("--workers="))
     assert bed.read_page(f"testing.{odoo}.test", "/websocket/health")[0] == 200
     prove_product_door(site, odoo, container)
+    prove_quiet_log(odoo, container)
     with pytest.raises(SystemExit, match="Access Denied"):
         SignedIn(odoo, LANE)
     print(f"Odoo answers at testing.{odoo}.test. Factory login refused.", flush=True)  # noqa: T201

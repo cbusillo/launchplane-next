@@ -84,7 +84,20 @@ function recoveryAction(env, { params }) {
         return true;
     }
 
-    if (params.decision === "hotfix") {
+    if (params.decision === "hotfix" && params.again) {
+        const held = params["hold_revision"] ? _t("Updates are paused. This one goes anyway.") : "";
+        const what = params["approved"]
+            ? _t("Puts the %s live. Today's data stays.", params.target)
+            : _t("Puts the %s live before the Client approves it. Today's data stays.", params.target);
+        dialogs.add(ConfirmationDialog, {
+            title: _t("Try this update again?"),
+            body: [held, what].filter(Boolean).join(" "),
+            confirm: () => submit(params.again),
+            confirmLabel: _t("Try again"),
+            cancel: () => {},
+            cancelLabel: cancel,
+        });
+    } else if (params.decision === "hotfix") {
         const live = params.live ? _t("Replaces the %s.", params.live) : params.maintenance ? "" : _t("Live version unknown.");
         dialogs.add(HotfixDialog, {
             title: _t("Start hotfix?"),
@@ -174,7 +187,7 @@ class WorkForm extends FormController {
         };
         let update = {};
         const lookForUpdate = async (id, state = null, shown = {}) => {
-            const asked = { id, state, at: Date.now(), values: shown };
+            const asked = { id, state, hold: this.model.root.data["site_testing_hold"], at: Date.now(), values: shown };
             update = asked;
             let values;
             try {
@@ -262,7 +275,7 @@ class WorkForm extends FormController {
         // Closing a window makes Odoo read the form again, without the answer about a new version.
         this.keepUpdate = () => {
             const { data, resId } = this.model.root;
-            if (update.id === resId && (update.state === null || update.state === siteState(data))) {
+            if (update.id === resId && update.hold === data["site_testing_hold"] && (update.state === null || update.state === siteState(data))) {
                 show(resId, update.values);
             }
             if (changes.id === resId && changes.note !== null) {
@@ -306,7 +319,7 @@ class WorkForm extends FormController {
             }
             const state = siteState(this.model.root.data);
             update.state ??= state;
-            if (update.id !== id || update.state !== state) {
+            if (update.id !== id || update.state !== state || update.hold !== this.model.root.data["site_testing_hold"]) {
                 void lookForUpdate(id, state);
             } else if (Date.now() - update.at > LOOK_AGAIN_AFTER) {
                 void lookForUpdate(id, state, update.values);

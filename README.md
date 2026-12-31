@@ -80,7 +80,9 @@ On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to
 }
 ```
 
-Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install. There are two exceptions. `/client-bar` tells a Client's Testing site what its [release bar](docs/odoo.md#show-a-release-on-the-clients-testing-site) shows. It only reads, and without that release's pass it says nothing. `/house-assistant` lets a test site say that [someone wrote to its House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant). It takes none of their words.
+Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install. A [seat's call with its key](#reach-launchplane-as-a-seat) and two paths are the exceptions. `/client-bar` tells a Client's Testing site what its [release bar](docs/odoo.md#show-a-release-on-the-clients-testing-site) shows. It only reads, and without that release's pass it says nothing. `/house-assistant` lets a test site say that [someone wrote to its House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant). It takes none of their words.
+
+The installer builds the image on the guest unless `launchplane-control:COMMIT` is already there. Only a published build can [move to its own release](#move-the-control-site-to-its-own-gated-release) afterwards. So first pull that commit's published image by its digest and tag it `launchplane-control:COMMIT`.
 
 Repeat the same command with the recorded revision and unchanged settings to finish an interrupted install. It reuses the recorded local image ID, database and filestore and checks the sign-in configuration again. Changed settings are refused; they must go through the verified release path. A missing recorded image or a pending offline upgrade refuses the installer; finish the recorded upgrade or recover the exact recorded image first.
 
@@ -92,11 +94,9 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 ## Release production Launchplane
 
-A build that passed the full suite is Launchplane's only ordinary self-release. Use the installed offline recovery for an emergency on the recorded image. Adopting the gated move ends this release path. As part of adoption, run `systemctl disable --now launchplane-production-release.timer` so that a newer qualified build never upgrades production outside the gated move. The move to checked snapshots and PBS backups of the control LXC follows TK's stage 1. [Control backup transition](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
+A build that passed the full suite is Launchplane's only ordinary self-release. The Studio runs the suite and publishes the pass. Then [release the control site through its own gate](#release-the-control-site-through-its-own-gate).
 
-For a guest still using the legacy path, run `sudo ./scripts/enable-production-release` once from a clean checkout carrying the release tooling. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
-
-The Launchplane seat turns off the scheduled start and installs the Studio launcher from the clean landed checkout under its existing lock. The launcher starts the Studio cases at once, while GitHub is still checking, building and testing the same commit. It looks at GitHub every minute. A failed GitHub job stops the running groups, returns their pairs and names the failed case. A failed Studio case ends the request without waiting for GitHub, whose own jobs run on so that a repeat request can use them. Each Studio run takes one booking on the Studio before allocation and holds it through the last verified retirement. The runner builds a clean image template once from the tested commit. The runner balances the remaining ordinary cases by module into three batches using the available case timings. Untimed cases still join the run. Each scenario marked `isolated_bed` keeps its own group. Eight workers take the longest remaining batch or isolated group and give each a fresh pair. The template carries images and packages. Each pair sets up its own database, credentials and fixtures. Before setup, the runner waits up to 30 seconds for both guests to answer SSH from the runner and prove their allocation. A test group that fails before its first test starts gets one fresh pair after verified retirement. A final group failure stops new groups while active groups finish.
+The Launchplane seat installs the Studio launcher from the clean landed checkout under its existing lock. The launcher starts the Studio cases at once, while GitHub is still checking, building and testing the same commit. It looks at GitHub every minute. A failed GitHub job stops the running groups, returns their pairs and names the failed case. A failed Studio case ends the request without waiting for GitHub, whose own jobs run on so that a repeat request can use them. Each Studio run takes one booking on the Studio before allocation and holds it through the last verified retirement. The runner builds a clean image template once from the tested commit. The runner balances the remaining ordinary cases by module into three batches using the available case timings. Untimed cases still join the run. Each scenario marked `isolated_bed` keeps its own group. Eight workers take the longest remaining batch or isolated group and give each a fresh pair. The template carries images and packages. Each pair sets up its own database, credentials and fixtures. Before setup, the runner waits up to 30 seconds for both guests to answer SSH from the runner and prove their allocation. A test group that fails before its first test starts gets one fresh pair after verified retirement. A final group failure stops new groups while active groups finish.
 
 ```sh
 watch=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch
@@ -113,46 +113,11 @@ To request a release, run the installed launcher on the Studio, with a commit on
 "$watch/nightly-bed-suite.sh" MAIN_COMMIT PRODUCTION_ORIGIN
 ```
 
-Before booking the test servers, the Studio asks the public release-status endpoint for the serving revision. When it answers, the launcher lists the changes and refuses an older or unrelated commit. For a legacy endpoint that answers without revision support, supply the verified serving SHA as the third argument. An unexpected response stops the request. If the endpoint is unreachable or returns an HTTP error, the launcher can still test the repair and publish its passing receipt. It leaves the serving check to the guest.
+Before booking the test servers, the Studio asks the public release-status endpoint for the serving revision. When it answers, the launcher lists the changes and refuses an older or unrelated commit. For a legacy endpoint that answers without revision support, supply the verified serving SHA as the third argument. An unexpected response stops the request. If the endpoint is unreachable or returns an HTTP error, the launcher can still test the repair and publish its passing receipt. It leaves the serving check to `control-move`.
 
-After the Studio cases pass, the launcher waits for GitHub if it is still running, up to 90 minutes from the start. It then reads every GitHub report. GitHub must have completed the hosted groups, the DNS cases in ordinary CI and the production image for that exact push to main. Missing or failed evidence stops the release. When everything has passed, the launcher publishes the receipt and checks for the new revision to answer for up to 45 minutes. If GitHub infrastructure fails, use **Re-run failed jobs** on the hosted workflow, or re-run the `checks` job for an ordinary CI report outage. Request the same commit again after the jobs complete. The launcher uses each job's latest attempt and preserves results from untouched jobs on the same commit. A rerun that repeats the hosted planning job must report the groups it planned afresh. A failed Studio case names the case and stops the release. A repeat request for the same commit runs the Studio cases again and uses the completed GitHub results without starting any GitHub jobs. If the test servers are busy, request the same commit again when they are free. If production readback times out, check the release journal. While the release is still in progress the same request can resume readback without running the suite again. A rolled-back build needs a newer commit. The IDE inspection runs independently on a private copy of the tested commit. Its output is in the run’s inspect.txt. The launcher releases its lock after publishing, before watching for the serving version. Repeating the selected commit only watches. An older request cannot replace a newer qualified commit on main. If a later release reaches production first, the watch reports the verified descendant.
+After the Studio cases pass, the launcher waits for GitHub if it is still running, up to 90 minutes from the start. It then reads every GitHub report. GitHub must have completed the hosted groups, the DNS cases in ordinary CI and the production image for that exact push to main. Missing or failed evidence stops the release. When everything has passed, the launcher publishes the receipt. It installs nothing. If GitHub infrastructure fails, use **Re-run failed jobs** on the hosted workflow, or re-run the `tests` job for an ordinary CI report outage. Request the same commit again after the jobs complete. The launcher uses each job's latest attempt and preserves results from untouched jobs on the same commit. A rerun that repeats the hosted planning job must report the groups it planned afresh. A failed Studio case names the case and stops the release. A repeat request for the same commit runs the Studio cases again and uses the completed GitHub results without starting any GitHub jobs. If the test servers are busy, request the same commit again when they are free. The IDE inspection runs independently on a private copy of the tested commit. Its output is in the run’s inspect.txt. A repeat request for a commit that already passed changes nothing. An older request cannot replace a newer qualified commit on main.
 
-To verify the installed runner, use the clean checkout proven on the bed. On the guest, confirm that `systemctl show launchplane-production-release.service -p ExecStart` runs `/opt/launchplane-odoo/production-release`. Run these read-only checks as root while the service is idle.
-
-```sh
-(
-    set -eu
-    site=/opt/launchplane-odoo
-    installed=$site/deploy/odoo
-    runner=$installed/offline-backups/runner
-    test ! -e "$installed/offline-backups/pending"
-    test ! -e "$installed/offline-backups/activating"
-    cmp deploy/odoo/production/release "$site/production-release"
-    cmp deploy/odoo/upgrade-offline "$runner/upgrade-offline"
-    cmp deploy/odoo/production/host_files.py "$runner/host_files.py"
-    cmp deploy/odoo/production/control-backup.py "$runner/control-backup.py"
-    cmp deploy/odoo/production/bed_pass.py "$runner/bed_pass.py"
-    cmp deploy/odoo/production/quiet.yaml "$runner/quiet.yaml"
-    cmp src/launchplane/git_host.py "$runner/git-host.py"
-    test -x "$runner/upgrade-offline"
-    test -d "$runner/previous/production"
-    grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$(cat "$runner/serving-revision")" "$installed/.env"
-)
-```
-
-If a check fails, leave qualification on hold. Finish any pending recovery first. At the approved release, rerun `sudo ./scripts/enable-production-release` from that checkout and repeat the checks before qualification. The timer keeps the enabled tools until a different revision serves, including across failed releases. The release still performs the migration and checks the paired archive.
-
-The Studio advances the protected `bed-suite-passed` branch after the hosted and Studio checks pass. The receipt's first parent is the tested main commit. `bed-suite-pass` accounts for all collected cases, including each allowed fixture skip. `bed-suite-image` names the run, attempt and image digest the Studio verified after the tests. The host pulls that digest and checks those labels. Older full receipts without the image record use the existing lookup by commit. An older count-only receipt, a hand push of a main commit, or an invalid receipt leaves the site open and records the reason in the journal and on `/launchplane/release-status`.
-
-The timer reads the revision label from the local Odoo service container, even when it is stopped. It ignores one-off commands and requires exactly one service container. The candidate must still be on main and descend from that local revision. After pulling the image, the timer checks the current marker and main again. None of these checks needs the public door or a running Odoo process.
-
-When GitHub has no verified image yet, the timer logs the reason and checks again after 30 seconds, doubling the wait up to five minutes. After GitHub confirms an image, later lookups use the five-minute wait. On a verified new build it pulls the image and archives the host files from the same commit.
-
-Before closing the site, the guest rechecks the container revision, queries the control database and locates both data mounts. If PostgreSQL cannot answer, the release waits without stopping services or starting a migration. When the control PBS binding is installed, a disposable container from the serving image takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. The check can run while the lane worker is down. The guest checks the database again after that backup. Without the binding, the checked offline archive remains the backup during the transition. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person.
-
-While the site is closed, the door stays up and shows a Back soon page that opens Launchplane again by itself. A door that doesn't refuse a write is stopped instead, and people see the proxy's error until it reopens.
-
-After stopping writes the release makes and checks the paired database and filestore archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. The private worker check leaves public site checks and alerts to the serving worker. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
+The Studio advances the protected `bed-suite-passed` branch after the hosted and Studio checks pass. The receipt's first parent is the tested main commit. `bed-suite-pass` accounts for all collected cases, including each allowed fixture skip. `bed-suite-image` names the run, attempt and image digest the Studio verified after the tests. `control-move` pulls that digest and checks those labels. It refuses a receipt that doesn't name its image, doesn't report every case, or sits on main itself.
 
 The launcher's terminal `FAILED` line points to the run evidence and follows the attempt to retire its beds. The allocator makes the pairs in a Proxmox pool that holds only test servers, with a key that reaches only that pool. Each test server number has its own fixed IPv4 address and card address, so runs take none from the test network. The allocator accepts SSH only from the host key Proxmox created. The checks keep their bed names for TLS and use the assigned addresses, so a cached DNS answer from an earlier allocation cannot hold up a fresh pair.
 
@@ -160,19 +125,9 @@ For a private proof, collect the cases with `python -m tests.nightly_results --c
 
 `POOL_SETTINGS` is a private JSON file with the Proxmox origin, node, pool, storage, container image, network card, gateway, certificate file and the command that prints the pool's token. Give the gateway with its network size, such as `192.0.2.1/24`, and leave the address out of the network card. The gateway must also answer name lookups, and nothing else on that network may use host numbers 10 to 49 or 200 to 249. A run needs nothing installed on the host: it makes its own template from the stock container image, clones the pairs from it and removes everything at the end. A pair starts only while the host has memory and processor time to spare. If a run dies, or the booking reports a retirement failure, the next run removes what it left before it starts.
 
-The backup check leaves the control-data lock available. While the check is waiting, a retry of the same build on the same serving image, settings and mounts continues its PBS task and uses the same snapshot name. The next attempt after a release interrupted during the offline upgrade takes a new backup. Once two completed control releases have matching snapshots, the release check can remove older Launchplane-owned snapshots from that guest. PBS archives follow the host's retention.
+Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
-Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. The existing production path stays in place until the Director approves the live binding and credential after TK testing is in place. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
-
-Open `/launchplane/release-status` on the production address to see when a release needs a person. Read the release result and its backup path in `journalctl -u launchplane-production-release`. If preflight refuses a release, Launchplane checks again after five minutes, doubling the wait up to 30 minutes. After a space refusal the next preflight measures both current data size and available space again. Fix the cause shown in the journal and let the timer retry. If Odoo fails to initialize the updated data, recovery reopens the previous release and waits for a newer passed commit. The guest keeps the three most recent completed release archives. The host replicates the control guest with zrepl and also backs it up to PBS.
-
-A public outage alone does not require offline recovery. A published pass remains selected after the Studio stops watching. Check the guest journal before asking again. If the database or storage is unavailable, restore access first and let the timer retry. If the local revision is missing or ambiguous, inspect the installation and recover the verified original container before attempting an upgrade. A divergent revision needs a qualified descendant. Never substitute a saved serving SHA for the guest's check.
-
-The stopped-container path requires this version of the installed updater. An older timer that only finds running containers needs the original web container running before it can install its own repair. Use offline recovery when the installed system cannot resume safely, including an interrupted upgrade that automatic recovery cannot finish.
-
-For emergency recovery, stop `launchplane-production-release.timer` and let any active release finish or use its pending upgrade recovery. The recorded production revision is in the installed `deploy/odoo/.env`. The first-install command can be rerun from that revision. The existing Compose stack and `upgrade-offline` remain available on the guest. Restoring earlier Live data requires the Director's decision.
-
-If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
+If an offline recovery of the installed layout closes the door after its signed-out write check, repair the door. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
 
 ### Move the control site to its own gated release
 
@@ -181,11 +136,10 @@ The Launchplane seat runs this once on the control guest. The installed checkout
 From `/opt/launchplane-odoo/deploy/odoo`, finish any recorded upgrade, then run:
 
 ```sh
-sudo systemctl disable --now launchplane-production-release.timer
 sudo ./production/adopt-control
 ```
 
-People see Back soon while it runs. The command stops the installed site, copies its database and attachments, checks the copy, and starts the web part, the worker, the host reader and Odoo's scheduled jobs on it. Then it points the sign-in door at the private proxy, opens it and compares the answering revision. The old containers and their data stay stopped and unchanged, and Compose no longer starts them, also after a reboot.
+People see Back soon while it runs. The command stops the installed site, copies its database and attachments, checks the copy, and starts the web part, the worker, the host reader and Odoo's scheduled jobs on it. Then it points the sign-in door at the private proxy, opens it and compares the answering revision. The old containers and their data stay stopped and unchanged, and Compose no longer starts them, also after a reboot. From then on the server says what it runs every few minutes, which [Launchplane's own Testing](docs/odoo.md#launchplanes-own-testing-and-previews) needs.
 
 While it copies, `sudo ./production/adopt-control --undo` puts the installed site back on its own data. Once the copy is checked and the new parts start, they may write, so undo is refused. Run `adopt-control` again to finish.
 
@@ -266,6 +220,10 @@ Send the settings to change to `POST /lanes/<product>/testing/settings`. A JSON 
 
 For staff sign-in, declare test OAuth providers under `odoo.testing.sign_in_providers`, keyed by the installed provider's Odoo external ID. Each declaration gives the test client ID, authorization and validation URLs, and optionally a data URL and scope. The validation and data URLs need matching approved HTTPS destinations with their test IP addresses. Set `sign_in_provider` to the approved external ID. The private copy clears copied login tokens and enables only that provider. The testing web part can reach its approved sign-in destinations after switching.
 
+Each preview has its own web address, and a sign-in application accepts only the addresses it lists. To let people sign in to previews, add `preview_client_id` beside `client_id`: the client ID of an application that accepts `https://pr-<number>.<the product's preview address>/auth_oauth/signin` and is open to the same groups as Testing's. From its next version, a preview uses the sign-in Testing runs, through that application. It gets a way out to the sign-in server only. It takes none of Testing's keys, scheduled actions or services. Without `preview_client_id`, previews have no sign-in.
+
+An agent can use Launchplane's own Testing and previews in a browser as the Director can ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8230593892)). A copy lets in the agent account in the Authentik group `Launchplane Watch Viewers`, which also opens the sign-in applications of Testing and previews. The group holds one account, and adding another is the Director's decision. The copy makes the account when it first signs in, with the Director's roles, and again after a refresh. Production refuses any account in that group, even if Authentik lets it through. Both applications must send the `groups` claim and the same subject for one account.
+
 For the testing-access trial, a service declaration combines a destination, the parts that need it, its test settings and a read-only account check. On a disposable product, add a named entry under `odoo.testing.services` and enable it through testing settings, for example `{"store":true}`. Refresh testing to apply it.
 
 ```json
@@ -290,9 +248,9 @@ Declare product-specific text anonymization under `odoo.testing.anonymize`. For 
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The check names models with populated credential fields or undeclared columns. Gitleaks scans stored values, including declared safe fields, and reports the matching rule and field names. The copy stays closed until both checks pass.
 
-Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
+People keep their passwords and two-factor setup on a copy, so they sign in to Testing and previews as they do on the live site ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8226427630)). A changed password reaches Testing at its next refresh, and a preview when it is deleted and opens again. Copies send no email, so where a site asks for a sign-in code by email, a person without an authenticator app can't finish signing in there. Scrub removes API keys except [seats' test keys](#one-key-for-launchplane-one-for-its-copies), OAuth tokens, passkeys, trusted devices, IAP accounts, session files and queued notifications. It removes tokens from copied links and embedded JSON, and replaces copied live-chat guest tokens. The filestore stays with the database.
 
-A plain update of a checked testing copy or preview also clears sign-in credentials, trusted devices, passkeys, API keys, sharing and invitation tokens, browser push subscriptions and queued bus and push notifications before checking the copy. Testers may need to sign in again and request new links. Leads, messages, inbox read state, files and visitor history stay on the copy. Anonymous visitor and chat guest identifiers change.
+A plain update of a checked testing copy or preview also clears sign-in tokens, trusted devices, passkeys, API keys, sharing and invitation tokens, browser push subscriptions and queued bus and push notifications before checking the copy. Testers may need to sign in again and request new links. Leads, messages, inbox read state, files and visitor history stay on the copy. Anonymous visitor and chat guest identifiers change.
 
 When a product's migration leaves retired columns containing old text or binary data, declare the exact table and column names under `odoo.testing.retired_columns`. The scrub removes those columns from the disposable copy. A declaration that matches an active Odoo field stops the scrub.
 
@@ -431,7 +389,7 @@ The optional `database.address` sets a DNS alias on the new data set's isolated 
 
 ## Upgrade the installed control site
 
-Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control bed for a change that needs an addon migration. On an installed production control site, a new manual offline upgrade can only use the recorded image ID, for recovery; a different build waits for the nightly release. The production recovery also closes and checks the sign-in door. The upgrade stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, and verifies the files referenced by Odoo before starting the migration. All Launchplane addons are updated with HTTP and scheduled jobs off. The web first answers a health check inside a private container. The public web opens once the backup can no longer be restored by the upgrade command, followed by the matching executor.
+Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control bed for a change that needs an addon migration. On an installed production control site, a new manual offline upgrade can only use the recorded image ID, for recovery; a different build needs `control-move`. The production recovery also closes and checks the sign-in door. The upgrade stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, and verifies the files referenced by Odoo before starting the migration. All Launchplane addons are updated with HTTP and scheduled jobs off. The web first answers a health check inside a private container. The public web opens once the backup can no longer be restored by the upgrade command, followed by the matching executor.
 
 To qualify a published image on an existing bed, pull the verified digest, look up its local ID with `docker image inspect --format '{{.Id}}' <image@digest>`, and pass that ID to `upgrade-offline`. This updates the database before launching the matching web and worker. The upgrade finishes after the executor starts serving.
 
@@ -463,27 +421,49 @@ An archived site keeps its name and gives up its addresses. To bring it back, fi
 
 ## Questions and decisions
 
-A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Seats own their questions and conversations, and their name appears on moves and release requests.
+A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Without a login on the control server, a seat calls [Launchplane's normal address](#reach-launchplane-as-a-seat). Seats own their questions and conversations, and their name appears on moves and release requests.
 
 On the control operator's Odoo environment, use the seat command with the control configuration and an existing private directory owned by the Odoo user.
 
 ```sh
 odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat -c /etc/odoo.conf
 odoo launchplane_seat rotate example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
+odoo launchplane_seat test-key example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
 odoo launchplane_seat disable example-seat -c /etc/odoo.conf
 ```
 
-Supply one `--product` per initial assignment. New keys expire after 90 days and go to new owner-readable files. Rotation writes the new file and revokes the old keys. Disabling an account revokes its keys and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
+Supply one `--product` per initial assignment. Keys go to new owner-readable files and have no end date. `create` makes two: the seat's own key, and beside it a [test key](#one-key-for-launchplane-one-for-its-copies) in a file ending in `.test`. `rotate` replaces only the seat's own key. `test-key` makes or replaces only the test key. Each revokes the key it replaces. Disabling an account revokes both and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
 
-A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
+A seat asks the Director a question through the API. It creates a `launchplane.question` with `subject` (the headline), `why`, `choices` (two to four, each with a `label`, an `outcome`, and `recommended` and a `reason` on exactly one), `senior` (what a senior developer would say), optionally `you_do`, `due` and `checked`, and either `product_id` or `step`. `product_id` takes the name of a product the seat holds, or its number. When an answer would change a decision made under another question, send that decision's `id` from `GET /decisions` as `replaces_id`, say what changed and what it costs in `replaces_why`, and add `"keeps": true` to each choice that leaves the older decision as it is. Each field's help, read with `fields_get`, says what belongs there. A question that breaks the form is refused with every problem listed.
 
 The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
 
-If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on its own questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat.
+If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
+
+The question page shows him what his answer would replace: the older answer, its date, his words then, and what changed. Only his answer links the two, and only a choice or reading that replaces. An older question whose answer was replaced points to the newer one and is changed there. An answer that keeps the older decision decides nothing of its own, so `/decisions` lists only the older one. When his words keep part of it and change part, send a reading with the whole result and `replaces` true. If he changes the newer answer to one that keeps the older decision, that one is in force again. A seat can only name a decision in force, on a product it holds or on no product.
 
 A seat takes back its own unanswered question with `withdraw`, sending `ids` and a plain `reason`. The question leaves **Needs you** and stays readable under **Withdrawn** with the reason, the seat's name and the time. Withdrawing counts once and records no answer or decision, and the choices cannot be picked while the question has no answer. An answered question cannot be withdrawn. If the Director writes back, the question goes to **With a seat**, and the seat's reply returns it to **Withdrawn**. His words from elsewhere can still be recorded with a reading, before or after a withdrawal.
 
 A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director, in a signed-in browser session, can answer or confirm. Clients do not see questions or decisions.
+
+### A live conversation with one seat
+
+A seat's Claude Code session can talk with the Director in Launchplane's own chat, through [Discord Blue's Claude client](https://github.com/cbusillo/discord-blue). It is off until the seat is switched on:
+
+```sh
+odoo launchplane_seat chat example-seat -c /etc/odoo.conf
+odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
+```
+
+This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. The live site's front door doesn't pass that address on yet, so from outside it works only on a copy without that door.
+
+- What is typed in the terminal, and each finished answer, shows in the chat. A line from the terminal says so, because it rests on the seat's key. It decides nothing.
+- Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
+- A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
+- One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
+- Permission prompts stay in the terminal, and the chat says that the session waits there.
+
+Known limits of the client: it cuts a line at 32,000 characters. It counts a line as delivered once it is sent, so lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
@@ -492,6 +472,109 @@ uv run python -m launchplane.turn_capture <launchplane-url> <transcript.jsonl> <
 ```
 
 The tool returns the turn number. The seat names it as `turn_id` in its reading, and the page quotes the whole reply. Only the Director sees captured turns.
+
+### Reach Launchplane as a seat
+
+A seat calls Launchplane's normal HTTPS address with its key, from anywhere. A call without a key is treated as a browser's, as always. Keep the key in a private file and put the file's path in the seat's settings, never the key itself. In bash or zsh, this reads the decisions in force without showing the key to other programs:
+
+```sh
+LAUNCHPLANE_KEY_FILE=~/.config/launchplane/seat.key
+seat_call() {
+    local key arg live='^https://launchplane-production\.shinycomputers\.com/'
+    local copies='^https://(launchplane-testing|pr-[0-9]+\.launchplane-preview)\.shinycomputers\.com/'
+    if [[ $1 =~ $live ]]; then key=$LAUNCHPLANE_KEY_FILE
+    elif [[ $1 =~ $copies ]]; then key=$LAUNCHPLANE_KEY_FILE.test
+    else echo "Start with a full address on Launchplane, its Testing or a preview." >&2; return 1; fi
+    for arg in "${@:2}"; do
+        if [[ $arg == http*://* ]]; then echo "One address at a time." >&2; return 1; fi
+    done
+    if [[ ! -r $key ]]; then echo "This seat has no key in $key. The control operator makes it with launchplane_seat." >&2; return 1; fi
+    curl -sS --fail-with-body "$@" -H @<(printf 'Authorization: Bearer %s\n' "$(<"$key")")
+}
+seat_call https://launchplane-production.shinycomputers.com/decisions
+```
+
+### One key for Launchplane, one for its copies
+
+A seat can use Launchplane's own Testing and previews as it uses Launchplane, with its test key. The call above picks the key by the address: the seat's own key goes only to Launchplane, and the test key only to its Testing and previews.
+
+```sh
+seat_call https://launchplane-testing.shinycomputers.com/decisions
+```
+
+- Launchplane refuses a test key, and a copy refuses a seat's own key. Each says which one to send.
+- The test key comes along with every refresh and every new preview, and a new build keeps it. Replacing the seat's own key doesn't touch it.
+- A copy made before the test key existed doesn't know it. Refresh Testing, or delete the preview with its data so it opens again. A refresh of Launchplane's own Testing always takes a new backup first, so it knows the key.
+- Disabling a seat ends both keys on Launchplane at once. A copy that already exists takes the test key until Testing's next refresh, and an open preview until it is deleted.
+- One test key opens every copy of Launchplane. Copies hold real names and tickets, so if a test key leaks, replace it, refresh Testing and delete the open previews with their data.
+
+| Call | What it does |
+| --- | --- |
+| `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
+| `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
+| `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
+| `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, and `read` or `search_read` every answer. |
+
+Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
+
+| Answer | Meaning |
+| --- | --- |
+| 401 | No key, or one that is wrong, replaced or disabled, or a test key. |
+| 403 | A person's key, or a record this seat can't use. |
+| 404 | Seats can't make that call here. |
+| 413 | The call is larger than 1 MB. |
+| 422 | Something in the call is wrong. The answer says what. |
+| 429 | Too many calls. Wait a few seconds. |
+| 500 | Launchplane didn't answer. |
+| 503 | Back soon. Launchplane is being updated. |
+
+Each caller's address may make 5 calls a second with a key, right or wrong, and 20 more in a burst. One caller's wrong guesses don't slow another. A wrong key gets the same 401 whether or not a call exists. The sign-in pages and the few public paths ignore a key and answer as they always do. During an update everyone gets the Back soon page.
+
+What a seat may read, it may search, and the Director's own seats read each other's questions, answers and conversations ([Chris, December 30, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8234434435)). So a seat can look for an answer before it asks. To find words in a conversation, call `search_read` on `launchplane.question` with the domain `[["message_ids.body", "ilike", "<words>"]]` and read `conversation`. For its own questions only, a seat adds `["mine", "=", true]`. What the Director said in a chat that no question holds stays unread.
+
+The Seat role is only for the Director's own agents. A Client's agents must get a role of their own, with its own rows in `addons/launchplane/security/decisions/ir.access.csv` that name only their products. `/decisions` refuses every other role until then.
+
+The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
+
+### Look a person up
+
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, email or People ID as `who`. Write `@name` for only a GitHub name and `people:<id>` for only a People ID.
+
+```sh
+curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
+```
+
+HTTP 200 is the only answer about a person, and its `status` says which:
+
+| `status` | What comes with it |
+| --- | --- |
+| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
+| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, email or People ID. |
+| `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
+
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or People ID has to be exact. One word that is someone's nickname or ID and also in someone else's name returns both.
+
+The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
+
+Only the Launchplane Seat role gets an answer. That role is for the Director's own agents. A Client's agents must get a role of their own, and every other role is refused.
+
+**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**. To fill in both once for contacts that have a People ID, put a private JSON file on the control server:
+
+```json
+[{"people_id": "sam-example", "nicknames": ["Sam", "Sammy"], "github": "sam-example"}]
+```
+
+Then run this in the Odoo shell, and delete that file from the server afterward:
+
+```python
+from odoo.addons.launchplane.people_lookup import fill_contacts
+
+print(fill_contacts(env, "/private/people.json"))
+env.cr.commit()
+```
+
+It fills only what is empty, so a second run changes nothing. It never replaces what someone typed, takes a GitHub name from another contact or creates a contact. The result says what it did for each People ID. A file with any other detail in it is refused.
 
 ### Known limits
 

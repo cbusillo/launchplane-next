@@ -15,12 +15,13 @@ from ipaddress import IPv4Address
 from math import ceil
 from pathlib import PurePosixPath
 from typing import Final, Literal, Protocol, Self, cast
-from urllib.parse import SplitResult, quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, quote, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
@@ -39,6 +40,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
     events_port_for,
+    is_routine_lane,
     lane_at_address,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
@@ -61,6 +63,7 @@ PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
 CONTROL_HEALTH_PATH: Final = "/web/health"
+SESSION_PATH: Final = "/agent-session/connect"
 PREVIEW_ACCESS_LOG: Final = [
     "--accesslog=true",
     "--accesslog.format=json",
@@ -239,8 +242,19 @@ def host_rule(web_address: str, public_host: str | None, alias: str | None = Non
     return "(" + " || ".join(f"Host(`{name}`)" for name in (web_address, public_host, alias) if name) + ")"
 
 
-def events_rule(host: str) -> str:
-    return f"{host} && PathPrefix(`/websocket`)"
+def events_rule(host: str, *, sessions: bool = False) -> str:
+    return f"{host} && (PathPrefix(`/websocket`) || Path(`{SESSION_PATH}`))" if sessions else f"{host} && PathPrefix(`/websocket`)"
+
+
+# A seat's running session reaches Launchplane's own Testing and previews. The live site has its own door, which stays closed.
+def takes_sessions(web_address: str) -> bool:
+    lane = lane_at_address(web_address)
+    return bool(lane) and lane[0] == CONTROL_PRODUCT and is_routine_lane(lane[1])
+
+
+# A copy that was opened before sessions could reach it keeps its route until its next switch.
+def session_forms(web_address: str) -> set[bool]:
+    return {False, takes_sessions(web_address)}
 
 
 def probe_rule(host: str, events: bool) -> str:
@@ -305,6 +319,7 @@ def route_body(
     bridge: tuple[str, ...] = (),
     public_host: str | None = None,
     alias: str | None = None,
+    sessions: bool | None = None,
 ) -> str:
     host = host_rule(web_address, public_host, alias)
     router: dict[str, object] = {
@@ -345,7 +360,10 @@ def route_body(
         }
     if events:
         event_service = service + EVENTS_SUFFIX
-        routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(host), "service": event_service}
+        routers[web_address + EVENTS_SUFFIX] = router | {
+            "rule": events_rule(host, sessions=takes_sessions(web_address) if sessions is None else sessions),
+            "service": event_service,
+        }
         services[event_service] = {"loadBalancer": {"servers": [{"url": instance_url(container, events_port_for(port))}]}}
     return json.dumps({"http": http}, indent=2)
 
@@ -456,7 +474,8 @@ def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
-    if len(main) != 1 or main[0].private or router.rule != events_rule(host_rule(address, main[0].public_host, main[0].alias)):
+    host = host_rule(address, main[0].public_host, main[0].alias) if main else ""
+    if len(main) != 1 or main[0].private or router.rule not in {events_rule(host, sessions=form) for form in session_forms(address)}:
         raise ProxyError(f"The websocket route for {address} does not match its web route.")
     [web] = main
     if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
@@ -505,9 +524,11 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                     bridge=bridge,
                     public_host=public_host,
                     alias=alias,
+                    sessions=sessions,
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
+                for sessions in session_forms(web_address)
             ):
                 return WrittenRoute(
                     found["container"], written_at, text, stamp, port, identified, events, private, bridge, public_host, alias
@@ -612,6 +633,13 @@ def page_redirect(status: int, location: str | None) -> bool:
     return location is not None and status in PAGE_REDIRECTS
 
 
+# A site only its own people may open sends everyone else to its sign-in server, which is asked to send them back here.
+def asks_to_sign_in(location: str, host: str) -> bool:
+    url = urlsplit(location)
+    returns_to = parse_qs(url.query).get("redirect_uri", [""])[0]
+    return url.scheme == "https" and url.netloc != host and urlsplit(returns_to).netloc == host
+
+
 async def page_text(response: ClientResponse) -> str:
     try:
         body = await response.content.readexactly(65536)
@@ -656,6 +684,11 @@ async def routed_health(
 
 
 HTTP_STATUS: Final = r"""awk '/^[[:space:]]*HTTP\// { code=$2 } END { print code }'"""
+STATUS_AND_REDIRECTS: Final = r"""awk '
+    /^[[:space:]]*HTTP\// { code = $2 }
+    tolower($1) == "location:" { to = to " " $2 }
+    END { print code to }
+'"""
 
 
 def root_status_command(url: str, headers: list[str]) -> list[str]:
@@ -672,18 +705,38 @@ async def compare_health(
     public_status: int,
     root_status: Callable[[], Awaitable[str]] | None,
 ) -> PageFailure | None:
-    if not identified:
-        return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
     if root_status is None or not (status := await root_status()):
         return PageFailure(PageState.UNCOMPARED, f"The protected page from {container} could not be checked.")
     if status != str(public_status):
         return PageFailure(PageState.WRONG, f"The public root returned a different status from {container}.", container)
+    return await compare_health_body(container, body, read_candidate, path, identified)
+
+
+async def compare_health_body(
+    container: str, body: str, read_candidate: Callable[[str], Awaitable[str | None]], path: str, identified: bool
+) -> PageFailure | None:
+    if not identified:
+        return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
     candidate = await read_candidate(path)
     if candidate is None:
         return PageFailure(PageState.UNCOMPARED, f"The health check from {container} could not be read.")
     if body != candidate.strip():
         return PageFailure(PageState.WRONG, f"The public health response differs from the one served by {container}.", container)
     return None
+
+
+async def away_from_the_lane(
+    destination: str,
+    web_address: str,
+    container: str,
+    health_body: str | None,
+    read_candidate: Callable[[str], Awaitable[str | None]],
+    health_path: str,
+    identified: bool,
+) -> PageFailure | None:
+    if health_body is None or not asks_to_sign_in(destination, web_address):
+        return PageFailure(PageState.REDIRECTED, "The public page redirected away from the lane.")
+    return await compare_health_body(container, health_body, read_candidate, health_path, identified)
 
 
 def public_lane_url(web_address: str) -> str:
@@ -743,7 +796,9 @@ async def public_page_failure(
             for _ in range(6):
                 target = urlsplit(public)
                 if target.netloc != web_address or target.scheme not in ("http", "https"):
-                    return PageFailure(PageState.REDIRECTED, "The public page redirected away from the lane.")
+                    return await away_from_the_lane(
+                        public, web_address, container, health_body, read_candidate, health_path, identified
+                    )
                 url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
                     redirect = page_redirect(response.status, response.headers.get("Location"))
@@ -973,15 +1028,16 @@ class TraefikProxy:
     index(tolower($0), "<title>welcome to nginx!</title>") { stock = 1 }
     END { if (!content || stock) exit 1 }
 '; } 2>&1 | """
-            + HTTP_STATUS
+            + STATUS_AND_REDIRECTS
         )
         while (remaining := deadline - self.clock()) > 0:
             result = self.host.run_in(PROXY_NAME, ["sh", "-ec", script, "check-page", str(remaining), url])
             left = deadline - self.clock()
             if left < 0:
                 break
-            status = result.output.strip()
-            if result.succeeded or (health_path != "/" and status in {"401", "403"}):
+            status, *redirects = result.output.split() or [""]
+            private = status in {"401", "403"} or any(asks_to_sign_in(to, urlsplit(url).netloc) for to in redirects)
+            if result.succeeded or (health_path != "/" and private):
                 return
             if status and status not in map(str, PAGE_REDIRECTS):
                 reason = f"{container} did not serve its own page at / (HTTP {status}, empty or stock nginx)."

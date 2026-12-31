@@ -1,4 +1,5 @@
 from . import (
+    app_icon,
     assistant_answers,
     assistant_waits,
     backups,
@@ -18,6 +19,7 @@ from . import (
     merges,
     models,
     moves,
+    people_lookup,
     preview_idle,
     production_secrets,
     recovery,
@@ -31,6 +33,8 @@ from . import (
     reports,
     requests,
     rollback,
+    session_line,
+    session_socket,
     signin,
     site_changes,
     site_history,
@@ -42,6 +46,7 @@ from . import (
 from .boundary import install
 
 __all__ = [
+    "app_icon",
     "assistant_answers",
     "assistant_waits",
     "backups",
@@ -62,6 +67,7 @@ __all__ = [
     "merges",
     "models",
     "moves",
+    "people_lookup",
     "preview_idle",
     "production_secrets",
     "recovery",
@@ -75,6 +81,8 @@ __all__ = [
     "reports",
     "requests",
     "rollback",
+    "session_line",
+    "session_socket",
     "signin",
     "site_changes",
     "site_history",

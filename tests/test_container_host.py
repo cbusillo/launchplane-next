@@ -349,6 +349,26 @@ def test_new_testing_routes_are_loaded_before_the_network_is_returned(private: b
     assert not proxy.answers
 
 
+@pytest.mark.parametrize(("lane", "connected"), [("testing", True), ("preview-7", True), ("production", False), ("", False)])
+def test_only_a_test_site_is_connected_to_an_approved_testing_service(
+    monkeypatch: pytest.MonkeyPatch, lane: str, connected: bool
+) -> None:
+    docker = RecordingDocker()
+    site = RecordingContainer("site", {LANE_LABEL: lane}, [], {})
+    docker.containers.by_name["site"] = site
+    host = ContainerHost(docker.as_client(), "test")
+    opened = Mock(return_value=egress_name("site"))
+    monkeypatch.setattr(host, "ensure_egress", opened)
+    route = Mock()
+    monkeypatch.setattr(host.client.networks, "get", Mock(return_value=route), raising=False)
+    if connected:
+        host.connect_testing_website("site", ())
+    else:
+        with pytest.raises(ContainerHostRefused):
+            host.connect_testing_website("site", ())
+    assert opened.called == route.connect.called == connected
+
+
 def network(
     internal: bool, options: dict[str, str] | None, name: str = DATA_SET_NETWORK, labels: dict[str, str] | None = None
 ) -> dict[str, object]:
@@ -1152,7 +1172,7 @@ def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins()
     docker = RecordingDocker()
     database_made(docker)
     server = database_read(docker, ExecResult(2))
-    assert (server.accepts_connections, server.unheld_logins, len(docker.containers.by_name[DATABASE].calls)) == (False, None, 3)
+    assert (server.accepts_connections, server.unheld_logins, len(docker.containers.by_name[DATABASE].calls)) == (False, None, 4)
 
 
 def test_a_database_that_never_accepts_connections_is_an_error_after_its_deadline() -> None:
