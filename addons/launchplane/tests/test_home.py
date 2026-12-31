@@ -1302,7 +1302,14 @@ class TestHome(TransactionCase):
             row.write({"stands": "done", "failure_notified": False, "saved_answer": {"proxy_went_back": True}})
             for _tick in range(2):
                 self._checking_tick(now)
-        self.assertEqual(posted[3:], [failed_releases.OWN_PROXY])
+            self.assertEqual(posted[3:], [failed_releases.OWN_PROXY])
+            # A message that couldn't be sent is still sent when the next update has ended.
+            row.failure_notified = False
+            as_itself.create(
+                {"product": product.name, "product_id": product.id, "lane": "production", "work": "moving", "stands": "done"}
+            )
+            self._checking_tick(now)
+        self.assertEqual(posted[4:], [failed_releases.OWN_PROXY])
 
     def test_live_transition_gets_grace_and_leaving_live_resets_the_gap_notice(self) -> None:
         product = self._product("Newly live fixture")

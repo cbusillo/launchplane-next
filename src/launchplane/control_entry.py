@@ -272,7 +272,7 @@ def resume(control: InstalledControl) -> int:
     pending = PendingControlMove(STATE, control.clean)
     handoff = pending.handoff
     control.host.connect_guest_backup = backup_binding
-    fetch_own_proxy(control.host)
+    fetch_own_proxy(control.host, handoff)
     lanes = Lanes(control.host, control.proxy, lambda _product: handoff.description, control_door=control.door)
     cancelled = False
 
@@ -394,14 +394,14 @@ def read_own_answers(proxy: TraefikProxy) -> Answers:
     if not seen.runs:
         reason = "The proxy is not running."
         raise ProxyError(reason)
-    serving = seen.sends_visitors_to().get(ADDRESS)
-    works = serving is not None and proxy.why_control_health_fails(ADDRESS, serving) is None
-    own = frozenset({ADDRESS})
-    return Answers(seen.loaded, own, frozenset()) if works else Answers(seen.loaded, frozenset(), own)
+    route = dict(seen.enabled_routes()).get(ADDRESS)
+    names = frozenset({ADDRESS, (route and route.public_host) or ADDRESS})
+    good = frozenset(name for name in names if route and proxy.why_control_health_fails(name, route.container) is None)
+    return Answers(seen.loaded, good, names - good)
 
 
 # The running build brings its own proxy, so each one arrives with the update after the build that made it. One that did
-# not work is not tried again until there is another.
+# not work is not tried again until there is another. The release goes on either way, but never past a half-finished swap.
 def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
     try:
         with attempting("Reading the proxy", host.address):
@@ -414,14 +414,18 @@ def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
             replace_proxy(host, before, partial(read_own_answers, proxy))
     except SwapFailed as failure:
         sys.stderr.write(f"The proxy update went back: {cleaned(str(failure), host.secrets_seen())}\n")
+        proxy.start()
     except (ContainerHostError, ProxyError) as error:
         sys.stderr.write(f"The proxy could not be updated this time: {cleaned(str(error), host.secrets_seen())}\n")
+        settle(host)
+        proxy.start()
 
 
-def fetch_own_proxy(host: ContainerHost) -> None:
-    # The site is still open here, so a slow download keeps nobody waiting. Without the image the old proxy stays.
-    with suppress(ContainerHostError):
-        host.images.ensure(PROXY.image)
+# Before the first attempt the site is open, so a slow download keeps nobody waiting. Without the image the old proxy stays.
+def fetch_own_proxy(host: ContainerHost, handoff: ControlHandoff) -> None:
+    if not handoff.attempt:
+        with suppress(ContainerHostError):
+            host.images.ensure(PROXY.image)
 
 
 def installed_control(host: ContainerHost, *, resuming: bool) -> InstalledControl:

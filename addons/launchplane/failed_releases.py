@@ -13,7 +13,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome, post_notice
 from launchplane.instance import Verdict
 from launchplane.judge import Work
-from launchplane.record import ENDED, Stands
+from launchplane.record import Stands
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.updating import NOT_FINISHED
 
@@ -72,9 +72,18 @@ def unfinished_own_update(env: api.Environment) -> MoveRequest:
 
 # The update itself worked, so only its answer knows that the proxy went back.
 def own_proxy_went_back(env: api.Environment) -> MoveRequest:
-    own = [("product_id.name", "=", CONTROL_PRODUCT), ("lane", "=", "production"), ("work", "=", Work.MOVE.value)]
-    latest = records(env, MoveRequest).search([*own, ("stands", "in", ENDED)], order="id desc", limit=1)
-    return latest.filtered(lambda row: not row.failure_notified and PROXY_WENT_BACK in (row["saved_answer"] or {}))
+    recent = records(env, MoveRequest).search(
+        [
+            ("product_id.name", "=", CONTROL_PRODUCT),
+            ("lane", "=", "production"),
+            ("work", "=", Work.MOVE.value),
+            ("stands", "=", Stands.DONE),
+            ("failure_notified", "=", False),
+        ],
+        order="id desc",
+        limit=20,
+    )
+    return recent.filtered(lambda row: PROXY_WENT_BACK in (row["saved_answer"] or {}))[:1]
 
 
 def stopped_at(row: MoveRequest) -> datetime:

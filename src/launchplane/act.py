@@ -1336,8 +1336,10 @@ class Lanes:
                 barrier.host.prove_control_roles(result.container_receiving_visitors, earlier=earlier)
             except ContainerHostError as error:
                 raise RefreshWaiting(str(error), "Control administrator") from error
-        if not returned and self.control_door is not None and self.control_door.update_proxy is not None:
-            self.control_door.update_proxy()
+        receipt, door = barrier.receipt(), self.control_door
+        # Without this release's receipt the door is open already, and people are on the site.
+        if not returned and receipt and receipt.phase == "checked" and door and door.update_proxy:
+            door.update_proxy()
             # The door is proven closed through one exact proxy, and that may be another one now.
             barrier = self.control_barrier(target, barrier.generation, backed=True) or barrier
         barrier.open_door(returned=returned)

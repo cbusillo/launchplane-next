@@ -194,6 +194,9 @@ def finish_control_request(
             "release_backup_capture": archive.facts.capture if archive is not None else False,
         },
     )
+    if proxy_went_back:
+        # The request may have told about a wait before. This is something else.
+        row.failure_notified = False
     return row.ids[0]
 
 

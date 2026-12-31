@@ -26,6 +26,7 @@ DATA: Final = Path("/srv/launchplane/data")
 DRIVER: Final = "launchplane-control-move"
 SERVICE: Final = f"{DRIVER}.service"
 PROXY: Final = "launchplane-proxy"
+PROVEN_PROXY: Final = f"{PROXY}-before"
 ADDRESS: Final = "production.launchplane.test"
 ROUTES: Final = "/etc/traefik/launchplane"
 ROUTE: Final = f"{ROUTES}/routes/{ADDRESS}.yml"
@@ -276,6 +277,14 @@ def stop_everything() -> None:
     docker("restart", PROXY)
 
 
+# A release that was cut off while it replaced the proxy leaves the one that worked under this name.
+def return_proven_proxy() -> None:
+    if containers(f"name=^/{PROVEN_PROXY}$"):
+        for unproven in containers(f"name=^/{PROXY}$"):
+            remove(unproven["Id"])
+        docker("rename", PROVEN_PROXY, PROXY)
+
+
 # Replacing the build
 
 
@@ -501,6 +510,7 @@ def restore(revision: str) -> None:
     with releases_held_off():
         wait_for_storage()
         refuse_half_merged_data()
+        return_proven_proxy()
         docker("start", PROXY)
         route = docker("exec", PROXY, "cat", ROUTE)
         copies = docker("volume", "ls", "--quiet", "--filter", "label=launchplane.copy-of").split()
