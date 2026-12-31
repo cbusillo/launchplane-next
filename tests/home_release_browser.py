@@ -80,6 +80,23 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         browser.close()
 
 
+# The theme brings a color of its own for the open app, so an update of the shared add-ons can win over ours.
+def check_dark_menu(origin: str, password: str) -> None:
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = sign_in(context_for(browser, origin, "dark"), origin, password)
+        page.goto(f"{origin}/odoo/{HOME}")
+        page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
+        menu = page.locator(".mk_apps_sidebar_menu > li.active > a")
+        ours = menu.evaluate("""(link) => {
+            const own = link.appendChild(document.createElement("i"));
+            own.style.background = "var(--lp-brand)";
+            return getComputedStyle(own).backgroundColor;
+        }""")
+        expect(menu).to_have_css("background-color", ours)
+        browser.close()
+
+
 def start_screen_tests(browser: Browser, origin: str, password: str, preset: str) -> tuple[Page, list[ConsoleMessage]]:
     # Odoo's test clock stands still in time zones west of UTC.
     context = browser.new_context(viewport=ODOO_TEST_SIZES[preset], has_touch=preset == "mobile", timezone_id="UTC")
@@ -130,6 +147,7 @@ def main() -> None:
         origin = f"http://{address}"
         for variant in ("desktop", "ipad", "ipad-wide"):
             check_release_home(origin, password, fixture, variant)
+        check_dark_menu(origin, password)
         check_screen_tests(origin, password)
 
 
