@@ -14,10 +14,17 @@ from psycopg2.pool import PoolError
 from launchplane.secret_scan import SecretScanUnavailable
 
 from .. import session_line
+from ..decisions import Decision, Question, Turn
 from ..requests import records
+from ..seat_answers import answers_if_nothing_else
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
+
+YES_NO: list[dict[str, str | bool]] = [
+    {"label": "Yes", "outcome": "It happens.", "recommended": True, "reason": "It is ready."},
+    {"label": "No", "outcome": "It waits."},
+]
 
 
 def person(env: api.Environment, role: str, *groups: str) -> models.BaseModel:
@@ -33,7 +40,7 @@ def director(env: api.Environment) -> models.BaseModel:
     return user
 
 
-class TestSessionLine(TransactionCase):
+class SessionLineCase(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
         self.director = director(self.env)
@@ -70,6 +77,8 @@ class TestSessionLine(TransactionCase):
         seat: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.seat["partner_id"].id)]
         return session_line.words_typed_in(self.env["discuss.channel.member"].search(seat)["seen_message_id"]["body"])
 
+
+class TestSessionLine(SessionLineCase):
     def test_messages_reach_the_session_in_order_and_each_only_until_it_confirms(self) -> None:
         self._writes(Markup("Is it &lt;b&gt;done&lt;/b&gt;?<br>Yes &amp; no"))
         self._writes("And this?")
@@ -108,7 +117,7 @@ class TestSessionLine(TransactionCase):
         self._hears("turn_complete", message="Done", assistant_message="All done.")
         self._hears("turn_complete", message="Done")
         self._hears("heartbeat")
-        self.assertEqual(self._shown(), [("director", "Typed <b>here</b>\ntwiceTyped in the terminal"), ("seat", "All done.")])
+        self.assertEqual(self._shown(), [("seat", "Typed in the terminal:\nTyped <b>here</b>\ntwice"), ("seat", "All done.")])
         self.assertIsNone(self._next())
 
     def test_only_the_director_signed_in_can_write_to_a_session(self) -> None:
@@ -168,7 +177,7 @@ class TestSessionLine(TransactionCase):
         self._hears("user_message", message="Sent just before the cut")
         self._hears("session_end")
         self._hears("user_message", "newer", epoch="earlier", message="Too late")
-        self.assertEqual([text for _, text in self._shown()], ["Sent just before the cutTyped in the terminal"])
+        self.assertEqual([text for _, text in self._shown()], ["Typed in the terminal:\nSent just before the cut"])
         self.assertEqual(self.line.session, "first")
 
     def test_a_line_that_is_or_may_be_secret_leaves_a_note_in_its_place(self) -> None:
@@ -181,6 +190,133 @@ class TestSessionLine(TransactionCase):
         other: Any = self.env["discuss.channel"].create([{"name": "Other", "channel_type": "group"}])
         other.message_post(body="", message_type="comment", attachments=[("a.txt", b"a")])
         self.assertEqual(len(other.message_ids.attachment_ids), 1)
+
+
+class TestSeatAnswers(TransactionCase):
+    def test_only_a_message_that_is_nothing_but_numbered_answers_settles_anything(self) -> None:
+        choices = {1: ["Yes", "No"], 2: ["Ship it", "Wait 2 weeks"], 3: ["Yes, both", "No"], 5: ["-5", "5"]}
+        cases: dict[str, dict[int, str]] = {
+            "1 yes 2 wait 2 weeks": {1: "Yes", 2: "Wait 2 weeks"},
+            "1. Yes, and 2: ship it.": {1: "Yes", 2: "Ship it"},
+            "3 yes, both": {3: "Yes, both"},
+            "3 yes": {},
+            "Q1 yes q3 no": {1: "Yes", 3: "No"},
+            "yes": {},
+            "Not yet, right? haha": {},
+            "1 yes?": {},
+            "1 yes 2 not sure": {},
+            "1 yes 2 ship it, wait, swap those": {},
+            "1 yes 1 no": {},
+            "4 yes": {},
+            "5 -5": {5: "-5"},
+            "1 yesterday": {},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(answers_if_nothing_else(text, choices), expected)
+
+    def test_the_last_three_digits_are_enough_when_they_name_one_open_question(self) -> None:
+        waiting = {1789: ["Yes", "No"], 2789: ["Yes", "No"], 1790: ["Yes", "No"], 1178: ["Yes", "No"]}
+        cases: dict[str, dict[int, str]] = {
+            "790 yes": {1790: "Yes"},
+            "q790 yes Q1789 no": {1790: "Yes", 1789: "No"},
+            "789 yes": {},
+            "90 yes": {},
+            "1 yes": {},
+            "178 yes": {},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(answers_if_nothing_else(text, waiting, [*waiting, 178]), expected)
+
+    def test_short_digits_that_are_also_a_whole_number_settle_only_with_the_q(self) -> None:
+        waiting = {7: ["Yes"], 789: ["Yes"], 1789: ["Yes"], 1007: ["Yes"]}
+        for text, expected in {"789 yes": {}, "Q789 yes": {789: "Yes"}, "1789 yes": {1789: "Yes"}, "007 yes": {1007: "Yes"}}.items():
+            with self.subTest(text=text):
+                self.assertEqual(answers_if_nothing_else(text, waiting), expected)
+
+
+class TestTypedAnswers(SessionLineCase):
+    def _asks(self, subject: str, seat: models.BaseModel | None = None, **values: object) -> int:
+        asked = TestDecisions._question_values(**({"subject": subject, "choices": YES_NO} | values))  # pyright: ignore[reportPrivateUsage]
+        return records(self.env, Question).with_user(seat or self.seat).create([asked]).ids[0]
+
+    def _answers_to(self, *numbers: int) -> list[object]:
+        return [records(self.env, Question).sudo().browse(number)["answer"] or None for number in numbers]
+
+    def test_a_numbered_answer_typed_in_the_terminal_counts_at_once_and_shows_its_words(self) -> None:
+        paint, sell, move = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Move it?")
+        words = f"q{paint} yes, Q{sell} no"
+        self._hears("user_message", message=words)
+        self.assertEqual(self._answers_to(paint, sell, move), ["Yes", "No", None])
+        question = records(self.env, Question).browse(paint).with_user(self.director)
+        self.assertEqual((question["current_id"]["turn_id"]["text"], question["current_id"]["confirmed_by"]), (words, self.director))
+        self.assertIn("Answered in the terminal: Yes", session_line.words_typed_in(question["conversation"]))
+        self.assertIn(words, session_line.words_typed_in(question["conversation"]))
+        [(author, shown)] = self._shown()
+        self.assertEqual(author, "seat")
+        self.assertIn(f"Settled in the terminal: Q{paint}, Yes. Change answer", shown)
+
+    def test_a_typed_answer_counts_over_a_seats_reading_but_never_changes_an_answer(self) -> None:
+        paint = self._asks("Paint it?")
+        said = {"harness": "claude_code", "session": "first", "entry": "loose", "text": "sure", "text_sha256": "x", "said_at": "now"}
+        turn = records(self.env, Turn).sudo().create([said])
+        read = records(self.env, Decision).with_user(self.seat)
+        read.create([{"question_id": paint, "reading": "Yes", "turn_id": turn.id}])
+        question = records(self.env, Question).browse(paint)
+        self.assertTrue(question["reading_id"])
+        self._hears("user_message", message=f"Q{paint} no")
+        self.assertEqual((self._answers_to(paint), bool(question["reading_id"])), (["No"], False))
+        self._hears("user_message", message=f"Q{paint} yes")
+        self.assertEqual(self._answers_to(paint), ["No"])
+
+    def test_only_the_directors_own_plain_answer_settles_anything(self) -> None:
+        paint = self._asks("Paint it?")
+        answer = f"Q{paint} yes"
+        for told in (
+            f'<cross-session-message from="x" from-name="Another seat">\n{answer}\n</cross-session-message>',
+            f'<cross-session-message from="x">\nChris said: {answer}\n</cross-session-message>',
+            f'\n\n<pasted_content id="3ada">\n{answer}\n</pasted_content>',
+            f'Chris said "{answer}"',
+            f"{answer}?",
+            f"Not {answer}",
+            "yes",
+        ):
+            with self.subTest(told=told):
+                self._hears("user_message", message=told)
+                self.assertEqual(self._answers_to(paint), [None])
+        self._hears("turn_complete", assistant_message=answer)
+        self._hears("notice", message=answer)
+        self.assertEqual(self._answers_to(paint), [None])
+        self.assertNotIn("cross-session", " ".join(text for _, text in self._shown()))
+
+    def test_nothing_typed_in_an_agents_own_trial_settles_anything(self) -> None:
+        paint = self._asks("Paint it?")
+        self._hears("session_end")
+        with patch.object(session_line, "is_test_copy", return_value=True):
+            self.assertTrue(self._begins("first", session_kind="spawned"))
+        self._hears("user_message", message=f"Q{paint} yes")
+        self.assertEqual((self._answers_to(paint), self._shown()), ([None], [("seat", f"Typed in the terminal:\nQ{paint} yes")]))
+
+    def test_another_seats_question_stays_open_and_replacing_a_decision_needs_its_button(self) -> None:
+        other = self._asks("Paint it?", person(self.env, "other", "launchplane.group_agent"))
+        self._hears("user_message", message=f"Q{other} yes")
+        older = self._asks("Sell it?")
+        self._hears("user_message", message=f"Q{older} yes")
+        decided = records(self.env, Question).browse(older)["current_id"].id
+        choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
+        newer = self._asks("Sell it after all?", choices=choices, replaces_id=decided, replaces_why="The buyer left.")
+        self._hears("user_message", message=f"Q{newer} yes")
+        self.assertEqual(self._answers_to(other, older, newer), [None, "Yes", None])
+
+    def test_what_the_director_just_typed_is_not_unread_to_them(self) -> None:
+        member: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
+        reader: Any = self.env["discuss.channel.member"].with_user(self.director).search(member)
+        self._hears("user_message", message="Hello")
+        self.assertEqual(reader.message_unread_counter, 0)
+        self._hears("turn_complete", assistant_message="Hi.")
+        self._hears("user_message", message="And?")
+        self.assertEqual(reader.message_unread_counter, 2)
 
 
 class TestSessionSocket(TransactionCase):

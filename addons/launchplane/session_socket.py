@@ -100,7 +100,7 @@ class SessionSocket(Websocket):
             ).raise_for_status()
         except requests.RequestException:
             _logger.exception("A session's line could not be copied into its chat")
-            self.with_line(lambda line: line._show(line["seat_id"], UNCHECKED))
+            self.with_line(lambda line: line._show(UNCHECKED))
 
     def listen(self, line: SessionLine) -> None:
         bus: Any = line.env["bus.bus"].sudo()

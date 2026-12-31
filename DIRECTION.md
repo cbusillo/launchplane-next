@@ -44,8 +44,8 @@ of product (Odoo and plain websites), each through one code path:
 10. **Talk:** carry the Director's conversations with his seats and the
     sessions he starts himself, so he can read and answer them from anywhere.
     Sessions that agents start never appear. A message decides something only
-    when it plainly answers a numbered question. Only the Director, signed
-    in, can send one.
+    when it plainly answers a numbered question. Only the Director can send
+    one, signed in or typed in the session's own window.
 
 A product is live when its Client uses production for real business. The
 release review says plainly that accepting sends this exact build to

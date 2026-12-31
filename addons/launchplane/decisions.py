@@ -700,7 +700,15 @@ class Decision(models.Model):
         told = self.env._("It replaces “%s”.") if replaces else self.env._("“%s” stays.")  # pyright: ignore[reportUnknownMemberType]
         return "\n" + told % older["reading"]
 
-    def _decide(self, question: Question, reading: str, proposal: Self | None = None, *, replaces: bool = False) -> Self:
+    def _decide(
+        self,
+        question: Question,
+        reading: str,
+        proposal: Self | None = None,
+        *,
+        replaces: bool = False,
+        in_the_terminal: bool = False,
+    ) -> Self:
         older = question["older_id"].sudo()
         values: dict[str, object] = {
             "state": "decided",
@@ -711,7 +719,8 @@ class Decision(models.Model):
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        line = self.env._("Answered: %s", reading) + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
+        told = self.env._("Answered in the terminal: %s", reading) if in_the_terminal else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        line = told + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
