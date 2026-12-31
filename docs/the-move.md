@@ -179,6 +179,27 @@ or path policies, the ingress operator must preserve those in the override.
    preparation, the cut and both checks. Once takeover starts, leave the
    override in place and use Launchplane's release recovery.
 
+### Shut the old tool out
+
+A tool that ran the site before keeps treating it as its own. It can deploy the old copy, tell the Client that a release
+shipped, and turn the old scheduled jobs back on. Do this at the start of the hour in which the site moves, before anything
+on the server changes.
+
+1. Hold the site's releases in the old tool. No release or hotfix may still wait for the Client's answer there, so settle
+   those before the day.
+2. Take the old tool's SSH key out of the server's `authorized_keys`, and keep that line in a private file. Without the key
+   the tool can't start a deploy, a rollback or a scheduled job there. Check that the server refuses the key and still
+   accepts the host operator's.
+3. What the tool had already started keeps running. Wait until none of its sessions or jobs is left on the server.
+
+From here until the new site runs them, nobody runs the site's scheduled jobs. If the move can't finish the same day, call it
+off. To call it off, first cancel the release here, so it can't start later. Have the old site running as it did before, with
+any swap undone. Then put the line back, and end the hold last. Never put it back once Launchplane has switched the address.
+
+Before the day, end every cleanup that could delete the build the site runs or the one before it, on the server and in the
+registry. **Go back** fetches a build the server no longer has, so the registry must keep it. Leave the site in the old
+tool's records while a cleanup still asks that tool what to keep.
+
 ### Take over a plain website
 
 A website with its own database [moves with its data](copying.md#take-over-a-website-with-its-own-database).
@@ -186,15 +207,16 @@ One with no database needs no copy and no pause. Its takeover is an ordinary fir
 release, made while the old site's route already serves.
 
 1. Declare its [private settings](../README.md#move-production-settings) and have the host operator place the files.
-2. Put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
+2. In the hour of the move, [shut the old tool out](#shut-the-old-tool-out).
+   Then put the lane proxy in front of the old site, as above, with `web_port`, `health` and `"events": false`
    for its own listener. Rerun `stage` if someone changes the staged route.
 3. Register the site as **Live**, the default for a site already in use, with **Host** set to the production server.
    Set the public production address, and any `production_alias`, exactly as staged. Then an administrator posts
    `{"sizing": null}` to `/lanes/<product>/production/settings`. That records where production runs, and nothing
    moves it afterward, so check **Host** first.
-4. Assign Testing to another server, because `stage` refuses one that already has a lane. Request the release by
-   putting the build the old site runs on Testing: post `{"run": <number>, "release_changes": "<what changes>"}` to
-   `/lanes/<product>/testing/move`.
+4. Assign Testing to another server, because `stage` refuses one that already has a lane. Put the build the old site runs
+   there: post `{"run": <number>}` to `/lanes/<product>/testing/move`. Once Testing runs it, request the release with
+   `{"run": <number>, "release_changes": "<what changes>"}` to the same address.
 
 Compare the old container's variable names with `production_settings` first. Launchplane refuses a declared file that is
 missing. It cannot know about a variable nobody declared, and the page can pass its check while the forms fail.

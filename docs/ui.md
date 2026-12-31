@@ -144,7 +144,7 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, iPad (upright and sideways), and dark-mode PNGs. The Director mostly works on an iPad. Add `--lane testing` or `--lane preview` to see the view as a copy of Launchplane shows it. The sites are invented. Never publish a picture of a real copy.
 
 To check a page on Launchplane's own Testing or a preview before the Director gets its link, open it as the agent:
 
@@ -152,7 +152,7 @@ To check a page on Launchplane's own Testing or a preview before the Director ge
 uv run python -m tests.screenshot_copy https://launchplane-testing.shinycomputers.com/odoo/launchplane-home --output /path/to/private/task-evidence
 ```
 
-It signs in through Authentik as `launchplane-watch-viewer` and saves the same three pictures. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
+It signs in through Authentik as `launchplane-watch-viewer` and saves the same pictures. It signs out at the end. It sets the agent's own account on the copy to follow the device's dark mode. It runs on the Mac whose login Keychain holds that account's password, reads it as it types it, and types it only on the sign-in server. It opens only Launchplane's Testing and previews, and starts each run with a new browser. If the Keychain asks for permission, stop: the Director answers that. The pictures show real names and tickets, so it refuses to save them in any checkout. Keep them private and delete them when the check is done.
 
 ## Launchplane theme
 

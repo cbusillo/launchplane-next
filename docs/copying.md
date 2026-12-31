@@ -8,7 +8,7 @@ After an accepted product release passes its public check, the worker keeps its 
 
 When a merge is interrupted, leave the site behind the back-soon page. The request resumes the merge against the same checked snapshot and the same saved changes. It checks the base before restarting the build. After the site opens, returning to an earlier build uses the data in the base at that time. If the earlier build cannot serve that data, the Director decides how to recover. [Production recovery](../DIRECTION.md#purpose)
 
-Finish any legacy control release and [disable its timer](../README.md#release-production-launchplane) before adopting the standard lane layout. The shared move runs on the control site’s host. The adopted NGINX door must forward its application, session, event and WebSocket requests to the control proxy. The legacy Compose door still targets the legacy app. The control host uses `TraefikProxy.on_control` to start or recreate a loopback-only HTTPS listener. Confirm the adopted NGINX door reaches the same instance before enabling self-release. The host uses the installed NGINX release-status directory. NGINX stays in maintenance while PostgreSQL refuses application connections and the switched route answers the database-free `/web/health` check. The candidate already passed its data and attachment checks on plain files before the switch. If that check fails, Launchplane verifies that no application connection got through before it checks the earlier build on current data. If either proof fails, the site stays in maintenance and the request names the control administrator. [Control rollback decision](https://github.com/cbusillo/launchplane-next/issues/418#issuecomment-7806968634)
+Finish any recorded control upgrade before adopting the standard lane layout. The shared move runs on the control site’s host. The adopted NGINX door must forward its application, session, event and WebSocket requests to the control proxy. The legacy Compose door still targets the legacy app. The control host uses `TraefikProxy.on_control` to start or recreate a loopback-only HTTPS listener. Confirm the adopted NGINX door reaches the same instance before enabling self-release. The host uses the installed NGINX release-status directory. NGINX stays in maintenance while PostgreSQL refuses application connections and the switched route answers the database-free `/web/health` check. The candidate already passed its data and attachment checks on plain files before the switch. If that check fails, Launchplane verifies that no application connection got through before it checks the earlier build on current data. If either proof fails, the site stays in maintenance and the request names the control administrator. [Control rollback decision](https://github.com/cbusillo/launchplane-next/issues/418#issuecomment-7806968634)
 
 The Launchplane seat owns production adoption. From the installed `deploy/odoo` directory, render the door using the installed control proxy port.
 
@@ -17,7 +17,7 @@ python3 production/settings.py --render-control-door private/production-sign-in.
     "$proxy_port" > "$candidate_door"
 ```
 
-The render keeps the installed sign-in settings and sends the application, session checks, event intake and WebSockets to the same loopback proxy. A revision read also goes through that proxy to the serving build. Validate the candidate with NGINX and keep the prior door configuration. Install the candidate, update `LAUNCHPLANE_DOOR_CONFIG` in `.env` to its SHA-256, and recreate the door with `docker compose up -d --no-deps --force-recreate --wait door`. Check HTTP access, Authentik's callback and a signed-in WebSocket. Compare `/launchplane/release-status?revision=1` with the serving image label. The serving and fallback images need that revision route before adoption. The legacy installer, upgrade and `enable-production-release` commands are for the legacy door.
+The render keeps the installed sign-in settings and sends the application, session checks, event intake and WebSockets to the same loopback proxy. A revision read also goes through that proxy to the serving build. Validate the candidate with NGINX and keep the prior door configuration. Install the candidate, update `LAUNCHPLANE_DOOR_CONFIG` in `.env` to its SHA-256, and recreate the door with `docker compose up -d --no-deps --force-recreate --wait door`. Check HTTP access, Authentik's callback and a signed-in WebSocket. Compare `/launchplane/release-status?revision=1` with the serving image label. The serving and fallback images need that revision route before adoption. The legacy installer and upgrade commands are for the legacy door.
 
 The copy uses the production host's scoped Proxmox token for the LXC snapshot and PBS backup. Release work checks both visible storage jobs and the bound guest's lock while the site stays open. The guest lock also covers a scheduled backup run by another account. Proxmox arbitrates concurrent backup starts. If the guest lock remains, the release names the lock for the storage operator to check. If storage forces the site to reopen before the merge, Launchplane takes a fresh PBS backup and snapshot on retry. Recheck the overlay on a disposable guest after upgrading Proxmox and before using it for another release. Use the full-size proof for the product's expected back-soon window. [Overlay and recheck decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696)
 
@@ -219,8 +219,8 @@ Swarm restarts a container that Launchplane stops, so the adoption refuses a Swa
 window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
 use the site while that runs.
 
-1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
-   server and check them. The old proxy must find the site by its service name, as a file route does.
+1. [Shut the old tool out](the-move.md#shut-the-old-tool-out). Take a snapshot and a backup of the server and check them.
+   The old proxy must find the site by its service name, as a file route does.
 2. On that server, run the script with Python 3 and Docker's Compose plugin. It copies what runs now. It changes
    nothing if data is outside a named volume, or if a plain container would lack a setting it knows about. If a later step fails,
    it puts the services back. If it is cut off, run it with `undo`.
@@ -241,12 +241,11 @@ use the site while that runs.
    container has its service's name.
 
 The script is [scripts/swap-swarm-pair.py](../scripts/swap-swarm-pair.py). It holds both services with a rule that no server
-meets, so setting one back to 1 copy starts nothing. A new deploy from the old tool can remove that rule. Two PostgreSQL servers
-on one volume damage it.
+meets, so setting one back to 1 copy starts nothing. A new deploy from the old tool would remove that rule, which is why its key
+goes first. Two PostgreSQL servers on one volume damage it.
 
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
-`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then turn the old deploys and jobs back
-on. Never run it while a takeover is under way or after one has finished.
+`swap`. If the lane proxy is already in front, take its file out of the ingress first. Then [let the old tool back in](the-move.md#shut-the-old-tool-out). Never run it while a takeover is under way or after one has finished.
 
 #### When going back stops being free
 

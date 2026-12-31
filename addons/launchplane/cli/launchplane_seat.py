@@ -39,6 +39,9 @@ def seat_parameters() -> argparse.ArgumentParser:
     test.add_argument("login")
     for operation in (create, replace, test):
         operation.add_argument("--key-file", type=Path, required=True, help="The test key goes beside it, ending in .test.")
+    chat = operations.add_parser("chat", help="Let a Seat's session talk with the Director in Launchplane.")
+    chat.add_argument("login")
+    chat.add_argument("--off", action="store_true", help="Close the conversation to the session. What was said stays.")
     disable = operations.add_parser("disable", help="Deactivate a Seat and revoke its keys.")
     disable.add_argument("login")
     return parser
@@ -116,6 +119,11 @@ def manage_seat(env: api.Environment, options: argparse.Namespace) -> None:
         from odoo.addons.launchplane.people import SEAT_SCOPE
 
     seat = managed_seat(env, options)
+    if options.operation == "chat":
+        lines = env["launchplane.session.line"]
+        # noinspection PyProtectedMember
+        lines._of_seat(seat.id).unlink() if options.off else lines._open_for(seat)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        return
     keys = env["res.users.apikeys"].search([("user_id", "=", seat.id)])
     if options.operation == "disable":
         seat.write({"active": False})
