@@ -119,10 +119,10 @@ An image stays while any of these is true:
 - A request that hasn't ended names it, or its lane last moved to it.
 - Testing or production last moved to it, or the newest release review offers it.
 - It is the build a rollback would return to. After a release that failed, that is the way back of the build that serves again. Where the records can't say which build it is, every build production has run stays.
-- A refresh or a check of its product is running. That work first starts the build that wrote the live data.
+- A refresh, a check or a preview of its product is being made. That work first starts the build that wrote the data it copies.
 - It was fetched in the last hour. Launchplane's own release fetches its image before a request names it.
 
-Only images from the repository a product's description names are removed, archived products included. PostgreSQL, Traefik and anything Launchplane doesn't know stay. If Docker refuses to remove one, the worker's log says so and the next look tries again. The log also says how many went. A build that was removed is fetched again when a move asks for it.
+Only images from the repository a product's description names are removed, archived products included. PostgreSQL, Traefik and anything Launchplane doesn't know stay. A cleanup never holds up other work: a move that needs an image takes it back, and waits only if Docker is already removing that same one. If Docker refuses to remove one, the worker's log says so and the next look tries again. The log also says how many went. A build that was removed is fetched again when a move asks for it.
 
 Launchplane [isn't connected to its own server](odoo.md#launchplanes-own-testing-and-previews), so nothing removes old images there.
 

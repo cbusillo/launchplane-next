@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Event, Lock
 from typing import Final
 
 from docker import DockerClient
@@ -31,9 +31,11 @@ from launchplane.secret_boundary import cleaned
 PULL_SECONDS: Final = 180.0
 # A step can fetch an image before anything on record names it.
 JUST_FETCHED: Final = timedelta(hours=1)
-# The images being removed, by server. A request is on record before its image is looked for, and an image is named here
-# before the records are read. So a removal sees the request, or the look for that image waits for it. No other look waits.
-LEAVING: Final[dict[tuple[str, str], Event]] = {}
+# The images that may go, by server: None while the records are read, an event once Docker is asked. A request is on record
+# before its image is looked for, so the records show it or the look finds the image here. Then the look takes it back, or
+# waits for Docker when it is too late for that. A look for any other image never waits.
+LEAVING: Final[dict[tuple[str, str], Event | None]] = {}
+MARKING: Final = Lock()
 
 
 class ImageUnreachable(ContainerHostRefused):
@@ -54,8 +56,12 @@ class HostImages:
             secrets.note([self.login["password"]])
 
     def has_image(self, image: str) -> bool:
-        if leaving := LEAVING.get((self.address, image)):
-            leaving.wait()
+        with MARKING:
+            going = LEAVING.get((self.address, image))
+            if going is None:
+                LEAVING.pop((self.address, image), None)
+        if going is not None:
+            going.wait()
         with attempting(f"Looking up image {image}", self.address):
             try:
                 self.client.images.get(image)
@@ -76,13 +82,20 @@ class HostImages:
             found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
             if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
                 return False
-            gone = LEAVING[self.address, image] = Event()
+            with MARKING:
+                LEAVING[self.address, image] = None
+            if is_needed():
+                return False
+            with MARKING:
+                if (self.address, image) not in LEAVING:
+                    return False
+                gone = LEAVING[self.address, image] = Event()
             try:
-                if not is_needed():
-                    self.client.images.remove(image)
-                    removed = True
+                self.client.images.remove(image)
+                removed = True
             finally:
-                LEAVING.pop((self.address, image), None)
+                with MARKING:
+                    LEAVING.pop((self.address, image), None)
                 gone.set()
         return removed
 

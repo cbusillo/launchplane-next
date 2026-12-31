@@ -111,6 +111,21 @@ def test_a_move_never_counts_on_an_image_that_is_being_removed() -> None:
         assert look.result(5) is False
 
 
+def test_a_look_takes_an_image_back_while_the_records_are_still_read() -> None:
+    client = MagicMock()
+    client.images.get.return_value.attrs = fetched(LONG_AGO)
+    looks: list[bool] = []
+
+    def read_records() -> bool:
+        with ThreadPoolExecutor() as threads:
+            looks.append(threads.submit(images_on(client).has_image, OLD).result(2))
+        return False
+
+    assert not images_on(client).remove(OLD, read_records)
+    assert looks == [True]
+    client.images.remove.assert_not_called()
+
+
 def test_only_a_look_for_the_image_being_removed_waits() -> None:
     client = MagicMock()
     with removal_under_way(client, lambda: None), ThreadPoolExecutor() as threads:

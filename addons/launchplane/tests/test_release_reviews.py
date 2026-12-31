@@ -7064,6 +7064,11 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(is_needed(writer))
         copy.stands = Stands.DONE
         self.assertFalse(is_needed(writer))
+        preview = self._testing_request(BUILD, requested=False, lane="preview-7")
+        preview.stands = Stands.WORKING
+        self.assertTrue(is_needed(writer), "A new preview first runs the build that wrote its data.")
+        preview.stands = Stands.DONE
+        self.assertFalse(is_needed(writer))
         self.product.active = False
         self.assertTrue(is_needed(BUILD))
 

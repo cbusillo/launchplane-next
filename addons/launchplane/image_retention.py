@@ -19,7 +19,7 @@ from launchplane.record import ENDED, Refused, Stands
 from .boundary import process_secrets
 from .hosts import Host, discover_hosts
 from .reports import Product
-from .requests import MoveRequest, records
+from .requests import PREVIEW, MoveRequest, records
 from .reviews import ReleaseReview
 from .store import NoEarlierAcceptance, RequestStore
 
@@ -78,10 +78,11 @@ def needed_builds(env: api.Environment, product: int) -> set[str]:
     return {str(build) for row in needed for build in (row.build, row.accepted_build) if build} | {str(row.build) for row in offered}
 
 
-# A copy of live data is first read by the build that wrote it, and only the copy's own work knows which that is.
+# A copy of data is first read by the build that wrote it, and only the copy's own work knows which that is.
 def is_being_copied(env: api.Environment, repository: str) -> bool:
-    copies = fields.Domain([("work", "in", [Work.REFRESH, Work.CHECK]), ("stands", "=", Stands.WORKING)])
-    return any(image_repository(row["product_id"]) == repository for row in records(env, MoveRequest).search(copies))
+    working = records(env, MoveRequest).search(fields.Domain("stands", "=", Stands.WORKING))
+    copies = working.filtered(lambda row: row.work in (Work.REFRESH, Work.CHECK) or PREVIEW.fullmatch(str(row.lane)) is not None)
+    return any(image_repository(row["product_id"]) == repository for row in copies)
 
 
 def is_needed(registry: Registry, build: str) -> bool:
