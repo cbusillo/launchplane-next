@@ -105,7 +105,9 @@ The Director set the first four on December 26, 2026.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
 9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. Truncate the title, never the age or the reason.
 
-Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and a blue dot marks a site with a finished update on any lane.
+Every live site says Up while it answers, and under it when its version went live: **Updated 3:30 PM** today, **Updated yesterday**, then **Updated Dec 27**, in Eastern time. New keys on the same version don't count as an update. The opened row's **History** names the version. Testing says the date of the version it runs. More than one preview shows as a count, and the opened row lists each one; a preview in trouble shows in place of the count. A site that hasn't moved here says **Not moved** and has no **Updated** line, because Launchplane doesn't know its version. Launchplane itself says Up, since whoever reads Home got it from there. **Updated today** counts the live sites that got a version since midnight Eastern, each once, and says how many updates failed.
+
+Home mentions a GitHub change only when Launchplane is stuck on it: nobody has looked at it for ten minutes, though each waiting change is looked at every 30 seconds, or it has failed for half an hour for a reason of Launchplane's own. A change that waits for its build, a sleeping preview or an approved release is not stuck.
 
 For a Live site, set **Website** in Administration under Registration. Use the final HTTPS address if the site redirects to another host. Without an address, a live website whose pages time out counts as not read, so its down notice can come late or not at all. The public check uses DNS and verifies the HTTPS certificate. It never connects directly to the assigned host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 20 seconds.
 
@@ -123,7 +125,7 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 
 ## How a screen gets right
 
-- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
+- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what was updated today.
 - Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deployment running, at the same time.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - CI runs every test in `addons/launchplane/static/tests` in a browser, at desktop and phone size.
