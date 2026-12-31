@@ -2,6 +2,7 @@ from base64 import urlsafe_b64encode
 from compression.zstd import compress
 from contextlib import closing
 from datetime import UTC, datetime
+from hashlib import sha1
 from io import BytesIO
 from pathlib import Path
 from shlex import join
@@ -17,13 +18,16 @@ from launchplane import odoo
 from launchplane.backup import BackupFacts
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.guest_backup import RELEASE_NOTES, GuestBackup
+from launchplane.guest_backup import RELEASE_NOTES, GuestArchiveDamaged, GuestBackup
 from launchplane.instance import data_volume_name, new_generation
 from launchplane.steps import CloneDataSet, OverlayStep, RestoreDataSet
 from launchplane.storage import OVERLAY_IMAGE
 
 ORIGINAL = b"original"
 ACCEPTED = b"accepted"
+KEPT = b"kept" * 500_000
+GONE = b"gone from production"
+NEW = b"new since the last refresh"
 PARTS = ("database", "files")
 
 
@@ -115,7 +119,12 @@ def seal(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, candidate:
     assert {f"{guest.node}/vzdump/extractconfig", f"{guest.guest}/snapshot/{snapshot}/config"} <= observed
 
 
-def archive_payload() -> bytes:
+def stored(content: bytes) -> str:
+    name = sha1(content, usedforsecurity=False).hexdigest()
+    return f"files/filestore/odoo/{name[:2]}/{name}"
+
+
+def archive_payload(*files: bytes) -> bytes:
     stream = BytesIO()
     with TemporaryDirectory() as staging, open_tar(fileobj=stream, mode="w") as archive:
         plain = Path(staging) / "plain"
@@ -123,6 +132,7 @@ def archive_payload() -> bytes:
             ("database/marker", ORIGINAL),
             ("files/filestore/marker", ORIGINAL),
             ("files/sessions/fixture", b"invented session"),
+            *((stored(content), content) for content in files),
         ):
             path = plain / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,31 +164,63 @@ test -f /files/sessions/unexpected || {{
     )
 
 
-def restore(host: ContainerHost, guest: GuestBackup, facts: BackupFacts) -> None:
-    generation = new_generation()
-    name = f"refresh-{generation}-1"
-    row = archive_of(guest, facts)
-    with patch.object(guest, "ask", return_value=[row]):
+def refresh_of(guest: GuestBackup, facts: BackupFacts) -> RestoreDataSet:
+    with patch.object(guest, "ask", return_value=[archive_of(guest, facts)]):
         [checked] = guest.restorable_archives(1)
+    generation = new_generation()
+    return RestoreDataSet(checked, facts.product, "testing", f"refresh-{generation}-1", generation, scrub_odoo_files=True)
+
+
+def receive(host: ContainerHost, guest: GuestBackup, action: RestoreDataSet, payload: bytes, sharing: str | None = None) -> None:
     response = requests.Response()
     response.status_code = 200
     response.headers["Content-Type"] = "application/octet-stream"
-    response.raw = BytesIO(archive_payload())
-    action = RestoreDataSet(checked, facts.product, "testing", name, generation, scrub_odoo_files=True)
+    response.raw = BytesIO(payload)
+    listed = [archive_of(guest, action.snapshot.facts) | {"ctime": int(action.snapshot.created.timestamp())}]
+    with (
+        patch.object(guest, "ask", side_effect=[listed, [{"text": "root.mpxar.didx", "leaf": 0}]]),
+        patch.object(guest.session, "get", return_value=response),
+    ):
+        host.restore_data_set(action, guest, sharing=sharing)
+
+
+def stored_names(host: ContainerHost, name: str) -> list[str]:
+    return in_pair(host, name, "cd / && find files/filestore/odoo -type f | sort").decode().split()
+
+
+def refresh_again(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, serving: str) -> None:
+    host.lane_storage().save_preview(facts.model_copy(update={"lane": "testing", "data_set": serving}))
+    action = refresh_of(guest, facts)
+    payload = archive_payload(KEPT, NEW)
+    restored = True
     try:
-        with (
-            patch.object(guest, "ask", side_effect=[[row], [{"text": "root.mpxar.didx", "leaf": 0}]]),
-            patch.object(guest.session, "get", return_value=response),
-        ):
-            host.restore_data_set(action, guest)
+        try:
+            receive(host, guest, action, payload[: len(payload) // 2], serving)
+        except GuestArchiveDamaged:
+            restored = host.lane_storage().restored_snapshot(action.data_set) is not None
+        assert not restored, "A backup that stopped half way was restored."
+        receive(host, guest, action, payload, serving)
+        assert stored_names(host, action.data_set) == sorted(map(stored, (KEPT, NEW)))
+        written = f"stat -c %Y /{stored(KEPT)}"
+        assert in_pair(host, action.data_set, written) == in_pair(host, serving, written), "The unchanged file was written again."
+    finally:
+        host.discard_restores(facts.product, "testing", action.generation)
+
+
+def restore(host: ContainerHost, guest: GuestBackup, facts: BackupFacts) -> None:
+    action = refresh_of(guest, facts)
+    generation, name = action.generation, action.data_set
+    try:
+        receive(host, guest, action, archive_payload(KEPT, GONE))
         [pair] = [pair for pair in host.read_for_move((facts.product, "testing")).data_sets if pair.data_set == name]
         assert pair.storage_ready and pair.testing_copy, pair
         assert len(pair.networks) == 1 and pair.networks[0].is_quiet
-        assert host.lane_storage().restored_snapshot(name) == checked
+        assert host.lane_storage().restored_snapshot(name) == action.snapshot
         assert_pair(host, name, ORIGINAL)
         assert in_pair(host, name, "test ! -e /files/sessions") == b""
         interrupt_neutralization(host, name)
         assert_pair(host, name, ORIGINAL)
+        refresh_again(host, guest, facts, name)
     finally:
         host.discard_restores(facts.product, "testing", generation)
     assert all(pair.data_set != name for pair in host.read_for_move((facts.product, "testing")).data_sets)
