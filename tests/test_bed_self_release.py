@@ -8,7 +8,9 @@ from tests.bed import on_control, wait_for
 from tests.test_bed_emergency import (
     DEPLOY,
     FIXTURE,
+    LANE,
     SERVICE,
+    SITE,
     control_move,
     in_site,
     pytestmark,
@@ -63,11 +65,7 @@ def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
-@pytest.mark.isolated_bed(shared_as="self_release")
-@pytest.mark.parametrize(("name", "point"), [("cut-before", "before-switch"), ("cut-after", "later")])
-def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None:
-    earlier, before = serving(), last_request()["id"]
-    write_today(f"{WORDS} {name}")
+def cut_off(name: str, point: str) -> None:
     unit = f"drill-{name}"
     on_control(
         f"systemd-run --unit={unit} --property=RemainAfterExit=yes --working-directory={FIXTURE}/source.git "
@@ -80,6 +78,15 @@ def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None
     finally:
         on_control(f"systemctl stop {unit} 2>/dev/null || true")
     assert killed == "success", on_control(f"journalctl -u {unit} -o cat")
+
+
+@pytest.mark.isolated_bed(shared_as="self_release")
+@pytest.mark.parametrize(("name", "point"), [("cut-before", "before-switch"), ("cut-after", "later")])
+def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None:
+    earlier, before = serving(), last_request()["id"]
+    write_today(f"{WORDS} {name}")
+
+    cut_off(name, point)
     assert shows_back_soon() == (point == "before-switch")
     assert on_control(f"systemctl show -P ActiveState {SERVICE}").strip() == "activating", "The update had ended already."
 
@@ -88,4 +95,42 @@ def test_an_update_that_is_cut_off_ends_by_itself(name: str, point: str) -> None
     last = last_request()
     assert last["id"] > before
     assert (serving(), last["stands"]) in ((revision_of(name), "done"), (earlier, "failed")), last
+    assert read_today() == [f"{WORDS} {name}"] * 2
+
+
+def parts() -> set[str]:
+    return set(on_control(f"docker ps -a {LANE} --format '{{{{.ID}}}} {{{{.Names}}}}'").splitlines())
+
+
+def data_sets() -> set[str]:
+    return set(on_control(f"docker volume ls -q {LANE}").split())
+
+
+@pytest.mark.isolated_bed(shared_as="self_release")
+def test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up() -> None:
+    name = "cut-open"
+    write_today(f"{WORDS} {name}")
+    earlier, volumes = parts(), data_sets()
+
+    cut_off(name, "opened")
+    cut = parts()
+    new = {part for part in cut - earlier if "-database-" not in part}
+    [database] = [part for part in earlier if "-database-" in part]
+    assert new and cut > new | {database}, "Nothing of the earlier version was left to clean up."
+    visits = f"{FIXTURE}/visits"
+    on_control(
+        f"systemd-run --unit=drill-visitor sh -c 'while sleep 0.5; do "
+        f'curl -s --cacert {FIXTURE}/ca.pem -m 4 -o /dev/null -w "%{{http_code}}\\n" {SITE}/; done > {visits}\''
+    )
+    try:
+        ends_by_itself()
+    finally:
+        on_control("systemctl stop drill-visitor")
+
+    answers = on_control(f"cat {visits}").split()
+    assert len(answers) > 20 and set(answers) <= {"303", "401"}, answers
+    # What the new version runs with was not even restarted, and what the earlier one left is gone.
+    assert parts() == new | {database}
+    assert data_sets() == volumes
+    assert (serving(), last_request()["stands"]) == (revision_of(name), "done")
     assert read_today() == [f"{WORDS} {name}"] * 2

@@ -6,7 +6,9 @@ import sys
 import time
 from pathlib import Path
 
-SAVED = Path("/opt/launchplane-odoo/deploy/odoo/private/control-release.json")
+PRIVATE = Path("/opt/launchplane-odoo/deploy/odoo/private")
+SAVED = PRIVATE / "control-release.json"
+ROUTE = "/etc/traefik/launchplane/routes/production.launchplane.test.yml"
 DRIVER = "launchplane-control-move"
 
 
@@ -16,11 +18,19 @@ def names(*filters: str) -> list[str]:
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout.split()  # noqa: S603
 
 
+def is_open_for(web: list[str]) -> bool:
+    read = ["/usr/bin/docker", "exec", "launchplane-proxy", "cat", ROUTE]
+    route = subprocess.run(read, capture_output=True, text=True, check=False)  # noqa: S603
+    return any(f"http://{name}:" in route.stdout for name in web) and not (PRIVATE / "release-status/closed").exists()
+
+
 def is_at(point: str) -> bool:
     if not SAVED.exists():
         return False
     saved = json.loads(SAVED.read_text())
     made = names(f"label=launchplane.generation={saved['generation']}", "label=launchplane.part=web", "status=running")
+    if point == "opened":
+        return is_open_for(made)
     if point != "later":
         return bool(made)
     # The earlier build's background parts go first, so none of either build's may be left here.
