@@ -1020,8 +1020,12 @@ folder.mkdir(mode=0o700, exist_ok=True)
 
 def rehearse(site: Website, postgres: str) -> Adoption:
     client, host = site.host.client, site.host
-    serving: dict[str, object] = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
-    serving["jobs"] = [client.containers.get(OLD_JOB).id]
+    serving = {
+        "project": PROJECT,
+        "database": client.containers.get(DB).id,
+        "web": client.containers.get(OLD).id,
+        "jobs": [client.containers.get(OLD_JOB).id],
+    }
     arguments = ["python3", "-c", WRITE_PROFILE, f"/data/adopt-{site.product}", json.dumps({"serving": serving})]
     client.containers.run(OVERLAY_IMAGE, arguments, volumes={str(DATA): {"bind": "/data", "mode": "rw"}}, remove=True)
     lane = site.lanes.read(Scope(lane=(site.product, "production"), storage=False)).lane(site.product, "production")
