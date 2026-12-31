@@ -219,8 +219,7 @@ Swarm restarts a container that Launchplane stops, so the adoption refuses a Swa
 window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
 use the site while that runs.
 
-1. Turn off deploys and scheduled jobs for both services in the tool that made them. A job that can't wait goes off
-   [right before the swap](#keep-a-scheduled-job-running-through-the-move). Take a snapshot and a backup of the
+1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
    server and check them. The old proxy must find the site by its service name, as a file route does.
 2. On that server, run the script with Python 3 and Docker's Compose plugin. It copies what runs now. It changes
    nothing if data is outside a named volume, or if a plain container would lack a setting it knows about. If a later step fails,
@@ -258,8 +257,9 @@ the old site.
 1. The version the old site runs must already have the command, and the command must
    [read when the job last ran](data-sets.md#work-that-must-run-only-on-the-live-site). Release that version through the old tool first.
    The takeover needs the old site to run the same build anyway.
-2. Turn the old schedule off right before the swap, once the snapshot and backup are checked. Note which of the old tool's
-   other schedules are on, and leave those that are off as they are.
+2. Here the old tool is shut out last, not first, because until then its schedule runs the job. Write down which of its
+   schedules are on. Take the snapshot and the backup and check them. Then turn those schedules off, take away the old
+   tool's access to the server, wait for what it already started, and swap at once.
 3. Swap with the command at the end:
 
    ```sh
@@ -273,11 +273,11 @@ the old site.
 5. Launchplane starts the new service once the public address answers. It catches up on a run that came due meanwhile. Check that
    it ran.
 
-If the swap refuses, fails or is undone, turn the old schedule back on at once. It doesn't read when the job last ran, so it can
-run that period once more. A job that only does what is due finds nothing left to do.
+If the swap refuses, fails or is undone, give the old tool its access back and turn on at once exactly the schedules that were
+on. They don't read when the job last ran, so one can run that period once more. A job that only does what is due finds
+nothing left to do.
 
-A run is missed only if the site is closed for its whole period. Turning the old schedule off doesn't last if the old tool
-deploys the site again.
+A run is missed only if the site is closed for its whole period.
 
 #### When going back stops being free
 
