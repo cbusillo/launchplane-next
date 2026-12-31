@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from odoo import api, http, models
+from odoo.addons.web.controllers.binary import Binary
 from odoo.addons.web.controllers.webmanifest import WebManifest
 from odoo.tools import file_path
 
@@ -70,4 +71,12 @@ class AppManifest(WebManifest):
     )
     def app_icon(self, name: str) -> http.Response:
         icon = Path(file_path(f"{app_folder()}/{name}")).read_bytes()
+        return http.Response(icon, content_type="image/png")
+
+
+class OwnLogo(Binary):
+    # The company's logo is for its papers, which read it from the company. Screens ask here, and show Launchplane's own.
+    @http.route()
+    def company_logo(self, dbname: str | None = None, **_asked: str) -> http.Response:
+        icon = Path(file_path(f"{app_folder()}/icon-192.png")).read_bytes()
         return http.Response(icon, content_type="image/png")
