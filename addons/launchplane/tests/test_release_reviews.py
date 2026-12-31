@@ -133,6 +133,7 @@ from .. import (
     control_request,
     event_intake,
     hotfix,
+    image_retention,
     late_releases,
     moves,
     operations,
@@ -185,6 +186,7 @@ from ..snapshot_retention import prune_snapshots
 from ..store import (
     KEEPS_HOTFIX,
     NO_EARLIER_ACCEPTANCE,
+    NoEarlierAcceptance,
     RequestStore,
     is_testing_held,
     lock_requests,
@@ -6992,6 +6994,56 @@ class TestReleaseReviews(HttpCase):
         added = release_reviews.release_note(review).summary
         added_line = next(line for line in added.splitlines() if promoted in line)
         self.assertNotEqual(promoted_line, added_line)
+
+    def test_old_images_keep_the_build_a_site_can_go_back_to(self) -> None:
+        older = f"fixture@sha256:{'c' * 64}"
+        for lane in ("testing", "production"):
+            self._testing_request(older, requested=False, lane=lane).stands = Stands.DONE
+        fixture = self._rollback_fixture()
+        self.assertEqual(self.store.rollback_target(fixture.original).build, BUILD)
+        self.assertEqual(image_retention.needed_builds(self.env, self.product.ids[0]), {BUILD, BASELINE})
+        with patch.object(RequestStore, "rollback_target", side_effect=NoEarlierAcceptance("None.")):
+            self.assertNotIn(BUILD, image_retention.needed_builds(self.env, self.product.ids[0]))
+        with patch.object(RequestStore, "rollback_target", side_effect=Refused("The records do not match.")):
+            self.assertIn(BUILD, image_retention.needed_builds(self.env, self.product.ids[0]), "A way back in doubt must stay.")
+
+    def test_old_images_keep_what_a_move_in_progress_needs(self) -> None:
+        running, asked = (f"fixture@sha256:{letter * 64}" for letter in "de")
+        self._testing_request(running, requested=False, lane="preview-7").stands = Stands.DONE
+        self.assertNotIn(running, image_retention.needed_builds(self.env, self.product.ids[0]))
+        move = self._testing_request(asked, requested=False, lane="preview-7")
+        for stands in (Stands.WAITING, Stands.WORKING):
+            move.stands = stands
+            self.assertLessEqual({running, asked}, image_retention.needed_builds(self.env, self.product.ids[0]))
+        move.stands = Stands.FAILED
+        self.assertFalse({running, asked} & image_retention.needed_builds(self.env, self.product.ids[0]))
+
+    def test_old_images_go_only_after_the_records_are_read_again(self) -> None:
+        self.product.description = self.product["description"] | {
+            "publisher": {"repository": "example/shop", "workflow": ".github/workflows/build.yml", "image": "fixture"}
+        }
+        old, failing = (f"fixture@sha256:{letter * 64}" for letter in "cf")
+        target = Mock()
+        target.name = "images-fixture"
+        images = target.connect.return_value.images
+        images.unused.return_value = [failing, BUILD, old]
+        said: dict[str, bool] = {}
+
+        def remove(build: str, is_needed: Callable[[], bool]) -> bool:
+            if build == failing:
+                raise ContainerHostRefused("Docker keeps it.")
+            said[build] = is_needed()
+            return not said[build]
+
+        images.remove.side_effect = remove
+        with patch.object(image_retention, "discover_hosts", return_value=[target]):
+            with patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}):
+                image_retention.remove_old_images(self.env.registry, Event())
+            images.unused.assert_not_called()
+            self.env.flush_all()
+            image_retention.remove_old_images(self.env.registry, Event())
+        self.assertIn("fixture", images.unused.call_args.args[0])
+        self.assertEqual(said, {BUILD: True, old: False})
 
     def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
         fixture = self._rollback_fixture()

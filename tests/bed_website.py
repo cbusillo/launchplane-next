@@ -5,7 +5,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -27,10 +27,11 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
+from docker.errors import ImageNotFound
 from docker.models.containers import Container
 from docker.types import EndpointSpec, Mount
 
-from launchplane import steps
+from launchplane import host_images, steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope, Stopped
 from launchplane.adoption import (
     SWARM_SERVICE_LABEL,
@@ -41,7 +42,7 @@ from launchplane.adoption import (
     source_parts,
 )
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import tar_of
+from launchplane.docker_answers import ContainerHostError, tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
 from launchplane.prepare_serving_route import Site, prepare
 from launchplane.product import BackgroundService, Database, Product
@@ -342,7 +343,8 @@ def website(
         finally:
             relay.remove(force=True)
             for image in images.values():
-                host.client.images.remove(image, force=True)
+                with suppress(ImageNotFound):
+                    host.client.images.remove(image, force=True)
 
 
 def keep_out_of_sight(site: Website, *shown: str) -> None:
@@ -1191,8 +1193,70 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
         print(json.dumps(report, indent=1), flush=True)  # noqa: T201
 
 
+PLAIN_PAGE = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Page(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(BUILD)))
+        self.end_headers()
+        self.wfile.write(BUILD.encode())
+
+HTTPServer(("", 80), Page).serve_forever()
+"""
+
+
+def clean_up(site: Website, needed: set[str]) -> list[str]:
+    with patch.object(host_images, "JUST_FETCHED", timedelta(0)):
+        unused = site.host.images.unused({site.images["one"].partition("@")[0]})
+        gone = [image for image in unused if site.host.images.remove(image, lambda image=image: image in needed)]
+    return [build for build, image in site.images.items() if image in gone]
+
+
+def exercise_way_back(base: str) -> None:
+    host = ContainerHost.from_environment()
+    client = host.client
+    origin = public_ingress(host.address, None)
+    relay_host = socket.gethostbyname(str(urlsplit(host.address).hostname))
+    assert origin
+    host.images.ensure(REGISTRY_IMAGE)
+    proxy = TraefikProxy(host, attached_address=host.address)
+    with website(host, proxy, base, relay_host, origin, page=PLAIN_PAGE) as site:
+        tags = [*site.images.values()]
+        try:
+            publish(site)
+            for build, tag in zip(site.images, tags, strict=True):
+                client.images.remove(tag)
+                client.images.remove(f"127.0.0.1:5000/{site.product}:{build}")
+                host.images.ensure(site.images[build])
+            for build in ("one", "two"):
+                assert site.move(build, Product(), first=build == "one").outcome is Outcome.SWITCHED
+        finally:
+            client.containers.get("old-registry").remove(force=True)
+
+        def serving() -> str:
+            return requests.get(origin, headers={"Host": site.forms.address}, timeout=10, verify=False).text  # noqa: S501
+
+        assert serving() == "two"
+        assert clean_up(site, {site.images["one"]}) == ["leaky"]
+        assert clean_up(site, {site.images["one"]}) == []
+        assert site.move("one", Product(), rollback=True).outcome is Outcome.SWITCHED
+        assert serving() == "one"
+
+        assert clean_up(site, set()) == ["two"]
+        refusal = ""
+        try:
+            site.move("two", Product())
+        except ContainerHostError as error:
+            refusal = str(error)
+        assert "Fetching image" in refusal, "The way back no longer depends on the image, so this proves nothing."
+        assert serving() == "one"
+
+
 if __name__ == "__main__":
     cases = {
+        "way back": exercise_way_back,
         "settings": exercise_settings,
         "keys": exercise_database_keys,
         "takeover": exercise_takeover,

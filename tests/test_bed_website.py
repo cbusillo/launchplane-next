@@ -20,6 +20,7 @@ COPY_PROBE = Path(__file__).with_name("bed_website_copy.py").read_text()
     "case",
     [
         pytest.param("settings", id="a form arrives or says it failed while a value and the build change"),
+        pytest.param("way back", id="a site returns to its earlier build after a cleanup, with the registry gone"),
         pytest.param("keys", id="both parts of a site with a database change and restore their keys on its own data"),
     ],
 )

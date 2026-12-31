@@ -106,6 +106,20 @@ Open a paused preview from Home or the review while signed in. The page asks Lau
 
 Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
 
+## Old images
+
+Every move fetches an image, so each server gathers them. About every half minute Launchplane looks at each attached server and removes the images of its products that nothing needs. It keeps no list. It reads the server and the requests each time.
+
+An image stays while any of these is true:
+
+- A container uses it, running or stopped. A sleeping preview counts.
+- A request that hasn't ended names it, or its lane last moved to it.
+- Testing or production last moved to it, or the newest release review offers it.
+- It is the build a rollback would return to. Where the records can't say which build that is, every build production has run stays.
+- It was fetched in the last hour. Launchplane's own release fetches its image before a request names it.
+
+Only images from the repository a product's description names are removed. PostgreSQL, Traefik and anything Launchplane doesn't know stay. If Docker refuses to remove one, the worker's log says so and the next look tries again. The log also says how many went. A build that was removed is fetched again when a move asks for it.
+
 ## On the page
 
 - The lane shows `entering maintenance` during entry. Confirmed maintenance shows `in maintenance` and the route write time.
