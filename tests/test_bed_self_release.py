@@ -52,7 +52,11 @@ def ends_by_itself() -> None:
 @pytest.mark.isolated_bed(shared_as="self_release")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
     said = []
-    for name in ("steady", "before-switch", "after-switch", "later", "last"):
+    names = [f"m{number}" for number in range(11)]
+    release(names[0])
+    said.append(on_control("lscpu | grep 'Model name' | head -1").strip())
+    for number, name in enumerate(names[1:]):
+        driver = "new" if number % 2 == 0 else "old"
         seen = f"{FIXTURE}/seen-{name}"
         visit = f"curl -s --cacert {FIXTURE}/ca.pem -m 4 -H \"Accept: text/html\" -o /dev/null -w \"%{{http_code}}\" {SITE}/"
         on_control(f"systemd-run --unit=visits-{name} sh -c 'while sleep 0.25; do echo $(date +%s.%N) $({visit}); done > {seen}'")
@@ -61,7 +65,7 @@ def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -
         rows = [line.split() for line in on_control(f"cat {seen}").splitlines()]
         closed = [float(at) for at, *code in rows if code != ["303"]]
         codes = sorted({code[0] if code else "" for _, *code in rows})
-        said.append(f"{name} {closed[-1] - closed[0]:.1f} s closed, {codes}")
+        said.append(f"{name} by {driver} {closed[-1] - closed[0]:.1f} s closed, {codes}")
     raise RuntimeError("MEASURED " + " | ".join(said))
 
 
