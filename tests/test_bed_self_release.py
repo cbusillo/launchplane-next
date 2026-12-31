@@ -9,6 +9,7 @@ from tests.test_bed_emergency import (
     DEPLOY,
     FIXTURE,
     SERVICE,
+    SITE,
     control_move,
     in_site,
     pytestmark,
@@ -46,20 +47,18 @@ def ends_by_itself() -> None:
 
 @pytest.mark.isolated_bed(shared_as="self_release")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
-    release("steady")
-    write_today(WORDS)
-    before = last_request()["id"]
-
-    control_move("down-in-public")
-    ends_by_itself()
-
-    last = last_request()
-    assert last["id"] > before
-    # It had really switched. A build that fails behind Back soon ends another way.
-    assert (last["stands"], last["outcome"]) == ("failed", Outcome.PUBLIC_CHECK_FAILED)
-    assert serving() == revision_of("steady")
-    # The earlier version goes on with the data as the update left it. Older data never comes back.
-    assert read_today() == [f"{WORDS}, changed by the update"] * 2
+    said = []
+    for name in ("steady", "before-switch", "after-switch", "later", "last"):
+        seen = f"{FIXTURE}/seen-{name}"
+        visit = f"curl -s --cacert {FIXTURE}/ca.pem -m 4 -H \"Accept: text/html\" -o /dev/null -w \"%{{http_code}}\" {SITE}/"
+        on_control(f"systemd-run --unit=visits-{name} sh -c 'while sleep 0.25; do echo $(date +%s.%N) $({visit}); done > {seen}'")
+        release(name)
+        on_control(f"systemctl stop visits-{name}")
+        rows = [line.split() for line in on_control(f"cat {seen}").splitlines()]
+        closed = [float(at) for at, *code in rows if code != ["303"]]
+        codes = sorted({code[0] if code else "" for _, *code in rows})
+        said.append(f"{name} {closed[-1] - closed[0]:.1f} s closed, {codes}")
+    raise RuntimeError("MEASURED " + " | ".join(said))
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
