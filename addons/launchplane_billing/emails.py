@@ -15,7 +15,7 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.instance import is_test_copy
 
-from .billing import BILLING_PAPERS, BILLING_ROLES, is_billing_paper, require_a_reader
+from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, require_a_reader
 
 BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
 EMAIL: Final = "launchplane.billing.email"
@@ -146,7 +146,7 @@ class PaperWithEmails(models.AbstractModel):
         user: Any = self.env.user
         by_hand = context_of(self).get("billing_sends") and user.has_groups(BILLING_ROLES)
         # Odoo also writes notes of its own on the paper during a Send.
-        to_client = message["message_type"] == "comment" and not message["subtype_id"]["internal"]
+        to_client = message["message_type"] == "comment" and message.filtered_domain(SENT)  # pyright: ignore[reportArgumentType]
         if is_billing_paper(self) and by_hand and to_client:
             self._email_to_client(message)
         return told

@@ -182,6 +182,7 @@ class TestBillingEmails(BillingCase):
         during = self.invoice.with_context(billing_sends="paper")
         during.message_post(body="Attachment not imported")
         during.message_post(body="A note", message_type="comment", subtype_xmlid="mail.mt_note")
+        during.message_post(body="Internal", message_type="comment", subtype_xmlid="mail.mt_comment", is_internal=True)
         self.assertFalse(self.env[emails.EMAIL].search_count([]))
 
     def test_a_client_can_not_start_an_email(self) -> None:
