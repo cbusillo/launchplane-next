@@ -210,12 +210,15 @@ class InvoiceEmails(models.Model):
 
     def action_send_statement(self) -> dict[str, Any]:
         require_a_reader(self)
+        on_this_invoice: list[Any] = [("res_model", "=", "account.move"), ("res_id", "in", self.ids), ("res_field", "=", False)]
+        statement = [*on_this_invoice, ("name", "ilike", "statement"), ("mimetype", "=", "application/pdf")]
         written = {
             "default_model": "account.move",
             "default_res_ids": self.ids,
             "default_composition_mode": "comment",
             "default_partner_ids": self["partner_id"].ids,
-            "default_attachment_ids": [],
+            "default_attachment_ids": self.env["ir.attachment"].search(statement, order="id desc", limit=1).ids,
+            "default_body": "Your statement is attached.",
             "default_subject": f"Statement from {self.env.company['name']}",
             "billing_sends": "statement",
         }

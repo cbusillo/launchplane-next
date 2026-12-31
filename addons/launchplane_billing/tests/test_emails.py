@@ -162,12 +162,26 @@ class TestBillingEmails(BillingCase):
     def test_a_statement_goes_out_from_send_statement(self) -> None:
         composer: Any = self.env["mail.compose.message"].with_context(**self.invoice.action_send_statement()["context"])  # pyright: ignore[reportUnknownMemberType]
         with TestCase.assertRaisesRegex(self, UserError, "Attach the statement"):
-            composer.create([{"body": "Your statement"}]).action_send_mail()
+            composer.create([{"attachment_ids": [Command.clear()]}]).action_send_mail()
         composer.create([{"body": "Your statement", "attachment_ids": [Command.set(self._pdf())]}]).action_send_mail()
         (message,) = self._work()
         self.assertEqual([name for part in message.walk() if (name := part.get_filename())], ["January statement.pdf"])
         self.assertEqual(self.invoice.launchplane_email_stands, "sent")
         self.assertFalse(self.invoice.is_move_sent, "Only the statement went out.")
+
+    def test_send_statement_opens_with_the_newest_statement_on_that_invoice(self) -> None:
+        self._pdf()
+        newest = self._pdf()
+        other = {"name": "Costs.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": self.invoice.id}
+        self.env["ir.attachment"].create([other, other | {"name": "statement.pdf", "res_id": self.papers["second"]["invoice"].id}])
+        opened = self.env["mail.compose.message"].with_context(**self.invoice.action_send_statement()["context"]).create([{}])  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(opened["attachment_ids"].ids, newest)
+
+    def test_the_first_send_asks_nothing_about_paper(self) -> None:
+        agreement = (
+            self.papers["first"]["agreement"].with_user(self.env.ref("base.user_admin")).with_context(check_document_layout=True)
+        )
+        self.assertEqual(agreement.action_quotation_send()["res_model"], "mail.compose.message")
 
     def test_a_message_with_a_pdf_is_not_emailed(self) -> None:
         new_test_user(self.env, login="billing-sender", groups="launchplane.group_director")
