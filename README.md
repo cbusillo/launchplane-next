@@ -539,7 +539,7 @@ The front proxy must write the caller's address in `X-Forwarded-For`, last if th
 
 ### Look a person up
 
-A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name or email as `who`. Write `@name` for only a GitHub name.
+A Seat asks who someone is with the same scoped key, at the control API address or [Launchplane's normal one](#reach-launchplane-as-a-seat). Send a name, nickname, GitHub name, Discord ID or email as `who`. Write `@name` for only a GitHub name.
 
 ```sh
 curl -sS --fail-with-body "$LAUNCHPLANE_URL/people" -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{"who":"Sam"}'
@@ -549,17 +549,17 @@ HTTP 200 is the only answer about a person, and its `status` says which:
 
 | `status` | What comes with it |
 | --- | --- |
-| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
-| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name or email. |
+| `matched` | `person`: `name`, `call_them`, `role`, `company`, `github`, `discord` and `client_of`, the products they're the Client of. A fact Launchplane doesn't have is empty. |
+| `ambiguous` | `names` to choose from. Ask again with a full name, GitHub name, Discord ID or email. |
 | `not_found` | Nothing. Launchplane read Contacts and nobody fits. |
 
-Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email or GitHub name has to be exact. One word that is someone's nickname or GitHub name and also in someone else's name returns both.
+Any other HTTP code means Launchplane didn't answer, so it says nothing about the person. `near_match` is true when only a misspelling or part of a name fits. Confirm who it is before you write to them or act on it. An email, GitHub name or Discord ID has to be exact. One word that is someone's nickname or GitHub name and also in someone else's name returns both.
 
 The answer never holds an email address or phone number. One typed into another field is left out, so a contact with only an email address for a name comes back as `Unnamed contact`. An archived contact isn't found. A company can be, because Odoo doesn't reliably tell it from a person. A Seat can read nothing else in Contacts.
 
 Only the Launchplane Seat role gets an answer. That role is for the Director's own agents. A Client's agents must get a role of their own, and every other role is refused.
 
-**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name is under **External IDs**.
+**Nicknames** are on the contact's form, separated by commas. The first is what to call the person. The GitHub name and Discord ID are under **External IDs**, each with a link to the profile. A Discord ID is a number of 17 to 20 digits, not the user name. Unlike a name, it never changes. To mention the person in a Discord message, write `<@ID>`.
 
 ### Known limits
 

@@ -14,12 +14,16 @@ from ..people import SEAT
 from ..people_lookup import NICKNAMES
 from .test_seats import api_key
 
+# No real account has an ID that starts with zero.
+DISCORD = "000000000000000042"
 
-def add_person(company: models.BaseModel, name: str, *, github: str = "", **values: object) -> models.BaseModel:
+
+def add_person(company: models.BaseModel, name: str, *, github: str = "", discord: str = "", **values: object) -> models.BaseModel:
     person = company.create([{"name": name, "parent_id": company.id, **values}])
-    if github:
-        # noinspection PyUnresolvedReferences
-        person.set_external_id("github", github)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    for system, identifier in (("github", github), ("discord", discord)):
+        if identifier:
+            # noinspection PyUnresolvedReferences
+            person.set_external_id(system, identifier)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     return person
 
 
@@ -31,6 +35,7 @@ class TestPeopleLookup(HttpCase):
             self.company,
             "Odalys Quillfeather",
             github="odalys-codes",
+            discord=DISCORD,
             function="Shop manager",
             email="odalys@quillfeather.example",
             phone="+1 555 010 0199",
@@ -66,6 +71,7 @@ class TestPeopleLookup(HttpCase):
             "Captain Q",
             "odalys-codes",
             "@Odalys-Codes",
+            DISCORD,
             "Odalys@Quillfeather.example",
         ):
             with self.subTest(who=who):
@@ -80,6 +86,7 @@ class TestPeopleLookup(HttpCase):
                             "role": "Shop manager",
                             "company": "Invented Boats",
                             "github": "odalys-codes",
+                            "discord": DISCORD,
                             "client_of": ["quillfeather-site"],
                         },
                     },
@@ -96,6 +103,7 @@ class TestPeopleLookup(HttpCase):
             "odalis@quillfeather.example",
             "@odalis-codes",
             "people:odalys-codes",
+            DISCORD[:-1],
             "@",
             "?!",
             "Oda Lys",

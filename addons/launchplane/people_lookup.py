@@ -55,6 +55,7 @@ class Person:
     name: str
     nicknames: list[str]
     github: list[str]
+    discord: list[str]
 
     @classmethod
     def read(cls, contact: models.BaseModel) -> Self:
@@ -63,6 +64,7 @@ class Person:
             name=shown(contact["name"]),
             nicknames=[name for each in split_nicknames(contact[NICKNAMES]) if (name := shown(each))],
             github=outside_ids(contact, "github"),
+            discord=outside_ids(contact, "discord"),
         )
 
     def is_identified_by(self, query: str) -> bool:
@@ -71,7 +73,7 @@ class Person:
         if "@" in asked.removeprefix("@"):
             emails = email_normalize_all(query)
             return len(emails) == 1 and emails[0] in email_normalize_all(self.contact["email"] or "")
-        return bool({asked, f"@{asked}"}.intersection(github))
+        return asked in self.discord or bool({asked, f"@{asked}"}.intersection(github))
 
     def fit(self, query: str) -> Fit | None:
         asked, name = words(query), words(self.name)
@@ -97,6 +99,7 @@ class Person:
             "role": shown(self.contact["function"]),
             "company": shown(company["name"]) if company != self.contact else "",
             "github": next(map(whole_or_nothing, self.github), ""),
+            "discord": next(iter(self.discord), ""),
             "client_of": [whole_or_nothing(product["name"]) for product in products],
         }
 

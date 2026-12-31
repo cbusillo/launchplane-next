@@ -1,3 +1,4 @@
+import re
 from typing import cast
 
 from lxml import etree
@@ -5,9 +6,10 @@ from lxml import etree
 # noinspection PyProtectedMember
 from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
 from odoo import api, fields, models
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 
 CONTACT_STAFF_GROUPS = "launchplane.group_staff,launchplane.group_director,base.group_system"
+DISCORD_ID = re.compile(r"[0-9]{17,20}")
 
 
 class Contact(models.Model):
@@ -52,14 +54,25 @@ class Contact(models.Model):
 class ExternalId(models.Model):
     _inherit = "external.id"
 
-    launchplane_profile_url = fields.Char(string="GitHub profile", compute="_compute_launchplane_profile_url")
+    launchplane_profile_url = fields.Char(string="Profile", compute="_compute_launchplane_profile_url")
 
     @api.depends("res_model", "system_id.code", "external_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_launchplane_profile_url(self) -> None:
         for row in self:
-            github_contact = row["res_model"] == "res.partner" and row["system_id"]["code"] == "github"
+            has_profile = row["res_model"] == "res.partner" and row["system_id"]["code"] in ("github", "discord")
             # noinspection PyUnresolvedReferences
-            row["launchplane_profile_url"] = row.get_url("profile") if github_contact else False  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            row["launchplane_profile_url"] = row.get_url("profile") if has_profile else False  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    @api.constrains("external_id", "system_id")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _check_discord_id(self) -> None:
+        for row in self:
+            if row["system_id"]["code"] == "discord" and not DISCORD_ID.fullmatch(row["external_id"]):
+                raise ValidationError(
+                    self.env._(  # pyright: ignore[reportUnknownMemberType]
+                        "A Discord ID is a number of 17 to 20 digits, not the user name. In Discord, turn on Developer Mode "
+                        "under Advanced in the settings. Then right-click the person and choose Copy User ID."
+                    )
+                )
 
 
 class ContactMerge(models.TransientModel):

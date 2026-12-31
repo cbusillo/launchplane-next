@@ -5,11 +5,24 @@
         <field name="url">https://github.com</field>
         <field name="applicable_model_ids" eval="[Command.link(ref('base.model_res_partner'))]"/>
     </record>
+    <record id="external_system_discord" model="external.system">
+        <field name="name">Discord</field>
+        <field name="code">discord</field>
+        <field name="url">https://discord.com</field>
+        <field name="applicable_model_ids" eval="[Command.link(ref('base.model_res_partner'))]"/>
+    </record>
     <record id="external_url_github_profile" model="external.system.url">
         <field name="name">GitHub profile</field>
         <field name="code">profile</field>
         <field name="system_id" ref="external_system_github"/>
         <field name="res_model_id" ref="base.model_res_partner"/>
         <field name="template">{base}/{gid}</field>
+    </record>
+    <record id="external_url_discord_profile" model="external.system.url">
+        <field name="name">Discord profile</field>
+        <field name="code">profile</field>
+        <field name="system_id" ref="external_system_discord"/>
+        <field name="res_model_id" ref="base.model_res_partner"/>
+        <field name="template">{base}/users/{gid}</field>
     </record>
 </odoo>
