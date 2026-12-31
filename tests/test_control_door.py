@@ -128,6 +128,7 @@ QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question
 OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
+    ("GET", "/agent-session/connect"),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
@@ -146,8 +147,8 @@ CLOSED_CALLS = [
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),
-    ("GET", "/agent-session/connect"),
-    ("POST", "/agent-session/line"),
+    *(("GET", path) for path in ("/agent-session/connect?key=1", "/agent-session/connect/", "/agent-session/line")),
+    *(("POST", f"/agent-session/{call}") for call in ("connect", "line")),
 ]
 
 
@@ -173,6 +174,17 @@ def test_a_seat_key_opens_the_listed_calls_from_anywhere_and_nothing_else(tmp_pa
         f"{method} {path} host={SITE} cookie=[] key=[Bearer seat-key] 200" for method, path in OPEN_CALLS
     ]
     assert said[len(OPEN_CALLS) :] == ['{"error": "Seats cannot do that here."} 404'] * len(CLOSED_CALLS)
+
+
+def test_a_seats_session_arrives_as_a_live_connection_and_only_with_its_key(tmp_path: Path) -> None:
+    site = SEAT_ROUTE.replace("key=[$http_authorization]", "$http_upgrade $http_connection")
+    connect = call_door("GET", "/agent-session/connect", key="seat-key").replace(
+        "curl -s", "curl -s -H 'Upgrade: websocket' -H 'Connection: Upgrade'"
+    )
+    said = ask_door(tmp_path, site, "\n".join([connect, connect.replace("seat-key", "person-key")])).stdout.splitlines()
+
+    assert said[0].endswith("websocket upgrade 200")
+    assert said[1].endswith(" 403")
 
 
 def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_or_not(tmp_path: Path) -> None:
