@@ -140,8 +140,6 @@ def finish_control_request(
     generation: str,
     result: ControlResult,
     verdict: Verdict,
-    *,
-    proxy_went_back: bool = False,
 ) -> int | None:
     move, archive = result.move, result.archive
     row = control_request(env, generation)
@@ -150,8 +148,6 @@ def finish_control_request(
         reason = "The control move does not match the original release request."
         raise Refused(reason)
     answer = move.model_dump(mode="json")
-    if proxy_went_back:
-        answer[PROXY_WENT_BACK] = True
     switched = move.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED)
     if (switched and verdict is not Verdict.COMMITTED) or (verdict is Verdict.COMMITTED and archive is None):
         reason = "The control move needs its confirmed switch and checked outside backup."
@@ -194,10 +190,14 @@ def finish_control_request(
             "release_backup_capture": archive.facts.capture if archive is not None else False,
         },
     )
-    if proxy_went_back:
-        # The request may have told about a wait before. This is something else.
-        row.failure_notified = False
     return row.ids[0]
+
+
+# The request may have told about a wait before. This is something else, so it is told as well.
+def note_proxy_went_back(row: MoveRequest) -> None:
+    answer: dict[str, JsonValue] = row["saved_answer"] or {}
+    if PROXY_WENT_BACK not in answer:
+        row.write({"saved_answer": answer | {PROXY_WENT_BACK: True}, "failure_notified": False})
 
 
 def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) -> JsonValue:
@@ -239,7 +239,9 @@ def host_request(env: api.Environment, action: str, data: dict[str, JsonValue]) 
     if action == "finish":
         result = TypeAdapter(ControlResult).validate_python(data["result"])
         verdict = TypeAdapter(Verdict).validate_python(data["verdict"])
-        went_back = data.get(PROXY_WENT_BACK) is True
-        return {"request": finish_control_request(store, env, generation, result, verdict, proxy_went_back=went_back)}
+        number = finish_control_request(store, env, generation, result, verdict)
+        if number and data.get(PROXY_WENT_BACK) is True:
+            note_proxy_went_back(row)
+        return {"request": number}
     reason = "The host did not name a control release operation."
     raise Refused(reason)
