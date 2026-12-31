@@ -1232,8 +1232,10 @@ class TestHome(TransactionCase):
         self._move(overtaken, release_verdict=Verdict.COMMITTED)
         # The site already serves the second try, which is still finishing. How that one ends decides what to tell.
         site("Second try fixture")
-        retried = records(self.env, Product).search([("name", "=", "Second try fixture")])
-        self._move(retried, stands="working", release_verdict=Verdict.COMMITTED)
+        expected[site("Waiting try fixture")] = failed_releases.EARLIER
+        for name, sent in (("Second try fixture", True), ("Waiting try fixture", False)):
+            retried = records(self.env, Product).search([("name", "=", name)])
+            self._move(retried, stands="working", release_switch_sent=sent)
         older_keys = self._move(self._product("Older keys")).id
         laters: dict[str, dict[str, Any]] = {
             "Went back fixture": {"stands": "failed", "failure_notified": True},

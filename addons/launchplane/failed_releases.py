@@ -74,22 +74,25 @@ def goes_on_by_itself(row: MoveRequest) -> bool:
     return bool(row["replaced_by_id"] and not row.release_retry and str(row["saved_error"] or "").startswith(NOT_FINISHED))
 
 
-# A later release that switched and went back, or that only changed keys, put no other version live.
-def went_live_since(row: MoveRequest) -> bool:
-    live = [
-        ("stands", "=", Stands.DONE),
-        ("release_verdict", "=", Verdict.COMMITTED),
-        ("settings_source_id", "=", False),
+# New keys put no other version live.
+def has_later_release(row: MoveRequest, **state: object) -> bool:
+    later = [
+        ("id", ">", row.id),
         ("product_id", "=", row["product_id"].id),
         ("lane", "=", "production"),
+        ("settings_source_id", "=", False),
     ]
-    return bool(row.search_count([*live, ("id", ">", row.id)], limit=1))
+    return bool(row.search_count([*later, *((name, "=", value) for name, value in state.items())], limit=1))
 
 
-# A second try can serve visitors before it is finished.
-def is_tried_again(row: MoveRequest) -> bool:
-    later = [("product_id", "=", row["product_id"].id), ("lane", "=", "production"), ("id", ">", row.id)]
-    return bool(row.search_count([*later, ("stands", "=", Stands.WORKING)], limit=1))
+# A later release that switched and went back put no other version live either.
+def went_live_since(row: MoveRequest) -> bool:
+    return has_later_release(row, stands=Stands.DONE, release_verdict=Verdict.COMMITTED)
+
+
+# Visitors may already see it while it finishes.
+def is_later_one_switching(row: MoveRequest) -> bool:
+    return has_later_release(row, stands=Stands.WORKING, release_switch_sent=True)
 
 
 # None while the site's next check or a later release may still settle it, or while a Down message is on its way instead.
@@ -97,7 +100,7 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
     answer: dict[str, object] = row["saved_answer"] or {}
     if went_live_since(row):
         return LATER
-    if is_tried_again(row):
+    if is_later_one_switching(row):
         return None
     ended = stopped_at(row)
     observed = check.observed if check else None
