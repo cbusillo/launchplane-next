@@ -7,7 +7,6 @@
     "license": "LGPL-3",
     "depends": [
         "mail",
-        "partner_autocomplete",
         "portal",
         "resource",
         "auth_oauth",
@@ -45,6 +44,7 @@
         "security/people.xml",
         "security/ir.access.csv",
         "data/launchplane.xml",
+        "data/morning_alert.xml",
         "views/app_icon.xml",
         "views/running.xml",
         "views/reports.xml",
