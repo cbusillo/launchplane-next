@@ -167,14 +167,12 @@ class HomeRows extends KanbanRenderer {
         });
         const timer = window.setInterval(() => this.update(), 1000);
         const bus = usePlugin(BusPlugin);
-        const unsubscribe = [
-            // The next tick refreshes, so a burst of progress costs one read.
-            bus.subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; }),
-        ];
+        // The next tick refreshes, so a burst of progress costs one read.
+        const unsubscribe = bus.subscribe("launchplane.progress", () => { this.lastAttempt = -Infinity; });
         onWillDestroy(() => {
             window.clearInterval(timer);
             this.attached = [];
-            unsubscribe.forEach((stop) => stop());
+            unsubscribe();
         });
         onMounted(() => this.refresh());
     }
@@ -336,7 +334,7 @@ class HomeRows extends KanbanRenderer {
         const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
-        return (card || saved) && { ...card, ...(checked || !card ? saved : {}), serving: good?.card.serving };
+        return (card || saved) && { ...card, ...(checked || !card ? saved : {}), serving: good?.card.serving, updated: good?.card.updated || saved?.updated };
     }
 
     withReadings(saved) {
@@ -424,14 +422,17 @@ class HomeRows extends KanbanRenderer {
 
     row(saved) {
         const { incidents = [], holds = {}, waits = {}, ...row } = this.withReadings(saved);
-        const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
+        // A copy knows which previews there were, not how they are. Elsewhere one without a state has no build yet.
+        const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview")).filter(({ label }) => label || this.home.copied);
         const first = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
-        const several = previews.length > 1 && !first.chip;
-        const preview = several ? { ...first, off: false, what: `${previews.length} previews`, why: "", age: "" } : first;
+        const trouble = ["danger", "warning"].includes(first.tone) || first.label === "Unknown";
+        const preview = previews.length > 1 && !trouble ? { ...first, chip: false, off: false, what: `${previews.length} previews`, why: "", age: "" } : first;
         const live = row.production.label === "Healthy" ? { ...row.production, ...this.backup(this.ownBackup(row.id) || { ...row, ...row.production }) } : row.production;
         const production = this.cell(live, LIVE);
-        // "Still up on Dec 26" already says when that version went live.
-        production.updated = production.label === "Release failed" ? "" : row.updated;
+        if (production.label === "Release failed") {
+            // "Still up on Dec 26" already says it.
+            production.updated = "";
+        }
         const testing = this.cell(row.testing, "Testing");
         for (const cell of row.moved === false ? [preview, testing] : []) {
             cell.what ||= cell.label ? "" : "Not moved";
@@ -455,7 +456,7 @@ class HomeRows extends KanbanRenderer {
             lanes,
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
-            previews: previews.map(({ name, url, label, text }) => ({ href: url, name: label === "Healthy" ? name : `${name} · ${text}` })),
+            previews: previews.map(({ name, url, label, text }) => ({ href: url, name: [name, label !== "Healthy" && text].filter(Boolean).join(" · ") })),
             production,
             week: production.label !== "Not live" && row.week,
             held: Boolean(holds.testing || holds.production),

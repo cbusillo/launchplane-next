@@ -54,7 +54,6 @@ TESTING_INTERVAL = 120
 LOOKS_PER_PREVIEW_WAKE = 30
 SLEEPING_PREVIEW = "Waiting for a preview to open."
 APPROVED_CHANGE = "Waiting to merge a change its Client approved."
-NO_BUILD_YET = "Waiting for current publishing evidence for "
 STUCK_AFTER = timedelta(minutes=30)
 _logger = logging.getLogger(__name__)
 
@@ -67,7 +66,13 @@ class SourceWake(models.Model):
     repository_number = fields.Char(required=True)
     version = fields.Char(required=True)
     reason = fields.Char()
+    since = fields.Datetime(required=True, default=fields.Datetime.now)  # pyright: ignore[reportUnknownMemberType]
     _repository = models.Constraint("unique(repository)", "One wake per repository.")
+
+    # The time starts over after an ordinary wait, and keeps running through repeated failures.
+    def follow(self, values: dict[str, str | bool]) -> None:
+        waited = self.reason in (SLEEPING_PREVIEW, APPROVED_CHANGE)
+        self.write(values | ({"since": datetime.now(UTC).replace(tzinfo=None)} if waited else {}))
 
 
 def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publisher] | None:
@@ -88,7 +93,7 @@ def keep_wake(env: api.Environment, hint: WakeHint) -> bool:
     row = model.search([("repository", "=", hint.repository)], limit=1)
     values = {"repository_number": str(hint.repository_id), "version": uuid4().hex, "reason": False}
     if row:
-        row.write(values)
+        row.follow(values)
     else:
         model.create(values | {"repository": hint.repository})
     return True
@@ -154,20 +159,12 @@ def wake_reason(env: api.Environment, repository: str) -> str:
     return str(records(env(su=True), SourceWake).search([("repository", "=", repository)], limit=1).reason or "")
 
 
-# A change normally waits for its own build or for a person. It is stuck when Launchplane itself can't get on:
-# nobody looked at it for two rounds, or half an hour of tries failed.
+# A sleeping preview or an approved change waits for something else. Anything else waits for Launchplane.
 def stuck_since(env: api.Environment) -> str:
-    now = datetime.now(UTC).replace(tzinfo=None)
-    unseen = [("reason", "=", False), ("write_date", "<", now - 2 * WAKE_RETRY)]
-    failing = [
-        ("reason", "!=", False),
-        ("reason", "not in", [SLEEPING_PREVIEW, APPROVED_CHANGE]),
-        ("reason", "not =like", f"{NO_BUILD_YET}%"),
-        ("create_date", "<", now - STUCK_AFTER),
-    ]
-    stuck = fields.Domain.OR([unseen, failing])  # pyright: ignore[reportUnknownMemberType]
-    found = records(env, SourceWake).sudo().search(stuck, order="create_date, id", limit=1)
-    return cast(datetime, found["create_date"]).replace(tzinfo=UTC).isoformat() if found else ""
+    before = datetime.now(UTC).replace(tzinfo=None) - STUCK_AFTER
+    waiting = fields.Domain("since", "<", before) & fields.Domain("reason", "not in", (SLEEPING_PREVIEW, APPROVED_CHANGE))
+    found = records(env, SourceWake).sudo().search(waiting, order="since, id", limit=1)
+    return cast(datetime, found.since).replace(tzinfo=UTC).isoformat() if found else ""
 
 
 def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
@@ -177,7 +174,7 @@ def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
         row = records(env, SourceWake).search([("repository", "=", wake.repository), ("version", "=", wake.version)], limit=1)
         if row:
             if reason:
-                row.write({"reason": reason})
+                row.follow({"reason": reason})
             else:
                 row.unlink()
 
@@ -195,7 +192,7 @@ def revisit_preview_source(request: MoveRequest) -> None:
     lock_wake(request.env, source.repository)
     wake = records(request.env, SourceWake).search([("repository", "=", source.repository)], limit=1)
     if wake:
-        wake.write({"version": uuid4().hex, "reason": False})
+        wake.follow({"version": uuid4().hex, "reason": False})
 
 
 def admit_event(
@@ -239,7 +236,7 @@ def open_preview_publication(
             reopen_preview(env, product, product_id, git.source, lane)
         return git.publication(change.head, change.number)
     except GitHostError, GitHubException, Refused, ValueError:
-        waiting.append(f"{NO_BUILD_YET}{lane}.")
+        waiting.append(f"Waiting for current publishing evidence for {lane}.")
         return None
 
 

@@ -41,7 +41,7 @@ serving = env["launchplane.request"].create(request | {
     "stands": "done", "build": "fixture-site:accepted", "attempt_ids": [Command.create({"ended": "done"})],
 })
 failed = env["launchplane.request"].create(request | {
-    "stands": "failed", "build": "fixture-site:failed", "error": reason, "release_original": "fixture-original",
+    "stands": "failed", "build": "fixture-site:failed", "error": reason, "release_original": f"{'-'.join(key)}-web",
     "rollback_of_id": serving.id, "attempt_ids": [Command.create({"ended": "failed"})],
 })
 env["launchplane.lane.registration"].create({"product_id": product.id, "name": key[1], "host_id": host.id})

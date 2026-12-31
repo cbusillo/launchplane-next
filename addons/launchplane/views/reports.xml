@@ -24,7 +24,7 @@
                         <field name="site_now" groups="base.group_system" widget="badge" invisible="not site_now"
                                decoration-danger="not site_unread and site_now == 'Not answering'"/>
                         <field name="site_check" groups="base.group_system" widget="badge" invisible="not site_check or site_now"
-                               decoration-success="not site_unread and site_check and 'Up ·' in site_check"
+                               decoration-success="not site_unread and site_check and 'Up' in site_check"
                                decoration-danger="not site_unread and site_check and 'Down ·' in site_check"
                                decoration-warning="not site_unread and site_check and 'stopped' in site_check"/>
                         <field name="site_unread" groups="base.group_system" invisible="not site_unread" class="text-muted" role="status"/>

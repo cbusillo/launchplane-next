@@ -988,6 +988,8 @@ def product_row(
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
         cards[name]["serving"] = serving_name(serving) if serving and check and check.serving else ""
+        if name == "production" and product.production_use == LIVE:
+            cards[name]["updated"] = updated_line(serving, datetime.now(UTC)) if serving else ""
 
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
@@ -1010,9 +1012,15 @@ def product_row(
         # When it went down says more than when it was last looked at.
         production |= {"checked": public.previous_observed.replace(tzinfo=UTC).isoformat()}
     if product.name == CONTROL_PRODUCT and not is_test_copy() and production["label"] in ("", CHECKING):
-        # Whoever reads this got it from there.
-        now = datetime.now(UTC).isoformat()
-        production |= {"label": Outcome.HEALTHY.value, "checked": now, "observed": now}
+        # Whoever reads this got it from there, and no server answers for it.
+        now = datetime.now(UTC)
+        running = fallback.search(
+            [("product_id", "=", product_id), ("lane", "=", "production"), ("work", "=", Work.MOVE.value), ("stands", "=", "done")],
+            order="ended_at desc",
+            limit=1,
+        )
+        production |= {"label": Outcome.HEALTHY.value, "checked": now.isoformat(), "observed": now.isoformat()}
+        production["updated"] = updated_line(running, now)
     preview = {"lane": "preview", "label": "", "reason": ""}
     if not cards and host and observed.pending:
         preview["label"] = CHECKING
@@ -1054,6 +1062,8 @@ def product_row(
 def home_rows(
     products: Product, snapshot: inventory.Snapshot | None, observed: Observed, here: Mapping[int, set[str]] | None = None
 ) -> list[dict[str, Any]]:
+    from .store import reserved_previews
+
     env = products.env
     signed_in = not request or current_request.session.uid == env.uid
     public = latest_public_checks(env, products.ids) if signed_in else {}
@@ -1061,8 +1071,11 @@ def home_rows(
     backups = data_health(products, snapshot)
     default_host = default_host_record(env).name or ""
     registered: dict[int, dict[str, str]] = defaultdict(dict)
+    previews = {product.ids[0]: reserved_previews(env, product.ids[0]) for product in products}
     for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
-        registered[lane["product_id"].id][str(lane.name)] = lane["host_id"].name or default_host
+        owner, name = lane["product_id"].id, str(lane.name)
+        if name in ("testing", "production") or name in previews[owner]:
+            registered[owner][name] = lane["host_id"].name or default_host
     requests = records(env, MoveRequest)
     current = requests.search([("product_id", "in", products.ids), ("stands", "in", ["working", "waiting"])], order="id")
     if here is not None:
@@ -1156,7 +1169,13 @@ def day_began(now: datetime) -> datetime:
     return now.astimezone(ZoneInfo(EASTERN)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def updated_line(at: datetime, now: datetime) -> str:
+# When the version that runs went live. New keys on the same version are no update.
+def updated_line(move: MoveRequest, now: datetime) -> str:
+    while move["settings_source_id"]:
+        move = move["settings_source_id"]
+    if not isinstance(move.ended_at, datetime):
+        return ""
+    at = move.ended_at.replace(tzinfo=UTC)
     today, local = day_began(now), at.astimezone(ZoneInfo(EASTERN))
     if local >= today:
         return f"Updated {eastern_time(at, now).removesuffix(' ET')}"
@@ -1165,23 +1184,27 @@ def updated_line(at: datetime, now: datetime) -> str:
     return f"Updated {eastern_time(at, now, show_date=True).partition(' at ')[0]}"
 
 
-# When each live site last got another version, and how many did today. New keys on the same version don't count.
-def live_updates(products: Product, now: datetime) -> tuple[dict[int, str], dict[str, int]]:
-    began = day_began(now).astimezone(UTC).replace(tzinfo=None)
-    requests = records(products.env, MoveRequest).sudo()
+def updates_today(products: Product, now: datetime) -> dict[str, int]:
+    from .failed_releases import goes_on_by_itself
+
     live = products.filtered(lambda product: product["production_use"] == LIVE)
-    updates: list[tuple[str, str, object]] = [
-        ("product_id", "in", live.ids),
-        ("lane", "=", "production"),
-        ("work", "=", Work.MOVE.value),
-        ("settings_source_id", "=", False),
-    ]
-    finished = [*updates, ("stands", "=", Stands.DONE.value), ("ended_at", "!=", False)]
-    # noinspection PyProtectedMember
-    done = cast(list[tuple[models.BaseModel, datetime]], cast(Any, requests)._read_group(finished, ["product_id"], ["ended_at:max"]))
-    failed = [*updates, ("stands", "=", Stands.FAILED.value), ("ended_at", ">=", began), ("attempt_ids", "!=", False)]
-    today = {"sites": sum(at >= began for _, at in done), "failed": requests.search_count(fields.Domain(failed))}
-    return {product.ids[0]: updated_line(at.replace(tzinfo=UTC), now) for product, at in done}, today
+    ended = (
+        records(products.env, MoveRequest)
+        .sudo()
+        .search(
+            [
+                ("product_id", "in", live.ids),
+                ("lane", "=", "production"),
+                ("work", "=", Work.MOVE.value),
+                ("settings_source_id", "=", False),
+                ("stands", "in", [Stands.DONE.value, Stands.FAILED.value]),
+                ("ended_at", ">=", day_began(now).astimezone(UTC).replace(tzinfo=None)),
+            ]
+        )
+    )
+    done = ended.filtered(lambda row: row.stands == Stands.DONE)
+    failed = (ended - done).filtered(lambda row: not goes_on_by_itself(row))
+    return {"sites": len(done["product_id"]), "failed": len(failed["product_id"])}
 
 
 class HomeProduct(models.Model):
@@ -1207,7 +1230,6 @@ class HomeProduct(models.Model):
         self._check_home_access()
         read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
-        updated, today = live_updates(products, read_started)
         incidents = open_incidents(self.env, products.ids)
         holds = product_holds(products)
         waits = product_waits(products) if is_director_session(self.env) else {}
@@ -1224,7 +1246,6 @@ class HomeProduct(models.Model):
             "rows": [
                 row
                 | {
-                    "updated": updated.get(row["id"], ""),
                     "incidents": incidents.get(row["id"], []),
                     "holds": holds[row["id"]],
                     "waits": waits.get(row["id"], {}),
@@ -1232,7 +1253,7 @@ class HomeProduct(models.Model):
                 for row in shown["rows"]
             ],
             "canEndHolds": is_director_session(self.env),
-            "today": today,
+            "today": updates_today(products, copied or read_started),
             "at": (copied or read_started).isoformat(),
             "questions": _open_questions(self.env, products.ids),
             "stuckWake": stuck_since(self.env),

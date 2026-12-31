@@ -19,7 +19,9 @@ from launchplane.host_backup import BackupStatus
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
 HOME = "launchplane-home"
-READY = {HOME: ".lp_home_cell:visible", "seat": '[name="launchplane_seat_product_ids"]'}
+# Home draws before its servers have answered.
+SETTLED_HOME = '.o_kanban_renderer:has(.lp_home_cell):not(:has(.lp_home_what:text-is("Checking…")))'
+READY = {HOME: SETTLED_HOME, "seat": '[name="launchplane_seat_product_ids"]'}
 FIXTURE_LOGIN = "screenshot-fixture"
 SERVER = "example-server"
 VIEWPORTS: dict[str, ViewportSize] = {
@@ -77,7 +79,7 @@ home = env["launchplane.product"].search([("name", "=", "launchplane")]) or env[
     "name": "launchplane", "label": "Launchplane", "client_id": viewer.partner_id.id, "responsible_id": viewer.id,
 })
 home.backup_binding = "control"
-ended = datetime.now().replace(microsecond=0) - timedelta(hours=3)
+ended = datetime.now().replace(microsecond=0) - timedelta(minutes=20)
 
 
 def runs(product, lane, words="", placed=True, **more):
@@ -109,7 +111,7 @@ for lane, reason in (
 ):
     env["launchplane.request"].create({
         "product": parts.name, "product_id": parts.id, "host_id": host.id, "lane": lane, "work": Work.MOVE, "stands": "failed",
-        "ended_at": ended + timedelta(hours=1), "build": "example-parts:failed", "error": reason,
+        "ended_at": ended + timedelta(minutes=10), "build": "example-parts:failed", "error": reason,
         "release_original": "example-parts-production-web" if lane == "production" else False,
         "attempt_ids": [Command.create({"ended": "failed"})],
     })
