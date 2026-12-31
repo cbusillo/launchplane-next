@@ -24,6 +24,8 @@ from .reviews import ReleaseReview
 from .store import NoEarlierAcceptance, RequestStore
 
 _logger = logging.getLogger(__name__)
+# A server with hundreds of images takes several seconds to list them. This connection is the cleanup's own.
+LOOK_SECONDS = 30
 
 
 # An archived site keeps running, so its images are looked after too.
@@ -96,6 +98,7 @@ def is_needed(registry: Registry, build: str) -> bool:
 def remove_from(target: Host, registry: Registry, repositories: set[str], stopped: Event) -> int:
     removed = 0
     with closing(target.connect(process_secrets)) as host:
+        host.client.api.timeout = LOOK_SECONDS
         for build in host.images.unused(repositories):
             if stopped.is_set():
                 break
@@ -119,5 +122,7 @@ def remove_old_images(registry: Registry, stopped: Event) -> None:
         try:
             if removed := remove_from(target, registry, repositories, stopped):
                 _logger.info("Removed %s images nothing needs from %s.", removed, target.name)
-        except ContainerHostError, DockerException, OperationalError, OSError:
-            _logger.warning("Could not look for old images on %s. The worker will retry.", target.name)
+        except (ContainerHostError, DockerException, OperationalError, OSError) as error:
+            _logger.warning(
+                "Old images on %s stay, because it could not be looked at. The worker will retry. %s", target.name, error
+            )
