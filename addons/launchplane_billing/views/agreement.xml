@@ -1,0 +1,31 @@
+<odoo>
+    <record id="agreement_email_text" model="mail.template">
+        <field name="name">Send an agreement</field>
+        <field name="model_id" ref="sale.model_sale_order"/>
+        <field name="subject">{{ object.company_id.name }} {{ object.type_name }} {{ object.name }}</field>
+        <field name="use_default_to" eval="True"/>
+        <field name="report_template_ids" eval="[Command.link(ref('sale.action_report_saleorder'))]"/>
+        <field name="body_html" type="html">
+            <p>Hello,</p>
+            <p>Your quotation <strong t-out="object.name"/> is ready: <strong t-out="object.launchplane_price"/>.</p>
+            <p>Please read it, and sign it if everything is right. If something isn't, reply to this email.</p>
+        </field>
+    </record>
+    <template id="agreement_page" inherit_id="sale.sale_order_portal_template">
+        <!-- Odoo shows a down payment of zero. -->
+        <xpath expr="//div[contains(@t-if, 'prepayment_percent != 1.0')]" position="attributes">
+            <attribute name="t-if" separator=" and " add="sale_order.prepayment_percent"/>
+        </xpath>
+        <xpath expr="//h2[@t-field='sale_order.amount_total']" position="replace">
+            <h2 t-out="sale_order.launchplane_price" class="mb-0 text-break"/>
+        </xpath>
+        <xpath expr="//span[@t-field='sale_order.amount_total'][@t-else]" position="replace">
+            <span t-else="" t-out="sale_order.launchplane_price"/>
+        </xpath>
+    </template>
+    <template id="agreement_signature" inherit_id="sale.sale_order_portal_sign_modal">
+        <xpath expr="//b[@data-id='total_amount']/.." position="replace">
+            <span>By signing, you agree to this on behalf of <b t-field="sale_order.partner_id.commercial_partner_id"/>: <b t-out="sale_order.launchplane_price"/>.</span>
+        </xpath>
+    </template>
+</odoo>

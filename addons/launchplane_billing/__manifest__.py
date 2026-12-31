@@ -7,5 +7,12 @@
     "license": "LGPL-3",
     "depends": ["launchplane", "sale_management", "sale_margin", "spreadsheet_dashboard"],
     "auto_install": ["launchplane"],
-    "data": ["security/roles.xml", "security/ir.access.csv", "data/billing.xml", "views/emails.xml"],
+    "data": [
+        "security/roles.xml",
+        "security/ir.access.csv",
+        "data/billing.xml",
+        "data/weeks.xml",
+        "views/agreement.xml",
+        "views/emails.xml",
+    ],
 }
