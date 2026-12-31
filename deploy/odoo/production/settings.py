@@ -76,16 +76,6 @@ def legacy_revision_response(nginx: str, revision: str) -> str:
     return nginx.replace("@REVISION_RESPONSE@", reply).replace("@REVISION@", revision)
 
 
-def refresh_release_status(installed: Path, template: Path, revision: str) -> str:
-    location = re.compile(r"^ {4}location = /launchplane/release-status \{\n.*?^ {4}}$", re.MULTILINE | re.DOTALL)
-    current = installed.read_text()
-    old = location.findall(current)
-    new = location.findall(template.read_text())
-    if len(old) != 1 or len(new) != 1:
-        raise SystemExit("Could not find one release status location in each production door configuration.")
-    return location.sub(lambda _: legacy_revision_response(new[0], revision), current)
-
-
 def door_template(settings: Settings) -> str:
     nginx = Path("production/door.conf").read_text()
     return nginx.replace("@SITE@", https_host(settings["web_base_url"])).replace("@PROXY@", settings["proxy_address"])
@@ -154,9 +144,6 @@ def render_control_door(installed_settings: Path, proxy_port: int) -> str:
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--refresh-release-status":
-        sys.stdout.write(refresh_release_status(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]))
-        sys.exit()
     if sys.argv[1] == "--render-control-door":
         match sys.argv[2:]:
             case [settings_file, port]:

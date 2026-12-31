@@ -271,7 +271,14 @@ def own_background_service(
         run=product.run_for(lane.lane),
         settings_revision=instance.settings_revision,
     )
-    return StartBackgroundService(target, instance.container, use, product.background_command(lane.lane), instance.generation)
+    return StartBackgroundService(
+        target,
+        instance.container,
+        use,
+        product.background_command(lane.lane),
+        instance.generation,
+        production_jobs=product.has_production_jobs(lane.lane),
+    )
 
 
 def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) -> Action | Stop | None:
@@ -290,7 +297,7 @@ def resume_jobs(judged: Judgement, product: Product, done: tuple[Event, ...]) ->
     if earlier is not None and earlier.container == serving.container:
         return background_service_step(judged, done)
     use = prepared(judged, serving.data_set, None, product, done)
-    if not isinstance(use, DataSetUse):
+    if not isinstance(use, DataSetUse) and (use is not None or product.database is not None):
         return use or Stop("Production scheduled jobs need the serving instance's paired data.")
     return reconcile_background_service(judged, replace(start, use=use), done)
 

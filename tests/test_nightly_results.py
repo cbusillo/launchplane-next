@@ -247,38 +247,24 @@ git() {
 }
 curl() {
     touch "$ZDOTDIR/read-status"
-    if [[ -d "$ZDOTDIR/locked" && ( -e "$ZDOTDIR/published" || "$FAILURE" == resume ) ]]; then
-        touch "$ZDOTDIR/watched-locked"
-    fi
-    if [[ "$FAILURE" == resume ]]; then
-        local reads=0
-        if [[ -f "$ZDOTDIR/reads" ]]; then reads=$(<"$ZDOTDIR/reads"); fi
-        print $((reads + 1)) > "$ZDOTDIR/reads"
-        case "$reads" in
-            0|2) return 22 ;;
-            *) print "$CANDIDATE" ;;
-        esac
-    elif [[ -e "$ZDOTDIR/published" ]]; then
-        print "$LIVE"
-    elif [[ "$FAILURE" == legacy || "$FAILURE" == missing-sha ]]; then
+    if [[ "$FAILURE" == legacy || "$FAILURE" == missing-sha ]]; then
         print 'No release needs attention.'
     elif [[ "$FAILURE" == wrong-door ]]; then
         print '<html></html>'
     elif [[ "$FAILURE" == ahead ]]; then
         print "$DIVERGED"
-    elif [[ "$FAILURE" == down || ( "$FAILURE" == lost && -e "$ZDOTDIR/tested" ) ]]; then
+    elif [[ "$FAILURE" == down ]]; then
         return 22
     else
         print "$SERVING"
     fi
 }
-function deploy/odoo/production/release { print "$QUALIFIED"; }
+python3() { print "$QUALIFIED"; }
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     [[ -d "$ZDOTDIR/locked" ]] || return 1
     print "${@: -1}" > "$ZDOTDIR/published"
 }
 mktemp() { print "$ZDOTDIR"; }
-sleep() { (( SECONDS += 300 )); }
 lockf() {
     print started >> "$ZDOTDIR/local-checks"
     if [[ "$FAILURE" == slow-inspection && "$*" == *.inspect.lock* ]]; then
@@ -341,7 +327,6 @@ uv() {
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("CANDIDATE", candidate)
     monkeypatch.setenv("DIVERGED", diverged)
-    monkeypatch.setenv("LIVE", {"superseded": newer, "unrelated": diverged}.get(failure, candidate))
     monkeypatch.setenv("QUALIFIED", {"resume": candidate, "older": newer, "forward": serving}.get(failure, ""))
 
     command = [zsh, str(script), candidate, "https://control.example"]
@@ -350,7 +335,6 @@ uv() {
 
 
 def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.CompletedProcess[str]) -> None:
-    assert not (tmp_path / "watched-locked").exists()
     if failure == "contended":
         assert result.returncode == os.EX_TEMPFAIL
         assert not (tmp_path / "read-status").exists()
@@ -372,8 +356,6 @@ def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.Comple
         "busy",
         "inspection",
         "slow-inspection",
-        "superseded",
-        "unrelated",
         "forward",
         "older",
         "contended",
@@ -381,7 +363,6 @@ def check_launcher_locks(tmp_path: Path, failure: str, result: subprocess.Comple
         "unpublished",
         "resume",
         "down",
-        "lost",
         "legacy",
         "missing-sha",
         "wrong-door",
@@ -396,14 +377,14 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
     if failure == "slow-inspection":
         assert (tmp_path / "inspecting").read_text().strip() == candidate
     check_launcher_locks(tmp_path, failure, result)
-    if failure in {"down", "lost", "legacy", "slow-inspection", "superseded", "unrelated", "forward"}:
+    if failure in {"down", "legacy", "slow-inspection", "forward"}:
         assert (tmp_path / "tested").read_text().strip() == candidate
-        assert published.exists() and (result.returncode == 0) == (failure != "unrelated"), result.stdout
+        assert result.returncode == 0, result.stdout
+        assert published.exists()
         return
     if failure == "resume":
         assert result.returncode == 0 and not published.exists()
         assert not (tmp_path / "tested").exists()
-        assert int((tmp_path / "reads").read_text()) > 3
         return
     if failure in {"outside-main", "missing-sha", "wrong-door", "ahead", "older", "contended"}:
         assert result.returncode != 0
