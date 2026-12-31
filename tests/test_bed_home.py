@@ -1,11 +1,26 @@
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 from playwright.sync_api import Browser, Page, expect
 
-from tests.bed import LAUNCHPLANE_URL, ask, move_lane, needs_test_bed, odoo_directory, on_control, on_scratch, request_ended
+from launchplane.docker_answers import NO_PRIVATE_NETWORK
+from launchplane.updating import COPY_REFUSED
+from tests.bed import (
+    LAUNCHPLANE_URL,
+    ask,
+    hold,
+    let_go,
+    move_lane,
+    needs_test_bed,
+    odoo_directory,
+    on_control,
+    on_scratch,
+    request_ended,
+    request_loop,
+)
 from tests.test_bed_planned_release import NEW, OLD, SAYS, Site, in_worker
 from tests.test_bed_stuck_site import SECOND, SitePage, begun, in_database, optional_bed_fixture, web_of
 from tests.test_bed_stuck_site import browser as browser
@@ -38,6 +53,15 @@ def no_free_networks() -> Generator[None]:
         yield
     finally:
         on_scratch("docker network ls --quiet --filter name=^full- | xargs -r docker network rm")
+
+
+@contextmanager
+def refused_part(site: Site, part: str) -> Generator[None]:
+    hold(f"refuse.host.{part}?only={site.name}")
+    try:
+        yield
+    finally:
+        let_go(f"refuse.host.{part}")
 
 
 def finished(number: int) -> bool:
@@ -123,16 +147,29 @@ def go_back(site: Site, page: Page) -> None:
     assert site.answers == SAYS[OLD]
     assert in_database(running_database(site), "SELECT string_agg(word, ' ' ORDER BY word) FROM kept") == "after before"
 
-    # A server without a free network turns the next update away while the site is still open.
-    open_row()
-    row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
-    window.get_by_role("textbox").fill("Fix the checkout again.")
-    with no_free_networks():
-        window.get_by_role("button", name="Start").click()
-        refused, answers = begun(site, {update, back}), set[str]()
-        watch(lambda: bool(answers.add(site.answers)) or finished(refused), 300)
-        assert answers == {SAYS[OLD]}, "The site stayed open all the time."
-    ended = request_ended(refused)
-    assert ended["stands"] == "failed", ended
-    assert "no private network left" in ended["error"], ended
+    # A server without a free network turns the next update away while the site is still open. When it refuses a part of
+    # the copy after the site closed, the version that ran opens again by itself.
+    known = {update, back}
+    for turned_away, why, closes in (
+        (no_free_networks(), NO_PRIVATE_NETWORK, False),
+        (refused_part(site, "create_data_set_network"), COPY_REFUSED, True),
+        (refused_part(site, "create_database"), COPY_REFUSED, True),
+    ):
+        open_row()
+        row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
+        window.get_by_role("textbox").fill("Fix the checkout again.")
+        with turned_away, request_loop(lambda: site.answers) as visits:
+            window.get_by_role("button", name="Start").click()
+            refused = begun(site, known)
+            watch(partial(finished, refused), 300)
+        known.add(refused)
+        ended = request_ended(refused)
+        assert ended["stands"] == "failed", ended
+        assert why in ended["error"], ended
+        assert (set(visits.answers), site.answers) == ({SAYS[OLD]}, SAYS[OLD])
+        assert bool(visits.failures) is closes, visits.failures
+        assert visits.longest_outage < 120, "The version that ran opens again within two minutes."
+        watch(is_up, 120)
+        open_row()
+        expect(row).to_contain_text(why, timeout=60_000)
     assert not loads, "Home had to be loaded again."
