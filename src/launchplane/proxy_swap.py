@@ -217,7 +217,7 @@ def await_answers(host: ContainerHost, before: Answers, read: Callable[[], Answe
             problem = f"no answer for {', '.join(lost)}"
         except (ContainerHostError, ProxyError) as error:
             lost, problem = [PROXY_NAME], str(error)
-        if host.restarts(PROXY_NAME):
+        if not host.is_running(PROXY_NAME):
             raise SwapFailed("it stopped by itself")
         if not lost:
             return

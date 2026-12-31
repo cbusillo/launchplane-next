@@ -139,7 +139,6 @@ def host(server: Server, monkeypatch: pytest.MonkeyPatch) -> ContainerHost:
     host = ContainerHost(cast(DockerClient, Mock(containers=server, api=Mock(base_url="https://server:2396", post=join))), "server")
     monkeypatch.setattr(host, "prepare_helper", Mock())
     monkeypatch.setattr(host, "create", server.create)
-    monkeypatch.setattr(host, "restarts", Mock(return_value=0))
     monkeypatch.setattr(proxy_swap, "ANSWER_SECONDS", 0)
     return host
 
@@ -279,10 +278,19 @@ def test_any_different_setting_makes_a_proxy_due(server: Server, different: Help
     assert not runs_as(host, PROXY)
 
 
-def test_a_proxy_that_keeps_stopping_is_no_success_on_a_server_without_sites(server: Server, host: ContainerHost) -> None:
-    host.restarts = Mock(return_value=1)
+def test_a_proxy_that_stops_is_no_success_on_a_server_without_sites(
+    server: Server, host: ContainerHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It goes back at once and doesn't wait for answers that can't come.
+    monkeypatch.setattr(proxy_swap, "ANSWER_SECONDS", 60)
+
+    def read() -> Answers:
+        if (running := server.get(PROXY_NAME)).options.image == PROXY.image:
+            running.status = "exited"
+        return Answers({}, frozenset())
+
     with pytest.raises(SwapFailed, match="stopped by itself"):
-        swap(host, lambda: Answers({}, frozenset()))
+        replace_proxy(host, Answers({}, frozenset()), read, sleep=Mock(side_effect=AssertionError("It waited.")))
     assert server.get(PROXY_NAME).options.image == OLD.image
 
 
