@@ -221,10 +221,13 @@ class TestSessionLine(SessionLineCase):
 
     def test_a_finished_answer_keeps_its_shape_and_can_neither_run_nor_load_anything(self) -> None:
         self._hears(
-            "turn_complete", assistant_message="# Done\n\n- **Both** sites\n\n| Site | State |\n| --- | --- |\n| Shop | up |"
+            "turn_complete",
+            assistant_message="# Done\n\n- **Both** sites\n\n| Site | State |\n| --- | --- |\n| Shop | up |\n\n> Your words",
         )
         page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
-        self.assertEqual([page.findtext(f".//{tag}") for tag in ("h1", "li/strong", "th", "td")], ["Done", "Both", "Site", "Shop"])
+        found = [page.findtext(f".//{tag}") for tag in ("h1", "li/strong", "th", "td", "div[@class='lp_quote']/p")]
+        self.assertEqual(found, ["Done", "Both", "Site", "Shop", "Your words"])
+        self.assertIsNone(page.find(".//*[@data-o-mail-quote]"))
         for told in (
             "<script>run()</script>",
             "<img src='https://example.com/a.png' onerror='run()'>",

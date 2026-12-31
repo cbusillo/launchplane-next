@@ -41,6 +41,10 @@ def formatted(text: str) -> Markup:
             token.children = without_dead_links(token.children)
         if token.type == "table_open":
             token.attrSet("class", "table table-sm table-bordered w-auto mb-0")
+        # Odoo folds a quote away as the rest of an old e-mail.
+        if token.tag == "blockquote":
+            token.tag = "div"
+            token.attrSet("class", "lp_quote")
     page = READER.renderer.render(tokens, READER.options, {})
     page = page.replace("<table", '<div class="lp_wide"><table').replace("</table>", "</table></div>")
     return Markup('<div class="lp_formatted">%s</div>') % Markup(html_sanitize(page, sanitize_attributes=True, sanitize_style=True))  # noqa: S704

@@ -6,7 +6,7 @@
         font-weight: 700;
     }
 
-    p, ul, ol, pre, blockquote, .lp_wide {
+    p, ul, ol, pre, .lp_quote, .lp_wide {
         margin-bottom: 0.5rem;
     }
 
@@ -42,16 +42,17 @@
         overflow-wrap: normal;
     }
 
-    // Room for a few words, and never a file name cut in the middle.
+    // Room for a few words, and never a word cut in the middle.
     td, th {
         min-width: 4.5rem;
 
-        code {
+        &, code {
             overflow-wrap: break-word;
+            word-break: normal;
         }
     }
 
-    blockquote {
+    .lp_quote {
         padding-inline-start: 0.75rem;
         border-inline-start: 3px solid rgba(128, 128, 128, 0.4);
     }
