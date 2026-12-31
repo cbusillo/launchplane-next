@@ -13,12 +13,11 @@ from typing import Final
 
 from docker import DockerClient
 from docker.auth import resolve_repository_name
-from docker.errors import APIError, ImageNotFound
+from docker.errors import ImageNotFound
 
 from launchplane.docker_answers import (
     DOCKER_IMAGE_FETCH,
     DOCKER_IMAGE_LIST,
-    NO_REPLY,
     ContainerHostError,
     ContainerHostRefused,
     attempting,
@@ -34,8 +33,7 @@ PULL_SECONDS: Final = 180.0
 JUST_FETCHED: Final = timedelta(hours=1)
 # The images that may go, by server: None while the records are read, an event once Docker is asked. A request is on record
 # before its image is looked for, so the records show it or the look finds the image here. Then the look takes it back, or
-# waits for Docker when it is too late for that. A look for any other image never waits. When Docker doesn't answer, the
-# event stays here and the image is fetched again.
+# waits for Docker when it is too late for that. A look for any other image never waits.
 LEAVING: Final[dict[tuple[str, str], Event | None]] = {}
 MARKING: Final = Lock()
 LONGEST_WAIT: Final = 10.0
@@ -59,16 +57,12 @@ class HostImages:
             secrets.note([self.login["password"]])
 
     def has_image(self, image: str) -> bool:
-        place = self.address, image
         with MARKING:
-            going = LEAVING.get(place)
+            going = LEAVING.get((self.address, image))
             if going is None:
-                LEAVING.pop(place, None)
+                LEAVING.pop((self.address, image), None)
         if going is not None:
             going.wait(LONGEST_WAIT)
-            # Docker has not said whether it is gone, so it does not count as here.
-            if place in LEAVING:
-                return False
         with attempting(f"Looking up image {image}", self.address):
             try:
                 self.client.images.get(image)
@@ -89,7 +83,7 @@ class HostImages:
             found = checked(DOCKER_IMAGE_FETCH, self.client.images.get(image).attrs, f"description of {image}")
             if datetime.now(UTC) - found.metadata.fetched_at < JUST_FETCHED:
                 return False
-            place, gone, answered = (self.address, image), Event(), True
+            place, gone = (self.address, image), Event()
             with MARKING:
                 LEAVING[place] = None
             try:
@@ -99,16 +93,11 @@ class HostImages:
                     if place not in LEAVING:
                         return False
                     LEAVING[place] = gone
-                try:
-                    self.client.images.remove(image)
-                except NO_REPLY as error:
-                    answered = isinstance(error, APIError)
-                    raise
+                self.client.images.remove(image)
                 removed = True
             finally:
                 with MARKING:
-                    if answered:
-                        LEAVING.pop(place, None)
+                    LEAVING.pop(place, None)
                 gone.set()
         return removed
 
@@ -121,8 +110,6 @@ class HostImages:
             self.pull(image, published=published)
             with attempting(f"Verifying fetched image {image}", self.address):
                 self.client.images.get(image)
-            with MARKING:
-                LEAVING.pop((self.address, image), None)
         except subprocess.TimeoutExpired:
             raise ImageUnreachable(f"{action} exceeded its {PULL_SECONDS:g} s deadline.") from None
         except (ContainerHostError, OSError) as error:
