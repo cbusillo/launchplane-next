@@ -411,6 +411,32 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("user_message", message="yes")
         self.assertEqual(self._answers_to(paint, keep), [None, "Yes"])
 
+    def test_a_numbered_answer_written_in_the_chat_counts_and_still_reaches_the_session(self) -> None:
+        paint, sell = self._asks("Paint it?"), self._asks("Sell it?")
+        self._says(f"Q{paint}: Should I paint it?")
+        for words in ("yes", f"Q{paint} yes, but wait"):
+            self._writes(words)
+            self.assertEqual(self._next(), words)
+            self._answers()
+            self.assertEqual(self._answers_to(paint), [None])
+        self._writes(f"Q{paint} yes, Q{sell} no")
+        self.assertEqual(self._next(), f"Q{paint} yes, Q{sell} no")
+        self.assertEqual(self._answers_to(paint, sell), ["Yes", "No"])
+        question = records(self.env, Question).browse(paint).with_user(self.director)
+        self.assertIn("Answered in the chat: Yes", session_line.words_typed_in(question["conversation"]))
+        self.assertIn(f"Settled in the chat: Q{paint}, Yes. Change answer", self._shown()[-1][1])
+
+    def test_an_answer_pressed_on_a_question_reaches_the_seats_session_once(self) -> None:
+        paint = self._asks("Paint it?")
+        other = self._asks("Keep it?", person(self.env, "other", "launchplane.group_agent"))
+        for number in (other, paint):
+            with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                records(self.env, Question).with_user(self.director).browse(number).action_choose(0)
+        self.assertEqual(self._shown(), [(self.director["name"], f"Q{paint}: Yes")])
+        self.assertEqual(self._next(), f"Q{paint}: Yes")
+        self._answers()
+        self.assertIsNone(self._next())
+
     def test_a_question_never_gets_the_number_of_a_decision_on_github_or_of_an_earlier_question(self) -> None:
         first = self._asks("Paint it?")
         records(self.env, Question).init()
