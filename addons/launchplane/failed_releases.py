@@ -70,22 +70,7 @@ def went_live_since(row: MoveRequest) -> bool:
     return bool(row.search_count([*live, ("id", ">", row.id)], limit=1))
 
 
-# A later try decides what runs, and until it has ended nothing said about it stays true. Only one that waits before its
-# switch leaves the earlier version where it is.
-def next_try_decides(row: MoveRequest, *, kept: bool) -> bool:
-    later = row.search(
-        [
-            ("id", ">", row.id),
-            ("product_id", "=", row["product_id"].id),
-            ("lane", "=", "production"),
-            ("stands", "=", Stands.WORKING),
-        ],
-        limit=1,
-    )
-    return bool(later and not (kept and later.waiting_for and not later.release_switch_sent))
-
-
-# None while the site's next check or its next try may still settle it, or while a Down message is on its way instead.
+# None while the site's next check may still settle it, or while a Down message is on its way instead.
 def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
     answer: dict[str, object] = row["saved_answer"] or {}
     if went_live_since(row):
@@ -95,11 +80,9 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
     outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
     if outcome == Outcome.DOWN:
         return None
-    kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
-    if next_try_decides(row, kept=bool(kept)):
-        return None
     if answer.get("outcome") == MoveOutcome.BACKGROUND_SERVICE_FAILED:
         return JOBS_OFF
+    kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
     if outcome == Outcome.HEALTHY:
         return EARLIER if kept else UNKNOWN
     return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else UNKNOWN
