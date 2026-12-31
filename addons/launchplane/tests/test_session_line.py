@@ -6,6 +6,7 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from lxml import html
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError
@@ -73,7 +74,10 @@ class SessionLineCase(TransactionCase):
         return message and message["text"]
 
     def _shown(self) -> list[tuple[str, str]]:
-        return [(row["author_id"]["name"], session_line.words_typed_in(row["body"])) for row in self.line.chat_id.message_ids[::-1]]
+        return [
+            (row["author_id"]["name"], session_line.words_typed_in(row["body"]).strip())
+            for row in self.line.chat_id.message_ids[::-1]
+        ]
 
     def _ticked(self) -> str:
         seat: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.seat["partner_id"].id)]
@@ -214,6 +218,32 @@ class TestSessionLine(SessionLineCase):
             chats: Any = self.env["discuss.channel"].with_user(someone)
             chats._get_or_create_chat([self.director["partner_id"].id]).message_post(body="Hello", message_type="comment")
             self.assertEqual(ring.call_count, 1)
+
+    def test_a_finished_answer_keeps_its_shape_and_can_neither_run_nor_load_anything(self) -> None:
+        self._hears(
+            "turn_complete", assistant_message="# Done\n\n- **Both** sites\n\n| Site | State |\n| --- | --- |\n| Shop | up |"
+        )
+        page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
+        self.assertEqual([page.findtext(f".//{tag}") for tag in ("h1", "li/strong", "th", "td")], ["Done", "Both", "Site", "Shop"])
+        for told in (
+            "<script>run()</script>",
+            "<img src='https://example.com/a.png' onerror='run()'>",
+            "![a](https://example.com/a.png)",
+            "[a](javascript:run())",
+            "<iframe src='https://example.com'></iframe>",
+            '[a](https://example.com "\' onmouseover=run()")',
+        ):
+            with self.subTest(told=told):
+                self._hears("turn_complete", assistant_message=told)
+                page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
+                self.assertFalse(page.xpath("//script | //img | //iframe | //style | //@*[starts-with(name(), 'on')] | //@src"))
+                self.assertFalse(page.xpath("//a[not(starts-with(@href, 'https://'))]"))
+
+    def test_only_a_whole_address_becomes_a_link(self) -> None:
+        self._hears("turn_complete", assistant_message="See https://example.com/a, [the file](/work/a.py) and README.md.")
+        page = html.fragment_fromstring(str(self.line.chat_id.message_ids[0]["body"]))
+        self.assertEqual(page.xpath("//a/@href"), ["https://example.com/a"])
+        self.assertEqual(self._shown()[-1][1], "See https://example.com/a, the file and README.md.")
 
     def test_other_chats_are_left_alone(self) -> None:
         other: Any = self.env["discuss.channel"].create([{"name": "Other", "channel_type": "group"}])
