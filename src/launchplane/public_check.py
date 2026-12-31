@@ -117,12 +117,12 @@ async def reference_online(visitor: ClientSession) -> bool:
         return False
 
 
-def redirect_destination(url: SplitResult, location: str, host: str | None = None) -> SplitResult | None:
+def redirect_destination(url: SplitResult, location: str, first_name: str | None = None) -> SplitResult | None:
     try:
         destination = public_url(urljoin(url.geturl(), location), allow_query=True)
     except ValueError:
         return None
-    return destination if destination.hostname == (host or url.hostname) else None
+    return destination if destination.hostname in (url.hostname, first_name) else None
 
 
 def leads_to_sign_in(destination: SplitResult | None) -> bool:
@@ -158,9 +158,8 @@ async def read_public_page(visitor: ClientSession, target: Target, first_name: s
         async with visitor.get(url.geturl(), allow_redirects=False) as response:
             location = response.headers.get("Location")
             if location and page_redirect(response.status, location):
-                destination = redirect_destination(url, location)
-                leads_to_first = first_name and redirect_destination(url, location, first_name)
-                if leads_to_first or leads_to_sign_in(destination):
+                destination = redirect_destination(url, location, first_name)
+                if leads_to_sign_in(destination):
                     return Result(Outcome.HEALTHY)
                 if destination is None or destination.query:
                     return Result(Outcome.DOWN, "Redirected")
@@ -192,10 +191,9 @@ async def check_product(visitor: ClientSession, target: Target, slots: asyncio.S
     async with slots:
         checks = [check_name(visitor, target)]
         if target.second_name:
-            first = urlsplit(target.address)
             # The first name already proves the app's health, so this one only has to lead to the site.
-            second = Target(first._replace(netloc=target.second_name).geturl(), "/")
-            checks.append(check_name(visitor, second, first.hostname))
+            second = Target(f"https://{target.second_name}", "/")
+            checks.append(check_name(visitor, second, urlsplit(target.address).hostname))
         return await asyncio.gather(*checks)
 
 

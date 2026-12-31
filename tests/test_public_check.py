@@ -191,7 +191,7 @@ def test_cross_origin_redirect_is_reported_without_visiting_it(path: str) -> Non
 
 @pytest.mark.parametrize("page", [Page(200), Page(401), Page(308, location=f"{SITE}/")])
 def test_a_second_name_may_serve_the_site_or_send_visitors_to_the_first(page: Page) -> None:
-    pages = {SITE: Page(200), f"{SITE}/ready": Page(204), OTHER_SITE: page, REFERENCE: Page(204)}
+    pages = {SITE: Page(200), f"{SITE}/": Page(200), f"{SITE}/ready": Page(204), OTHER_SITE: page, REFERENCE: Page(204)}
     assert run_checks(pages, {1: Target(SITE, "/ready", second_name="example.org")}) == {1: (Outcome.HEALTHY, "")}
 
 
@@ -203,10 +203,11 @@ def test_a_second_name_may_serve_the_site_or_send_visitors_to_the_first(page: Pa
         (Page(404), "Site returned HTTP 404"),
         (Page(308, location="https://parked.example.net/"), "Redirected"),
         (Page(308, location="http://example.com/"), "Redirected"),
+        (Page(308, location=f"{SITE}/gone"), "Site returned HTTP 404"),
     ],
 )
 def test_a_broken_second_name_is_down_and_named_while_the_first_answers(page: Page | Exception, problem: str) -> None:
-    pages = {SITE: Page(200), OTHER_SITE: page, REFERENCE: Page(204)}
+    pages = {SITE: Page(200), f"{SITE}/gone": Page(404), OTHER_SITE: page, REFERENCE: Page(204)}
     target = Target(SITE, "/", second_name="example.org")
     assert run_checks(pages, {1: target}) == {1: (Outcome.DOWN, f"example.org: {problem}")}
     # The first name's own failure is the one to report when both are broken.
