@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -44,7 +44,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
 from launchplane.prepare_serving_route import Site, prepare
-from launchplane.product import Database, Product
+from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
@@ -865,10 +865,11 @@ def exercise_takeover(base: str) -> None:
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 
+OLD_JOB = f"{OLD}-job"
 DB, PROJECT, VOLUME, LOGIN, PASSWORD = "old-db", "old-site", "old-db-data", "shop_owner", "in$vented/1"
 CLUSTER = "/var/lib/postgresql/18/docker"
 SHOP = """
-import os, signal, threading, time
+import os, signal, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import psycopg2
 
@@ -901,8 +902,14 @@ class Shop(BaseHTTPRequestHandler):
 while True:
     try:
         run("CREATE TABLE IF NOT EXISTS entries (id bigserial PRIMARY KEY, body text NOT NULL)")
+        run("CREATE TABLE IF NOT EXISTS job_runs (id bigserial PRIMARY KEY, ran_by text NOT NULL)")
         break
-    except psycopg2.OperationalError:
+    except psycopg2.Error:
+        time.sleep(0.2)
+if sys.argv[1:] == ["job"]:
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    while os.environ["PLATFORM_INSTANCE"] == "prod":
+        run("INSERT INTO job_runs (ran_by) VALUES (%s)", socket.gethostname())
         time.sleep(0.2)
 server = ThreadingHTTPServer(("", 80), Shop)
 server.daemon_threads = False
@@ -924,8 +931,9 @@ CREATE TABLE never_used (id int);
 FINGERPRINTS = r"""
 SELECT format('SELECT %L, count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), %L)) FROM %I.%I t',
               schemaname || '.' || tablename, '', schemaname, tablename)
-FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename <> 'entries' ORDER BY 1 \gexec
-SELECT sequencename, last_value FROM pg_sequences WHERE sequencename <> 'entries_id_seq' ORDER BY 1;
+FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND tablename NOT IN ('entries', 'job_runs')
+ORDER BY 1 \gexec
+SELECT sequencename, last_value FROM pg_sequences WHERE sequencename NOT IN ('entries_id_seq', 'job_runs_id_seq') ORDER BY 1;
 """
 
 
@@ -950,7 +958,8 @@ class Pair:
         return self.client.containers.list(filters={"label": f"{SWARM_SERVICE_LABEL}={service}"})
 
     def run(self, action: str) -> None:
-        subprocess.run([sys.executable, "-", action, OLD, DB], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
+        arguments = (action, OLD, DB, *(["job"] if action == "swap" else []))
+        subprocess.run([sys.executable, "-", *arguments], input=self.script, text=True, check=True, timeout=300)  # noqa: S603
 
 
 def start_swarm_pair(site: Website, postgres: str, script: str) -> Pair:
@@ -988,6 +997,19 @@ def entries_in(site: Website, container: str, login: str, database: str) -> list
     return entries
 
 
+# Which containers ran the job, in turn. A second scheduler beside the first shows a name twice.
+def turns_at_the_job(container: str, login: str, database: str, expected: str) -> list[str]:
+    turns: list[str] = []
+    for _ in range(60):
+        turns = [name for name, _ in groupby(ask_database(container, login, database, "SELECT ran_by FROM job_runs ORDER BY id;"))]
+        if turns and turns[-1] == expected:
+            break
+        sleep(0.5)
+    assert turns[-1:] == [expected], turns
+    assert len(turns) == len(set(turns)), turns
+    return turns
+
+
 WRITE_PROFILE = """
 import pathlib, sys
 folder = pathlib.Path(sys.argv[1])
@@ -998,7 +1020,8 @@ folder.mkdir(mode=0o700, exist_ok=True)
 
 def rehearse(site: Website, postgres: str) -> Adoption:
     client, host = site.host.client, site.host
-    serving = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
+    serving: dict[str, object] = {"project": PROJECT, "database": client.containers.get(DB).id, "web": client.containers.get(OLD).id}
+    serving["jobs"] = [client.containers.get(OLD_JOB).id]
     arguments = ["python3", "-c", WRITE_PROFILE, f"/data/adopt-{site.product}", json.dumps({"serving": serving})]
     client.containers.run(OVERLAY_IMAGE, arguments, volumes={str(DATA): {"bind": "/data", "mode": "rw"}}, remove=True)
     lane = site.lanes.read(Scope(lane=(site.product, "production"), storage=False)).lane(site.product, "production")
@@ -1089,7 +1112,7 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
         website(host, proxy, base, gateway, "https://127.0.0.1", ADDRESS, page=SHOP, python=python) as site,
         old_tool(host, Path(folder)) as tool,
     ):
-        site.description = Product(database=Database(image=postgres))
+        site.description = Product(database=Database(image=postgres), background_service=BackgroundService(command=["job"]))
         publish(site)
         pair = start_swarm_pair(site, postgres, script)
         forms, pauses = site.forms, dict[str, float]()
@@ -1128,6 +1151,10 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
             entries_in(site, DB, LOGIN, "shop")
             assert forms.served_by[-1] == OLD
             assert ask_database(DB, LOGIN, "shop", FINGERPRINTS) == before
+            runs = "SELECT count(*) FROM job_runs;"
+            [ran] = ask_database(DB, LOGIN, "shop", runs)
+            sleep(2)
+            assert int(ask_database(DB, LOGIN, "shop", runs)[0]) > int(ran), "The old site came back without its job."
 
             proof = rehearse(site, postgres)
             results: list[MoveResult | None] = []
@@ -1140,15 +1167,20 @@ def exercise_database(base: str, postgres: str, script: str) -> None:
         [database] = lane.databases
         after = ask_database(database.container, "postgres", "app", FINGERPRINTS)
         entries = entries_in(site, database.container, "postgres", "app")
+        [job] = lane.background_services
+        turns = turns_at_the_job(database.container, "postgres", "app", str(client.containers.get(job.container).short_id))
         old_tables, old_entries = read_old_database(client, postgres)
         assert after == old_tables == before
         assert entries[: len(old_entries)] == old_entries
-        assert {client.containers.get(name).status for name in (DB, OLD)} == {"exited"}
+        assert {client.containers.get(name).status for name in (DB, OLD, OLD_JOB)} == {"exited"}
+        assert len(turns) == 3, "The job must run in the first swap, in the second one and at Launchplane."
+        assert turns[1] == client.containers.get(OLD_JOB).short_id
         report = {
             "tables and sequences, the same before and after": after,
             "entries at the pause": len(old_entries),
             "entries now": len(entries),
             "last entry before the pause is in the new database": old_entries[-1] in entries,
+            "containers that ran the job, one after another": turns,
             "seconds no form could be sent": pauses,
             "seconds the practice load took": round(proof.pause_seconds, 1),
         }

@@ -219,7 +219,8 @@ Swarm restarts a container that Launchplane stops, so the adoption refuses a Swa
 window, the host operator swaps the web and database services for the same two containers under Compose. Visitors can't
 use the site while that runs.
 
-1. Turn off deploys and scheduled jobs for both services in the tool that made them. Take a snapshot and a backup of the
+1. Turn off deploys and scheduled jobs for both services in the tool that made them. A job that can't wait goes off
+   [right before the swap](#keep-a-scheduled-job-running-through-the-move). Take a snapshot and a backup of the
    server and check them. The old proxy must find the site by its service name, as a file route does.
 2. On that server, run the script with Python 3 and Docker's Compose plugin. It copies what runs now. It changes
    nothing if data is outside a named volume, or if a plain container would lack a setting it knows about. If a later step fails,
@@ -247,6 +248,36 @@ on one volume damage it.
 To undo the swap before the takeover starts, or after Launchplane has brought the old site back, run it with `undo` in place of
 `swap`. If the lane proxy is already in front, take its file out of the ingress first. Then turn the old deploys and jobs back
 on. Never run it while a takeover is under way or after one has finished.
+
+#### Keep a scheduled job running through the move
+
+The old tool's schedule can't reach the plain containers, and Launchplane starts the new background service only at the switch.
+For the time between, give the swap the new version's own `background_service` command. It runs in a container of its own beside
+the old site.
+
+1. The version the old site runs must already have the command, and the command must
+   [read when the job last ran](data-sets.md#work-that-must-run-only-on-the-live-site). Release that version through the old tool first.
+   The takeover needs the old site to run the same build anyway.
+2. Turn the old schedule off right before the swap, once the snapshot and backup are checked. Note which of the old tool's
+   other schedules are on, and leave those that are off as they are.
+3. Swap with the command at the end:
+
+   ```sh
+   python3 swap-swarm-pair.py swap WEB_SERVICE DATABASE_SERVICE JOB_COMMAND
+   ```
+
+   Check in the log of `WEB_SERVICE-job` that the job ran. Leave the command out of an `undo`.
+
+4. Add the Docker ID of `WEB_SERVICE-job` to `jobs` under `serving` in the adoption profile, then rehearse. The takeover stops
+   that container before the site. If Launchplane brings the old site back, it starts the job again too.
+5. Launchplane starts the new service once the public address answers. It catches up on a run that came due meanwhile. Check that
+   it ran.
+
+If the swap refuses, fails or is undone, turn the old schedule back on at once. It doesn't read when the job last ran, so it can
+run that period once more. A job that only does what is due finds nothing left to do.
+
+A run is missed only if the site is closed for its whole period. Turning the old schedule off doesn't last if the old tool
+deploys the site again.
 
 #### When going back stops being free
 
