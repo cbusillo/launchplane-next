@@ -1230,6 +1230,10 @@ class TestHome(TransactionCase):
         products = {str(row["display_name"]): row for row in records(self.env, Product).search([])}
         overtaken = next(product for name, product in products.items() if name.startswith("Overtaken"))
         self._move(overtaken, release_verdict=Verdict.COMMITTED)
+        # The site already serves the second try, which is still finishing. How that one ends decides what to tell.
+        site("Second try fixture")
+        retried = records(self.env, Product).search([("name", "=", "Second try fixture")])
+        self._move(retried, stands="working", release_verdict=Verdict.COMMITTED)
         older_keys = self._move(self._product("Older keys")).id
         laters: dict[str, dict[str, Any]] = {
             "Went back fixture": {"stands": "failed", "failure_notified": True},

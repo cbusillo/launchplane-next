@@ -86,11 +86,19 @@ def went_live_since(row: MoveRequest) -> bool:
     return bool(row.search_count([*live, ("id", ">", row.id)], limit=1))
 
 
-# None while the site's next check may still settle it, or while a Down message is on its way instead.
+# A second try can serve visitors before it is finished.
+def is_tried_again(row: MoveRequest) -> bool:
+    later = [("product_id", "=", row["product_id"].id), ("lane", "=", "production"), ("id", ">", row.id)]
+    return bool(row.search_count([*later, ("stands", "=", Stands.WORKING)], limit=1))
+
+
+# None while the site's next check or a later release may still settle it, or while a Down message is on its way instead.
 def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
     answer: dict[str, object] = row["saved_answer"] or {}
     if went_live_since(row):
         return LATER
+    if is_tried_again(row):
+        return None
     ended = stopped_at(row)
     observed = check.observed if check else None
     outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
