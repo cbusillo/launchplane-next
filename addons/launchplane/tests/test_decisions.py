@@ -181,6 +181,8 @@ class TestDecisions(TransactionCase):
     def test_a_morning_with_several_things_rings_once_and_a_question_is_not_one_of_them(self) -> None:
         self._device()
         self.director["tz"] = "UTC"
+        self.questions.create([self._question_values()])
+        self.assertTrue(self._on_the_clock())
         self.assertEqual(self._morning(f"{datetime.now(UTC).date()} 08:00"), [], "A question already rang when it was asked.")
         contact: Any = self.director["partner_id"]
         for words in ("Send the invoice", "Send the invoice", "Call back"):
