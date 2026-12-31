@@ -6,7 +6,7 @@ from urllib.parse import urlunsplit
 import pytest
 
 from launchplane.container_host import CommandResult, ContainerHost
-from launchplane.prepare_serving_route import PreparationError, Site, ingress_rule
+from launchplane.prepare_serving_route import PreparationError, Site, ingress_rule, refuse_neighbors
 
 
 def proposed_rule(
@@ -55,6 +55,23 @@ def proposed_rule(
     host = Mock(spec=ContainerHost)
     host.run_in.return_value = CommandResult(0, json.dumps({"routers": routers, "services": services}))
     return ingress_rule(host, site, IPv4Address("192.0.2.10"), cut=False)
+
+
+@pytest.mark.parametrize("label", ["com.docker.compose.project", "com.docker.swarm.service.name"])
+def test_another_products_container_on_the_shared_network_stops_the_preparation(label: str) -> None:
+    def container(name: str, labels: dict[str, str]) -> Mock:
+        row = Mock(id=name, labels=labels)
+        row.name = name
+        return row
+
+    web, ingress = container("web", {label: "shop"}), container("old-proxy", {})
+    ours = [web, ingress, container("launchplane-proxy", {}), container("shop-part", {label: "shop"})]
+    host = Mock()
+    host.client.containers.list.return_value = ours
+    refuse_neighbors(host, Mock(), web, ingress)
+    host.client.containers.list.return_value = [*ours, container("bakery-web", {label: "bakery"}), container("loose", {})]
+    with pytest.raises(PreparationError, match="It also has bakery-web, loose"):
+        refuse_neighbors(host, Mock(), web, ingress)
 
 
 def test_stage_requires_the_events_listener_when_it_routes_websockets_separately() -> None:

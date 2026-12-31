@@ -175,10 +175,7 @@ class TestLooks(TransactionCase):
 class ChatCase(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
-        self.helper = self.env["res.partner"].create([{"name": "House Assistant"}])
-        self.env["ir.model.data"].create(
-            [{"module": "house_standard", "name": "partner_house_assistant", "model": "res.partner", "res_id": self.helper.id}]
-        )
+        self.helper = self.env.ref("house_standard.partner_house_assistant")
         self.copied = datetime.now(UTC) - timedelta(hours=1)
         self.people = self.env["res.partner"].create([{"name": "Pat Example"}, {"name": "Sam Example"}])
 

@@ -5,8 +5,8 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stdout
-from dataclasses import dataclass, field
+from contextlib import closing, contextmanager, redirect_stdout, suppress
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from itertools import groupby, pairwise
@@ -28,9 +28,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 from docker.models.containers import Container
-from docker.types import EndpointSpec, Mount
+from docker.models.networks import Network
+from docker.types import EndpointSpec, IPAMConfig, IPAMPool, Mount
 
-from launchplane import steps
+from launchplane import proxy_swap, steps
 from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Scope, Stopped
 from launchplane.adoption import (
     SWARM_SERVICE_LABEL,
@@ -40,12 +41,12 @@ from launchplane.adoption import (
     read_old_site,
     source_parts,
 )
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import ContainerHost, HelperContainer
 from launchplane.docker_answers import tar_of
 from launchplane.instance import LaneBuild, OldSite, PageFailure, PageState, new_generation, web_address_of
-from launchplane.prepare_serving_route import Site, prepare
+from launchplane.prepare_serving_route import PreparationError, Site, prepare
 from launchplane.product import BackgroundService, Database, Product
-from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, TRAEFIK_IMAGE, TraefikProxy, public_ingress
+from launchplane.proxy import BACK_SOON_PAGE, INSTANCE_HEADER, PROXY, PROXY_NAME, TRAEFIK_IMAGE, TraefikProxy, public_ingress
 from launchplane.record import Gate
 from launchplane.steps import MoveResult, Outcome
 from launchplane.storage import DATA, OVERLAY_IMAGE
@@ -110,7 +111,7 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, BUILD)
+        self.answer(200, self.headers.get("X-Forwarded-For", "") if self.path == "/visitor" else BUILD)
 
     def do_POST(self):
         message = self.rfile.read(int(self.headers["Content-Length"]))
@@ -368,6 +369,78 @@ def check_missing_check(move: Callable[[], object]) -> None:
     assert "read-only check for the production destination" in refusal, refusal or "It was released without a check."
 
 
+CLAIMED = "198.51.100.77"
+CALL = """
+import http.client, ssl, sys
+link = http.client.HTTPSConnection(sys.argv[1], timeout=5, context=ssl._create_unverified_context())
+try:
+    link.request("GET", "/visitor", headers={"Host": sys.argv[2], "X-Forwarded-For": sys.argv[3]})
+    answer = link.getresponse()
+    print(answer.status, answer.read().decode())
+except OSError:
+    print("no connection")
+"""
+
+
+# An outside door is on a private network. Anyone else could write any address they like into the same header.
+def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> None:
+    proxy = client.containers.get(PROXY_NAME)
+
+    def called(network: Network, server: str) -> str:
+        command = ["python", "-c", CALL, server, web_address, CLAIMED]
+        seen: bytes = client.containers.run(TAKEOVER_BASE, command, network=network.name, remove=True)
+        return seen.decode().strip()
+
+    with caller_network(client, "10.213.7.0/24") as door:
+        assert called(door, "10.213.7.1") == f"200 {CLAIMED}"
+    with caller_network(client, "203.0.113.0/24") as internet:
+        # Docker hides the address of a caller on the server itself, so this one calls the proxy and not the server.
+        internet.connect(proxy, ipv4_address="203.0.113.9")  # pyright: ignore[reportUnknownMemberType]
+        try:
+            assert called(internet, "203.0.113.9") == "200"
+        finally:
+            internet.disconnect(proxy)  # pyright: ignore[reportUnknownMemberType]
+    with caller_network(client, "2001:db8:15::/64") as internet:
+        assert called(internet, "[2001:db8:15::1]") == "no connection"
+
+
+def updates_its_proxy(site: Website) -> None:
+    def update(wanted: HelperContainer) -> None:
+        with patch.object(proxy_swap, "PROXY", wanted):
+            before = proxy_swap.read_answers(site.proxy, site.lanes)
+            proxy_swap.replace_proxy(site.host, before, lambda: proxy_swap.read_answers(site.proxy, site.lanes))
+
+    def update_and_go_back(wanted: HelperContainer) -> None:
+        try:
+            update(wanted)
+        except proxy_swap.SwapFailed:
+            return
+        raise AssertionError("A proxy that can't work was kept.")
+
+    def with_flag(flag: str) -> HelperContainer:
+        return replace(PROXY, command=[*PROXY.command, flag])
+
+    with site.forms.throughout():
+        away = {
+            "to other settings": site.forms.pause_during(lambda: update(with_flag("--log.level=INFO"))),
+            "to today's": site.forms.pause_during(lambda: update(PROXY)),
+            "back from one that can't start": site.forms.pause_during(lambda: update_and_go_back(with_flag("--no.such.flag=1"))),
+        }
+    print(json.dumps({"seconds away while the proxy was replaced": away}), flush=True)  # noqa: T201
+    assert proxy_swap.runs_as(site.host.client.containers.get(PROXY_NAME), PROXY)
+    assert max(away.values()) < 10, away
+
+
+@contextmanager
+def caller_network(client: docker.DockerClient, subnet: str) -> Generator[Network]:
+    pools = IPAMConfig(pool_configs=[IPAMPool(subnet=subnet)])
+    network = client.networks.create(f"caller-{uuid4().hex[:8]}", ipam=pools, enable_ipv6=":" in subnet)
+    try:
+        yield network
+    finally:
+        network.remove()
+
+
 def exercise_settings(base: str) -> None:
     host = ContainerHost.from_environment()
     origin = public_ingress(host.address, None)
@@ -419,6 +492,8 @@ def exercise_settings(base: str) -> None:
                 moved = site.move(build, saved, rollback=rollback)
                 assert moved.outcome is Outcome.SWITCHED, moved
             site.check_forms(build, "saved")
+        only_a_door_is_believed(host.client, site.forms.address)
+        updates_its_proxy(site)
 
 
 # A website that keeps notes and a job that signs one note a second, each saying which private values its process has.
@@ -667,6 +742,19 @@ class OldTool:
         self.run("rm", f"/old/routes/{name}")
         sleep(3)
 
+    def address(self) -> str:
+        self.front.reload()
+        return str(self.front.attrs["NetworkSettings"]["Networks"][INGRESS]["IPAddress"])
+
+    # A server restart hands out the overlay's addresses again, and this proxy rarely gets its own back.
+    def restart_elsewhere(self) -> None:
+        before, network = self.address(), self.host.client.networks.get(INGRESS)
+        self.front.stop()
+        network.disconnect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        network.connect(self.front)  # pyright: ignore[reportUnknownMemberType]
+        self.front.start()
+        assert self.address() != before
+
 
 @contextmanager
 def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
@@ -704,6 +792,30 @@ def old_tool(host: ContainerHost, folder: Path) -> Generator[OldTool]:
     finally:
         front.remove(force=True)
         client.swarm.leave(force=True)
+
+
+# Another product's container on the shared network could name any visitor it likes.
+def refuses_a_neighbor(host: ContainerHost, site: Site) -> None:
+    neighbor = host.client.containers.run(TAKEOVER_BASE, ["sleep", "infinity"], name="bakery-web", network=INGRESS, detach=True)
+    try:
+        prepare(host, site, None)
+    except PreparationError as refusal:
+        assert "bakery-web" in str(refusal), refusal
+    else:
+        raise AssertionError("The preparation accepted another product on the shared network.")
+    finally:
+        neighbor.remove(force=True)
+    assert host.find_container("launchplane-proxy") is None
+
+
+def visitor_seen(site: Website) -> str:
+    for _ in range(20):
+        with suppress(requests.RequestException):
+            answer = requests.get(f"{site.forms.origin}/visitor", headers={"Host": ADDRESS}, timeout=5, verify=False)  # noqa: S501
+            if answer.ok and INSTANCE_HEADER in answer.headers:
+                return answer.text
+        sleep(1)
+    raise AssertionError("The site did not answer through both proxies.")
 
 
 def staged_site(site: Website) -> tuple[str, Site]:
@@ -826,6 +938,7 @@ def exercise_takeover(base: str) -> None:
         override, old = staged_site(site)
         declared = Product(production_settings={"MAIL_KEY": "mail-key"})
         with site.forms.throughout():
+            refuses_a_neighbor(host, old)
             staged = io.StringIO()
             with redirect_stdout(staged):
                 prepare(host, old, None)
@@ -862,6 +975,10 @@ def exercise_takeover(base: str) -> None:
                 site.check_forms(build, "operator")
         site.check_forms("one", "operator")
         assert not site.forms.told_failed
+        visitor = visitor_seen(site)
+        assert visitor
+        tool.restart_elsewhere()
+        assert visitor_seen(site) == visitor
         print(json.dumps({"served by": site.forms.served_by}), flush=True)  # noqa: T201
 
 

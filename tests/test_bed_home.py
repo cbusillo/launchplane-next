@@ -1,5 +1,6 @@
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 
 import pytest
 from playwright.sync_api import Browser, Page, expect
@@ -28,6 +29,15 @@ print(json.dumps(name))
 def running_database(site: Site) -> str:
     [name] = on_scratch(f"docker ps --filter name=^/{site.name}-production-database- --format '{{{{.Names}}}}'").split()
     return name
+
+
+@contextmanager
+def no_free_networks() -> Generator[None]:
+    on_scratch("n=0; while docker network create full-$n >/dev/null 2>&1; do n=$((n+1)); done")
+    try:
+        yield
+    finally:
+        on_scratch("docker network ls --quiet --filter name=^full- | xargs -r docker network rm")
 
 
 def finished(number: int) -> bool:
@@ -112,4 +122,17 @@ def go_back(site: Site, page: Page) -> None:
     assert request_ended(back)["stands"] == "done"
     assert site.answers == SAYS[OLD]
     assert in_database(running_database(site), "SELECT string_agg(word, ' ' ORDER BY word) FROM kept") == "after before"
+
+    # A server without a free network turns the next update away while the site is still open.
+    open_row()
+    row.get_by_role("button", name="Start hotfix").click(timeout=60_000)
+    window.get_by_role("textbox").fill("Fix the checkout again.")
+    with no_free_networks():
+        window.get_by_role("button", name="Start").click()
+        refused, answers = begun(site, {update, back}), set[str]()
+        watch(lambda: bool(answers.add(site.answers)) or finished(refused), 300)
+        assert answers == {SAYS[OLD]}, "The site stayed open all the time."
+    ended = request_ended(refused)
+    assert ended["stands"] == "failed", ended
+    assert "no private network left" in ended["error"], ended
     assert not loads, "Home had to be loaded again."

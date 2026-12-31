@@ -6,6 +6,7 @@ from docker.errors import DockerException
 from odoo import api, fields
 
 from launchplane.container_host import ContainerHost, Lane
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import LANE_LABEL, PRODUCT_LABEL, ContainerHostError, container_summaries
 from launchplane.instance import web_address_of
 from launchplane.product import ProductError
@@ -113,7 +114,7 @@ def placement_blocker(
     env: api.Environment, lane: Lane, destination: HostRecord, target: Host, source: Host, *, unchanged: bool
 ) -> str | None:
     with closing(target.connect(process_secrets, reading=True)) as connection:
-        if not env.is_admin() and agent_host_is_live(env, destination, connection):
+        if not env.is_admin() and host_is_live(env, destination, connection):
             return "An agent cannot assign a lane to a host that serves Live production."
         if unchanged:
             return None
@@ -137,10 +138,17 @@ def occupied_lane(host: ContainerHost, lane: Lane) -> str | None:
     return None
 
 
-def agent_host_is_live(env: api.Environment, destination: HostRecord, host: ContainerHost) -> bool:
+def host_is_live(env: api.Environment, destination: HostRecord, host: ContainerHost) -> bool:
     registrations = records(env(su=True), LaneRegistration)
+    # A site without a server of its own is on the default one. Launchplane's own site never is.
+    unassigned = [False] if destination == default_host_record(env) else []
     if registrations.search_count(
-        [("host_id", "=", destination.id), ("name", "=", "production"), ("product_id.production_use", "=", LIVE)],
+        [
+            ("host_id", "in", [destination.id, *unassigned]),
+            ("name", "=", "production"),
+            ("product_id.production_use", "=", LIVE),
+            ("product_id.name", "!=", CONTROL_PRODUCT),
+        ],
         limit=1,
     ):
         return True
