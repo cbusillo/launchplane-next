@@ -139,8 +139,11 @@ def overlay_ip(container: Container, overlay: Network) -> IPv4Address:
 
 def read_site(host: ContainerHost, site: Site) -> tuple[Network, Container, Container]:
     info = host.client.info()
-    if info.get("ID") != site.docker_id or info.get("Swarm", {}).get("LocalNodeState") != "active":
+    swarm = info.get("Swarm", {})
+    if info.get("ID") != site.docker_id or swarm.get("LocalNodeState") != "active":
         refuse("Docker did not identify the expected Swarm host.")
+    if swarm.get("Nodes") != 1:
+        refuse("This Swarm has another server, so Docker can't say what else is on the ingress network.")
     web = serving_container(host, site.web)
     ingress = host.client.containers.get(site.ingress)
     network = host.client.networks.get(site.overlay)
