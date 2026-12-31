@@ -84,13 +84,23 @@ class TestBillingEmails(BillingCase):
         row = self.invoice.launchplane_email_id.sudo()
         row.write({"stands": "sending", "started_at": emails.right_now() - timedelta(days=2)})
         self.assertEqual((self._work(), self.invoice.launchplane_email_stands), ([], "unsure"))
+        with TestCase.assertRaisesRegex(self, UserError, "Ask the Client"):
+            self.invoice.action_try_email_again()
 
     def test_it_gives_up_after_a_few_tries(self) -> None:
         self._email_button(self.invoice)
         for _try in range(emails.MOST_TRIES):
             self.assertEqual(len(self._work(problem=ConnectionError("fixture"))), 1)
             self._later()
-        self.assertEqual((self.invoice.launchplane_email_stands, self._work()), ("refused", []))
+        self.assertEqual((self.invoice.launchplane_email_stands, self._work()), ("unsure", []), "The last try may have got through.")
+        key = self.invoice.launchplane_email_id.sudo().key
+        self.invoice.action_try_email_again()
+        self.assertIn(key, self._work()[0]["Resend-Idempotency-Key"])
+
+    def test_restarts_never_add_tries(self) -> None:
+        self._email_button(self.invoice)
+        self.invoice.launchplane_email_id.sudo().write({"stands": "sending", "tries": emails.MOST_TRIES})
+        self.assertEqual((self._work(), self.invoice.launchplane_email_stands), ([], "unsure"))
 
     def test_a_copy_shows_the_email_and_sends_nothing(self) -> None:
         with patch.dict(os.environ, {SITE_LANE_VARIABLE: "preview"}):

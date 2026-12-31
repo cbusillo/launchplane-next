@@ -38,7 +38,7 @@
                 <div class="alert alert-info mb-0" role="status" invisible="launchplane_email_stands not in ('waiting', 'sending')">Going out to <field name="launchplane_email_address" class="d-inline"/>. Reload the page in a minute to see that it went.</div>
                 <div class="alert alert-success mb-0" role="status" invisible="launchplane_email_stands != 'sent'">Sent to <field name="launchplane_email_address" class="d-inline"/> on <field name="launchplane_email_sent_at" class="d-inline"/>.</div>
                 <div class="alert alert-danger mb-0" role="alert" invisible="launchplane_email_stands != 'refused'"><strong>Not sent.</strong> <field name="launchplane_email_problem" class="d-inline"/> <button name="action_try_email_again" type="object" string="Try again" class="btn btn-sm btn-secondary"/></div>
-                <div class="alert alert-warning mb-0" role="alert" invisible="launchplane_email_stands != 'unsure'"><field name="launchplane_email_problem" class="d-inline"/> Ask the Client before you send it again.</div>
+                <div class="alert alert-warning mb-0" role="alert" invisible="launchplane_email_stands != 'unsure'"><field name="launchplane_email_problem" class="d-inline"/> <button name="action_try_email_again" type="object" string="Try again" class="btn btn-sm btn-secondary"/></div>
                 <div class="alert alert-info mb-0" role="status" invisible="launchplane_email_stands != 'copy'">Test copy: nothing was sent. This would have gone to <field name="launchplane_email_address" class="d-inline"/>: <field name="launchplane_email_id" class="d-inline" options="{'no_open': False}" context="{'form_view_ref': 'launchplane_billing.email_form'}"/></div>
             </xpath>
         </field>
@@ -54,7 +54,7 @@
                 <div class="alert alert-info mb-0" role="status" invisible="launchplane_email_stands not in ('waiting', 'sending')">Going out to <field name="launchplane_email_address" class="d-inline"/>. Reload the page in a minute to see that it went.</div>
                 <div class="alert alert-success mb-0" role="status" invisible="launchplane_email_stands != 'sent'">Sent to <field name="launchplane_email_address" class="d-inline"/> on <field name="launchplane_email_sent_at" class="d-inline"/>.</div>
                 <div class="alert alert-danger mb-0" role="alert" invisible="launchplane_email_stands != 'refused'"><strong>Not sent.</strong> <field name="launchplane_email_problem" class="d-inline"/> <button name="action_try_email_again" type="object" string="Try again" class="btn btn-sm btn-secondary"/></div>
-                <div class="alert alert-warning mb-0" role="alert" invisible="launchplane_email_stands != 'unsure'"><field name="launchplane_email_problem" class="d-inline"/> Ask the Client before you send it again.</div>
+                <div class="alert alert-warning mb-0" role="alert" invisible="launchplane_email_stands != 'unsure'"><field name="launchplane_email_problem" class="d-inline"/> <button name="action_try_email_again" type="object" string="Try again" class="btn btn-sm btn-secondary"/></div>
                 <div class="alert alert-info mb-0" role="status" invisible="launchplane_email_stands != 'copy'">Test copy: nothing was sent. This would have gone to <field name="launchplane_email_address" class="d-inline"/>: <field name="launchplane_email_id" class="d-inline" options="{'no_open': False}" context="{'form_view_ref': 'launchplane_billing.email_form'}"/></div>
             </xpath>
         </field>

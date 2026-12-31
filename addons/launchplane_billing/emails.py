@@ -21,6 +21,10 @@ BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
 EMAIL: Final = "launchplane.billing.email"
 PAPER_FIELDS: Final = {"sale.order": "order_id", "account.move": "invoice_id"}
 MOST_TRIES: Final = 3
+NO_ANSWER: Final = "Resend didn't answer, so this may not have gone out. Try again can't send it twice."
+TOO_LATE: Final = (
+    "Launchplane can't tell if this went out, and it's too late to check. Ask the Client before you press Send again."
+)
 BETWEEN_TRIES: Final = timedelta(minutes=1)
 # Resend knows a repeated email by its key for 24 hours.
 KNOWN_FOR: Final = timedelta(hours=23)
@@ -80,15 +84,18 @@ class BillingEmail(models.Model):
         if stands == "refused" and self["was_draft"] and order["state"] == "sent":
             order["state"] = "draft"
         if stands != "sent":
-            told = {"type": "danger", "title": f"Not sent: {self['subject']}", "message": problem, "sticky": True}
+            title = "Not sent" if stands == "refused" else "Not certain"
+            told = {"type": "danger", "title": f"{title}: {self['subject']}", "message": problem, "sticky": True}
             self["create_uid"]._bus_send("simple_notification", told)
 
     def action_try_again(self) -> None:
         self.ensure_one()
         self._paper().sudo(False).check_access("write")
         row = self.sudo()
-        if row["stands"] != "refused":
+        if row["stands"] not in ("refused", "unsure"):
             raise UserError("This email is not waiting for another try.")
+        if row["stands"] == "unsure" and not row.is_known():
+            raise UserError(TOO_LATE)
         if row["was_draft"] and row["order_id"]["state"] == "draft":
             row["order_id"]["state"] = "sent"
         row.write(
@@ -262,7 +269,10 @@ def send_one(registry: Registry, number: int, key: str) -> None:
             return
         now = right_now()
         if cut_off and not row.is_known():
-            row._end("unsure", "Launchplane was cut off while sending this and can't tell if it went out.")
+            row._end("unsure", TOO_LATE)
+            return
+        if row["tries"] >= MOST_TRIES:
+            row._end("unsure", NO_ANSWER)
             return
         if not key:
             row._end("refused", "Launchplane has no key for sending billing emails.")
@@ -283,8 +293,10 @@ def send_one(registry: Registry, number: int, key: str) -> None:
             problem = refusal(error)
             if problem and cut_off:
                 row._end("unsure", f"An earlier try was cut off, so this may have gone out. {problem}")
-            elif problem or row["tries"] >= MOST_TRIES:
-                row._end("refused", problem or "Launchplane could not reach Resend.")
+            elif problem:
+                row._end("refused", problem)
+            elif row["tries"] >= MOST_TRIES:
+                row._end("unsure", NO_ANSWER)
             else:
                 row.write({"stands": "waiting", "next_try_at": right_now() + BETWEEN_TRIES})
             return
