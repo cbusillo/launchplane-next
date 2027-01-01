@@ -66,9 +66,10 @@ for slug, label, outcome in (
     })
     now = datetime.now().replace(microsecond=0)
     check = {"product_id": product.id, "address": address, "health_path": "/"}
-    # Parts was away for a while three days ago, and Repairs went down half an hour ago.
+    # Shop has been watched for three days. Parts was away for a while three days ago, and Repairs went down half an hour ago.
+    watched = now - timedelta(days=3 if slug == "example-shop" else 9)
     began = {"example-parts": now - timedelta(days=3), "example-repairs": now - timedelta(minutes=30)}.get(slug, now)
-    history = [(now - timedelta(days=9), Outcome.HEALTHY), (began, Outcome.DOWN), (began + timedelta(minutes=40), Outcome.HEALTHY)]
+    history = [(watched, Outcome.HEALTHY), (began, Outcome.DOWN), (began + timedelta(minutes=40), Outcome.HEALTHY)]
     env["launchplane.public.check"].create([
         check | {"observed": at, "outcome": said, "latest": False} for at, said in history if at < now
     ] + [check | {"observed": now, "checked": now if outcome == Outcome.HEALTHY else began, "outcome": outcome, "latest": True}])

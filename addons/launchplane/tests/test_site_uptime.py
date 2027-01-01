@@ -12,6 +12,7 @@ from odoo.tests import TransactionCase
 from launchplane.down_alert import Outcome
 
 from .. import home, site_uptime
+from ..recovery import eastern
 from ..reports import LIVE, PRELAUNCH
 from ..requests import LaneRegistration, records
 
@@ -140,8 +141,25 @@ class TestSiteUptime(TransactionCase):
         self._check(86400 + 2 * home.PUBLIC_CHECK_INTERVAL, Outcome.HEALTHY)
         every, week = self._week(2 * 86400)
         self.assertEqual((every, week["line"].count("M")), ("100%", 2), "Unchecked days must leave a break in the line.")
+        steps = [point.split("h0")[0] for point in re.split(r"[ML]", week["line"]) if point]
+        self.assertEqual(week["breaks"].count("L") + week["line"].count("L"), site_uptime.HALF_DAYS - 1)
+        self.assertTrue(week["breaks"].startswith("M0.0,13.0L"), "The days before the first check must not just be missing.")
+        self.assertIn(f"L{steps[0]}", week["breaks"], "The dotted line must reach the first check.")
         self.site.production_use = PRELAUNCH
         self.assertEqual(self._week(2 * 86400), ("", {}))
+
+    def test_a_site_says_since_when_it_is_watched_only_during_its_first_week(self) -> None:
+        self.site.production_use = LIVE
+        never = self._week(0)[1]
+        self.assertEqual((never["line"], never["breaks"].count("L")), ("", site_uptime.HALF_DAYS - 1), "All of it is dotted.")
+        self.assertEqual(never["label"], "Not checked in the last 7 days")
+        self._checks(0, 10, Outcome.STUCK, home.HOST_UNREAD)
+        self._checks(10, 10, Outcome.HEALTHY)
+        started = eastern(self.start, show_date=True).partition(" at ")[0]
+        for days, said in ((1, f". Watched since {started}"), (7, "")):
+            self._check(days * 86400, Outcome.HEALTHY)
+            self._check(days * 86400 + 30, Outcome.HEALTHY)
+            self.assertEqual(self._week(days * 86400 + 30)[1]["label"], f"100% up in the last 7 days{said}")
 
     def test_an_administrator_reads_the_history_and_nobody_changes_it(self) -> None:
         self._check(0, Outcome.HEALTHY)
