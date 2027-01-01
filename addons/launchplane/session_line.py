@@ -56,7 +56,7 @@ RECEIPTS = "event_receipts"
 WORDED_FIELDS = {"question_id", "reading", "words", "replaces"}
 ANSWERS = {"command_ack", "command_reject"}
 # A title is often taken from the first thing that was typed, so it is checked for secrets like a line.
-TRANSCRIPT = {"user_message", "turn_complete", "notice", "error", "title_changed"}
+TRANSCRIPT = {"user_message", "turn_complete", "notice", "error", "title_changed", "approval_request", "request_user_input"}
 
 
 def now() -> datetime:
@@ -77,6 +77,11 @@ class Event(BaseModel):
     typed_by: str | None = None
     assistant_message: str | None = None
     command_id: str | None = None
+    approval_id: str | None = Field(default=None, pattern=NAME)
+    approval_kind: str | None = None
+    call_id: str | None = None
+    command_text: str | None = None
+    content_text: str | None = None
     reason: str | None = None
     delivery_unconfirmed: bool = False
     capabilities: list[str] = []
@@ -190,6 +195,7 @@ class SessionLine(models.Model):
         if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
+        self._say_who_goes_on(hello)
         self._keep_back_what_was_meant_for_another(hello.session_id)
         self._keep(
             {
@@ -204,6 +210,12 @@ class SessionLine(models.Model):
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
+
+    # Nobody takes over a conversation unseen. A run that ended said goodbye, so there is nothing to say then.
+    def _say_who_goes_on(self, hello: Event) -> None:
+        if self.session and (self.session, self.stream or None) != (hello.session_id, hello.event_stream):
+            took_over, goes_on = "Another run took over this conversation.", "A new run goes on with this conversation."
+            self._show(took_over if self._session_here() else goes_on, is_new=False)
 
     # What he wrote while nobody was there belongs to the first session that comes.
     def _keep_back_what_was_meant_for_another(self, session: str) -> None:
@@ -630,7 +642,7 @@ class SessionChat(models.Model):
             parent._notify_thread_by_web_push(message, recipients_data, **kwargs)
 
     # Odoo marks a chat as read for whoever posts, so neither of the two posts these lines.
-    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool, kind: str = "comment") -> None:
+    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool, kind: str = "comment") -> models.BaseModel:
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
         # noinspection PyProtectedMember
         director = [("channel_id", "=", self.id), ("partner_id", "=", self._line()._director()["partner_id"].id)]  # pyright: ignore[reportPrivateUsage]
@@ -639,6 +651,7 @@ class SessionChat(models.Model):
         message = parent.message_post(body=body, author_id=seat["partner_id"].id, message_type=kind, subtype_xmlid="mail.mt_comment")
         if has_read_all and not is_new:
             reader._mark_as_read(message.id)
+        return message
 
     # He had the terminal in front of him, so he has read what stands above, and his line is with the session already.
     def _post_what_was_typed(self, line: SessionLine, text: str) -> None:

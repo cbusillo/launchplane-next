@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="launchplane.SessionPrompt">
+        <div t-if="this.prompt" class="lp_prompt_answer position-relative p-2" role="status">
+            <t t-if="this.prompt.state === 'waiting'">
+                <div t-if="this.prompt.note" class="small text-muted mb-1" t-out="this.prompt.note"/>
+                <div class="d-flex flex-wrap gap-2" t-ref="this.buttons">
+                    <button type="button" class="btn btn-secondary" t-att-disabled="!this.state.isStill or this.state.isBusy" t-on-click="() => this.answer(false)">Don't allow</button>
+                    <button type="button" class="btn btn-primary" t-att-disabled="!this.state.isStill or this.state.isBusy" t-on-click="() => this.answer(true)">Allow once</button>
+                </div>
+            </t>
+            <div t-else="" class="small" t-att-class="this.prompt.state === 'allowed' ? 'fw-bold' : 'text-muted'" t-out="this.outcome"/>
+        </div>
+    </t>
+    <t t-inherit="mail.Message" t-inherit-mode="extension">
+        <xpath expr="//AttachmentList/.." position="before">
+            <SessionPrompt t-if="this.message.hasSessionPrompt" message="this.message"/>
+        </xpath>
+    </t>
+</templates>
