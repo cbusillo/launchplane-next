@@ -6,7 +6,7 @@ from odoo import api, http
 from odoo.tools.mimetypes import guess_mimetype
 
 from .controllers import RoutedRequest, bearer_get, json_response
-from .people import is_seat
+from .people import has_only_a_key
 
 LARGEST: Final = 10 * 1024 * 1024
 # An SVG can carry a script, so it's no picture here.
@@ -37,7 +37,7 @@ class SeatFiles(http.Controller):
         env = cast(RoutedRequest, cast(object, http.request)).env
         kind, _dash, rest = name.partition("-")
         source = SOURCES.get(kind)
-        content = source(env, rest) if source and rest and is_seat(env) else None
+        content = source(env, rest) if source and rest and has_only_a_key(env) else None
         if not content:
             return json_response({"error": "There is no such file for this seat."}, HTTPStatus.NOT_FOUND)
         if not is_a_picture(content):

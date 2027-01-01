@@ -34,7 +34,7 @@ from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, c
 from launchplane.worker import UNANSWERED
 
 from .operations import ApiKeys, OperationsUnavailable, call_operation
-from .people import SEAT_SCOPE, can_work_on, is_seat, seat_scope
+from .people import SEAT_SCOPE, can_work_on, has_only_a_key, is_for_own_sessions, is_seat, seat_scope
 
 if TYPE_CHECKING:
     from .controllers import RoutedRequest
@@ -494,13 +494,22 @@ def check_seat_rpc(env: api.Environment, params: dict[str, object]) -> None:
         raise AccessDenied()
 
 
+# The door asks here first whether it may pass a call on, and says which.
+def asked_through_the_door(incoming: Request) -> str:
+    return incoming.headers.get("X-Asked-For", "") if incoming.path == "/launchplane/seat" else incoming.path
+
+
+def opens_to_own_sessions(path: str) -> bool:
+    return path in {"/agent-session/connect", "/agent-session/line"} or path.startswith("/seat-files/chat-")
+
+
 class IrHttp(models.AbstractModel):
     _inherit = "ir.http"
 
     @classmethod
     def _authenticate_explicit(cls, routing: dict[str, Any]) -> None:
         super()._authenticate_explicit(routing)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        if cast("RoutedRequest", cast(object, request)).session.uid and is_seat(request.env):
+        if cast("RoutedRequest", cast(object, request)).session.uid and has_only_a_key(request.env):
             raise AccessDenied()
 
     @classmethod
@@ -518,6 +527,8 @@ class IrHttp(models.AbstractModel):
             if not is_seat(request.env):
                 raise
         if is_seat(request.env) and not json2 and routing.get("bearer_scope") != SEAT_SCOPE:
+            raise AccessDenied()
+        if is_for_own_sessions(request.env) and not opens_to_own_sessions(asked_through_the_door(incoming)):
             raise AccessDenied()
 
     @classmethod

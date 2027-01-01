@@ -1,0 +1,256 @@
+import argparse
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest import TestCase
+from unittest.mock import DEFAULT, patch
+
+from odoo import http, models
+from odoo.exceptions import AccessDenied
+from odoo.tests import HttpCase
+
+from .. import own_sessions, session_line, signin
+from ..cli import launchplane_seat
+from ..decisions import Question
+from ..requests import records
+from ..seats_tab import SeatsTab
+from ..session_line import Event, SessionLine
+from ..session_socket import SessionHandler, SessionSocket
+from .test_decisions import TestDecisions, invented_token
+from .test_seat_files import PNG, sends, uploaded
+from .test_session_line import YES_NO, SessionLineCase, director, person
+
+OWN = "launchplane.group_own_sessions"
+OPEN = {"/agent-session/connect", "/agent-session/line", "/seat-files/<name>"}
+
+
+def hello(session: str, **more: Any) -> Event:  # noqa: ANN401
+    where = {"cwd": "/Users/someone/Developer/workshop", "branch": "main"}
+    said: dict[str, Any] = where | {"session_epoch": "one", "session_kind": "director", "capabilities": ["reply"]} | more
+    return Event(type="hello", session_id=session, **said)
+
+
+def begun(account: models.BaseModel, session: str, **more: Any) -> Any:  # noqa: ANN401
+    lines: Any = records(account.env, SessionLine)
+    line = lines._open_for_own_session(account, hello(session, **more))
+    line._begin(hello(session, **more), "now")
+    return line
+
+
+class OwnSessionCase(SessionLineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.seats_chat = self.line.chat_id
+        self.seats_line = self.line
+        self.own = person(self.env, "own", OWN)
+        self.line = begun(self.own, "first")
+
+    def _listed(self, tab: str = "launchplane_seats") -> set[int]:
+        channels: Any = self.env["discuss.channel"].with_user(self.director)
+        with patch.object(SeatsTab, "env", channels.env, create=True):
+            return {*channels.search(SeatsTab()._get_menu_tab_domain(tab)).ids}  # pyright: ignore[reportPrivateUsage]
+
+
+class TestOwnSessions(OwnSessionCase):
+    def test_each_session_has_its_own_chat_that_says_where_it_runs(self) -> None:
+        other = begun(self.own, "second", cwd="/Users/someone/Developer/garden")
+        self.assertEqual(len(self.line.chat_id | other.chat_id | self.seats_chat), 3)
+        self.assertEqual((self.line.chat_id.name, other.chat_id.name), ("workshop", "garden"))
+        [(_author, first)] = self._shown()
+        self.assertIn("/Users/someone/Developer/workshop, on the branch main", first)
+        self.assertEqual(self.line.chat_id.with_user(self.director).self_member_id.message_unread_counter, 0)
+        self._writes("Only for the first")
+        self.assertEqual((self._next(), other._next_message("now")), ("Only for the first", None))
+
+    def test_a_resumed_session_gets_its_chat_back(self) -> None:
+        chat = self.line.chat_id
+        self.assertEqual(begun(self.own, "first", session_epoch="two").chat_id, chat)
+        self.assertEqual(len(self._shown()), 1)
+
+    def test_a_chat_is_called_after_its_sessions_title_unless_that_has_a_secret(self) -> None:
+        self._hears("title_changed", title="Fix the door")
+        self.assertEqual(self.line.chat_id.name, "Fix the door (workshop)")
+        self._hears("title_changed", title=f"Authorization: Bearer {invented_token(42)}")
+        self.assertEqual(self.line.chat_id.name, "Fix the door (workshop)")
+        self.seats_line._copy(Event(type="title_changed", session_id="first", session_epoch="one", title="Odd"))
+        self.assertNotIn("Odd", str(self.seats_chat.name))
+
+    def test_a_chat_leaves_the_list_with_its_session_and_returns_with_it(self) -> None:
+        chat = self.line.chat_id.id
+        self.assertEqual(self._listed(), {chat, self.seats_chat.id})
+        self.assertNotIn(chat, self._listed("chat"))
+        self._hears("turn_complete", assistant_message="Done.")
+        self._hears("session_end")
+        self.assertEqual(self._listed(), {self.seats_chat.id})
+        self.assertIn("Done.", str(self._shown()))
+        begun(self.own, "first", session_epoch="two")
+        self.assertIn(chat, self._listed())
+
+    def test_a_session_that_vanished_leaves_after_a_day_and_a_seat_never_does(self) -> None:
+        long_ago = session_line.now() - own_sessions.GONE_AFTER - timedelta(hours=1)
+        (self.line | self.seats_line).write({"heard_at": long_ago})
+        self.line._hide_sessions_that_vanished()
+        self.assertIn(self.line.chat_id.id, self._listed())
+        self.line.chat_id.last_interest_dt = long_ago
+        self.line._hide_sessions_that_vanished()
+        self.assertEqual(self._listed(), {self.seats_chat.id})
+
+    def test_an_answer_typed_or_written_there_settles_no_question_and_leaves_no_mark_on_it(self) -> None:
+        asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
+        question: Any = records(self.env, Question).with_user(self.seat).create([asked]).sudo()
+        before = question.message_ids
+        self._hears("turn_complete", assistant_message=f"Q{question.id}: Paint it?")
+        for words in ("yes", f"Q{question.id} yes"):
+            self._hears("user_message", message=words, typed_by="human")
+        self._writes(f"Q{question.id} yes")
+        self.assertEqual((question.current_id.id, question.message_ids), (False, before))
+        self.assertIn("another seat's question", str(self._shown()))
+
+    def test_what_odoo_writes_about_the_chat_itself_does_not_reach_the_session(self) -> None:
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            self.line.chat_id.with_user(self.director).channel_rename("My own name")
+        self.assertIsNone(self._next())
+
+
+class TestWhoseSession(OwnSessionCase):
+    def _connects(self, kind: str) -> tuple[bool, int]:
+        socket: Any = SessionSocket.__new__(SessionSocket)
+        socket.name, socket.seat, socket.key, socket.session_id = "now", self.own.ids[0], "key", ""
+        keys: Any = type(self.env["res.users.apikeys"])
+
+        def with_line(act: Any, said: Event | None = None) -> Any:  # noqa: ANN401
+            return socket._act_on_line(self.env(user=self.own.ids[0], su=False), act, said)
+
+        with (
+            patch.object(keys, "_check_credentials", return_value=self.own.ids[0]),
+            patch.object(socket, "with_line", with_line),
+            patch.multiple(SessionSocket, say=DEFAULT, listen=DEFAULT, hand_over=DEFAULT, copy=DEFAULT),
+            patch.object(SessionSocket, "hang_up") as hang_up,
+        ):
+            socket.begin(hello(f"{kind}-session", session_kind=kind))
+        lines: Any = records(self.env, SessionLine)
+        return hang_up.called, len(lines._of_own_session(self.own.ids[0], f"{kind}-session"))
+
+    def test_only_a_session_the_director_started_gets_a_chat(self) -> None:
+        self.assertEqual(self._connects("director"), (False, 1))
+        for kind in ("spawned", "unknown"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self._connects(kind), (True, 0))
+
+
+class TestTheSharedKey(HttpCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.director = director(self.env)
+        self.own = person(self.env, "own", OWN)
+        self.until = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1)
+        self.headers = {"Authorization": f"Bearer {self._key(self.own)}"}
+
+    def _key(self, account: models.BaseModel) -> str:
+        keys: Any = self.env["res.users.apikeys"]
+        return keys.with_user(account)._generate("launchplane", "invented", self.until)
+
+    def test_it_opens_no_address_but_that_of_the_conversations(self) -> None:
+        addresses: Any = self.env["ir.http"]
+        rules: list[Any] = [rule for rule in addresses.routing_map().iter_rules() if rule.endpoint.routing["auth"] == "bearer"]
+        self.assertLessEqual(OPEN, {rule.rule for rule in rules})
+        self.assertGreater(len(rules), len(OPEN) + 10)
+        self.env.flush_all()
+        for rule in rules:
+            if rule.rule in OPEN:
+                continue
+            path = re.sub(r"<any\(([^,)]+)[^>]*>", r"\1", rule.rule)
+            path = re.sub(r"<[^>]+>", "1", path)
+            method = next(iter(sorted((rule.methods or {"GET"}) - {"HEAD", "OPTIONS"})))
+            with self.subTest(path=path, method=method):
+                body: dict[str, Any] = {} if method == "GET" else {"json": {}}
+                answer = self.url_open(path, headers=self.headers, method=method, allow_redirects=False, **body)  # pyright: ignore[reportUnknownMemberType]
+                self.assertIn(answer.status_code, (401, 403))
+
+    def test_it_reads_no_record(self) -> None:
+        for model in ("launchplane.question", "launchplane.product", "discuss.channel", "mail.message", "res.partner"):
+            answer = self.url_open(f"/json/2/{model}/search_read", headers=self.headers, json={"domain": [], "fields": ["id"]})  # pyright: ignore[reportUnknownMemberType]
+            with self.subTest(model=model):
+                self.assertIn(answer.status_code, (401, 403))
+                self.assertFalse(self.env[model].with_user(self.own).has_access("read"))  # pyright: ignore[reportUnknownMemberType]
+
+    def test_nobody_signs_in_with_its_account_not_even_with_a_password_or_an_earlier_session(self) -> None:
+        self.own["password"] = "fixture-only-password"  # noqa: S105
+        self.env.flush_all()
+
+        def signs_in() -> dict[str, Any]:
+            asked = {"db": self.env.cr.dbname, "login": "line-own", "password": "fixture-only-password"}
+            return self.url_open("/web/session/authenticate", json={"jsonrpc": "2.0", "params": asked}).json()  # pyright: ignore[reportUnknownMemberType]
+
+        self.assertIn("error", signs_in())
+        with TestCase.assertRaises(self, AccessDenied):
+            account: Any = self.own
+            account._sync_authentik_groups(self.own, {}, 1)
+        with patch.object(signin, "has_only_a_key", return_value=False):
+            self.assertEqual(signs_in()["result"]["uid"], self.own.ids[0])
+        answer = self.url_open("/web/session/get_session_info", json={"jsonrpc": "2.0", "params": {}})  # pyright: ignore[reportUnknownMemberType]
+        self.assertNotIn("result", answer.json())
+
+    def test_the_door_lets_it_through_only_to_the_conversations(self) -> None:
+        def answer(asked: str | None) -> int:
+            also = {} if asked is None else {"X-Asked-For": asked}
+            return self.url_open("/launchplane/seat", headers=self.headers | also).status_code  # pyright: ignore[reportUnknownMemberType]
+
+        for asked in ("/agent-session/connect", "/seat-files/chat-1-2"):
+            self.assertEqual(answer(asked), 204)
+        for asked in (None, "/decisions", "/people", "/json/2/launchplane.question/create", "/seat-files/person-1-2"):
+            with self.subTest(asked=asked):
+                self.assertEqual(answer(asked), 403)
+
+    def test_it_connects_before_it_has_a_chat_and_speaks_only_in_a_session_that_began(self) -> None:
+        live = {"Connection": "Upgrade", "Upgrade": "websocket"}
+        with patch.object(SessionHandler, "open", return_value=http.Response("Let in.")):
+            self.assertEqual(self.url_open("/agent-session/connect", headers=self.headers | live).status_code, 200)  # pyright: ignore[reportUnknownMemberType]
+        lines = {name: begun(self.own, name) for name in ("one", "two")}
+        for session, status in (("one", 200), ("never-began", 403)):
+            event = {"type": "turn_complete", "session_id": session, "session_epoch": "one", "assistant_message": "Here."}
+            body = {"connection": "now", "event": event}
+            answer = self.url_open("/agent-session/line", headers=self.headers, json=body)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(answer.status_code, status)
+        said = {name: "Here." in str([message.body for message in line.chat_id.message_ids]) for name, line in lines.items()}
+        self.assertEqual(said, {"one": True, "two": False})
+
+    def test_it_fetches_a_picture_only_by_the_name_its_own_session_was_told(self) -> None:
+        line, seat = begun(self.own, "one"), person(self.env, "seat", "launchplane.group_agent")
+        picture = uploaded(self.director)
+        sends(line, self.director, "Look", picture)
+        [told] = re.findall(r"GET /seat-files/(\S+)", line._next_message("now")["text"])
+
+        def answer(name: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+            found = self.url_open(f"/seat-files/{name}", headers=headers or self.headers)  # pyright: ignore[reportUnknownMemberType]
+            return found.status_code, found.content if found.ok else b""
+
+        self.env.flush_all()
+        self.assertRegex(told, r"^[a-z]+(?:-[0-9]+)+$")
+        self.assertEqual(answer(told), (200, PNG))
+        for name in (f"chat-{picture.id}", f"chat-{picture.id}-1", f"{told}0", f"person-{picture.id}"):
+            with self.subTest(name=name):
+                self.assertEqual(answer(name), (404, b"") if name.startswith("chat") else (403, b""))
+        self.assertEqual(answer(told, {"Authorization": f"Bearer {self._key(seat)}"}), (404, b""))
+
+
+class TestOwnSessionsAccount(SessionLineCase):
+    def _runs(self, *words: str) -> None:
+        options: argparse.Namespace = launchplane_seat.seat_parameters().parse_args(words)
+        launchplane_seat.manage_seat(self.env, options)
+
+    def test_the_command_makes_an_account_with_that_one_role_and_can_replace_its_key(self) -> None:
+        with TemporaryDirectory() as folder:
+            where = Path(folder)
+            self._runs("create", "own-sessions", "Own sessions", "--own-sessions", "--key-file", str(where / "own.key"))
+            account = self.env["res.users"].search([("login", "=", "own-sessions")])
+            self.assertEqual(account["all_group_ids"], self.env.ref(OWN)["all_implied_ids"])
+            self.assertEqual(account["group_ids"], self.env.ref(OWN))
+            self._runs("rotate", "own-sessions", "--key-file", str(where / "next.key"))
+            self.assertNotEqual((where / "own.key").read_text(), (where / "next.key").read_text())
+            with TestCase.assertRaises(self, ValueError):
+                self._runs("chat", "own-sessions")
+            self._runs("disable", "own-sessions")
+            self.assertFalse(account["active"])

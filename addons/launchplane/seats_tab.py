@@ -34,5 +34,10 @@ class SeatsTab(DiscussMessagingMenuController):
         if tab_id not in (SEATS, "chat"):
             return cast(Domain, parent._get_menu_tab_domain(tab_id))
         env = cast(api.Environment, self.env)  # pyright: ignore[reportUnknownMemberType]
-        seats = Domain("id", "in", _lines_read_by(env)["chat_id"].ids)
-        return seats if tab_id == SEATS else cast(Domain, parent._get_menu_tab_domain(tab_id)) & ~seats
+        lines = _lines_read_by(env)
+        if tab_id == SEATS:
+            own = lines.filtered("own_session")["chat_id"]
+            # A seat always stays in the list, one of the Director's own sessions until it ends.
+            listed: list[int] = self._get_self_pinned_channel_ids()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            return Domain("id", "in", (lines["chat_id"] - own).ids) | Domain("id", "in", sorted({*own.ids} & {*listed}))
+        return cast(Domain, parent._get_menu_tab_domain(tab_id)) & ~Domain("id", "in", lines["chat_id"].ids)

@@ -238,6 +238,16 @@ def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_o
     assert len(set(refusals[:-1])) == 1
 
 
+def test_the_site_hears_which_call_a_key_is_for_and_a_caller_cannot_say_otherwise(tmp_path: Path) -> None:
+    only_sessions = 'if ($http_x_asked_for = "/agent-session/connect") { return 204; } return 403;'
+    site = SEAT_ROUTE.replace('if ($http_authorization = "Bearer seat-key") { return 204; }', only_sessions)
+    calls = [call_door("GET", path, key="own-key") for path in ("/agent-session/connect", "/decisions")]
+    calls.append(calls[1].replace("curl -s", "curl -s -H 'X-Asked-For: /agent-session/connect'"))
+    said = ask_door(tmp_path, site, "\n".join(calls)).stdout.splitlines()
+
+    assert [line[-3:] for line in said] == ["200", "403", "403"]
+
+
 def test_a_seat_call_is_no_larger_than_it_needs_to_be(tmp_path: Path) -> None:
     call = call_door("POST", "/people", key="seat-key").replace("curl -s", "head -c 1100000 /dev/zero | curl -s --data-binary @-")
     assert ask_door(tmp_path, SEAT_ROUTE, call).stdout.strip().endswith("413")
