@@ -1,8 +1,4 @@
 <odoo>
-    <!-- Nobody asked for the app that comes with Invoicing. -->
-    <record id="spreadsheet_dashboard.spreadsheet_dashboard_menu_root" model="ir.ui.menu">
-        <field name="active" eval="False"/>
-    </record>
     <template id="paper_email" name="Email with a billing paper">
         <div style="font-family:system-ui,sans-serif;font-size:15px;line-height:1.5">
             <t t-out="message"/>
