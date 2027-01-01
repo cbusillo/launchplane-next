@@ -46,6 +46,8 @@ from .store import RequestStore
 NIGHT_HOURS = range(2, 5)
 TRIED_FOR = timedelta(days=1)
 YES = "Yes, at night"
+# Whoever replaces a proxy holds this lock. Without it, housekeeping takes the swap for one that was cut off and undoes it.
+PROXY_TURN = (3, 4)
 UNREAD = (ContainerHostError, ProxyError, RecordError, *NO_REPLY)
 _logger = logging.getLogger(__name__)
 
@@ -188,7 +190,7 @@ def update_proxies(registry: Registry, stopped: Event, now: datetime, warned: se
     if environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1":
         return
     with ExitStack() as connections, registry.cursor() as cursor:
-        cursor.execute("SELECT pg_try_advisory_xact_lock(3, 4)")  # pyright: ignore[reportUnknownMemberType]
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s, %s)", PROXY_TURN)  # pyright: ignore[reportUnknownMemberType]
         if cursor.fetchone() != (True,):
             return
         env = api.Environment(cursor, SUPERUSER_ID, {})
