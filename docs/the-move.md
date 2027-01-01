@@ -120,6 +120,8 @@ It must reach the server over IPv4 from a private address and write its visitor'
 address last in `X-Forwarded-For`. The proxy believes that header only from private
 networks and adds nothing to it, so a site sees the visitor and not the door. It
 doesn't listen on IPv6, where Docker would make any caller look private.
+It drops every header whose name has an underscore, because some web servers take
+that for a hyphen.
 Launchplane verifies the responding page through the lane proxy with that Host
 and links to the address once the route is loaded. Before downgrading Launchplane to a version
 that expects single-host routes, clear the extra addresses through lane moves.
@@ -195,7 +197,7 @@ The proxy is part of the server, and Launchplane keeps it up to date like the se
 
 A major version of Traefik never gets this far without the Director. Renovate offers it as a draft pull request of its own, to try on a throwaway server and merge after his yes. Small versions go on meanwhile.
 
-After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. After one that can't start, the old one is back within about five seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets a message, and that server keeps the old proxy until Launchplane brings a different one. To try the same one again, remove `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer.
+After each update Launchplane checks that every route is loaded, that each public name still answers, and that a bot's port 8787 does. If not, the old proxy comes back by itself. After one that can't start, the old one is back within about five seconds. One that starts but doesn't serve an address is away for up to about 15. Discord gets a message, and that server keeps the old proxy until Launchplane brings a different one. To try the same one again, remove `launchplane-proxy-failed` from the server. Its log says what was wrong: `docker logs launchplane-proxy-failed`. The worker's log names the address that didn't answer, or the exit code of a proxy that stopped, and the new proxy's last lines.
 
 A server that can't be reached is caught up on a later night. **Hosts** shows the version each server runs.
 
