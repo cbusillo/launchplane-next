@@ -1,0 +1,3 @@
+<odoo>
+    <function model="ir.qweb" name="_make_page_files"/>
+</odoo>
