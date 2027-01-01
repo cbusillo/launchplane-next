@@ -20,12 +20,14 @@ def left() -> str:
 
 @pytest.fixture
 def server() -> str:
-    return docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    address = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    assert address.startswith("unix://"), "These tests only use the Docker on this computer."
+    docker("pull", "--quiet", "busybox:1.37")
+    return address
 
 
 @pytest.fixture
-def someone_elses() -> Generator[str]:
-    docker("pull", "--quiet", "busybox:1.37")
+def someone_elses(server: str) -> Generator[str]:
     container = docker("create", "--label", "launchplane-other", "busybox:1.37")
     yield container
     docker("rm", container)
@@ -36,8 +38,8 @@ def running(server: str, tmp_path: Path) -> Generator[subprocess.Popen[bytes]]:
     lines = tmp_path / "lines"
     with subprocess.Popen([sys.executable, CHURN, "start", server, lines, "--minutes", "1"]) as run:  # noqa: S603
         deadline = monotonic() + 30
-        while not (lines.exists() and "start container" in lines.read_text()):
-            assert run.poll() is None and monotonic() < deadline, "The run never started a container."
+        while not (lines.exists() and "remove container" in lines.read_text()):
+            assert run.poll() is None and monotonic() < deadline, "The run never ran a container."
             sleep(0.02)
         yield run
         run.kill()
@@ -54,10 +56,16 @@ def test_stop_clears_a_killed_run_and_nothing_else(server: str, someone_elses: s
     stop(server)
     assert not left()
     assert docker("ps", "--all", "--quiet", "--no-trunc", "--filter", f"id={someone_elses}") == someone_elses
-    assert docker("images", "--quiet", "busybox:1.37")
 
 
 def test_stop_ends_a_run_that_is_still_going(server: str, running: subprocess.Popen[bytes]) -> None:
     stop(server)
-    running.wait(timeout=30)
+    assert running.wait(timeout=30) == 0
+    assert not left()
+
+
+def test_a_new_run_ends_the_one_before_and_keeps_its_own(server: str, running: subprocess.Popen[bytes], tmp_path: Path) -> None:
+    second = subprocess.run([sys.executable, CHURN, "start", server, tmp_path / "second", "--minutes", "0.1"], check=False)  # noqa: S603
+    assert second.returncode == 0
+    assert running.wait(timeout=30) == 0
     assert not left()
