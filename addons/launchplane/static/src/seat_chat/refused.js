@@ -11,8 +11,6 @@ function wordsOf(body) {
     return page.textContent;
 }
 
-let closeNotice = () => {};
-
 // Odoo leaves a refused message gray in the chat, with the reason in a tooltip that a tablet never shows.
 patch(Store.prototype, {
     async doMessagePost(params, message) {
@@ -20,7 +18,7 @@ patch(Store.prototype, {
         if (!thread?.channel?.session_seat) {
             return super.doMessagePost(...arguments);
         }
-        closeNotice();
+        thread.closeNotSent?.();
         let refusal;
         const listen = ({ detail }) => {
             if (detail.data.params === params && detail.error instanceof RPCError) {
@@ -34,9 +32,11 @@ patch(Store.prototype, {
             const attachments = [...message.attachment_ids];
             message.delete();
             thread.composer.holdsRefusedWords = true;
-            thread.composer.insertText(wordsOf(params.post_data.body), 0);
+            const since = thread.composer.composerText;
+            thread.composer.insertText(wordsOf(params.post_data.body) + (since && "\n\n"), 0);
             thread.composer.attachments.push(...attachments);
-            closeNotice = this.env.services.notification.add(refusal.data?.message || refusal.message, {
+            thread.closeNotSent?.();
+            thread.closeNotSent = this.env.services.notification.add(refusal.data?.message || refusal.message, {
                 title: _t("Not sent"),
                 type: "warning",
                 sticky: true,
