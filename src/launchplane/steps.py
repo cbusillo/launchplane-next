@@ -423,6 +423,8 @@ class AwaitBackgroundService:
 @dataclass(frozen=True)
 class Retire:
     container: str
+    # Said for a database server that could also start as it is, so a refusal to remove it stops nothing.
+    why: str = ""
 
 
 @dataclass(frozen=True)

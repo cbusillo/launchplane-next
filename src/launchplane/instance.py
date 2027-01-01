@@ -154,6 +154,9 @@ class DataSetDatabase(BaseModel, frozen=True):
     mounts: tuple[Mount, ...] = ()
     exit_code: int | None = None
     image: str | None = None
+    # Read only of a stopped server, which a release may replace.
+    has_file_room: bool = Field(default=True, exclude=True)
+    limit: Limit = Field(default=Limit(0, 0), exclude=True)
     # Asked only of a server that accepts connections. A list that was read and is empty is ().
     unheld_logins: Answered[tuple[str, ...]] | None = None
 

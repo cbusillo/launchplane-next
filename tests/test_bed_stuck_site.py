@@ -17,6 +17,7 @@ from tests.bed import (
     LAUNCHPLANE_URL,
     ask,
     hold,
+    kill_held_launchplane,
     let_go,
     move_lane,
     needs_test_bed,
@@ -29,8 +30,9 @@ from tests.bed import (
     wait_for,
     wait_until_stopped_at,
 )
+from tests.bed_old_database import has_file_room, make_old_server, server_id
 from tests.bed_setup import prepare_paired_host
-from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, bed_file, in_worker
+from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, bed_file, in_a_moment, in_worker
 
 SECOND = os.getenv("LAUNCHPLANE_SECOND_SHELL", "")
 pytestmark = [
@@ -249,6 +251,53 @@ def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) 
             let_go(held)
         assert request_ended(number, seconds=300)["stands"] == "done"
         assert not alerts(notices)
+
+
+def test_a_release_replaces_only_an_old_database_server_and_only_after_its_merge(site: Site) -> None:
+    database = database_of(site)
+    in_database(database, "CREATE TABLE carried (word text); INSERT INTO carried VALUES ('before')")
+
+    def release() -> int:
+        return site.accept(site.offer(site.other_build), in_a_moment(5))
+
+    def ended_with(number: int, stands: str) -> None:
+        ended = request_ended(number, seconds=600)
+        assert ended["stands"] == stands, ended
+        assert database_of(site) == database
+        assert in_database(database, "SELECT word FROM carried") == "before"
+
+    old = make_old_server(on_scratch, database)
+    removed = f"after.host.retire_instance?only={database}"
+    hold(removed)
+    try:
+        cut_off = release()
+        wait_until_stopped_at(removed, 300)
+        assert not on_scratch(f"docker ps -aq --filter name=^/{database}$").strip()
+        kill_held_launchplane()
+    finally:
+        let_go(removed)
+    ended_with(cut_off, "done")
+    replaced = server_id(on_scratch, database)
+    assert replaced != old
+    assert has_file_room(on_scratch, database)
+
+    ended_with(release(), "done")
+    assert server_id(on_scratch, database) == replaced
+
+    on_scratch("docker tag postgres:18 postgres-by-another-name:18")
+    other_image = make_old_server(on_scratch, database, "postgres-by-another-name:18")
+    ended_with(release(), "done")
+    assert server_id(on_scratch, database) == other_image
+
+    untouched, serves = make_old_server(on_scratch, database, "postgres:18"), site.answers
+    refused = f"refuse.host.start_instance?only={site.name}-production"
+    hold(refused)
+    try:
+        ended_with(release(), "failed")
+    finally:
+        let_go(refused)
+    assert server_id(on_scratch, database) == untouched
+    assert site.answers == serves
 
 
 # The bed has another live site that nothing checks, and Launchplane reports that one too.

@@ -498,7 +498,7 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
     ):
         return event
     did, refusal = told(action, event)
-    if not isinstance(action, OF_A_PART) or refusal is not None:
+    if not isinstance(action, OF_A_PART) or refusal is not None or (isinstance(action, steps.Retire) and action.why):
         by.tell_of_step(f"{did}{TO_PUT_BACK}" if back and plan.change_made_by(event) is not None else did, refusal)
     return event
 
@@ -2328,6 +2328,8 @@ class Lanes:
                 raise
             if isinstance(action, steps.CloneDataSet):
                 return steps.CopyRefused(action.destination, str(error))
+            if isinstance(action, steps.Retire) and action.why:
+                return steps.RemovalRefused(action.container, str(error))
             if isinstance(action, steps.ReadOdooUpdate) and self.proxy.read().route_of(web_address).in_maintenance:
                 return steps.GiveUp(str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
