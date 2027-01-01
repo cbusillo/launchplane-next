@@ -1,4 +1,6 @@
 name: Hosted bed trial
+# The release suite finds a branch's full trial by this title. Other events keep GitHub's own.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Trial of {0}', inputs.group || inputs.suite) || '' }}
 
 on:
   push:

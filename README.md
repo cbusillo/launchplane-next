@@ -113,11 +113,29 @@ To request a release, run the installed launcher on the Studio, with a commit on
 "$watch/nightly-bed-suite.sh" MAIN_COMMIT PRODUCTION_ORIGIN
 ```
 
+#### Run the suite before the merge
+
+To save the wait after a merge, name the head of a pull request's branch instead. The branch must hold all of main.
+
+```sh
+"$watch/nightly-bed-suite.sh" BRANCH_HEAD PRODUCTION_ORIGIN
+```
+
+The launcher starts the full hosted trial on that branch, runs the Studio cases and keeps the result on the Studio. It publishes nothing. After the merge, request the merge commit as above. The pass counts without another run when all of this holds:
+
+- The commit merges exactly that head, its files are the same, and nothing else landed on main in between. The live server checks this again itself.
+- CI on main passed, with the DNS cases, and published the image.
+- The published image holds the same files and settings as the image CI published from the head. Only dates, `/opt/project/revision` and the labels for the commit, run and attempt may differ.
+
+Otherwise the launcher says what differs and runs the full suite on the merge commit. A pass is never carried further than that one merge. The installed version decides what it accepts, so the first release that contains this rule still needs a suite on its merge commit.
+
+#### What the launcher checks
+
 Before booking the test servers, the Studio asks the public release-status endpoint for the serving revision. When it answers, the launcher lists the changes and refuses an older or unrelated commit. For a legacy endpoint that answers without revision support, supply the verified serving SHA as the third argument. An unexpected response stops the request. If the endpoint is unreachable or returns an HTTP error, the launcher can still test the repair and publish its passing receipt. It leaves the serving check to `control-move`.
 
 After the Studio cases pass, the launcher waits for GitHub if it is still running, up to 90 minutes from the start. It then reads every GitHub report. GitHub must have completed the hosted groups, the DNS cases in ordinary CI and the production image for that exact push to main. Missing or failed evidence stops the release. When everything has passed, the launcher publishes the receipt. It installs nothing. If GitHub infrastructure fails, use **Re-run failed jobs** on the hosted workflow, or re-run the `tests` job for an ordinary CI report outage. Request the same commit again after the jobs complete. The launcher uses each job's latest attempt and preserves results from untouched jobs on the same commit. A rerun that repeats the hosted planning job must report the groups it planned afresh. A failed Studio case names the case and stops the release. A repeat request for the same commit runs the Studio cases again and uses the completed GitHub results without starting any GitHub jobs. If the test servers are busy, request the same commit again when they are free. The IDE inspection runs independently on a private copy of the tested commit. Its output is in the run’s inspect.txt. A repeat request for a commit that already passed changes nothing. An older request cannot replace a newer qualified commit on main.
 
-The Studio advances the protected `bed-suite-passed` branch after the hosted and Studio checks pass. The receipt's first parent is the tested main commit. `bed-suite-pass` accounts for all collected cases, including each allowed fixture skip. `bed-suite-image` names the run, attempt and image digest the Studio verified after the tests. `control-move` pulls that digest and checks those labels. It refuses a receipt that doesn't name its image, doesn't report every case, or sits on main itself.
+The Studio advances the protected `bed-suite-passed` branch after the hosted and Studio checks pass. The receipt's first parent is the commit on main it lets through. `bed-suite-pass` names the tested commit, which is that one or the head it merged. `bed-suite-pass` accounts for all collected cases, including each allowed fixture skip. `bed-suite-image` names the run, attempt and image digest the Studio verified after the tests. `control-move` pulls that digest and checks those labels. It refuses a receipt that doesn't name its image, doesn't report every case, or sits on main itself.
 
 The launcher's terminal `FAILED` line points to the run evidence and follows the attempt to retire its beds. The allocator makes the pairs in a Proxmox pool that holds only test servers, with a key that reaches only that pool. Each test server number has its own fixed IPv4 address and card address, so runs take none from the test network. The allocator accepts SSH only from the host key Proxmox created. The checks keep their bed names for TLS and use the assigned addresses, so a cached DNS answer from an earlier allocation cannot hold up a fresh pair.
 
