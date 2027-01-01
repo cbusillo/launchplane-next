@@ -319,7 +319,7 @@ with open("{FIXTURE}/asked", "w", buffering=1) as said:
 
 @contextmanager
 def constant_requests() -> Generator[list[tuple[str, int]]]:
-    """Fills the list, when it ends, with each answer and how often it came in a row."""
+    """Fill the list, at the end, with each answer and how often it came in a row."""
     seen: list[tuple[str, int]] = []
     on_control(f"cat > {FIXTURE}/ask.py", given=ASKER)
     on_control(f"rm -f {FIXTURE}/asked; systemd-run --unit=drill-asker python3 {FIXTURE}/ask.py")
@@ -336,7 +336,7 @@ def door() -> str:
 
 
 def give_rules(words: str, more: str = "", *, revision: str = "") -> bool:
-    """Puts other rules in place as the last step of an update does. They say `words` in every answer."""
+    """Put other rules in place as the last step of an update does. They say `words` in every answer."""
     line = f"absolute_redirect off; add_header X-Rules {words} always; {more}"
     on_control(
         f"cd {DEPLOY}; test -e {FIXTURE}/door.conf || cp production/door.conf {FIXTURE}/door.conf; "
@@ -378,11 +378,11 @@ def test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones
     assert (rules(), door()) == ("second", standing)
 
 
-# The server stopped in the last step of an update: its files are still set aside and the door's file is half written.
+# The server stopped in the last step of an update, after the new rules were in place and before anything had looked at them.
 @pytest.mark.isolated_bed(shared_as="own_door")
-def test_the_service_that_runs_at_every_start_repairs_half_written_rules_by_itself() -> None:
-    private, revision = f"{DEPLOY}/private", serving()
-    aside, rules_line = f"{private}/control-release-files", "absolute_redirect off;"
+def test_a_server_that_stopped_during_the_change_starts_with_whole_rules_and_finishes_by_itself() -> None:
+    private, revision, standing = f"{DEPLOY}/private", serving(), rules()
+    aside, line = f"{private}/control-release-files", "absolute_redirect off;"
     unpack = f"tar -x -C {aside}/files --strip-components"
     on_control(
         f"""
@@ -390,23 +390,24 @@ install -d {aside}/files
 cd {FIXTURE}/source.git
 git archive {revision} deploy/odoo | {unpack}=2
 git archive {revision} src/launchplane/__init__.py src/launchplane/host_tls.py | {unpack}=1
-sed -i 's|{rules_line}|{rules_line} add_header X-Rules third always;|' {aside}/files/production/door.conf
+sed -i 's|{line}|{line} add_header X-Rules third always;|' {aside}/files/production/door.conf
 echo {revision} > {aside}/revision
 cd {private}
-cp production-door.conf door.before
-cp production-door.conf production-door.conf.ready
-head -c 3000 door.before > production-door.conf
+cp door/rules.conf door.before
+sed 's|X-Rules {standing} |X-Rules halfway |' door.before > door/rules.conf.new
+mv door/rules.conf.new door/rules.conf
+head -c 3000 door.before > door/rules.conf.new
 systemctl restart docker
 # The stand-in for the outside proxy doesn't start by itself.
 docker start step43-edge
 """,
         timeout=180,
     )
+    wait_for(lambda: rules() == "halfway", 30)
     assert on_control("systemctl is-enabled launchplane-control-move.service").strip() == "enabled"
 
     on_control(f"systemctl start --no-block {SERVICE}")
     ends_by_itself()
 
     assert (serving(), rules()) == (revision, "third")
-    left = on_control(f"ls {private}").split()
-    assert not {"door.before", "production-door.conf.ready", "control-release-files"} & set(left)
+    assert not {"door.before", "control-release-files"} & set(on_control(f"ls {private}").split())

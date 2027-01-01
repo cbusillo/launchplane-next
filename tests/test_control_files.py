@@ -10,7 +10,8 @@ from tests.test_production_release_branch import executable
 PRODUCTION = Path(__file__).resolve().parents[1] / "deploy/odoo/production"
 OLD, NEW = "1" * 40, "2" * 40
 HANDOFF = '{"working_image": "sha256:' + "3" * 64 + '"}'
-DOCKER = """echo "$*" >> "$CALLS"
+DOCKER = """active() { cat private/door/rules.conf 2>/dev/null || cat private/production-door.conf; }
+echo "$*" >> "$CALLS"
 if [[ $1 == run ]]; then cat > /dev/null; fi
 case "$*" in
     "ps -q"*) echo web ;;
@@ -18,11 +19,13 @@ case "$*" in
     "image inspect"*) cat "$SERVING" ;;
     "run "*" recover "*) ;;
     "run "*) [[ -z ${STUCK:-} ]] || exit 1; echo "$AFTER" > "$SERVING"; rm "$STATE"; exit "$RESULT" ;;
-    *" --force-recreate door" | "compose restart door") cp private/production-door.conf "$DOOR" ;;
-    *" exec -T door cat "*) [[ -z ${UNSEEN:-} ]] || echo other; cat private/production-door.conf production/session-headers.conf ;;
+    *" --force-recreate door") active > "$DOOR" ;;
+    *" exec -T door sh -c "*)
+        if [[ -n ${UNSEEN:-} ]]; then echo other; fi
+        cat private/production-door.conf production/session-headers.conf private/door/* || true ;;
     *" exec -T door pgrep "*) cat "$DOOR.workers" ;;
     *" exec -T door nginx -s reload")
-        if [[ -z ${REFUSED:-} ]]; then cp private/production-door.conf "$DOOR"; echo "$RANDOM$RANDOM" > "$DOOR.workers"; fi ;;
+        if [[ -z ${REFUSED:-} ]]; then active > "$DOOR"; echo "$RANDOM$RANDOM" > "$DOOR.workers"; fi ;;
 esac"""
 
 
@@ -92,7 +95,9 @@ def saved(server: Path) -> Path:
 
 
 def installed(server: Path) -> tuple[str, str]:
-    return (server / "compose.yaml").read_text(), (server / "private/production-door.conf").read_text()
+    rules = server / "private/door/rules.conf"
+    door = rules if rules.exists() else server / "private/production-door.conf"
+    return (server / "compose.yaml").read_text(), door.read_text()
 
 
 def test_the_servers_files_and_door_become_the_new_builds_once_it_serves(server: Path) -> None:
@@ -135,8 +140,9 @@ def test_the_servers_files_stay_as_they_were_until_the_new_build_serves(
 def test_an_interrupted_change_of_the_servers_files_finishes_at_the_next_boot(server: Path) -> None:
     Path(os.environ["SERVING"]).write_text(NEW)
     (server / "compose.yaml").write_text("new")
-    for name in ("production-door.conf", "production-door.conf.ready"):
-        (server / "private" / name).write_text("new door\n")
+    (server / "private/door").mkdir()
+    (server / "private/door/rules.conf").write_text("new door\n")
+    (server / "private/door.before").write_text("old door\n")
     assert resume(server) == 0
     assert installed(server) == ("new", "new door\n")
     assert Path(os.environ["DOOR"]).read_text().strip() == "new door"
@@ -148,17 +154,6 @@ def test_a_door_that_does_not_answer_for_the_new_build_is_put_back(server: Path,
     assert resume(server) == 1
     assert installed(server) == ("new", "old door\n")
     assert Path(os.environ["DOOR"]).read_text().strip() == "old door"
-
-
-def test_half_written_rules_are_finished_at_the_next_start_even_if_nothing_else_answers(
-    server: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("SILENT", "1")
-    (server / "private/production-door.conf").write_text("new d")
-    (server / "private/production-door.conf.ready").write_text("new door\n")
-    assert resume(server) == 1
-    assert installed(server)[1] == Path(os.environ["DOOR"]).read_text() == "new door\n"
-    assert not (server / "private/production-door.conf.ready").exists()
 
 
 @pytest.mark.parametrize("why", ["", "UNSEEN", "REFUSED"])
@@ -178,7 +173,8 @@ def test_a_door_whose_rules_stay_the_same_is_left_alone(server: Path) -> None:
     (server / "private/production-door.conf").write_text("new door\n")
     assert resume(server) == 0
     calls = Path(os.environ["CALLS"]).read_text()
-    assert "nginx -s reload" not in calls and "--force-recreate door" not in calls
+    assert "nginx -s reload" not in calls
+    assert "--force-recreate door" not in calls
 
 
 def test_a_saved_release_never_runs_an_image_it_does_not_pin(server: Path) -> None:
