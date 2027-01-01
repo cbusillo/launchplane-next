@@ -530,6 +530,18 @@ class TestTypedAnswers(SessionLineCase):
         self._answers()
         self.assertIsNone(self._next())
 
+    def test_the_seats_session_hears_that_an_answer_was_retracted(self) -> None:
+        paint = self._asks("Paint it?")
+        question = records(self.env, Question).with_user(self.director).browse(paint)
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.action_choose(0)
+            self.assertEqual(self._next(), f"Q{paint}: Yes")
+            self._answers()
+            question.with_context({"current_id": question["current_id"].id}).action_retract()  # pyright: ignore[reportUnknownMemberType]
+        told = f"Q{paint}: I take back “Yes”. Don't act on it. If you already have, tell me what you did."
+        self.assertEqual(self._next(), told)
+        self.assertEqual(self._answers_to(paint), [None])
+
     def test_a_pressed_answer_counts_even_when_the_session_cannot_be_told(self) -> None:
         def presses(name: str) -> None:
             question = self._asks("Paint it?")

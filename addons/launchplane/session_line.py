@@ -287,7 +287,7 @@ class SessionLine(models.Model):
         question._make_a_withdrawal_retry()  # pyright: ignore[reportPrivateUsage]
         decisions = records(question.env, Decision)
         older = question["older_id"].sudo()
-        replaces = bool(older) and not any(row.keeps for row in choices_of(question["choices"]) if row.label == answer.label)
+        replaces = not any(row.keeps for row in choices_of(question["choices"]) if row.label == answer.label)
         # noinspection PyProtectedMember
         decisions._decide(question, answer.label, replaces=replaces, typed=turn)  # pyright: ignore[reportPrivateUsage]
         # noinspection PyProtectedMember
