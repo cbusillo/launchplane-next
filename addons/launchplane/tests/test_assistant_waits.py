@@ -182,31 +182,34 @@ class TestPeopleReachTheSeat(AssistantCase):
         lines.append(self.line._next_message("now")["text"])
         self.assertEqual(lines[0], lines[1])
 
-    def test_a_person_is_handed_over_until_this_session_confirms_it(self) -> None:
+    def test_each_person_is_handed_over_until_this_session_answers_and_a_refusal_holds_up_nobody(self) -> None:
         socket: Any = SessionSocket.__new__(SessionSocket)
         socket.name, socket.on_its_way, socket.one_at_a_time, socket.told = "now", None, Lock(), set()
 
         def with_line(act: Callable[[Any], Any]) -> Any:  # noqa: ANN401
             return act(self.line)
 
-        def hears(kind: str, epoch: str = "one", command: str | None = None) -> None:
+        def hears(kind: str, command: str | None = None, epoch: str = "one") -> None:
             event = SessionEvent(type=kind, session_id="first", session_epoch=epoch, command_id=command, reason="Busy.")
             socket.hear(event.model_dump_json())
 
-        self._finds(waiting(4, 40))
+        self._finds(waiting(4, 40), waiting(5, 50))
         with (
             patch.object(SessionSocket, "with_line", side_effect=with_line),
             patch.object(SessionSocket, "say") as say,
         ):
             socket.hand_over()
-            command = say.call_args.args[0]["command_id"]
-            for kind, epoch in (("command_reject", "one"), ("command_ack", "earlier")):
-                hears(kind, epoch, command)
-                hears("heartbeat")
-            self.assertEqual(say.call_count, 3, "Only this session's own confirmation may end it.")
-            hears("command_ack", command=command)
+            first = say.call_args.args[0]["command_id"]
+            hears("command_ack", first, epoch="earlier")
             hears("heartbeat")
-            self.assertEqual(say.call_count, 3)
+            hears("command_reject", first)
+            second = say.call_args.args[0]["command_id"]
+            hears("heartbeat")
+            hears("command_ack", second)
+            hears("heartbeat")
+        self.assertNotEqual(first, second)
+        self.assertEqual([call.args[0]["command_id"] for call in say.call_args_list], [first, first, second, second])
+        self.assertEqual(len(records(self.env, AssistantWait).search([])), 2)
         self.assertFalse(self.line.chat_id.message_ids)
 
     def test_the_directors_own_message_goes_first(self) -> None:

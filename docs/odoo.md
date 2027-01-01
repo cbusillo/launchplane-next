@@ -470,9 +470,9 @@ The request carries no words and Launchplane does not trust it. It only makes La
 
 Launchplane then reads the site's own chats. A person is waiting when their newest message in a direct chat with `house_standard.partner_house_assistant` is newer than the assistant's last comment. A notification from the assistant is not an answer. Launchplane keeps the chat and message numbers, who wrote and since when. It keeps none of the words. It looks again every minute until nobody waits. A sleeping preview keeps its waits. Removing a site, or refreshing Testing, erases its chats, and the waits go with them. A new preview starts with a copy of Testing's chats, so Launchplane counts only what was written after the preview was made.
 
-A seat with [a live conversation](../README.md#a-live-conversation-with-one-seat) hears of a waiting person there. Launchplane sends one line that says it is from Launchplane and not from the Director, names the product and the place, and gives the wait's `id`. It holds neither the person's name nor their words, because a session takes what arrives there as typed by its owner. The Director's own messages go first. The line doesn't show in the Director's chat. The seat hears it again when the person writes more, and a new session hears of everyone who still waits.
+A seat with [a live conversation](../README.md#a-live-conversation-with-one-seat) hears of a waiting person there. Launchplane sends one line that says it is from Launchplane and not from the Director, names the product and the place, and gives the wait's `id`. It holds neither the person's name nor their words, because a session takes what arrives there as typed by its owner. The Director's own messages go first. The line doesn't show in the Director's chat. The seat hears it again when the person writes more, and a new session hears of everyone who still waits. When a session refuses the line, the next person's goes out and the refused one stays on Home.
 
-A seat can also ask who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`, at the control API address. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs. Launchplane starts no agent. While nobody listens, the wait stays on Home.
+A seat can also ask who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`, at the control API address. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat still asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.
 
 ### Read a question and answer it
 
@@ -483,7 +483,7 @@ Both calls work at [Launchplane's normal address](../README.md#reach-launchplane
 `POST /json/2/launchplane.assistant.wait/answer` with `{"ids": [<id>], "read": <read>, "text": "<answer>"}` posts plain text in the same chat as the House Assistant. It takes a few seconds, because the site's own Odoo posts it.
 
 - If the person wrote again after the seat read the chat, nothing is posted. Read it again first.
-- Sending an answer again never posts a second one. If the reply was lost, read the chat again. Once the person has their answer, the seat can't read it any more.
+- Sending an answer again never posts a second one. If the reply was lost, read the chat before you send another. A seat can't read a chat any more once the person has their answer, or once the site's chats were erased.
 - An answer that looks like it holds a secret is refused.
 - A sleeping preview is woken, and the reply says to try again in a minute.
 - A seat reaches only people who wait on products it holds. Once a chat is answered, it is closed to seats until the person writes again.
