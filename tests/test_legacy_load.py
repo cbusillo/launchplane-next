@@ -1,7 +1,7 @@
 import subprocess
 from dataclasses import replace
 from pathlib import PurePosixPath
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError, DockerException, NotFound
@@ -103,68 +103,103 @@ pg_basebackup() { exit 0; }
         assert result.returncode == expected
 
 
-# One stage in a Docker that answers late as often as told. It counts how often the stage ran.
+# One stage in a Docker that answers late, each time at the named point. It counts how often the stage ran.
 class SlowLoader:
-    def __init__(self, late: dict[str, int], *, runs_for: int = 3) -> None:
-        self.late, self.runs_for = late, runs_for
-        self.status, self.runs, self.looks, self.is_gone = "created", 0, 0, False
+    def __init__(self, *late: str) -> None:
+        self.late, self.status = list(late), "absent"
+        self.runs, self.looks, self.made = 0, 0, 0
+        self.ended_after = 0.0
         self.attrs: dict[str, object] = {"State": {"ExitCode": 0}}
 
-    def answer(self, call: str) -> None:
-        if self.late.get(call, 0) > 0:
-            self.late[call] -= 1
+    def answer(self, point: str) -> None:
+        if point in self.late:
+            self.late.remove(point)
             raise ReadTimeout("Read timed out. (read timeout=5)")
+
+    def create(self, *_image: object, **_options: object) -> SlowLoader:
+        self.answer("create, not made")
+        self.made, self.status = self.made + 1, "created"
+        self.answer("create")
+        return self
+
+    def get(self, _name: str) -> SlowLoader:
+        if self.status == "absent":
+            raise NotFound("no such container")
+        return self
+
+    def run(self) -> None:
+        self.runs, self.status = self.runs + 1, "running"
+
+    def start(self) -> None:
+        if "start, done later" not in self.late:
+            self.run()
+        self.answer("start")
+        self.answer("start, done later")
 
     def reload(self) -> None:
         self.looks += 1
-        if self.status == "running" and self.looks >= self.runs_for:
+        if self.status == "created" and self.looks == 4:
+            self.run()
+        if self.looks == 8:
             self.status = "exited"
-        self.answer("look")
-
-    def start(self) -> None:
-        self.runs += 1
-        self.status = "running"
-        self.answer("start")
+        self.answer(f"look {self.looks}")
 
     def remove(self, *, force: bool, v: bool) -> None:
-        if self.is_gone:
+        assert force and v
+        if self.status == "going":
+            self.status = "gone"
             response = Response()
             response.status_code = 409
-            raise APIError("removal is already in progress", response=response) if self.late.pop("going", 0) else NotFound("gone")
-        self.is_gone = force and v
+            raise APIError("removal is already in progress", response=response)
+        if self.status == "gone":
+            raise NotFound("gone")
+        self.status = "going" if "remove" in self.late else "gone"
         self.answer("remove")
 
 
-def loaded_slowly(loader: SlowLoader) -> list[float]:
+def loaded_slowly(loader: SlowLoader) -> float:
     passed = [0.0]
 
     def sleep(seconds: float) -> None:
         passed.append(passed[-1] + seconds)
 
     host = Mock(address="test", sleep=sleep, clock=lambda: passed[-1])
-    host.client.containers.create.return_value = loader
-    run_loader(host, DECLARED, ["load"], [], WORK)
-    assert host.client.containers.create.call_count == 1
-    return passed
+    host.client.containers = loader
+    try:
+        run_loader(host, DECLARED, ["load"], [], WORK)
+    finally:
+        loader.ended_after = passed[-1]
+    return passed[-1]
 
 
-@pytest.mark.parametrize("late", [{"start": 1}, {"look": 1}, {"look": 5}, {"remove": 1}, {"remove": 1, "going": 1}], ids=str)
-def test_a_long_load_goes_on_and_runs_once_when_an_answer_comes_late(late: dict[str, int]) -> None:
-    loader = SlowLoader(late, runs_for=8)
+@pytest.mark.parametrize(
+    "late",
+    [["create"], ["start"], ["start, done later"], ["look 5"], ["look 5", "look 6", "look 7"], ["look 8"], ["remove"]],
+    ids=" and ".join,
+)
+def test_a_long_load_goes_on_and_runs_once_when_an_answer_comes_late(late: list[str]) -> None:
+    loader = SlowLoader(*late)
     loaded_slowly(loader)
-    assert (loader.runs, loader.is_gone) == (1, True)
+    assert (loader.made, loader.runs, loader.status, loader.late) == (1, 1, "gone", [])
 
 
-def test_a_load_ends_once_docker_gave_no_answer_for_ten_minutes() -> None:
-    loader = SlowLoader({"look": 10_000})
+def test_a_load_ends_after_ten_minutes_without_an_answer_and_not_before() -> None:
+    loader = SlowLoader(*(f"look {number}" for number in range(3, 10_000)), "remove")
     with pytest.raises(NoAnswer, match="Loading the fenced site's data on test failed"):
         loaded_slowly(loader)
-    assert 10_000 - loader.late["look"] <= LONGEST_PATIENCE + 2
+    assert LONGEST_PATIENCE <= loader.ended_after <= LONGEST_PATIENCE + 5
+
+
+def test_a_loader_that_was_never_made_is_not_waited_for() -> None:
+    loader = SlowLoader("create, not made")
+    with pytest.raises(NoAnswer):
+        loaded_slowly(loader)
+    assert (loader.made, loader.ended_after) == (0, 0)
 
 
 def test_a_refusal_during_a_load_is_not_asked_again() -> None:
-    loader = SlowLoader({})
-    loader.start = Mock(side_effect=APIError("no such image"))
-    with pytest.raises(ContainerHostRefused, match="no such image"):
+    loader = SlowLoader()
+    start = Mock(side_effect=APIError("no such image"))
+    with patch.object(loader, "start", start), pytest.raises(ContainerHostRefused, match="no such image"):
         loaded_slowly(loader)
-    loader.start.assert_called_once()
+    start.assert_called_once()

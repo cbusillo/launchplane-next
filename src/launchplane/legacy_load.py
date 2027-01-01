@@ -6,6 +6,7 @@ from http import HTTPStatus
 from importlib.resources import files
 from pathlib import PurePosixPath
 from typing import Final
+from uuid import uuid4
 
 from docker.errors import APIError, NotFound
 from docker.models.containers import Container
@@ -13,7 +14,14 @@ from docker.types import Mount
 
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, set_up_app
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, asked_until_answered, attempting
+from launchplane.docker_answers import (
+    LONGEST_PATIENCE,
+    NO_REPLY,
+    ContainerHostError,
+    ContainerHostRefused,
+    asked_until_answered,
+    attempting,
+)
 from launchplane.storage import OVERLAY_IMAGE, STORAGE_PATHS
 
 LEGACY_LOAD: Final = "launchplane.legacy-pair-load"
@@ -195,11 +203,33 @@ def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
     return Mount(destination, str(path), type="bind", read_only=True)
 
 
-# A start whose answer was late may have worked, and a stage that has run must not run again.
-def start_once(container: Container) -> None:
-    container.reload()
-    if container.status == "created":
-        container.start()
+# A loader has its own name, so one that was made is found also when the answer came late. None is made twice.
+def made_loader(host: ContainerHost, make: Callable[[str], Container]) -> Container:
+    name = f"launchplane-loader-{uuid4().hex}"
+    try:
+        return make(name)
+    except APIError:
+        raise
+    except NO_REPLY as late:
+        try:
+            return asked_until_answered(partial(host.client.containers.get, name), host.sleep, host.clock)
+        except NotFound:
+            raise late from None
+
+
+# A start can work long after its answer was given up on. It is sent once, so no stage runs twice.
+def start_once(host: ContainerHost, loader: Container) -> None:
+    try:
+        loader.start()
+    except APIError:
+        raise
+    except NO_REPLY:
+        given_up_at = host.clock() + LONGEST_PATIENCE
+        while loader.status == "created":
+            if host.clock() >= given_up_at:
+                raise
+            host.sleep(1)
+            asked_until_answered(loader.reload, host.sleep, host.clock)
 
 
 def remove_loader(container: Container) -> None:
@@ -218,18 +248,24 @@ def run_loader(
     host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, *, network: str = "none"
 ) -> None:
     with attempting("Loading the fenced site's data", host.address):
-        container = host.client.containers.create(
-            image,
-            command,
-            network_mode=network,
-            mounts=mounts,
-            labels={STORAGE_PATHS: str(work), LEGACY_LOAD: str(work)},
+        container = made_loader(
+            host,
+            lambda name: host.client.containers.create(
+                image,
+                command,
+                name=name,
+                network_mode=network,
+                mounts=mounts,
+                labels={STORAGE_PATHS: str(work), LEGACY_LOAD: str(work)},
+            ),
         )
+        patience = 0
         try:
-            asked_until_answered(partial(start_once, container), host.sleep, host.clock)
+            start_once(host, container)
             while container.status not in ("exited", "dead"):
                 host.sleep(1)
                 asked_until_answered(container.reload, host.sleep, host.clock)
+            patience = LONGEST_PATIENCE
             status = container.attrs["State"]["ExitCode"]
             if status == NO_ROOM:
                 missing = container.logs(tail=1).decode().strip()
@@ -246,7 +282,7 @@ def run_loader(
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:
-            asked_until_answered(partial(remove_loader, container), host.sleep, host.clock)
+            asked_until_answered(partial(remove_loader, container), host.sleep, host.clock, patience=patience)
 
 
 def fence_loader(host: ContainerHost, work: PurePosixPath) -> None:
