@@ -107,8 +107,8 @@ unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
 start_trial() {
     trials="repos/cbusillo/launchplane-next/actions/workflows/odoo-bed-trial.yml/runs?event=workflow_dispatch&head_sha=$sha"
-    started=$("$github/gh-with-env-token" --reader api "$trials" --jq '[.workflow_runs[] | select(.display_title == "Trial of hosted" and .conclusion != "cancelled")] | length')
-    if (( ! started )); then
+    started=$("$github/gh-with-env-token" --reader api "$trials" --jq '[.workflow_runs[] | select(.display_title == "Trial of hosted")] | max_by(.id) | . != null and .conclusion != "cancelled"')
+    if [[ $started != true ]]; then
         "$github/gh-with-env-token" workflow run odoo-bed-trial.yml --repo cbusillo/launchplane-next --ref "$branch" -f suite=hosted
     fi
 }

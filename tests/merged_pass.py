@@ -74,9 +74,11 @@ def carry_over(merge: str, early: BedPass, collection: dict[str, list[str]], rea
     del github.jobs[HOSTED_WORKFLOW]
 
     def read(client: GitHub[Any]) -> tuple[dict[str, str | None], ProductionBuild, str]:
+        return github.reports(client), main_build(client, PUBLISHER, merge), head_image(client, tested)
+
+    def look_for_failures(client: GitHub[Any]) -> None:
         with suppress(Unfinished):
             check_progress(client, merge, HOSTED_WORKFLOW, {}, collection)
-        return github.reports(client), main_build(client, PUBLISHER, merge), head_image(client, tested)
 
     dns, build, image = github.keep_asking(read, Event())
     receipt = full_receipt(early, collection, dns, bed_modules(Path.cwd(), merge))
@@ -86,6 +88,7 @@ def carry_over(merge: str, early: BedPass, collection: dict[str, list[str]], rea
         raise DoesNotCount(f"The images could not be compared. {error} {getattr(error, 'stderr', '') or ''}") from None
     if found:
         raise DoesNotCount(f"The published image is not the tested one. {len(found)} differ: {', '.join(found[:10])}.")
+    github.keep_asking(look_for_failures, Event())
     return receipt, build
 
 

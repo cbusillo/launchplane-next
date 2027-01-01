@@ -272,7 +272,7 @@ curl() {
 }
 python3() { print "$QUALIFIED"; }
 function "$HOME/Developer/codex-skills/skills/github/scripts/gh-with-env-token" {
-    if [[ "$1" == --reader ]]; then print "${TRIALS:-0}"; else print "$*" >> "$ZDOTDIR/trial"; fi
+    if [[ "$1" == --reader ]]; then print false; else print "$*" >> "$ZDOTDIR/trial"; fi
 }
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     [[ -d "$ZDOTDIR/locked" ]] || return 1
