@@ -31,6 +31,7 @@ async function openWith({ readsSeats, pyEnv }) {
         { create_uid: [1, "Launchplane"], __count: 1 },
     ]);
     onRpc("launchplane.question", "web_search_read", () => ({ length: 0, records: [] }));
+    onRpc("discuss.channel", "seat_updates", () => ({ works: false, news: [], unseen: 0, quiet: 0, more: false }));
     await start();
     await openDiscuss();
     const store = getService("mail.store");
@@ -113,9 +114,13 @@ test("the Director's own sessions stand below the seats, the newest first, and t
 
 test("a page that stays open shows only the last ten that ended, and none without a word in it", async () => {
     const chats = await openWithOwnSessions(Array.from({ length: 12 }, (_each, index) => `Session ${index + 10}`));
-    chats.forEach((chat, index) => ends(chat, index, index !== 11));
+    ends(chats[0], 0);
+    ends(chats[11], 11, false);
     await click(SEATS);
     await click(`${SECTION}:contains(Ended)`);
+    await contains(`${ROW}:contains(Session 10)`);
+    await contains(`${ROW}:contains(Session 21)`, { count: 0 });
+    chats.slice(1, 11).forEach((chat, index) => ends(chat, index + 1));
     await contains(ROW, { count: 12 });
     await contains(`${ROW}:eq(2):contains(Session 20)`);
     await contains(`${ROW}:eq(11):contains(Session 11)`);
@@ -124,10 +129,9 @@ test("a page that stays open shows only the last ten that ended, and none withou
 
 test("an ended session can be read but not written to, and says so", async () => {
     const [door] = await openWithOwnSessions(["Fix the door"]);
-    await click(SEATS);
-    await click(`${ROW}:contains(Fix the door)`);
+    door.thread.setAsDiscussThread();
     await contains(".o-mail-Composer-input");
     ends(door, 1);
     await contains(".o-mail-Composer-input", { count: 0 });
-    await contains(":text(This session has ended. Resume it in the terminal to write to it.)");
+    await contains(".bg-200:contains(This session has ended. Resume it in the terminal to write to it.)");
 });

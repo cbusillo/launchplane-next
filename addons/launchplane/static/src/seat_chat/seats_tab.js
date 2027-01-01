@@ -56,7 +56,18 @@ function isListed(channel) {
 patch(MessagingMenuTab.prototype, {
     setup() {
         super.setup(...arguments);
-        this.foldedChannelSectionIds = this.localStorage([ENDED]);
+        this.has_folded_ended = this.localStorage(false);
+        // Folded at first. From then on, the browser remembers what he chose.
+        this.onChange(
+            () => [this.id],
+            function foldEndedOnce(id) {
+                if (id === MENU_TABS.SEATS && !this.has_folded_ended) {
+                    this.has_folded_ended = true;
+                    this.foldedChannelSectionIds = [...this.foldedChannelSectionIds, ENDED];
+                }
+            },
+            { immediate: true }
+        );
     },
 });
 
