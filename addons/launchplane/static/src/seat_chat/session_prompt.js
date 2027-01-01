@@ -11,7 +11,6 @@ const { DateTime } = luxon;
 const STANDS_STILL = 1000;
 const LOOKS = 100;
 const ASKS_AGAIN = 15_000;
-const OVER = ["allowed", "denied", "terminal", "gone", "unsure"];
 
 export class SessionPrompt extends Component {
     static template = "launchplane.SessionPrompt";
@@ -49,7 +48,7 @@ export class SessionPrompt extends Component {
     }
 
     get isOver() {
-        return OVER.includes(this.prompt?.state);
+        return Boolean(this.prompt?.is_over);
     }
 
     // The buttons themselves: the message around them grows when the mouse is over it. Asked also at the moment of a press.
@@ -94,9 +93,10 @@ export class SessionPrompt extends Component {
             return;
         }
         this.state.isBusy = true;
+        const { id, offer } = this.prompt;
         const words = this.buttons().closest(".o-mail-Message").querySelector(".lp_prompt_words").textContent;
         try {
-            await this.orm.call("launchplane.session.prompt", "answer_it", [this.prompt.id, allow, words]);
+            await this.orm.call("launchplane.session.prompt", "answer_it", [id, offer, allow, words]);
         } finally {
             this.state.isBusy = false;
             this.ask();
@@ -107,7 +107,7 @@ export class SessionPrompt extends Component {
 patch(MessageModel.prototype, {
     setup() {
         super.setup(...arguments);
-        /** @type {{ id: number, state: string, answer: string, note: string, by: string, at: string }|false} */
+        /** @type {{ id: number, offer: number, state: string, is_over: boolean, answer: string, note: string, by: string, at: string }|false} */
         this.session_prompt = false;
     },
     get hasSessionPrompt() {

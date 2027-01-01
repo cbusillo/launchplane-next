@@ -95,7 +95,7 @@ class SessionSocket(Websocket):
                 _logger.exception("The end of a session's connection could not be kept")
 
     def ring_later(self, prompt: str | None) -> None:
-        act: Callable[[Any], Any] = lambda line: line._ring_for_prompt(prompt)  # noqa: E731
+        act: Callable[[Any], Any] = lambda line: line._ring_for_prompt(prompt, self.name)  # noqa: E731
         ring = Timer(RINGS_AFTER.total_seconds(), self.with_line, [act])
         ring.daemon = True
         ring.start()

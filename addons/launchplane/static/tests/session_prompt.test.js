@@ -9,7 +9,7 @@ defineMailModels();
 
 const COMMAND = "git push origin work/door\n  && echo '<b>done</b>'";
 const ALLOW = ".lp_prompt_answer button:text(Allow once)";
-const WAITING = { state: "waiting", note: "", by: "", at: "" };
+const WAITING = { offer: 3, state: "waiting", is_over: false, note: "", by: "", at: "" };
 
 let stands;
 
@@ -50,12 +50,12 @@ test("a press counts once the card has stood still, and sends the words that sta
     await advanceTime(1200);
     await contains(`${ALLOW}:enabled`, { count: 2 });
     await press(ALLOW, 2);
-    await expect.waitForSteps([[0, true, COMMAND]]);
+    await expect.waitForSteps([[0, 3, true, COMMAND]]);
     await contains(".lp_prompt_answer:eq(0):text(Sending…)");
     await contains(ALLOW, { count: 1 });
     await advanceTime(1200);
     await press(".lp_prompt_answer .btn-secondary", 1);
-    await expect.waitForSteps([[1, false, "rm -r build"]]);
+    await expect.waitForSteps([[1, 3, false, "rm -r build"]]);
 });
 
 test("a card that has just moved takes no press, also between two looks", async () => {
@@ -71,7 +71,7 @@ test("a card that has just moved takes no press, also between two looks", async 
     await advanceTime(1200);
     await contains(`${ALLOW}:enabled`);
     await press(ALLOW, 1);
-    await expect.waitForSteps([[0, true, "ls"]]);
+    await expect.waitForSteps([[0, 3, true, "ls"]]);
 });
 
 test("a message that grows around its buttons doesn't swallow a press", async () => {
@@ -81,15 +81,18 @@ test("a message that grows around its buttons doesn't swallow a press", async ()
     const button = document.querySelector(".lp_prompt_answer .btn-primary");
     button.parentElement.style.width = "calc(100% + 30px)";
     button.click();
-    await expect.waitForSteps([[0, true, "ls"]]);
+    await expect.waitForSteps([[0, 3, true, "ls"]]);
 });
 
 test("a page that missed what happened asks again, and nothing brings back what is over", async () => {
     const [id] = await openWith({ words: "ls" });
-    stands[id] = { ...stands[id], state: "terminal" };
+    stands[id] = { ...stands[id], state: "unsure", answer: "allowed" };
+    await advanceTime(16_000);
+    await contains(".lp_prompt_answer:contains(never confirmed it)");
+    stands[id] = { ...stands[id], state: "terminal", is_over: true };
     await advanceTime(16_000);
     await contains(".lp_prompt_answer:text(Answered in the terminal)");
-    stands[id] = { ...stands[id], state: "waiting" };
+    stands[id] = { ...stands[id], state: "waiting", is_over: false };
     await advanceTime(16_000);
     await contains(".lp_prompt_answer:text(Answered in the terminal)");
 });

@@ -6,7 +6,6 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
-from odoo import models
 from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -38,11 +37,11 @@ class PromptCase(OwnSessionCase):
         prompts: Any = records(self.env, SessionPrompt).sudo()
         return prompts.search([("line_id", "=", self.line.id), ("number", "=", number)])
 
-    def _presses(self, prompt: Any, *, allow: bool = True, words: str = COMMAND, who: models.BaseModel | None = None) -> Any:  # noqa: ANN401
+    def _presses(self, prompt: Any, words: str = COMMAND, *, allow: bool = True, who: Any = None, offer: int = 0) -> Any:  # noqa: ANN401
         user = who or self.director
         prompts: Any = records(self.env(user=user.ids[0], su=False), SessionPrompt)
         with TestDecisions._session(user.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            return prompts.answer_it(prompt.id, allow, words)
+            return prompts.answer_it(prompt.id, offer or prompt.offer, allow, words)
 
     def _sent(self, connection: str = "now") -> list[tuple[str, str]]:
         sent: list[tuple[str, str]] = []
@@ -91,7 +90,7 @@ class TestSessionPrompts(PromptCase):
                 self._presses(prompt, who=user)
         prompts: Any = records(self.env(user=self.director.ids[0], su=False), SessionPrompt)
         with TestCase.assertRaises(self, AccessError):
-            prompts.answer_it(prompt.id, True, COMMAND)
+            prompts.answer_it(prompt.id, prompt.offer, True, COMMAND)
         with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}), TestCase.assertRaises(self, AccessError):
             self._presses(prompt)
         for words in ("yes", "Allow", "Allow once"):
@@ -123,12 +122,32 @@ class TestSessionPrompts(PromptCase):
                 self.assertIn("Nothing was allowed", str(shown["note"]))
                 self._comes_back("now")
 
+    def test_a_press_on_its_way_while_the_prompt_is_offered_anew_answers_nothing(self) -> None:
+        prompt = self._asks()
+        seen = prompt.offer
+        self._comes_back("newer")
+        self._asks(connection="newer")
+        with TestCase.assertRaises(self, UserError):
+            self._presses(prompt, offer=seen)
+        self.assertEqual(self._sent("newer"), [])
+        self._presses(prompt)
+        self.assertEqual(self._sent("newer"), [("p1", "approved")])
+
+    def test_only_the_one_that_went_out_is_unsure_when_a_run_ends(self) -> None:
+        sent, waiting = self._asks("p1"), self._asks("p2", "ls")
+        self._presses(sent)
+        self._sent()
+        self._hears("session_end")
+        self.assertEqual([each._shown()["state"] for each in (sent, waiting)], ["unsure", "gone"])
+        self.assertEqual(waiting._shown()["answer"], "")
+
     def test_a_press_whose_confirmation_was_lost_stays_named_as_unsure(self) -> None:
         for number, kind, state in (("p1", "", "unsure"), ("p2", "approval_decision_ack", "allowed")):
             prompt = self._asks(number)
             self._presses(prompt)
             self._sent()
             self._comes_back("newer")
+            self.assertEqual((prompt._shown()["state"], prompt._shown()["is_over"]), ("unsure", False))
             if kind:
                 self._hears(kind, "now", approval_id=number)
             self._hears("session_end", "newer")
@@ -170,7 +189,7 @@ class TestSessionPrompts(PromptCase):
         self.assertEqual(prompt._shown()["state"], "away")
         with TestCase.assertRaises(self, UserError):
             self._presses(prompt)
-        self.line._ring_for_prompt("p1")
+        self.line._ring_for_prompt("p1", "now")
         self.assertFalse(prompt.has_rung)
 
     def test_only_the_director_can_ask_how_a_prompt_stands(self) -> None:
@@ -230,12 +249,13 @@ class TestSessionPrompts(PromptCase):
                 self.assertEqual((prompt._shown()["state"], prompt.words), ("elsewhere", False))
                 with TestCase.assertRaises(self, UserError):
                     self._presses(prompt, words="")
+        self._asks("secret-folder", cwd=f"/work/Authorization: Bearer {invented_token(42)}")
         self.assertNotIn("Bearer", str([message.body for message in self.chat.message_ids]))
         plain = self._asks("plain", "git commit -m 'Zoë says: done → next'")
         self.assertEqual(plain._shown()["state"], "waiting")
         shown = self._asks("write", command_text=None, content_text=write, approval_kind="tool", cwd="")
         self.assertEqual((shown._shown()["state"], shown.words), ("waiting", write))
-        self.assertIn("In /Users/someone/Developer/workshop", words_typed_in(shown.message_id.body))
+        self.assertIn("The session began in /Users/someone/Developer/workshop", words_typed_in(shown.message_id.body))
 
     def test_a_question_window_shows_that_the_terminal_waits(self) -> None:
         self._hears("request_user_input", call_id="q1", questions=[])
@@ -257,7 +277,8 @@ class TestSessionPrompts(PromptCase):
             self._hears("approval_resolved", approval_id="quick")
             self._asks("slow")
             for number in ("quick", "slow", "slow", "unknown"):
-                self.line._ring_for_prompt(number)
+                self.line._ring_for_prompt(number, "now")
+            self.line._ring_for_prompt("slow", "an earlier one")
         self.assertEqual(rang, [("workshop asks", "It waits for your permission.", self.chat)])
 
     def test_prompts_are_offered_only_where_they_can_be_answered(self) -> None:
