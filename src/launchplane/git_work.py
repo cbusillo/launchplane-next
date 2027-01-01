@@ -15,7 +15,7 @@ from githubkit.exception import GitHubException, GraphQLFailed, RateLimitExceede
 from markdown_it import MarkdownIt
 from pydantic import AliasChoices, AliasPath, AwareDatetime, BaseModel, Field, ValidationError
 
-from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, app_client, reader, refused_token
+from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, app_client, reader, refusal_of, refused_token
 
 PAGE_LIMIT: Final = 6
 EDIT_DOCUMENT_LIMIT: Final = 50
@@ -578,6 +578,8 @@ def access_refused(error: Exception) -> bool:
 
 
 def read_problem(repository: str, section: str, error: Exception, answer: WorkCounts) -> None:
+    if isinstance(error, GitHubException):
+        error = refusal_of(error) or error
     _logger.info("Could not read work counts for %s (%s, %s).", repository, section, type(error).__name__)
     if isinstance(error, RateLimitExceeded):
         answer.retry_after = error.retry_after.total_seconds()

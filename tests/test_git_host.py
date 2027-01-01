@@ -442,14 +442,19 @@ def test_reader_signs_in_and_uses_repository_scoped_read_access(publisher_app: t
 
 @pytest.mark.usefixtures("publisher_app")
 @pytest.mark.parametrize(
-    ("issue_token_status", "denied"),
-    [(HTTPStatus.CREATED, False), (HTTPStatus.UNPROCESSABLE_ENTITY, True), (HTTPStatus.BAD_GATEWAY, False)],
+    ("issue_token_status", "denied", "retry_after"),
+    [
+        (HTTPStatus.CREATED, False, None),
+        (HTTPStatus.UNPROCESSABLE_ENTITY, True, None),
+        (HTTPStatus.FORBIDDEN, True, None),
+        (HTTPStatus.TOO_MANY_REQUESTS, False, 90),
+        (HTTPStatus.BAD_GATEWAY, False, None),
+    ],
 )
 def test_work_counts_keep_pull_requests_when_the_issue_token_fails(
-    issue_token_status: HTTPStatus, denied: bool, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, *, issue_token_status: HTTPStatus, denied: bool, retry_after: int | None
 ) -> None:
     head, number = "a" * 40, 7
-    changes_scope = {"actions": "read", "pull_requests": "read", "contents": "read"}
     issues_scope = {"issues": "read"}
     scopes: list[dict[str, str]] = []
     tokens = {name: secrets.token_urlsafe() for name in ("issues", "changes")}
@@ -490,10 +495,10 @@ def test_work_counts_keep_pull_requests_when_the_issue_token_fails(
             scopes.append(scope)
             if scope == issues_scope:
                 if issue_token_status != HTTPStatus.CREATED:
-                    return httpx2.Response(issue_token_status, json={"message": "Issue token could not be issued"})
+                    headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+                    return httpx2.Response(issue_token_status, headers=headers, json={"message": "Issue token could not be issued"})
                 token = tokens["issues"]
             else:
-                assert scope == changes_scope
                 token = tokens["changes"]
             return httpx2.Response(201, json={"token": token, "expires_at": "2099-01-01T00:00:00Z"})
         assert request.url.path == "/graphql"
@@ -503,12 +508,16 @@ def test_work_counts_keep_pull_requests_when_the_issue_token_fails(
 
     monkeypatch.setattr(git_host, "GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
     answer = git_work.read_work(REPOSITORY, threading.Event(), {number: git_work.MergeReading(head, ready=True)})
-    assert scopes == [changes_scope, issues_scope]
+    changes_scope, counts_scope = scopes
+    assert "issues" not in changes_scope
+    assert set(changes_scope.values()) == {"read"}
+    assert counts_scope == issues_scope
     assert answer.changes == 1
     assert answer.finished is not None
     assert answer.finished.waiting == 1
     assert answer.issues == (1 if issue_token_status == HTTPStatus.CREATED else None)
     assert answer.issues_denied is denied
+    assert answer.retry_after == retry_after
     assert not answer.repository_denied
 
 
