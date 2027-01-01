@@ -964,12 +964,15 @@ class TestDecisions(TransactionCase):
         self.assertFalse(self.question.with_user(self.director)["reading_id"])
 
     def test_only_a_new_reading_after_an_answer_returns_it_to_the_director(self) -> None:
+        self._device()
         self._press(self.question, "action_choose", 0)
         self._write(self.question, "Actually keep both for a week")
         words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", self.question.id)])
         self._write(self.question, "Understood.", self.agent)
+        self.assertEqual(self._rings(), [])
         self.decisions.create({"question_id": self.question.id, "reading": "Keep both for one week.", "turn_id": words.id})
         self.assertEqual(self._waiting_on(self.question), "you")
+        self.assertEqual(len(self._rings()), 1)
         self._press(self.question, "action_confirm_reading")
         self.assertEqual(self._waiting_on(self.question), "answered")
         self.assertEqual(self.question["answer"], "Keep both for one week.")

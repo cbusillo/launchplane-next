@@ -492,7 +492,7 @@ class Question(models.Model):
         return questions
 
     def _ring_when_it_comes_back(self, waited_on: str) -> None:
-        if waited_on == "seat" and self["waiting_on"] == "you":
+        if waited_on != "you" and self["waiting_on"] == "you":
             # noinspection PyProtectedMember
             self._ring(self.env._("%s wrote back"))  # pyright: ignore[reportUnknownMemberType]
 
