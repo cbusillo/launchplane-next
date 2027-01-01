@@ -38,15 +38,17 @@ def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() ->
     alone, shared = pytest.mark.isolated_bed.mark, pytest.mark.isolated_bed(shared_as="a_story").mark
     independent = pytest.mark.independent.mark
     marked = ((before, None), (isolated, alone), (first, shared), (second, shared), (free, independent), (after, None))
-    items = [
-        Mock(
-            spec=pytest.Item,
-            nodeid=case,
-            iter_markers=Mock(return_value=[]),
-            get_closest_marker=Mock(side_effect=lambda name, marker=marker: marker if marker and marker.name == name else None),
-        )
-        for case, marker in marked
-    ]
+
+    def collected(case: str, mark: pytest.Mark | None) -> Mock:
+        item = Mock(spec=pytest.Item, nodeid=case, iter_markers=Mock(return_value=[]))
+
+        def closest(name: str) -> pytest.Mark | None:
+            return mark if mark and mark.name == name else None
+
+        item.get_closest_marker.side_effect = closest
+        return item
+
+    items = [collected(case, mark) for case, mark in marked]
     collection = FullCollection()
     collection.pytest_collection_finish(Mock(spec=pytest.Session, items=items))
     assert list(collection.groups.values()) == [[before, after], [isolated], [first, second], [free]]
