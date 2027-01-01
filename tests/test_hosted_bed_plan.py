@@ -33,5 +33,7 @@ def test_a_new_case_of_a_scenario_that_sets_up_its_own_server_joins_its_job() ->
 
 def test_a_case_marked_for_the_studio_and_a_module_github_cannot_run_stay_there() -> None:
     other = "tests/test_bed_providers.py"
-    groups = {MOVE: [f"{MOVE}::test_one", f"{MOVE}::test_two"], other: [f"{other}::test_a"]}
-    assert list(chain(*hosted_groups(groups, {f"{MOVE}::test_two"}).values())) == [f"{MOVE}::test_one"]
+    pair = [f"{COPY}::test_pair[a]", f"{COPY}::test_pair[b]"]
+    groups = {MOVE: [f"{MOVE}::test_one", f"{MOVE}::test_two"], other: [f"{other}::test_a"], f"{COPY}::test_pair": pair}
+    hosted = hosted_groups(groups, {f"{MOVE}::test_two", pair[0]})
+    assert list(chain(*hosted.values())) == [f"{MOVE}::test_one"], "Cases that share one machine are never split."

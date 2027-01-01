@@ -32,7 +32,7 @@ SHARDS: Final = {
     ),
     "public-odoo": (3, ("tests/test_bed_odoo.py::test_first_start",)),
 }
-# Each of these sets up a server of its own, so all its cases run in one job.
+# Each of these sets up a server of its own, which the Studio can't, so all its cases run in one job.
 SCENARIOS: Final = {
     "production-release-emergency": "tests/test_bed_emergency.py::",
     "production-release-self": "tests/test_bed_self_release.py::",
@@ -50,18 +50,17 @@ def read_hosted_plan(collection: Path) -> dict[str, list[str]]:
 
 
 def hosted_groups(groups: dict[str, list[str]], on_studio: set[str]) -> dict[str, list[str]]:
-    placed = {name: [case for case in cases if case not in on_studio] for name, cases in groups.items()}
-    everything = [case for cases in placed.values() for case in cases]
+    everything = [case for cases in groups.values() for case in cases]
     hosted = {job: [case for case in everything if case.startswith(module)] for job, module in SCENARIOS.items()}
     for shard, (count, prefixes) in SHARDS.items():
         shared: list[str] = []
-        for name, cases in placed.items():
-            own = [case for case in cases if case.startswith(prefixes)]
+        for name, cases in groups.items():
+            own = [case for case in cases if case.startswith(prefixes) and case not in on_studio]
             module, _, isolated = name.removeprefix("tests/test_bed_").partition(".py::")
-            if isolated:
-                hosted[f"{shard}-{module}-{isolated}"] = own
-            else:
+            if not isolated:
                 shared += own
+            elif own == cases:
+                hosted[f"{shard}-{module}-{isolated}"] = own
         for number in range(count):
             hosted[f"{shard}-{number + 1}"] = shared[len(shared) * number // count : len(shared) * (number + 1) // count]
     # A job without a case of its own would run every case.
