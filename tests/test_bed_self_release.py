@@ -51,8 +51,12 @@ def ends_by_itself() -> None:
     assert left in ([], allowed), f"{left}\n{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
 
 
-# An update that is cut off follows one that failed on the same server, so these cases stay together.
-@pytest.mark.isolated_bed(shared_as="self_release")
+# An update that is cut off must follow one that failed on the same server, so both groups start with this case.
+@pytest.mark.parametrize(
+    "group",
+    [pytest.param(group, marks=pytest.mark.isolated_bed(shared_as=group)) for group in ("self_release", "own_proxy")],
+)
+@pytest.mark.usefixtures("group")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
     release("steady")
     write_today(WORDS)
