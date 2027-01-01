@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from os import environ
 from threading import Event
 from typing import cast
@@ -10,7 +10,7 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.down_alert import Outcome, post_notice
+from launchplane.down_alert import Outcome, eastern_time, post_notice
 from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.record import Stands
@@ -19,13 +19,23 @@ from launchplane.updating import NOT_FINISHED
 
 from .control_request import PROXY_WENT_BACK
 from .controllers import product_form_path
-from .home import PublicCheck, fresh_observation, latest_public_checks, notified_outcomes, read_alert_webhook
-from .release_state import kept_the_old_version
+from .home import (
+    NEEDS_AGENT,
+    PAUSED_CHECK,
+    SHOWS_BACK_SOON,
+    PublicCheck,
+    fresh_observation,
+    latest_public_checks,
+    notified_outcomes,
+    read_alert_webhook,
+)
+from .release_state import closed_since, kept_the_old_version
 from .requests import LATE, MoveRequest, records, was_set_aside, why_not_started
 
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
 CHECK_GRACE = timedelta(minutes=3)
 RELEASE_GRACE = timedelta(minutes=15)
+KEY_CHANGE_IS_NEWS = timedelta(days=1)
 EARLIER = "The earlier version is still running."
 LATER = "Another version has gone live since."
 JOBS_OFF = "The new version is running, but its scheduled jobs are off."
@@ -36,21 +46,26 @@ OWN_UPDATE = "Launchplane is updated and working, but the update couldn't finish
 _logger = logging.getLogger(__name__)
 
 
-def unreported_failures(env: api.Environment) -> MoveRequest:
+# Key changes that failed before they had a message stay quiet.
+def is_an_old_key_change(row: MoveRequest, now: datetime) -> bool:
+    return bool(row["settings_source_id"]) and now.replace(tzinfo=None) - stopped_at(row) > KEY_CHANGE_IS_NEWS
+
+
+def unreported_failures(env: api.Environment, now: datetime) -> MoveRequest:
     rows = records(env, MoveRequest).search(
         [
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE.value),
             ("stands", "=", Stands.FAILED),
             ("failure_notified", "=", False),
-            ("settings_source_id", "=", False),
             ("product_id.name", "!=", CONTROL_PRODUCT),
         ],
         order="id",
     )
     late = [("lane", "=", "production"), ("stands", "=", Stands.WAITING), ("failure_notified", "=", False)]
     unstarted = records(env, MoveRequest).search([*late, ("product_id.name", "!=", CONTROL_PRODUCT)], order="id")
-    return rows.filtered(lambda row: not goes_on_by_itself(row)) | unstarted.filtered(was_set_aside)
+    news = rows.filtered(lambda row: not goes_on_by_itself(row) and not is_an_old_key_change(row, now))
+    return news | unstarted.filtered(was_set_aside)
 
 
 # Nobody else would say it: the site works, so the check from the other server finds nothing wrong.
@@ -92,16 +107,17 @@ def goes_on_by_itself(row: MoveRequest) -> bool:
     return bool(row["replaced_by_id"] and not row.release_retry and str(row["saved_error"] or "").startswith(NOT_FINISHED))
 
 
+# A later change of keys follows only an earlier one.
 def later_releases(row: MoveRequest) -> MoveRequest:
-    return row.search(
+    later = row.search(
         [
             ("id", ">", row.id),
             ("product_id", "=", row["product_id"].id),
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE.value),
-            ("settings_source_id", "=", False),
         ]
     )
+    return later if row["settings_source_id"] else later.filtered(lambda each: not each["settings_source_id"])
 
 
 def jobs_are_off(row: MoveRequest) -> bool:
@@ -137,6 +153,10 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
         return None
     if jobs_are_off(row):
         return JOBS_OFF
+    if check and outcome == Outcome.STUCK and check.reason in (PAUSED_CHECK, SHOWS_BACK_SOON):
+        closed = closed_since(row["release_review_id"], row)
+        since = f"has been closed since {eastern_time(closed.replace(tzinfo=UTC), now)}" if closed else "is closed"
+        return f"The site {since}. {NEEDS_AGENT}"
     kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
     if outcome == Outcome.HEALTHY:
         return EARLIER if kept and not next_try.release_switch_sent else UNKNOWN
@@ -151,6 +171,8 @@ def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
 def what_happened(row: MoveRequest) -> str:
     if was_set_aside(row):
         return f"'s release didn't start.{why_not_started(row).removeprefix(LATE)}"
+    if row["settings_source_id"]:
+        return "'s key change failed."
     return " couldn't go back." if row["rollback_to_id"] else "'s release failed."
 
 
@@ -171,7 +193,7 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
             if own.failure_notified:
                 return
             _logger.warning("Could not deliver the notice about Launchplane's own update. Housekeeping will retry.")
-        failures = unreported_failures(env)
+        failures = unreported_failures(env, now)
         checks = latest_public_checks(env, failures["product_id"].ids)
         for row in failures:
             if stopped.is_set():

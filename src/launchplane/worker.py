@@ -470,17 +470,33 @@ class Worker:
             ended = replace(failed, error=f"{why} What it made is left: {error}")
         return ending if lane == "production" and ended != failed else ended
 
+    # The next try usually brings a version back. Where the site can't be read, one more try costs less than a closed site.
+    def leaves_a_live_site_closed(self, request: Request) -> bool:
+        if request.lane != "production" or not request.work.switches_route:
+            return False
+        # noinspection PyBroadException
+        try:
+            return self.lanes.is_closed(request.product, request.lane, request.generation)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def tried_again(self, request: Request, attempt: int, witness: Witness) -> Ending:
+        witness.hold()
+        return self.ending_of(request, attempt, self.with_history(witness, request.id), again=True)
+
     def ended_or_left_open(self, request: Request, attempt: int, witness: Witness, again: bool) -> bool:
         came_to = self.ending_of(request, attempt, witness, again)
+        recheck = came_to.unexpected and self.leaves_a_live_site_closed(request)
+        if recheck:
+            came_to = self.tried_again(request, attempt, witness)
         if came_to.verdict is Verdict.NONE and request.work.switches_route:
             came_to = self.fenced_ending(request, attempt, witness, came_to)
         silence = silence_behind(came_to.wait) if came_to.stands is Stands.FAILED else None
         if self.has_gone_unanswered(request.id, silence):
             came_to = self.unanswered_ending(request, attempt, witness, came_to)
-        recheck = came_to.unexpected and came_to.verdict is Verdict.COMMITTED
-        if recheck:
-            witness.hold()
-            result = self.ending_of(request, attempt, self.with_history(witness, request.id), again=True)
+        if came_to.unexpected and came_to.verdict is Verdict.COMMITTED and not recheck:
+            recheck = True
+            result = self.tried_again(request, attempt, witness)
             came_to = replace(result, verdict=Verdict.COMMITTED) if result.verdict is Verdict.NONE else result
         if wait := came_to.wait:
             self.record.leave_open(

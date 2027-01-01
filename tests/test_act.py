@@ -28,7 +28,7 @@ from launchplane.judge import Condition, Work
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, Attempt, Event, Kept, Stands
-from launchplane.steps import Command, MaintenanceOutcome, Outcome, Retire, RetireOutcome
+from launchplane.steps import Command, MaintenanceOutcome, MoveResult, Outcome, Retire, RetireOutcome
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import UNANSWERED, Worker, previous_commands
 from tests.pretend_host import (
@@ -561,6 +561,60 @@ def test_an_unknown_error_on_a_switched_lane_gets_one_fresh_read_even_after_an_e
     else:
         assert stands is Stands.DONE and answer["container_receiving_visitors"] == target
     assert proxy.loaded_to(WEB_ADDRESS) == target
+
+
+def closed_lanes(*moves: object, closed: bool = True) -> Mock:
+    gate = Mock(return_value=Mock(verdict=Verdict.NONE))
+    return Mock(move=Mock(side_effect=moves), fence=gate, is_closed=Mock(return_value=closed), clean_up=Mock(return_value=[]))
+
+
+def tried(lanes: Mock, lane: str = "production") -> Mock:
+    request = WORKING.model_copy(update={"lane": lane})
+    worker, record = switch_worker(lanes)
+    record.read.return_value = request
+    worker.ended_or_left_open(request, 1, worker.witness_of(request, 1, lambda: True, again=False), again=False)
+    return record
+
+
+def test_a_live_site_an_unknown_error_left_closed_is_tried_once_more_at_once() -> None:
+    back = MoveResult(
+        product="site",
+        lane="production",
+        build="b",
+        web_address="site.test",
+        outcome=Outcome.NOT_UPDATED,
+        container_receiving_visitors="a",
+    )
+    lanes = closed_lanes(KeyError("unheard of"), back)
+    record = tried(lanes)
+    assert lanes.move.call_count == 2
+    record.leave_open.assert_not_called()
+    assert record.end.call_args.args[1] is Stands.FAILED
+
+
+@pytest.mark.parametrize("unread", [False, True], ids=["closed", "could not be read"])
+def test_a_live_site_still_closed_after_the_second_try_frees_its_lane_for_a_fix(unread: bool) -> None:
+    lanes = closed_lanes(KeyError("first"), KeyError("second"))
+    if unread:
+        lanes.is_closed.side_effect = KeyError("the same again")
+    record = tried(lanes)
+    record.leave_open.assert_not_called()
+    lanes.clean_up.assert_called_once()
+    assert (record.end.call_args.args[1], lanes.move.call_count) == (Stands.FAILED, 2)
+
+
+def test_a_switched_release_gets_no_third_try() -> None:
+    lanes = closed_lanes(KeyError("first"), KeyError("second"))
+    lanes.fence.return_value.verdict = Verdict.COMMITTED
+    assert tried(lanes).end.call_args.kwargs["decided"] is Verdict.COMMITTED
+    assert lanes.move.call_count == 2
+
+
+@pytest.mark.parametrize(("lane", "closed"), [("production", False), ("testing", True)], ids=["open site", "testing site"])
+def test_an_unknown_error_still_ends_a_request_that_leaves_no_live_site_closed(lane: str, closed: bool) -> None:
+    lanes = closed_lanes(KeyError("unheard of"), closed=closed)
+    tried(lanes, lane).end.assert_called_once()
+    lanes.move.assert_called_once()
 
 
 def test_rechecking_a_switch_keeps_the_changes_from_both_passes_in_order() -> None:
