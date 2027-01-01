@@ -27,7 +27,7 @@ def server() -> str:
 
 
 @pytest.fixture
-def someone_elses(server: str) -> Generator[str]:
+def someone_elses() -> Generator[str]:
     container = docker("create", "--label", "launchplane-other", "busybox:1.37")
     yield container
     docker("rm", container)
@@ -44,7 +44,8 @@ def running(server: str, tmp_path: Path) -> Generator[subprocess.Popen[bytes]]:
         try:
             deadline = monotonic() + 30
             while not (lines.exists() and "remove container" in lines.read_text()):
-                assert run.poll() is None and monotonic() < deadline, "The run never ran a container."
+                assert run.poll() is None, "The run ended before it ran a container."
+                assert monotonic() < deadline, "The run never ran a container."
                 sleep(0.02)
             yield run
         finally:
@@ -68,8 +69,10 @@ def test_stop_ends_a_run_that_is_still_going(server: str, running: subprocess.Po
 
 
 def test_a_new_run_ends_the_one_before_and_keeps_its_own(server: str, running: subprocess.Popen[bytes], tmp_path: Path) -> None:
+    seconds = 6
     began = monotonic()
-    subprocess.run([sys.executable, CHURN, "start", server, tmp_path / "second", "--minutes", "0.1"], check=True, timeout=60)  # noqa: S603
-    assert monotonic() - began > 6, "The new run ended before its time."
+    again = [sys.executable, CHURN, "start", server, tmp_path / "second", "--minutes", str(seconds / 60)]
+    subprocess.run(again, check=True, timeout=60)  # noqa: S603
+    assert monotonic() - began > seconds, "The new run ended before its time."
     assert running.wait(timeout=30) == 0
     assert not left()

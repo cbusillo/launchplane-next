@@ -23,6 +23,7 @@ from docker.models.networks import Network
 from docker.types import IPAMConfig, IPAMPool
 
 MARK = "launchplane-container-churn"
+MARKED: dict[str, str | list[str] | bool] = {"label": MARK}
 IMAGE = "busybox:1.37"
 WRITE_AND_END = ["dd", "if=/dev/zero", "of=/written", "bs=1M", "count=1"]
 REFRESH_PER_MINUTE = 53
@@ -94,7 +95,7 @@ def remove_all[Made: (Container, Network)](find: Callable[[], Sequence[Made]], r
 
 
 def networks(client: docker.DockerClient) -> list[Network]:
-    return client.networks.list(filters={"label": MARK})  # pyright: ignore[reportUnknownMemberType]
+    return client.networks.list(filters=MARKED)  # pyright: ignore[reportUnknownMemberType]
 
 
 def remove_runs(client: docker.DockerClient, chosen: Callable[[str], bool]) -> None:
@@ -102,7 +103,7 @@ def remove_runs(client: docker.DockerClient, chosen: Callable[[str], bool]) -> N
         return [network for network in networks(client) if chosen(network.attrs["Labels"][MARK])]
 
     def chosen_containers() -> list[Container]:
-        marked = client.containers.list(all=True, filters={"label": MARK}, ignore_removed=True)
+        marked = client.containers.list(all=True, filters=MARKED, ignore_removed=True)
         return [container for container in marked if chosen(container.labels[MARK])]
 
     # A run that is still going ends when it misses the network with its own name, so that one goes first.
@@ -142,7 +143,8 @@ class Run:
         container.start()
         self.lines.write(f"wait for the end of container {name}")
         if status := container.wait(timeout=ANSWER_SECONDS)["StatusCode"]:
-            raise DockerException(f"Container {name} could not write its file and ended with {status}.")
+            reason = f"Container {name} could not write its file and ended with {status}."
+            raise DockerException(reason)
         self.lines.write(f"remove container {name}")
         container.remove()
         self.lines.write(f"remove network {name}")
@@ -204,7 +206,7 @@ def finish(running: set[Future[None]], *, until_below: int) -> set[Future[None]]
         ended = {each for each in running if each.done()}
         for each in ended:
             each.result()
-        running = running - ended
+        running -= ended
         if len(running) < until_below:
             return running
         wait(running, return_when=FIRST_COMPLETED)
@@ -212,7 +214,8 @@ def finish(running: set[Future[None]], *, until_below: int) -> set[Future[None]]
 
 def above_zero(given: str) -> float:
     if not 0 < (number := float(given)) < inf:
-        raise argparse.ArgumentTypeError("Give a number above zero.")
+        reason = "Give a number above zero."
+        raise argparse.ArgumentTypeError(reason)
     return number
 
 
