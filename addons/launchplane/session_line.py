@@ -1,6 +1,6 @@
 import logging
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Self, cast
@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from launchplane.instance import is_test_copy
 from launchplane.secret_scan import SecretScanUnavailable, transcript_matches
 
-from .assistant_waits import AssistantWait
+from .assistant_waits import AssistantWait, refresh_homes
 from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
@@ -24,6 +24,7 @@ from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
 from .seat_files import LARGEST, ONLY_PICTURES, is_a_picture
 from .session_markdown import formatted
+from .slow_work import SlowWork
 
 _logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
@@ -160,6 +161,16 @@ class SessionLine(models.Model):
         heard = self.heard_at
         return isinstance(heard, datetime) and heard > now() - AWAY_AFTER and self.session
 
+    def _can_be_told(self) -> bool:
+        return bool(self._session_here() and self.takes_messages)
+
+    # Home says whether anyone hears a person who waits.
+    def _keep(self, values: Mapping[str, object]) -> None:
+        could = self._can_be_told()
+        self.write(dict(values))
+        if self._can_be_told() != could:
+            refresh_homes(self.env)
+
     def _is_held_by_another(self, session: str) -> bool:
         return bool(here := self._session_here()) and here != session
 
@@ -169,7 +180,7 @@ class SessionLine(models.Model):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
         self._keep_back_what_was_meant_for_another(hello.session_id)
-        self.write(
+        self._keep(
             {
                 "session": hello.session_id,
                 "epoch": hello.session_epoch,
@@ -206,7 +217,7 @@ class SessionLine(models.Model):
             self._settle(event, connection)
         if self.connection == connection:
             ended = {"session": False, "epoch": False, "connection": False} if event.type == "session_end" else {}
-            self.write({"heard_at": now()} | ended)
+            self._keep({"heard_at": now()} | ended)
         return True
 
     def _is_from_its_session(self, event: Event) -> bool:
@@ -452,6 +463,8 @@ class SessionLine(models.Model):
             command, text = f"{COMMAND}{waiting.id}", waiting.text
         elif person := records(self.env, AssistantWait).with_user(self["seat_id"])._first_untold(told):  # pyright: ignore[reportPrivateUsage]
             command, text = person
+        elif slow := records(self.env, SlowWork).with_user(self["seat_id"])._first_slow(told):  # pyright: ignore[reportPrivateUsage]
+            command, text = slow
         else:
             return None
         message: dict[str, object] = {
