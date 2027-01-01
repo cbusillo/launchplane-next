@@ -70,6 +70,5 @@
         "views/preview_idle.xml",
         "data/contact_systems.xml",
         "views/contacts.xml",
-        "data/page_files.xml",
     ],
 }

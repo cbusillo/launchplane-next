@@ -1,7 +1,10 @@
+import os
 from typing import Any
 from unittest.mock import patch
 
 from odoo.tests import TransactionCase
+
+from launchplane.instance import SITE_LANE_VARIABLE
 
 from .. import page_files
 
@@ -9,25 +12,34 @@ from .. import page_files
 class TestPageFiles(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
-        self.files: Any = self.env["ir.attachment"].sudo().search([("name", "=", "web.assets_web.min.js")])
-        self.files.unlink()
-        self.pages: Any = self.env["ir.qweb"]
+        self.env["ir.attachment"].sudo().search([("name", "=", "web.assets_web.min.js")]).unlink()
+        self.told: list[str] = []
+        bus: Any = type(self.env["bus.bus"])
+
+        def tell(_bus: object, _to: object, kind: str, _message: object) -> None:
+            self.told.append(kind)
+
+        self.startPatcher(patch.object(bus, "_sendone", tell))
+
+    def _starts(self, *updated: str, lane: str = "prod") -> None:
+        pages: Any = self.env["ir.qweb"]
+        with patch.object(self.env.registry, "updated_modules", list(updated)), patch.dict(os.environ, {SITE_LANE_VARIABLE: lane}):
+            pages._register_hook()
 
     def _made(self) -> int:
         return self.env["ir.attachment"].sudo().search_count([("name", "=", "web.assets_web.min.js")])
 
-    def test_an_update_with_new_page_files_tells_open_pages_and_one_without_does_not(self) -> None:
-        told: list[str] = []
-        bus: Any = type(self.env["bus.bus"])
+    def test_an_update_tells_open_pages_once_and_not_again_while_the_files_stay_the_same(self) -> None:
+        self._starts("web")
+        self.assertEqual((self._made(), self.told), (1, ["bundle_changed"]))
+        self._starts("web")
+        self.assertEqual((self._made(), self.told), (1, ["bundle_changed"]))
 
-        def tell(_bus: object, _to: object, kind: str, _message: object) -> None:
-            told.append(kind)
-
-        with patch.object(bus, "_sendone", tell):
-            self.pages._make_page_files()
-            self.assertEqual((self._made(), told), (1, ["bundle_changed"]))
-            self.pages._make_page_files()
-        self.assertEqual((self._made(), told), (1, ["bundle_changed"]))
+    def test_a_plain_start_and_a_copy_leave_the_files_to_the_first_fresh_page(self) -> None:
+        self._starts()
+        for lane in ("testing", "preview"):
+            self._starts("web", lane=lane)
+        self.assertEqual((self._made(), self.told), (0, []))
 
     def test_an_update_goes_on_when_the_page_files_cannot_be_made(self) -> None:
         def fails(bundle: Any) -> None:  # noqa: ANN401
@@ -35,5 +47,5 @@ class TestPageFiles(TransactionCase):
 
         making = "odoo.addons.base.models.assetsbundle.AssetsBundle.js"
         with patch(making, fails), self.assertLogs(page_files.__name__, "WARNING"), self.cr.savepoint():
-            self.pages._make_page_files()
+            self._starts("web")
         self.assertEqual(self._made(), 0)
