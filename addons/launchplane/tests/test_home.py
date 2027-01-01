@@ -1398,6 +1398,20 @@ class TestHome(TransactionCase):
         self.env.invalidate_all()
         self.assertNotIn(failed, failed_releases.unreported_failures(self.env))
 
+    def test_a_closed_site_is_not_told_at_once_while_the_next_try_already_waits(self) -> None:
+        now = datetime.now(UTC)
+        at, product = now.replace(tzinfo=None), self._product("Tried again")
+        failed: dict[str, Any] = {"stands": "failed", "release_verdict": Verdict.NONE}
+        move = self._move(
+            product, **failed, ended_at=at - timedelta(seconds=30), release_pause_observed_at=at - timedelta(minutes=9)
+        )
+        self._move(product, stands="waiting", attempt_ids=False)
+        for minutes, is_told in ((0, False), (4, True)):
+            look = now + timedelta(minutes=minutes)
+            seen = SimpleNamespace(observed=look.replace(tzinfo=None), outcome=Outcome.STUCK, reason=home.PAUSED_CHECK)
+            said = failed_releases.what_runs(move, cast(home.PublicCheck, seen), look)
+            self.assertEqual("has been closed since" in (said or ""), is_told)
+
     def test_only_a_site_the_release_closed_itself_is_told_as_closed(self) -> None:
         now = datetime.now(UTC)
         at = now.replace(tzinfo=None)
