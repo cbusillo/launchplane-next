@@ -15,7 +15,7 @@ from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 from githubkit import AppInstallationAuthStrategy, GitHub
-from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestFailed
+from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestError, RequestFailed, RequestTimeout
 from githubkit.utils import UNSET
 
 # noinspection PyPackageRequirements
@@ -23,15 +23,29 @@ from githubkit_schemas.latest.types import AppPermissionsType  # pyright: ignore
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
+from httpx2 import TransportError
 from jwt.exceptions import InvalidKeyError
 from pydantic import AliasPath, BaseModel, Field, ValidationError
 
 from launchplane.down_alert import eastern_time
 from launchplane.workflow import Publisher
 
+MERGER_UNAVAILABLE: Final = "The server that merges doesn't answer"
+
 
 class GitHostError(Exception):
     pass
+
+
+class GitHostUnresponsiveError(GitHostError):
+    pass
+
+
+def failed_host_read(error: Exception, message: str) -> GitHostError:
+    cause = getattr(error, "exc", None)
+    if isinstance(error, RequestTimeout) or (isinstance(error, RequestError) and isinstance(cause, TransportError)):
+        return GitHostUnresponsiveError(message)
+    return GitHostError(message)
 
 
 # The git host answered, and what was asked for is not a build of the product.
@@ -54,7 +68,7 @@ def reader_directory() -> Path:
 
 
 MERGE_CREDENTIAL: Final = Path("/run/launchplane/merge")
-type Access = Literal["identity", "build", "events", "comment", "inspect", "merge"]
+type Access = Literal["identity", "build", "events", "issues", "comment", "inspect", "merge"]
 
 
 def app_client(repository: str | None, access: Access) -> GitHub[AppInstallationAuthStrategy]:
@@ -63,6 +77,7 @@ def app_client(repository: str | None, access: Access) -> GitHub[AppInstallation
         "identity": {"metadata": "read"},
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
+        "issues": {"issues": "read"},
         "comment": {"pull_requests": "write"},
         "inspect": {
             "contents": "read",
@@ -685,8 +700,8 @@ def merge_client(repository: str, access: Access) -> GitHub[Any]:
 def explain_failed_reads() -> Generator[None]:
     try:
         yield
-    except GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError:
-        raise GitHostError("Could not verify the change with the git host.") from None
+    except (GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError) as error:
+        raise failed_host_read(error, "Could not verify the change with the git host.") from None
 
 
 def repository_id(client: GitHub[Any], repository: str) -> int:
@@ -1147,9 +1162,11 @@ class MergeHost:
             original = self.contribution(base, head)
             updated = self.contribution(current_base, current_head)
             return original.keys() == updated.keys() and all(self.same_edit(edit, updated[name]) for name, edit in original.items())
-        except GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError:
+        except (GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError) as error:
             if strict:
-                raise GitHostError("Could not compare the two versions of this change.") from None
+                if isinstance(error, GitHostUnresponsiveError):
+                    raise
+                raise failed_host_read(error, "Could not compare the two versions of this change.") from None
             return False
 
     def is_on(self, branch: str, revision: str) -> bool:
@@ -1162,8 +1179,8 @@ class MergeHost:
         try:
             landed = self.commit(change.candidate)
             return landed if self.is_on(change.target, landed.revision) else None
-        except GitHubException, AttributeError, KeyError, TypeError, ValueError:
-            raise GitHostError("Could not verify the merge with the git host.") from None
+        except (GitHubException, AttributeError, KeyError, TypeError, ValueError) as error:
+            raise failed_host_read(error, "Could not verify the merge with the git host.") from None
 
     def confirm_change(self, change: Change) -> Change:
         latest = self.change(change.number, target=change.target)

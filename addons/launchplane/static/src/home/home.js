@@ -450,6 +450,7 @@ class HomeRows extends KanbanRenderer {
             stage: row.stage,
             about: row.kind,
             client: row.client,
+            work: row.work,
             lanes,
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",

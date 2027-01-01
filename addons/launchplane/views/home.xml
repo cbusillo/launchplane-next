@@ -16,6 +16,17 @@
                                         <a t-attf-href="/odoo/launchplane-home/launchplane-products/{{record.id.raw_value}}" class="h5 m-0 text-truncate" t-out="site ? site.name : record.display_name.value"/>
                                         <span t-if="site" class="small text-muted"><span class="lp_home_about" t-out="site.stage"/><span class="lp_home_about"><t t-out="site.about"/></span><span t-out="site.client"/></span>
                                     </div>
+                                    <div t-if="site?.work &amp;&amp; (site.work.note || site.work.issues || site.work.issue_note || site.work.home_finished)" class="lp_home_work small text-muted">
+                                        <t t-if="site.work.note" t-out="site.work.note"/>
+                                        <t t-else="">
+                                            <a t-if="site.work.issues" t-att-href="site.work.issue_url" target="_blank" rel="noopener noreferrer" t-out="site.work.issues"/>
+                                            <span t-else="" t-out="site.work.issue_note"/>
+                                            <span t-if="site.work.trend">, <t t-out="site.work.trend"/></span>
+                                            <span t-if="site.work.home_finished &amp;&amp; (site.work.issues || site.work.issue_note)" aria-hidden="true"> · </span>
+                                            <a t-if="site.work.home_finished" t-att-href="site.work.pull_url" target="_blank" rel="noopener noreferrer" t-out="site.work.home_finished"/>
+                                            <span t-if="site.work.home_age"> (<t t-out="site.work.home_age"/>)</span>
+                                        </t>
+                                    </div>
                                     <t t-if="site">
                                         <div t-foreach="site.lanes" t-as="cell" t-key="cell.column" t-attf-class="lp_home_cell {{cell.column === 'Live site' ? 'col-md-4' : 'col-md-2'}}" t-att-data-column="cell.column" t-att-data-tone="cell.tone">
                                             <span class="lp_home_label d-md-none small text-muted" t-out="cell.column"/>

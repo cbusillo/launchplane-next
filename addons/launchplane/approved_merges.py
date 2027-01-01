@@ -10,7 +10,7 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 
-from launchplane.git_host import GitHostError, MergeHost, MergeRefused, merge_host
+from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, GitHostUnresponsiveError, MergeHost, MergeRefused, merge_host
 from launchplane.product import ProductError
 from launchplane.workflow import Publisher
 
@@ -79,7 +79,7 @@ def bring_up_to_date(review: MergeReceipt | PressedMerge, source: Publisher) -> 
     except MergeRefused as error:
         return Result("refused", str(error), "Change author")
     except GitHostError as error:
-        return unknown(str(error))
+        return unknown(MERGER_UNAVAILABLE if isinstance(error, GitHostUnresponsiveError) else str(error))
     return waiting("Bringing the change up to date.", "Launchplane")
 
 
@@ -163,7 +163,7 @@ def merge_what_is_open(registry: Registry, reviews: list[int], presses: list[int
     except MergeRefused as error:
         result = waiting(str(error))
     except GitHostError as error:
-        result = unknown(str(error))
+        result = unknown(MERGER_UNAVAILABLE if isinstance(error, GitHostUnresponsiveError) else str(error))
     keep_waits(registry, reviews, result)
     return result.can_retry
 

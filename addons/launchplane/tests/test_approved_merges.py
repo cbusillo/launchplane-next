@@ -717,9 +717,12 @@ class TestApprovedMerges(MergeFixture):
         seat = self._seat(self.product.ids)
         self.now[CHANGE.number] = pending = replace(CHANGE, readiness=MergeReadiness.CHECKS)
         self.assertEqual(self._say_ready(seat).outcome, "updating")
+        ready_at = self._waiting().ready_at
+        self.assertTrue(ready_at)
         self.host.checks_running.return_value = False
         self._work()
         self.assertEqual(self._waiting().merge_wait, merges.CHECKS_PENDING, "A failed check that is run again still counts.")
+        self.assertEqual(self._waiting().ready_at, ready_at)
         self.host.submit_merge.assert_not_called()
         self.now[CHANGE.number] = ready = replace(pending, readiness=MergeReadiness.READY)
         self._work()

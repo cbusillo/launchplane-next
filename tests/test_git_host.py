@@ -7,6 +7,8 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +25,7 @@ from githubkit import GitHub
 from githubkit.exception import RequestError, RequestFailed
 from httpx import Request
 
-from launchplane import git_host
+from launchplane import git_host, git_work
 from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
@@ -398,13 +400,19 @@ def test_a_product_that_does_not_say_where_its_builds_come_from_names_an_image_a
         assert isinstance(refused, Stop) and "names its build as" in refused.reason
 
 
-def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def publisher_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[rsa.RSAPrivateKey, str]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     app_id = str(uuid4().int >> 96)
     (tmp_path / "private-key.pem").write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
     (tmp_path / "app-id").write_text(app_id)
     (tmp_path / "installation-id").write_text("12")
     monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    return key, app_id
+
+
+def test_reader_signs_in_and_uses_repository_scoped_read_access(publisher_app: tuple[rsa.RSAPrivateKey, str]) -> None:
+    key, app_id = publisher_app
     token = secrets.token_urlsafe()
     installations: list[str] = []
     run = answers()[RUN]
@@ -434,6 +442,87 @@ def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, 
     with client:
         assert verify_run(client, PUBLISHER, RUN).image == build_of(RUN)
     assert len(installations) == 1
+
+
+@pytest.mark.usefixtures("publisher_app")
+@pytest.mark.parametrize(
+    ("issue_token_status", "denied", "retry_after"),
+    [
+        (HTTPStatus.CREATED, False, None),
+        (HTTPStatus.UNPROCESSABLE_ENTITY, True, None),
+        (HTTPStatus.FORBIDDEN, True, None),
+        (HTTPStatus.TOO_MANY_REQUESTS, False, 90),
+        (HTTPStatus.BAD_GATEWAY, False, None),
+    ],
+)
+def test_work_counts_keep_pull_requests_when_the_issue_token_fails(
+    monkeypatch: pytest.MonkeyPatch, *, issue_token_status: HTTPStatus, denied: bool, retry_after: int | None
+) -> None:
+    head, number = "a" * 40, 7
+    issues_scope = {"issues": "read"}
+    scopes: list[dict[str, str]] = []
+    tokens = {name: secrets.token_urlsafe() for name in ("issues", "changes")}
+    open_change: dict[str, Any] = {
+        "number": number,
+        "headRefOid": head,
+        "baseRefName": "main",
+        "isDraft": False,
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
+        "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+    }
+    open_issue: dict[str, Any] = {
+        "number": 8,
+        "title": "Review the draft",
+        "author": {"login": "cbusillo"},
+        "createdAt": "2026-12-31T00:00:00Z",
+        "lastEditedAt": None,
+        "body": "## Current Status\nNext actor: person:director",
+        "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+    }
+    complete = {"pageInfo": {"hasNextPage": False}}
+    records: dict[str, tuple[str, dict[str, Any]]] = {
+        git_work.COUNTS.strip(): ("changes", {"isPrivate": True, "pullRequests": {"totalCount": 1}}),
+        git_work.OPEN_CHANGES.strip(): (
+            "changes",
+            {"defaultBranchRef": {"name": "main"}, "pullRequests": complete | {"totalCount": 1, "nodes": [open_change]}},
+        ),
+        git_work.OPEN_ISSUES.strip(): ("issues", {"issues": complete | {"totalCount": 1, "nodes": [open_issue]}}),
+        git_work.ISSUE_HISTORY.strip(): ("issues", {"issues": complete | {"totalCount": 0, "nodes": []}}),
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        data = json.loads(request.content)
+        if request.url.path.endswith("/access_tokens"):
+            assert data["repositories"] == [REPOSITORY.partition("/")[2]]
+            scope = data["permissions"]
+            scopes.append(scope)
+            if scope == issues_scope:
+                if issue_token_status != HTTPStatus.CREATED:
+                    headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+                    return httpx2.Response(issue_token_status, headers=headers, json={"message": "Issue token could not be issued"})
+                token = tokens["issues"]
+            else:
+                token = tokens["changes"]
+            return httpx2.Response(201, json={"token": token, "expires_at": "2099-01-01T00:00:00Z"})
+        assert request.url.path == "/graphql"
+        expected, fields = records[data["query"].strip()]
+        assert request.headers["Authorization"] == f"token {tokens[expected]}"
+        return httpx2.Response(200, json={"data": {"repository": {"nameWithOwner": REPOSITORY, **fields}}})
+
+    monkeypatch.setattr(git_host, "GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
+    answer = git_work.read_work(REPOSITORY, threading.Event(), {number: git_work.MergeReading(head, ready=True)})
+    changes_scope, counts_scope = scopes
+    assert "issues" not in changes_scope
+    assert set(changes_scope.values()) == {"read"}
+    assert counts_scope == issues_scope
+    assert answer.changes == 1
+    assert answer.finished is not None
+    assert answer.finished.waiting == 1
+    assert answer.issues == (1 if issue_token_status == HTTPStatus.CREATED else None)
+    assert answer.issues_denied is denied
+    assert answer.retry_after == retry_after
+    assert not answer.repository_denied
 
 
 def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeypatch: pytest.MonkeyPatch) -> None:

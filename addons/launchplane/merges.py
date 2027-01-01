@@ -20,11 +20,13 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import WakeHint
 from launchplane.git_host import (
+    MERGER_UNAVAILABLE,
     Change,
     ChangedTarget,
     CheckedChange,
     Commit,
     GitHostError,
+    GitHostUnresponsiveError,
     MergeHost,
     MergeReadiness,
     MergeRefused,
@@ -96,6 +98,7 @@ class MergeReceipt(models.Model):
     preview_build = fields.Char()
     title = fields.Char()
     approved_by_id = fields.Many2one("res.users", ondelete="restrict")
+    approved_at = fields.Datetime()
     declined_by_id = fields.Many2one("res.users", ondelete="restrict")
     declined_because = fields.Text()
     withdrawn = fields.Boolean()
@@ -714,7 +717,7 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
     try:
         landed = landed_change(host, change, expected, receipt)
     except GitHostError as error:
-        landed = unknown(str(error))
+        landed = unknown(MERGER_UNAVAILABLE if isinstance(error, GitHostUnresponsiveError) else str(error))
     if isinstance(landed, Result):
         if receipt and not receipt.finished and change.merged:
             if landed.status == HTTPStatus.SERVICE_UNAVAILABLE:
@@ -945,7 +948,7 @@ def merge_change(
     except ProductError as error:
         return waiting(str(error))
     except GitHostError as error:
-        return unknown(str(error))
+        return unknown(MERGER_UNAVAILABLE if isinstance(error, GitHostUnresponsiveError) else str(error))
     except OperationalError:
         return unknown("Could not verify the merge receipt in Launchplane's database.")
 
@@ -1025,7 +1028,7 @@ def record_decision(env: api.Environment, number: int, reason: str, *, approve: 
         return waiting(REVIEW_ENDED, "Client")
     if approve:
         if client_says(review) != Said.APPROVED:
-            review.write({"approved_by_id": env.uid})
+            review.write({"approved_by_id": env.uid, "approved_at": datetime.now(UTC).replace(tzinfo=None)})
         return approved(review)
     if is_merge_sent(review):
         return waiting(ALREADY_MERGING, "Launchplane")

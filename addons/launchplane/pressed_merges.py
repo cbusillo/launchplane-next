@@ -1,5 +1,6 @@
 import re
 from dataclasses import replace
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import cast
 
@@ -64,6 +65,7 @@ class PressedMerge(models.Model):
     base = fields.Char(required=True)
     reason = fields.Text()
     actor_id = fields.Many2one("res.users", required=True, ondelete="cascade")
+    ready_at = fields.Datetime()
     merge_wait = fields.Char()
     merge_next_actor = fields.Char()
     # How it ended, or nothing while it still waits.
@@ -125,7 +127,7 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
         if wait := check_unasked(host, product, change, merge_receipts(env).browse()):
             return wait
         repository, base = host.identity.repository_id, host.merge_base(change)
-    values = {
+    values: dict[str, str | int | bool | datetime] = {
         "repository": str(repository),
         "target": change.target,
         "head": head,
@@ -135,10 +137,13 @@ def record_press(env: api.Environment, name: str, number: int, head: str, reason
         "merge_wait": False,
         "merge_next_actor": False,
         "ended": False,
+        "ready_at": datetime.now(UTC).replace(tzinfo=None),
     }
     with env.registry.cursor() as cursor:
         own = env(cr=cursor)
         if press := find_press(own, product, number):
+            if not press.ended and press.head == head and press.ready_at:
+                values.pop("ready_at")
             press.write(values)
         else:
             pressed_merges(own).create([{"product_id": product.id, "change": number, **values}])
