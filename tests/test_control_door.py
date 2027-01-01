@@ -145,14 +145,17 @@ def test_a_signed_out_page_gets_the_sign_in_and_a_scripts_call_does_not(
     assert ask_door(tmp_path, SEAT_ROUTE, ask).stdout.startswith(answer)
 
 
-QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
+QUESTION, TURN, DECISION, WAIT = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision", "assistant.wait"))
 OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
     ("GET", "/agent-session/connect"),
+    *(("GET", f"/seat-files/{name}") for name in ("chat-12", "person-5-12")),
+    *(("GET", f"/lanes{rest}") for rest in ("", "/sample", "/3d-shop", "/sample/changes/12", "/sample/requests/345")),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
+    *(("POST", f"{WAIT}/{call}") for call in ("read_chat", "answer")),
 ]
 CLOSED_CALLS = [
     *(
@@ -161,10 +164,18 @@ CLOSED_CALLS = [
     ),
     *(("GET", path) for path in ("/decisions?all=1", "/decisions/", "/people/../decisions", "//decisions")),
     *(("POST", f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
+    *(
+        ("POST", f"/lanes/sample{rest}")
+        for rest in ("", "/changes/12", "/changes/12/ready", "/requests/345", "/requests/345/cancel")
+    ),
+    *(("GET", f"/lanes/sample/{rest}") for rest in ("testing", "changes/12/ready", "changes/0", "requests/345?all=1", "changes/")),
     *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
     *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
+    *(("POST", f"{WAIT}/{call}") for call in ("listen", "read", "unlink")),
     ("POST", "/json/2/launchplane.request/search_read"),
     ("POST", "/json/2/launchplane%2Equestion/create"),
+    *(("GET", f"/seat-files/{name}") for name in ("", "chat", "chat-", "chat-1/", "chat-1?a=1", "../odoo", "chat-%2e%2e", "Chat-1")),
+    ("POST", "/seat-files/chat-12"),
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),

@@ -35,6 +35,11 @@ from . import (
     reports,
     requests,
     rollback,
+    seat_files,
+    seat_pictures,
+    seat_reads,
+    seat_updates,
+    seats_tab,
     session_line,
     session_socket,
     signin,
@@ -44,6 +49,7 @@ from . import (
     site_slow,
     site_uptime,
     sites,
+    slow_work,
 )
 from .boundary import install
 
@@ -85,6 +91,11 @@ __all__ = [
     "reports",
     "requests",
     "rollback",
+    "seat_files",
+    "seat_pictures",
+    "seat_reads",
+    "seat_updates",
+    "seats_tab",
     "session_line",
     "session_socket",
     "signin",
@@ -94,4 +105,5 @@ __all__ = [
     "site_slow",
     "site_uptime",
     "sites",
+    "slow_work",
 ]

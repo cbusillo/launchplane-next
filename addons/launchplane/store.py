@@ -239,24 +239,36 @@ def agreed_replacement(pending: MoveRequest, number: int | None) -> MoveRequest:
     return planned
 
 
-def was_review_testing_replaced(review: ReleaseReview) -> bool:
-    invited = review["invited_at"]
-    if not isinstance(invited, datetime):
-        return False
-    return bool(
-        records(review.env, MoveRequest).search_count(
-            [
-                ("product_id", "=", review["product_id"].id),
-                ("lane", "=", "testing"),
-                ("id", "!=", review["testing_id"].id),
-                ("work", "in", [Work.MOVE, Work.REFRESH]),
-                ("stands", "=", Stands.DONE),
-                ("release_verdict", "=", Verdict.COMMITTED),
-                ("ended_at", ">", invited),
-            ],
-            limit=1,
-        )
+def put_on_testing_since(review: ReleaseReview) -> MoveRequest:
+    return records(review.env, MoveRequest).search(
+        [
+            ("product_id", "=", review["product_id"].id),
+            ("lane", "=", "testing"),
+            ("id", "!=", review["testing_id"].id),
+            ("work", "in", [Work.MOVE, Work.REFRESH]),
+            ("stands", "=", Stands.DONE),
+            ("release_verdict", "=", Verdict.COMMITTED),
+            ("ended_at", ">", review["invited_at"]),
+        ],
+        order="ended_at desc, id desc",
+        limit=1,
     )
+
+
+# A refresh names the version it kept only in its answer.
+def has_testing_left(review: ReleaseReview) -> bool:
+    later = put_on_testing_since(review)
+    answer: dict[str, object] = later["saved_answer"] or {}
+    return bool(later) and (later.build or answer.get("build")) != review.build
+
+
+# The same version with the same settings is still what the Client was asked about.
+def was_review_testing_replaced(review: ReleaseReview) -> bool:
+    if not (later := put_on_testing_since(review)):
+        return False
+    serving = testing_description(RequestStore.description(review["product_id"]), later)
+    same_settings = isinstance(serving, Product) and serving.matches_revision(review.testing_settings or None, "testing")
+    return has_testing_left(review) or not same_settings
 
 
 def protects_release(row: MoveRequest) -> bool:
@@ -489,6 +501,23 @@ def last_lane_request(env: api.Environment, product: int, lane: str) -> MoveRequ
     return records(env(su=True), MoveRequest).search(lane_request_domain(product, lane), order="id desc", limit=1)
 
 
+# Sleeping and waking in between change nothing. A preview that was removed starts afresh.
+def last_start(env: api.Environment, product: int, lane: str) -> MoveRequest:
+    removed = fields.Domain([("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)])
+    domain = lane_request_domain(product, lane) & (fields.Domain("work", "=", Work.MOVE) | removed)
+    last = records(env(su=True), MoveRequest).search(domain, order="id desc", limit=1)
+    return last if last.work == Work.MOVE else last.browse()
+
+
+def starts_build(request: MoveRequest, publication: Published) -> bool:
+    return request.work == Work.MOVE and (request.run, request.build) == (str(publication.run), publication.build)
+
+
+# A source event repeats a start that failed or that someone cancelled only once a person asks again.
+def gave_up_on(start: MoveRequest, publication: Published) -> bool:
+    return start.stands in (Stands.FAILED, Stands.CANCELLED) and starts_build(start, publication)
+
+
 def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
     domain = lane_request_domain(product, "testing") & fields.Domain(
         [("work", "=", Work.MOVE), ("build", "=", build), ("saved_release_changes", "=", False)]
@@ -661,7 +690,6 @@ def check_event(
         if vacant and ((retired and automatic_request(last)) or ((retired or not last) and not observed.data_sets)):
             raise EventUnchanged()
         return
-    last = requests.search(domain, order="id desc", limit=1)
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
@@ -681,9 +709,12 @@ def check_event(
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and (testing or str(proof.run) == str(publication.run)):
             raise EventUnchanged()
-    cancelled = last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build)
-    if cancelled and PREVIEW.fullmatch(asked.lane):
-        raise EventUnchanged()
+    if number := PREVIEW.fullmatch(asked.lane):
+        from .client_asks import was_asked_since
+
+        start = last_start(env, product.ids[0], asked.lane)
+        if gave_up_on(start, publication) and not was_asked_since(product, int(number[1]), start):
+            raise EventUnchanged()
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:

@@ -1,5 +1,5 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import takewhile
 from urllib.parse import urlsplit
 
@@ -8,6 +8,8 @@ from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from markupsafe import Markup
 from odoo.tools.mail import html_sanitize  # pyright: ignore[reportUnknownVariableType]
+
+QUESTION = re.compile(r"\bQ(\d{4,9})\b")
 
 
 def leads_outside(address: str) -> bool:
@@ -62,11 +64,31 @@ def link_buttons(text: str) -> Markup:
     return Markup("").join(buttons)
 
 
-def formatted(text: str) -> Markup:
+# Words inside a link or code stay as they are.
+def _with_questions(children: Sequence[Token], address_of: Callable[[int], str]) -> list[Token]:
+    kept: list[Token] = []
+    depth = 0
+    for token in children:
+        depth += {"link_open": 1, "link_close": -1}.get(token.type, 0)
+        if token.type != "text" or depth:
+            kept.append(token)
+            continue
+        for at, part in enumerate(QUESTION.split(token.content)):
+            address = address_of(int(part)) if at % 2 else ""
+            if address:
+                kept.append(Token("link_open", "a", 1, attrs={"href": address, "class": "lp_question_link"}))
+            if part or at % 2:
+                kept.append(Token("text", "", 0, content=f"Q{part}" if at % 2 else part))
+            if address:
+                kept.append(Token("link_close", "a", -1))
+    return kept
+
+
+def formatted(text: str, address_of: Callable[[int], str] = lambda _number: "") -> Markup:
     tokens = READER.parse(text)
     for token in tokens:
         if token.children:
-            token.children = without_dead_links(token.children)
+            token.children = _with_questions(without_dead_links(token.children), address_of)
         if token.type == "table_open":
             token.attrSet("class", "table table-sm table-bordered w-auto mb-0")
         # Odoo folds a quote away as the rest of an old e-mail.

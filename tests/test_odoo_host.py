@@ -9,9 +9,10 @@ import pytest
 from docker.errors import ImageNotFound
 from requests import ConnectionError
 
-from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS, ContainerHost
+from launchplane.container_host import ContainerHost
 from launchplane.data_set import RULES_AS_READ
 from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused, RollbackAddonsMissing
+from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS
 from launchplane.instance import SITE_LANE_VARIABLE, DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS, Odoo
 from launchplane.proxy import CheckFailed

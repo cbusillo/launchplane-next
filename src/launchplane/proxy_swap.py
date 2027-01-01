@@ -10,7 +10,7 @@ from docker.models.containers import Container
 from pydantic import TypeAdapter
 
 from launchplane.act import EVERY_LANE, Lanes
-from launchplane.container_host import ALWAYS_RUNS, ContainerHost, HelperContainer, helper_options
+from launchplane.container_host import ALWAYS_RUNS, ContainerHost, HelperContainer, helper_options, visible_log_tail
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
 from launchplane.instance import BACK_SOON
 from launchplane.product import Product
@@ -24,6 +24,7 @@ from launchplane.proxy import (
     ProxyError,
     TraefikProxy,
 )
+from launchplane.secret_boundary import cleaned
 
 # The new proxy is made beside the old one, takes its name while the old one still serves, and only then its port. It may
 # start by itself only once it passed its checks, so after a power cut the old one comes back. Every step can be cut off
@@ -172,13 +173,14 @@ def make_ready(host: ContainerHost, running: Container, helper: HelperContainer)
                 join_network(host, network, settings)
 
 
-def switch(host: ContainerHost) -> None:
+def switch(host: ContainerHost) -> Container:
     with attempting("Switching to the new proxy", host.address):
         old, new = host.client.containers.get(PROXY_NAME), host.client.containers.get(NEXT)
         old.rename(BEFORE)
         new.rename(PROXY_NAME)
         old.stop(timeout=STOP_SECONDS)
         new.start()
+    return new
 
 
 def go_back(host: ContainerHost, *, failed: bool) -> None:
@@ -209,7 +211,18 @@ def settle(host: ContainerHost) -> None:
             ahead.remove(force=True)
 
 
-def await_answers(host: ContainerHost, before: Answers, read: Callable[[], Answers], sleep: Callable[[float], None]) -> None:
+# The container itself is asked, not its name: by now somebody else may have given the name back to the old proxy.
+def require_running(host: ContainerHost, new: Container) -> None:
+    with attempting("Reading the new proxy", host.address):
+        new.reload()
+    if new.status != "running":
+        reason = f"it stopped with exit code {settings_of(new, 'State')['ExitCode']}"
+        raise SwapFailed(reason)
+
+
+def await_answers(
+    host: ContainerHost, new: Container, before: Answers, read: Callable[[], Answers], sleep: Callable[[float], None]
+) -> None:
     deadline = time.monotonic() + ANSWER_SECONDS
     while True:
         try:
@@ -217,8 +230,7 @@ def await_answers(host: ContainerHost, before: Answers, read: Callable[[], Answe
             problem = f"no answer for {', '.join(lost)}"
         except (ContainerHostError, ProxyError) as error:
             lost, problem = [PROXY_NAME], str(error)
-        if not host.is_running(PROXY_NAME):
-            raise SwapFailed("it stopped by itself")
+        require_running(host, new)
         if not lost:
             return
         if time.monotonic() >= deadline:
@@ -239,6 +251,19 @@ def return_to_old(host: ContainerHost, *, failed: bool, sleep: Callable[[float],
             sleep(1)
 
 
+# Asked once the old proxy serves again, so no visitor waits for it. A visit explains no failure, and only visits have StartUTC.
+def last_words(host: ContainerHost) -> str:
+    try:
+        with attempting("Reading the log of the new proxy", host.address):
+            if (new := host.find_container(WENT_BACK)) is None:
+                return "none"
+            host.read_secrets()
+            said = [line for line in visible_log_tail(new).strip().split("\n") if '"StartUTC":' not in line]
+    except ContainerHostError:
+        return "not readable"
+    return "\n".join(said) or "none"
+
+
 def replace_proxy(
     host: ContainerHost, before: Answers, read: Callable[[], Answers], sleep: Callable[[float], None] = time.sleep
 ) -> None:
@@ -247,14 +272,15 @@ def replace_proxy(
         wanted = wanted_proxy(running)
     make_ready(host, running, wanted)
     try:
-        switch(host)
-        await_answers(host, before, read, sleep)
+        new = switch(host)
+        await_answers(host, new, before, read, sleep)
     # Whatever went wrong, the sites are behind a proxy nobody has checked.
     except Exception as error:
         failed = isinstance(error, (ContainerHostRefused, SwapFailed))
         return_to_old(host, failed=failed, sleep=sleep)
         if failed:
-            raise SwapFailed(str(error)) from error
+            reason = cleaned(f"{error}. Its last lines: {last_words(host)}", host.secrets_seen())
+            raise SwapFailed(reason) from error
         raise
     with attempting("Removing the old proxy", host.address):
         host.client.containers.get(PROXY_NAME).update(restart_policy=PROVEN_POLICY)  # pyright: ignore[reportUnknownMemberType]

@@ -39,7 +39,7 @@ from .hosts import Host, lane_host
 from .people import Configuration
 from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .store import PreviewPaused, RequestStore, automatic_request, lock_lane, reserved_previews, waits_for_room
+from .store import PreviewPaused, RequestStore, automatic_request, last_start, lock_lane, reserved_previews, waits_for_room
 
 _logger = logging.getLogger(__name__)
 type CommentReceipts = dict[tuple[str, int], tuple[str, datetime | None]]
@@ -51,9 +51,14 @@ class PreviewComment:
     source: Publisher
     build: str = ""
     run: int = 0
+    failed_lane: str = ""
 
     def body(self) -> str:
         link = f"[Open the preview](<{self.link}>)"
+        if self.failed_lane:
+            ask = f'send `{{"run": {self.run}}}` to `POST /lanes/{self.failed_lane}/move`'
+            failed = f"**The build of run {self.run} failed here and won't be tried again by itself.**"
+            return f"{link}\n\n{failed} Push a new version, or {ask}."
         if not self.build:
             return f"{link} · Preview unavailable"
         digest = self.build.partition("@")[2]
@@ -66,6 +71,7 @@ class PreviewReading:
     paused: bool = False
     address: str = ""
     has_server: bool = True
+    generation: str = ""
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -380,6 +386,9 @@ def preview_comments(
 
 def preview_comment(env: api.Environment, product: int, source: Publisher, link: str, lane: LaneReading) -> PreviewComment:
     active = preview_part(env, product, lane)
+    start = last_start(env, product, lane.lane)
+    if start.stands == Stands.FAILED and start.build and start.run and (active is None or active.build != start.build):
+        return PreviewComment(link, source, str(start.build), int(start.run), f"{lane.product}/{lane.lane}")
     if active is not None and (build := active.build) and not active.other_image and isinstance(active.generation, str):
         digest = build.removeprefix(f"{source.image}@")
         if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and build == f"{source.image}@{digest}":
@@ -423,8 +432,16 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
         return PreviewReading("")
     reading = inventory.LaneInventory.model_validate_json(snapshot.body)
     if build := snapshot.serving_builds.get(key, ""):
-        return PreviewReading(build, address=serving_address(reading, web_address_of(*key)))
+        address = web_address_of(*key)
+        serves = next((each.sends_to_container for each in reading.web_addresses if each.web_address == address), None)
+        runs = next((own_generation(each) for each in reading.instances if each.container == serves), "")
+        return PreviewReading(build, address=serving_address(reading, address), generation=runs)
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
+
+
+# A copy made with another image than its label says tells nothing about the request that made it.
+def own_generation(part: RunningInstance) -> str:
+    return part.generation if isinstance(part.generation, str) and not part.other_image else ""
 
 
 def serving_address(reading: inventory.LaneInventory, web_address: str) -> str:
@@ -494,6 +511,7 @@ class PreviewEntry(http.Controller):
                 "wake_on_visit": not waking,
                 "working": bool(pending),
                 "needs_room": waits_for_room(pending),
+                "failed": preview.build is not None and last_start(current.env, row.ids[0], lane).stands == Stands.FAILED,
             },
         )
 

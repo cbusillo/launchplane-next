@@ -79,6 +79,8 @@ DOORS_WORD: Final = [
     f"--entrypoints.{ENTRY_POINT}.forwardedheaders.trustedips=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
     f"--entrypoints.{ENTRY_POINT}.forwardedheaders.notappendxforwardedfor=true",
 ]
+# Some web servers read X_Forwarded_For as X-Forwarded-For. No name with an underscore reaches a site.
+OWN_HEADERS: Final = "--global.aliasheadersstrategy=delete"
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK: Final = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY: Final = HelperContainer(
@@ -89,6 +91,7 @@ PROXY: Final = HelperContainer(
         f"--entrypoints.{ENTRY_POINT}.address=:{PRODUCT_HTTPS_PORT}",
         f"--entrypoints.{ENTRY_POINT}.http.tls=true",
         *DOORS_WORD,
+        OWN_HEADERS,
         f"--entrypoints.{LOOPBACK}.address=127.0.0.1:8080",
         f"--entrypoints.{BRIDGE}.address=:{BRIDGE_PORT}",
         f"--entrypoints.{BRIDGE}.observability.accessLogs=false",
