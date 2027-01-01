@@ -40,6 +40,7 @@ class SessionSocket(Websocket):
         self.key = key
         self.name = uuid4().hex
         self.on_its_way: object = None
+        self.told: set[str] = set()
         self.one_at_a_time = Lock()
         self.is_called = False
         self.identity: dict[str, object] = {}
@@ -77,7 +78,7 @@ class SessionSocket(Websocket):
     def hand_over(self) -> None:
         with self.one_at_a_time:
             self.is_called = False
-            message = self.with_line(lambda line: line._next_message(self.name))
+            message = self.with_line(lambda line: line._next_message(self.name, self.told))
             if message and message["command_id"] != self.on_its_way:
                 self.on_its_way = message["command_id"]
                 self.say(message)
@@ -129,6 +130,9 @@ class SessionSocket(Websocket):
             self.say({"type": "event_ack", **self.identity, "event_seq": event.event_seq})
         if event.type == "heartbeat":
             self.on_its_way = None
+        elif event.type in ANSWERS and stored and event.command_id:
+            # A client answers a repeat as it did before, so what it refused would only hold up the next person.
+            self.told.add(event.command_id)
         if event.type in ANSWERS or event.type == "heartbeat":
             self.hand_over()
 

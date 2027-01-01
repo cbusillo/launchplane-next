@@ -12,7 +12,7 @@ from socketserver import UnixStreamServer
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import cast, override
+from typing import Any, cast, override
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 from zipfile import ZipFile
@@ -32,7 +32,7 @@ from launchplane.odoo import LOG_LAYOUT
 from launchplane.record import CarriesASecret, Gate, Reply, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 from launchplane.slowness import Traffic
-from launchplane.worker import Worker
+from launchplane.worker import UNANSWERED, Worker
 
 from .. import backups, boundary, executor, hosts, inventory, moves, operations, self_move
 from .. import requests as request_model
@@ -429,6 +429,20 @@ class TestAnswerBoundary(HttpCase):
         self.assertEqual(reply.status_code, 200)
         self.assertNotIn(WITNESS, reply.text)
         self.assertEqual(reply.json()["error"], SECRET_REMOVED)
+
+    def test_a_request_docker_never_answered_says_so_while_its_server_cannot_be_read(self) -> None:
+        row = self.env["launchplane.request"].create(
+            {
+                "product": "silent",
+                "lane": "testing",
+                "work": "moving",
+                "stands": "failed",
+                "error": f"Stopped: {UNANSWERED} {WITNESS}",
+            }
+        )
+        reader = cast(models.BaseModel, new_test_user(self.env, login="silent-staff", groups="launchplane.group_staff"))
+        shown: Any = row.with_user(reader)
+        self.assertEqual(shown.error, UNANSWERED)
 
     def test_the_native_request_form_shows_a_saved_wait_while_scratch_is_unreachable(self) -> None:
         witness = WITNESS + "-form"

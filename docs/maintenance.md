@@ -107,7 +107,7 @@ If a production or Testing site grows into its room, an unused preview goes to s
 
 Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript.
 
-Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
+Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. When the newest version failed there, the comment says so instead, and how to ask for another try. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
 
 ## Old images
 
@@ -124,7 +124,7 @@ An image stays while any of these is true:
 
 Only images from the repository a product's description names are removed, archived products included. PostgreSQL, Traefik and anything Launchplane doesn't know stay. A cleanup never holds up other work: a move that needs an image takes it back, and waits only if Docker is already removing that same one. If Docker refuses to remove one, the worker's log says so and the next look tries again. The log also says how many went. When a server can't be looked at, it says why, and that server's images stay until a later look. A build that was removed is fetched again when a move asks for it.
 
-Launchplane [isn't connected to its own server](odoo.md#launchplanes-own-testing-and-previews), so nothing removes old images there.
+Launchplane [isn't connected to its own server](odoo.md#launchplanes-own-testing-and-previews), so its own release removes old images there. That is its last step, after the release is recorded as done. The version that serves and the one that served before it stay, and so does any image a container uses. A release that failed removes nothing. If an image can't be removed, the release still counts, and the next one tries again. Read the result with `journalctl -u launchplane-control-move.service`. Never add that server to the infrastructure's `docker-image-gc` timer: it would delete the version before the one that serves.
 
 ## On the page
 

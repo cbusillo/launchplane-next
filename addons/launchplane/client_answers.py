@@ -5,7 +5,7 @@ from odoo.exceptions import UserError
 
 from .client_questions import ClientQuestion
 from .merges import REASON_LIMIT
-from .release_reviews import REVIEW_LIMIT
+from .release_reviews import AFTER_ALL, REVIEW_LIMIT
 from .release_time import ReleaseTime
 from .requests import records
 
@@ -21,6 +21,8 @@ class ClientAnswer(models.TransientModel):
     kind = fields.Char(readonly=True)
     decision = fields.Selection(DECISIONS, required=True, readonly=True)  # pyright: ignore[reportArgumentType]
     means = fields.Text(readonly=True)
+    # Set when the window opens, so a window left open never undoes a no that came later.
+    after_all = fields.Boolean(readonly=True)
     # Never stored: Odoo saves this window before it presses the button, and the reason isn't checked for passwords until then.
     reason = fields.Text(store=False)
 
@@ -39,4 +41,5 @@ class ClientAnswer(models.TransientModel):
         accepts = self.decision == "accept"
         at = cast(ReleaseTime, self)._release_at() if accepts and self.kind == "release" else None  # pyright: ignore[reportPrivateUsage]
         replaces = cast(ReleaseTime, self)._replaces() if accepts and self.kind == "release" else None  # pyright: ignore[reportPrivateUsage]
-        return self._asked()._answer(str(self.decision), "" if accepts else reason, at, replaces)  # pyright: ignore[reportPrivateUsage]
+        decision = AFTER_ALL if accepts and self.after_all else str(self.decision)
+        return self._asked()._answer(decision, "" if accepts else reason, at, replaces)  # pyright: ignore[reportPrivateUsage]

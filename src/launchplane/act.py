@@ -2088,11 +2088,37 @@ class Lanes:
             by,
         ).logins_not_read
 
+    # Names what it deleted. What the server won't delete now goes with the next update that ends.
+    def clear_old_copies(self, product: str, lane: str, generation: str, by: Witness = NOBODY) -> set[str]:
+        gone: set[str] = set()
+
+        def take(action: Action, witness: Witness) -> Event:
+            event = self.take_behind_back_soon(web_address_of(product, lane), action, witness)
+            if isinstance(event, steps.DeleteDataSet):
+                gone.add(event.found.data_set)
+            return event
+
+        try:
+            settle(
+                *self.judging(product, lane, self.description_of(product, generation), Work.MOVE),
+                lambda judged, done, _cancel: updating.old_copy_step(judged, done) or Done(gone),
+                take,
+                by,
+            )
+        except (Stopped, ContainerHostError, ProxyError) as error:
+            by.tell("clear the old copies", str(error))
+        return gone
+
     # Before an ending that is no release is written: the gate confirms none, and no switch of this attempt or an earlier
     # one can rename after it. A host that refuses to run it has given no answer.
     @observing()
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY) -> GateAnswer:
         return self.gate(by).fence(web_address_of(product, lane), generation, attempt)
+
+    # A route that cannot be read may be the back soon page's.
+    def is_closed(self, product: str, lane: str, generation: str) -> bool:
+        route = self.read(ROUTES_ONLY).proxy.route_of(web_address_of(product, lane))
+        return BACK_SOON in route.names or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)
 
     # A cancel of a move, carried to the gate by whoever asks. Why it came too late, or None when it won there.
     def abandon(self, product: str, lane: str, generation: str) -> str | None:

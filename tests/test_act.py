@@ -1,15 +1,17 @@
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from itertools import chain, repeat
 from threading import Event as Signal
+from typing import Any, Final, cast
 from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError
 from requests import Request, Response
 
-from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, Stopped, Waiting
+from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, RefreshWaiting, Stopped, Waiting
 from launchplane.container_host import ContainerHost, Lane
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, NoAnswer
 from launchplane.gate import Answer as GateAnswer
 from launchplane.gate import GateError, Verdict
 from launchplane.instance import (
@@ -28,7 +30,7 @@ from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, Attempt, Event, Kept, Stands
 from launchplane.steps import Command, MaintenanceOutcome, Outcome, Retire, RetireOutcome
 from launchplane.telling import NOBODY, Witness
-from launchplane.worker import Worker, previous_commands
+from launchplane.worker import UNANSWERED, Worker, previous_commands
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -439,6 +441,104 @@ def test_a_lost_docker_result_after_the_switch_is_reconciled_without_a_second_sw
     assert record.end.call_args.args[1] is Stands.DONE
     assert record.end.call_args.kwargs["decided"] is Verdict.COMMITTED
     assert event.action is not None and proxy.loaded_to(WEB_ADDRESS) == event.action.to
+
+
+SILENT: Final = NoAnswer("Removing the earlier helper busy_name on tcp://server failed: Read timed out.")
+TEN_MINUTES: Final = timedelta(minutes=10)
+
+
+def silent_lanes(*, verdict: Verdict = Verdict.NONE, closed: bool = False, left: Exception | None = None) -> Mock:
+    gate = Mock(return_value=Mock(verdict=verdict))
+    clean_up = Mock(side_effect=left, return_value=[])
+    return Mock(move=Mock(side_effect=SILENT), fence=gate, is_closed=Mock(return_value=closed), clean_up=clean_up)
+
+
+def worked(lanes: Mock, *, silent_for: timedelta = TEN_MINUTES, **changed: object) -> Mock:
+    request = WORKING.model_copy(update=changed)
+    worker, record = switch_worker(lanes)
+    record.read.return_value = request
+    worker.silent_since[request.id] = datetime.now(UTC) - silent_for
+    worker.ended_or_left_open(request, 2, worker.witness_of(request, 2, lambda: True, again=True), again=True)
+    return record
+
+
+@pytest.mark.parametrize("left", [None, SILENT])
+def test_a_request_without_an_answer_for_ten_minutes_ends_and_names_what_is_left(left: Exception | None) -> None:
+    lanes = silent_lanes(left=left)
+    record = worked(lanes)
+    record.leave_open.assert_not_called()
+    _, stands, _, error = record.end.call_args.args
+    assert stands is Stands.FAILED and f"{UNANSWERED} {SILENT}" in error
+    assert error.endswith(f"What it made is left: {left}") is (left is not None)
+    lanes.clean_up.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("lanes", "changed"),
+    [
+        pytest.param(silent_lanes(), {"silent_for": timedelta(minutes=9)}, id="not yet ten minutes"),
+        pytest.param(silent_lanes(closed=True), {}, id="the site is on back soon"),
+        pytest.param(silent_lanes(verdict=Verdict.COMMITTED), {}, id="the switch happened"),
+        pytest.param(silent_lanes(left=SILENT), {"lane": "production"}, id="a live site's clean-up is not done"),
+        pytest.param(silent_lanes(verdict=Verdict.ABANDONED), {"lane": "production"}, id="a live site is not put back"),
+    ],
+)
+def test_an_unanswered_request_stays_open_where_ending_it_could_leave_a_site_wrong(lanes: Mock, changed: dict[str, Any]) -> None:
+    record = worked(lanes, **changed)
+    record.end.assert_not_called()
+    record.leave_open.assert_called_once()
+
+
+def test_a_cancelled_request_ends_too_where_no_site_can_be_left_wrong() -> None:
+    record = worked(silent_lanes(verdict=Verdict.ABANDONED))
+    assert record.end.call_args.args[1] is Stands.FAILED
+    assert record.end.call_args.kwargs["decided"] is Verdict.ABANDONED
+    assert "It was cancelled, and what it made may be left." in record.end.call_args.args[3]
+
+
+def test_a_silence_a_check_reports_as_its_own_wait_still_ends_it() -> None:
+    lanes = silent_lanes()
+    waiting = RefreshWaiting(str(SILENT), "Testing operator")
+    waiting.__cause__ = SILENT
+    lanes.refresh.side_effect = waiting
+    assert UNANSWERED in worked(lanes, work=Work.CHECK).end.call_args.args[3]
+
+
+def test_silence_is_counted_over_tries_and_from_the_start_again_after_any_other_end() -> None:
+    worker, _ = switch_worker(Mock())
+    assert not worker.has_gone_unanswered(1, SILENT)
+    worker.silent_since[1] -= TEN_MINUTES
+    assert worker.has_gone_unanswered(1, NoAnswer("Starting another_name on tcp://server failed: Read timed out."))
+    assert not worker.has_gone_unanswered(1, None)
+    assert not worker.has_gone_unanswered(1, SILENT)
+
+
+def test_finished_work_is_not_called_failed_because_only_its_last_look_got_no_answer() -> None:
+    lanes, _ = lanes_serving(BUILD_A, "a")
+    with patch.object(lanes, "fence", side_effect=[SILENT, Mock(verdict=Verdict.NONE)]):
+        record = worked(cast("Mock", lanes), build=BUILD_A.build)
+    record.end.assert_not_called()
+    record.leave_open.assert_called_once()
+
+
+def test_a_live_sites_request_stays_open_while_its_clean_up_reports_something_left() -> None:
+    lanes = silent_lanes()
+    lanes.clean_up.return_value = ["The bot could not be started again."]
+    worked(lanes, lane="production").end.assert_not_called()
+
+
+def test_an_unanswered_request_stays_open_while_the_gate_gives_no_answer() -> None:
+    lanes = silent_lanes()
+    lanes.fence.side_effect = SILENT
+    worked(lanes).end.assert_not_called()
+
+
+def test_a_lane_is_closed_only_behind_the_back_soon_page() -> None:
+    proxy = lane_in_maintenance()
+    assert lanes_on(proxy).is_closed("site", "testing", GENERATION)
+    proxy.written[WEB_ADDRESS] = "web"
+    assert lanes_on(proxy).is_closed("site", "testing", GENERATION), "The proxy still sends visitors to the back soon page."
+    assert not lanes_serving(BUILD_A, "a")[0].is_closed("site", "testing", GENERATION)
 
 
 @pytest.mark.parametrize("persistent", [False, True])
