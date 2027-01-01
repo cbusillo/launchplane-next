@@ -2,11 +2,13 @@ from typing import Any, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.launchplane.client import client_address, is_client
+from odoo.addons.launchplane.people import is_director_client
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
-from odoo.tools import config, format_amount  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import config, email_normalize, format_amount  # pyright: ignore[reportUnknownVariableType]
 
 WEEKS = "launchplane_billing.uom_weeks"
+PRICED = ("discount", "price_unit", "price_total", "product_uom_id", "product_uom_qty")
 BILLING_PAPERS = ("sale.order", "account.move")
 BILLING_ROLES = "sales_team.group_sale_salesman,account.group_account_invoice"
 SENT = [("is_internal", "=", False), ("subtype_id", "!=", False), ("subtype_id.internal", "=", False)]
@@ -22,9 +24,15 @@ def is_billing_file(attachment: models.BaseModel) -> bool:
     return not {file["res_model"], *messages.mapped("model")}.isdisjoint(BILLING_PAPERS)
 
 
+# The Director can open every paper, so a first real email can go to the Director's own contact.
+def reader_address(contact: models.BaseModel) -> str:
+    address = cast(object, email_normalize(contact["email"]))
+    return client_address(contact) or (address if is_director_client(contact) and isinstance(address, str) else "")
+
+
 def require_a_reader(papers: models.BaseModel) -> None:
     for contact in papers["partner_id"]:
-        if not client_address(contact):
+        if not reader_address(contact):
             name = contact["display_name"]
             raise UserError(
                 f"Nobody could open this: {name} can't sign in here. Address it to a site's Client, not to their company."
@@ -50,6 +58,29 @@ class PortalPaper(models.AbstractModel):
         return cast(dict[str, Any], super()._get_access_action(access_uid, **options))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
 
+# A Client signs these words, so a discount names the full price and what is left to pay.
+def price_words(priced: models.BaseModel, each: str, billed: str = "") -> str:
+    lines: Any = priced
+    currency: Any = lines["currency_id"]
+    due: float = sum(lines.mapped("price_total"))
+    counts: set[float] = set(lines.mapped("product_uom_qty")) if billed else {1}
+    if len(counts) > 1:
+        return f"{format_amount(lines.env, due, currency)} in all{billed}"
+    count = counts.pop()
+    left = format_amount(lines.env, due / count, currency)
+    if not any(lines.mapped("discount")):
+        return f"{left}{each}{billed}"
+    full: float = sum(
+        line["tax_ids"].compute_all(line["price_unit"], currency, line["product_uom_qty"])["total_included"] for line in lines
+    )
+    whole = format_amount(lines.env, full / count, currency)
+    if currency.is_zero(due):
+        return f"{whole}{each}, free of charge"
+    shares = set(lines.mapped("discount"))
+    off = f"{shares.pop():g}% off" if len(shares) == 1 else "less discounts"
+    return f"{whole}{each}, {off}: {left}{billed}"
+
+
 # Odoo shows these to everyone it counts as internal, and a Client is one of them.
 class Agreement(models.Model):
     _inherit = "sale.order"
@@ -59,17 +90,16 @@ class Agreement(models.Model):
     launchplane_price = fields.Char(compute="_compute_launchplane_price")
 
     # The total of an agreement for weekly work is one week, which reads as the whole price.
-    @api.depends("currency_id", "order_line.price_total", "order_line.product_uom_id", "order_line.product_uom_qty")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends("currency_id", *(f"order_line.{name}" for name in PRICED))  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_launchplane_price(self) -> None:
         for order in self:
             lines = order["order_line"].filtered_domain([("product_uom_qty", "!=", 0)])
             weekly = lines.filtered_domain([("product_uom_id", "=", self.env.ref(WEEKS).ids[0])])
-            once = sum((lines - weekly).mapped("price_total"))
-            prices = [format_amount(self.env, once, order["currency_id"])] if once or not weekly else []
+            once = lines - weekly
+            prices = [price_words(once, " once" if weekly else "")] if once or not weekly else []
             if weekly:
-                week = sum(line["price_total"] / line["product_uom_qty"] for line in weekly)
-                prices.append(f"{format_amount(self.env, week, order['currency_id'])} a week, billed once a month")
-            order["launchplane_price"] = " once, and ".join(prices)
+                prices.append(price_words(weekly, " a week", ", billed once a month"))
+            order["launchplane_price"] = ", and ".join(prices)
 
     def _find_mail_template(self) -> models.BaseModel:
         if self["state"] == "sale":

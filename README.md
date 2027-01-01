@@ -166,7 +166,7 @@ sudo python3 production/emergency.py GOOD_COMMIT
 
 The list is there after the first `control-move`. Before it changes anything, the tool waits for a new checked PBS backup and snapshot, and refuses without them. Then people see Back soon while it stops the site, puts the build on today's data and checks it. It never puts old data back and runs no Odoo update. A stuck release ends as Failed in Launchplane, and the next release starts with `control-move` as usual. If the command is cut off, run it again. `control-move` waits while it works.
 
-If GitHub can't be reached, the tool uses the suite results and images already on the guest.
+If GitHub can't be reached, the tool uses the suite results and images already on the guest. After a release that worked, those are the version that serves and the one before it.
 
 - **The build can't run on today's data:** Back soon stays up. Another good build may still work. Otherwise Chris decides. Don't restore a backup.
 - **A release may have been cut off while its changes were going into the main data:** no build can mend this. The tool changes nothing and starts the release again so it can finish. Follow it with `journalctl -u launchplane-control-move.service`. If it can't finish, Chris decides.

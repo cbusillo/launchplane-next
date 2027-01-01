@@ -120,7 +120,7 @@ Where the point is, and what the request made, are read from the host each time,
 | Beginning maintenance | The routes file points at the back soon page. That is its first change too. Ending maintenance brings the lane back. | Nothing: nothing was changed. |
 | Ending maintenance | The routes file points at the instance again. | What it started is stopped again, the database server last, as after a failed check. Every part of the lane is then stopped, and the cancel answers for each of them. |
 
-Putting a lane back never deletes data: a data set the request made, and a database server it started, stay, as retiring leaves them. A cancelled first move of a product with data is still `cancelled`, and names the data set in `data_sets_kept`.
+Putting a lane back never deletes data: a data set the request made, and a database server it started, stay, as retiring leaves them. Only the copy an update made is then deleted, on Testing and previews. A cancelled first move of a product with data is still `cancelled`, and names the data set in `data_sets_kept`.
 
 | Status | Body | Meaning |
 | --- | --- | --- |
