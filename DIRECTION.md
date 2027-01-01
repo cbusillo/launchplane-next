@@ -43,9 +43,10 @@ of product (Odoo and plain websites), each through one code path:
    the same chat. Never on a live site. It starts no agent by itself.
 10. **Talk:** carry the Director's conversations with his seats and the
     sessions he starts himself, so he can read and answer them from anywhere.
-    Sessions that agents start never appear. Only the Director's plain answer
-    to a numbered question decides something. It counts at once, signed in to
-    Launchplane or typed in that session's own terminal.
+    Sessions that agents start never appear. Only the Director's own words
+    decide something, signed in to Launchplane or typed in that session's own
+    terminal, and they count at once. A seat may put them in one sentence,
+    which stands beside them and can be retracted.
 
 A product is live when its Client uses production for real business. The
 release review says plainly that accepting sends this exact build to
