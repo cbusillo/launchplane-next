@@ -115,7 +115,9 @@ class BillingEmail(models.Model):
     @api.private
     def resend_name(self) -> str:
         parameters: Any = self.env["ir.config_parameter"].sudo()
-        press = f"{parameters.get_str('database.uuid')}-{self.ids[0]}-{self['round']}"
+        # After going back to a backup, the same number can belong to another email.
+        written = f"{self['create_date']:%Y-%m-%d %H:%M:%S}"
+        press = f"{parameters.get_str('database.uuid')}-{self.ids[0]}-{written}-{self['round']}"
         return sha256(press.encode()).hexdigest()[:32]
 
     @api.private

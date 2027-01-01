@@ -136,6 +136,19 @@ class TestBillingEmails(BillingCase):
             names += [refused["Resend-Idempotency-Key"], sent["Resend-Idempotency-Key"]]
         self.assertEqual(len(set(names)), 6)
 
+    def test_a_number_given_out_again_after_a_backup_is_another_email_to_resend(self) -> None:
+        self._email_button(self.invoice)
+        row = self.invoice.launchplane_email_id.sudo()
+        first = row.resend_name()
+        self.assertEqual(row.resend_name(), first)
+        row.flush_recordset()
+        database: Any = self.env.cr
+        database.execute(
+            "UPDATE launchplane_billing_email SET create_date = create_date - interval '1 hour' WHERE id = %s", [row.id]
+        )
+        row.invalidate_recordset()
+        self.assertNotEqual(row.resend_name(), first)
+
     def test_a_copy_of_a_month_of_billing_passes_the_cleaning_and_its_check(self) -> None:
         agreement = self.papers["first"]["agreement"]
         self._sign_in("first")
