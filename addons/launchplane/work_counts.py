@@ -15,8 +15,8 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import Error as DatabaseError
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from launchplane.control_adopt import ODOO
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import REPOSITORY
 from launchplane.down_alert import EASTERN
 from launchplane.git_host import MERGER_UNAVAILABLE
 from launchplane.git_work import (
@@ -111,7 +111,7 @@ def save_counts(cache: dict[str, CachedWork]) -> None:
 
 def product_repository(product: Product) -> str:
     if product.name == CONTROL_PRODUCT:
-        return ODOO.repository
+        return REPOSITORY
     try:
         source = RequestStore.description(product).publishing_source
     except ProductError:
