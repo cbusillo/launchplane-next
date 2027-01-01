@@ -19,7 +19,7 @@
                 <t t-if="this.showsAll">No questions yet</t>
                 <t t-else="">No open questions<br/><button type="button" class="btn btn-link" t-on-click="() => this.showAll()">Show all</button></t>
             </div>
-            <section t-foreach="this.rows" t-as="row" t-key="row.id" class="lp_chat_question px-2" t-att-class="{ lp_withdrawn: row.withdrawn and !row.answer, 'pe-none': this.rests, 'py-3': !this.isShort(row) }">
+            <section t-foreach="this.rows" t-as="row" t-key="this.state.seat + '-' + row.id" class="lp_chat_question px-2" t-att-class="{ lp_withdrawn: row.withdrawn and !row.answer, 'pe-none': this.rests, 'py-3': !this.isShort(row) }">
                 <t t-if="this.isShort(row)">
                     <button type="button" class="lp_question_short btn btn-link d-flex align-items-baseline gap-2 w-100 px-0 py-2 text-start text-reset text-decoration-none" aria-expanded="false" t-on-click="() => this.open(row)">
                         <i class="oi text-success align-self-center" data-icon="check" aria-hidden="true"/>

@@ -28,7 +28,7 @@ const SHOWN = {
 
 class SeatQuestions {
     constructor(orm, seat) {
-        Object.assign(this, { orm, seat, loads: 0, histories: new Set(), state: proxy({ rows: [] }) });
+        Object.assign(this, { orm, seat, loads: 0, readers: new Set(), histories: new Set(), state: proxy({ rows: [] }) });
     }
 
     get asked() {
@@ -37,6 +37,14 @@ class SeatQuestions {
 
     get waiting() {
         return this.state.rows.filter((row) => row.waiting_on === "you").length;
+    }
+
+    // The list of all seats loads only while somebody reads it. An answer may replace one that another seat's list shows.
+    mayShow(seat) {
+        if (this.seat === EVERY_SEAT) {
+            return this.readers.size > 0;
+        }
+        return !seat || seat === this.seat || this.histories.size > 0 || this.state.rows.some((row) => row.answer);
     }
 
     // An answered question keeps its place until the panel opens again, so no button moves under a finger.
@@ -49,7 +57,9 @@ class SeatQuestions {
         if (load === this.loads) {
             this.state.rows = found.records;
         }
-        await Promise.all([...this.histories].map((history) => history.load()));
+        if (!fresh) {
+            await Promise.all([...this.histories].map((history) => history.load()));
+        }
     }
 
     recordOf(row) {
@@ -112,13 +122,12 @@ registry.category("services").add("launchplane.seat_questions", {
     start(env, { bus_service: bus, orm }) {
         seats.clear();
         const counts = new WaitingCounts(orm.silent);
-        // An answer may replace one that another seat's list shows.
-        const load = (isMeant) => {
-            [...seats.values()].filter(isMeant).forEach((list) => list.load());
+        const load = (seat) => {
+            [...seats.values()].filter((list) => list.mayShow(seat)).forEach((list) => list.load());
             counts.loads && counts.load();
         };
-        bus.subscribe("launchplane.questions", ({ seat }) => load((list) => [seat, EVERY_SEAT].includes(list.seat) || list.histories.size));
-        bus.addEventListener("BUS:RECONNECT", () => load(() => true));
+        bus.subscribe("launchplane.questions", ({ seat }) => load(seat));
+        bus.addEventListener("BUS:RECONNECT", () => load());
         return {
             waitingFrom: (seats) => counts.from(seats),
             of(seat) {
@@ -160,11 +169,12 @@ class QuestionsOfChat extends Component {
         this.markup = markup;
         this.everySeat = EVERY_SEAT;
         this.state = proxy({ seat: this.props.channel.session_seat, history: null, settling: false, opened: {} });
+        this.list.readers.add(this);
         this.list.load({ fresh: true });
-        // What shrinks moves the buttons below it, so they rest for a moment then too.
-        useOnChange(() => [this.showsAll, this.list, this.shortOnes], () => this.settle(), { initialRun: false });
+        useOnChange(() => [this.list, this.places], () => this.settle(), { initialRun: false });
         onWillDestroy(() => {
             clearTimeout(this.timer);
+            this.list.readers.delete(this);
             this.list.histories.delete(this.state.history);
         });
     }
@@ -177,17 +187,19 @@ class QuestionsOfChat extends Component {
         return this.state.seat === EVERY_SEAT;
     }
 
-    // An answered question is done. One line says so, and a press opens it until the answer changes.
+    // An answered question is done. One line says so, and a press opens it until the answer changes. An answer that another
+    // question has replaced no longer counts, so it says by what.
     isShort(row) {
-        return Boolean(row.answer) && !row.reading_id && this.state.opened[row.id] !== (row.current_id?.id || 0);
+        return Boolean(row.answer) && !row.reading_id && !row.replaced_by_id && this.state.opened[row.id] !== (row.current_id?.id || 0);
     }
 
     open(row) {
         this.state.opened[row.id] = row.current_id?.id || 0;
     }
 
-    get shortOnes() {
-        return this.rows.filter((row) => this.isShort(row)).length;
+    // What comes, goes or shrinks moves the buttons below it.
+    get places() {
+        return this.rows.map((row) => `${row.id}${this.isShort(row) ? " short" : ""}`).join();
     }
 
     isAnothers(row) {
@@ -201,7 +213,9 @@ class QuestionsOfChat extends Component {
     async showSeats(seat) {
         const showsAll = Boolean(this.state.history);
         this.list.histories.delete(this.state.history);
+        this.list.readers.delete(this);
         Object.assign(this.state, { seat, history: null });
+        this.list.readers.add(this);
         await Promise.all([this.list.load({ fresh: true }), showsAll && this.showAll()]);
     }
 
@@ -243,7 +257,9 @@ class QuestionsOfChat extends Component {
         try {
             await history.load();
         } catch (error) {
-            this.showOpen();
+            if (this.state.history === history) {
+                this.showOpen();
+            }
             throw error;
         }
     }

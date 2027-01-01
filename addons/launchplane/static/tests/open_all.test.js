@@ -1,4 +1,4 @@
-import { expect, test } from "@odoo/hoot";
+import { animationFrame, expect, test } from "@odoo/hoot";
 import { click, contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
 import { getService, MockServer, onRpc, serverState } from "@web/../tests/web_test_helpers";
 import "@launchplane/seat_chat/questions";
@@ -169,14 +169,89 @@ test("the way into the chat of another seat's question opens that seat's chat at
     await contains(".o-mail-Message:contains(About Q1)");
 });
 
+function tells(seat) {
+    const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
+    MockServer.env["bus.bus"]._sendone(director, "launchplane.questions", { seat });
+}
+
 test.tags("desktop");
-test("the list of all seats hears when any seat's question changes", async () => {
+test("all seats hear when any question changes, and no press lands on another one when a new one comes on top", async () => {
     const questions = [row(1), row(2, { create_uid: WEBSITES })];
     await openQuestions(questions);
     await click(ALL_SEATS);
     await contains("button:contains(Open 2)");
+    await contains(".lp_chat_question.pe-none", { count: 0 });
     questions.push(row(3, { create_uid: WEBSITES }));
-    const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
-    MockServer.env["bus.bus"]._sendone(director, "launchplane.questions", { seat: WEBSITES.id });
+    tells(WEBSITES.id);
     await contains("button:contains(Open 3)");
+    await contains(".lp_chat_question.pe-none", { count: 3 });
+    await contains(".lp_chat_question.pe-none", { count: 0 });
+});
+
+test.tags("desktop");
+test("the list of all seats loads only while it is shown, and a seat's own hears when another one replaces its answer", async () => {
+    const questions = [row(1), row(2)];
+    await openQuestions(questions);
+    await contains(".lp_chat_question", { count: 2 });
+    onRpc("launchplane.question", "web_search_read", ({ kwargs: { domain } }) => {
+        expect.step(domain.some(([field]) => field === "create_uid") ? "this seat" : "all seats");
+    });
+    await click(ALL_SEATS);
+    await expect.waitForSteps(["all seats"]);
+    await click("button:text(This seat)");
+    await expect.waitForSteps(["this seat"]);
+    questions[0] = row(1, ANSWERED);
+    tells(WORKSHOP.id);
+    await expect.waitForSteps(["this seat"]);
+    await contains(SHORT, { count: 1 });
+    questions[0] = row(1, { ...ANSWERED, older_note: "<div>Green stands now.</div>", replaced_by_id: { id: 8 } });
+    tells(WEBSITES.id);
+    await expect.waitForSteps(["this seat"]);
+    await contains(".lp_chat_question:contains(Green stands now.)");
+    await contains(SHORT, { count: 0 });
+});
+
+test.tags("desktop");
+test("an answer being changed in one list isn't open in the other", async () => {
+    await openQuestions([row(1, ANSWERED)]);
+    await click(ALL);
+    await click(SHORT);
+    await click("button:contains(Change answer)");
+    await contains("button:contains(Keep it)");
+    await click(ALL_SEATS);
+    await contains("button:contains(Change answer)");
+    await contains("button:contains(Keep it)", { count: 0 });
+});
+
+test.tags("desktop");
+test("a load of All that fails leads back to Open, unless another list is shown by then", async () => {
+    await openQuestions([row(1), row(2, ANSWERED)]);
+    await contains(".lp_chat_question", { count: 1 });
+    let fails = Promise.withResolvers();
+    onRpc("launchplane.question", "web_search_read", async ({ kwargs: { domain } }) => {
+        const waits = fails?.promise;
+        if (waits && !domain.some(([field, operator]) => field === "id" && operator === "in")) {
+            fails = undefined;
+            await waits;
+            throw new Error("Too late");
+        }
+    });
+    expect.errors(2);
+    const first = fails;
+    await click(ALL);
+    await contains(`${ALL}[aria-pressed='true']`);
+    await click(ALL_SEATS);
+    await contains(".lp_chat_question", { count: 2 });
+    first.resolve();
+    await expect.waitForErrors([/Too late/]);
+    await animationFrame();
+    expect(`${ALL}[aria-pressed='true']`).toHaveCount(1);
+    await click("button:contains(Open 1)");
+    await contains(".lp_chat_question", { count: 1 });
+    fails = Promise.withResolvers();
+    fails.resolve();
+    await click(ALL);
+    await expect.waitForErrors([/Too late/]);
+    await animationFrame();
+    expect(`${ALL}[aria-pressed='false']`).toHaveCount(1);
 });
