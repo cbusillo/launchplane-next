@@ -1,5 +1,8 @@
+import json
 import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -9,6 +12,9 @@ from odoo import fields, models
 from odoo.exceptions import AccessError
 from odoo.tests import TransactionCase
 
+import launchplane.host_backup as host_backup
+import launchplane.outside_watch as outside_watch
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome
 
 from .. import home, site_uptime
@@ -160,6 +166,27 @@ class TestSiteUptime(TransactionCase):
             self._check(days * 86400, Outcome.HEALTHY)
             self._check(days * 86400 + 30, Outcome.HEALTHY)
             self.assertEqual(self._week(days * 86400 + 30)[1]["label"], f"100% up in the last 7 days{said}")
+
+    def test_launchplanes_own_week_comes_from_outside_and_a_missing_or_broken_history_is_no_line(self) -> None:
+        self.env["launchplane.product"].search([("name", "=", CONTROL_PRODUCT)]).write({"name": "another"})
+        self.site.write({"name": CONTROL_PRODUCT, "production_use": LIVE})
+        began = int(self.start.timestamp())
+        seen = [[began, "up"], [began + 86400, "updating"], [began + 90000, "up"], [began + 129600, "down"], [began + 130200, "up"]]
+        watched = f"Watched since {eastern(self.start, show_date=True).partition(' at ')[0]}"
+        with TemporaryDirectory() as folder, patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)):
+            file = Path(folder) / outside_watch.HISTORY
+            for age, late in ((179, False), (181, True)):
+                file.write_text(json.dumps({"looked": began + 172800 - age, "seen": seen}))
+                every, week = self._week(172800)
+                self.assertEqual((week["old"], "Last checked" in week["label"]), (late, late))
+                self.assertIn(f"{every} up in the last 7 days. {watched}", week["label"])
+                self.assertRegex(every, r"^99\.\d+%$", "Ten minutes down count, and the hour of an update doesn't.")
+                self.assertGreater(max(map(float, re.findall(r",([\d.]+)", week["line"]))), 13)
+            ahead, behind = {"looked": began + 999999, "seen": seen}, {"looked": began, "seen": seen}
+            for content in ("", "[]", "{}", json.dumps(ahead), json.dumps(behind), " " * (outside_watch.LARGEST + 1), None):
+                file.write_text(content) if content is not None else file.unlink()
+                self.assertEqual(self._week(172800)[1]["line"], "")
+            self.assertFalse(self.site.site_uptime, "Nothing of it is kept, so no alarm or count can see it.")
 
     def test_an_administrator_reads_the_history_and_nobody_changes_it(self) -> None:
         self._check(0, Outcome.HEALTHY)

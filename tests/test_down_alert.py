@@ -16,16 +16,20 @@ from launchplane.down_alert import (
     CHECKS_HEADER,
     CHECKS_STOPPED,
     CONTROL_PRODUCT_PAGE,
+    HISTORY_KEPT,
+    MOST_CHANGES,
     RELEASE_GRACE,
     STOPPED_NOTICE,
     Door,
     Outcome,
     Watch,
+    keep_history,
     post_notice,
     production_notice,
     read_door,
     watch_once,
 )
+from launchplane.outside_watch import LARGEST, OutsideWatch, utc
 
 ADDRESS = "https://example.com"
 WEBHOOK = "https://discord.com/api/webhooks/123/test-token"
@@ -103,6 +107,60 @@ def test_a_stuck_update_is_told_after_ten_minutes_even_if_looks_were_missed(tmp_
     stuck = [Door.FAILED if number in (3, 9) else Door.RELEASE for number in range(ten_minutes)]
     assert looks(tmp_path / "state.json", stuck) == []
     assert looks(tmp_path / "other.json", [*stuck, Door.RELEASE]) == [Outcome.DOWN]
+
+
+def test_the_history_says_what_visitors_got_and_launchplane_reads_it(tmp_path: Path) -> None:
+    state, file = tmp_path / "state.json", tmp_path / "history.json"
+    looks(state, [Door.ANSWERING, Door.RELEASE, Door.FAILED, Door.CHECKS_STOPPED, Door.NEEDS_PERSON, Door.ANSWERING, Door.FAILED])
+    words = ["up", "updating", "down", "up", "down", "up", "down"]
+    written = {"looked": 1180, "seen": [[1000 + 30 * number, word] for number, word in enumerate(words)]}
+    assert json.loads(file.read_text()) == written
+    # The watcher stopped right after that change, and came back much later.
+    keep_history(file, "down", 9000)
+    watch = OutsideWatch.model_validate_json(file.read_bytes())
+    assert watch.seen[-3:] == ((1180, "down"), (1180, "unknown"), (9000, "down"))
+    spans = [(up, (end - start).seconds) for up, start, end in watch.spans(utc(1100)) if end > start]
+    assert spans == [(True, 20), (False, 30), (True, 30)]
+
+
+def test_the_history_keeps_eight_days_and_stays_small_when_everything_flaps(tmp_path: Path) -> None:
+    file = tmp_path / "history.json"
+    start, looked = 1_800_000_000, 1_800_000_000 + HISTORY_KEPT + 60
+    file.write_text(json.dumps({"looked": looked, "seen": [[start, "down"], [start + 30, "up"], [start + 120, "updating"]]}))
+    keep_history(file, "up", looked + 30)
+    assert [word for _, word in json.loads(file.read_text())["seen"]] == ["up", "updating", "up"]
+    flapping = [(looked + number, ("updating", "unknown")[number % 2]) for number in range(3 * MOST_CHANGES)]
+    file.write_text(json.dumps({"looked": flapping[-1][0], "seen": flapping}))
+    keep_history(file, "down", flapping[-1][0] + 30)
+    assert file.stat().st_size <= LARGEST
+    assert len(OutsideWatch.model_validate_json(file.read_bytes()).seen) == MOST_CHANGES
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        '{"looked": "x", "seen": []}',
+        '{"looked": 1, "seen": {"a": 1}}',
+        '{"looked": 1, "seen": [1]}',
+        None,
+    ],
+)
+def test_a_broken_history_never_stops_the_alert(tmp_path: Path, content: str | None) -> None:
+    file = tmp_path / "history.json"
+    # A folder in its place can be neither read nor replaced, as on a disk that refuses.
+    file.mkdir() if content is None else file.write_text(content)
+    assert looks(tmp_path / "state.json", [Door.FAILED, Door.FAILED, Door.ANSWERING]) == [Outcome.DOWN, Outcome.HEALTHY]
+    assert content is None or [word for _, word in json.loads(file.read_text())["seen"]] == ["down", "up"]
+
+
+def test_a_full_disk_for_the_history_never_stops_the_alert(tmp_path: Path) -> None:
+    (tmp_path / "history.tmp").symlink_to("/dev/full" if Path("/dev/full").exists() else tmp_path / "gone" / "history.tmp")
+    assert looks(tmp_path / "state.json", [Door.FAILED, Door.FAILED]) == [Outcome.DOWN]
 
 
 def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) -> None:

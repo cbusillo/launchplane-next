@@ -15,6 +15,7 @@ import requests
 from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, sync_playwright
 
 from launchplane.host_backup import BackupStatus
+from launchplane.outside_watch import HISTORY, OutsideWatch
 
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
@@ -320,6 +321,11 @@ def compose_files(directory: Path, lane: str, project: str) -> Path:
         max_age_seconds=172800,
     )
     (directory / "private" / "host-backups" / "control.json").write_text(backup.model_dump_json())
+    # Launchplane has been watched from outside for five days, and was away for a while two days ago.
+    looked, away = int(now.timestamp()) + 120, int((now - timedelta(days=2)).timestamp())
+    seen = ((int((now - timedelta(days=5)).timestamp()), "up"), (away, "down"), (away + 1200, "up"))
+    watch = OutsideWatch(looked=looked, seen=seen)
+    (directory / "private" / "host-backups" / HISTORY).write_text(watch.model_dump_json())
     override = directory / "compose.json"
     override.write_text(
         json.dumps(
