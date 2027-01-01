@@ -1,13 +1,13 @@
 import logging
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from smtplib import SMTPRecipientsRefused, SMTPResponseException
 from threading import Event
 from typing import Any, Final, cast
-from uuid import uuid4
 
 from odoo import api, fields, models
-from odoo.addons.launchplane.client import client_address, is_client
+from odoo.addons.launchplane.client import is_client
 from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
 from odoo.exceptions import UserError
 from odoo.orm.registry import Registry
@@ -15,7 +15,7 @@ from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.instance import is_test_copy
 
-from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, require_a_reader
+from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, reader_address, require_a_reader
 
 BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
 EMAIL: Final = "launchplane.billing.email"
@@ -27,10 +27,6 @@ BETWEEN_TRIES: Final = timedelta(minutes=1)
 # Resend knows a repeated email by its key for 24 hours.
 KNOWN_FOR: Final = timedelta(hours=23)
 _logger = logging.getLogger(__name__)
-
-
-def new_key(_emails: models.BaseModel) -> str:
-    return str(uuid4())
 
 
 def right_now() -> datetime:
@@ -66,7 +62,7 @@ class BillingEmail(models.Model):
         readonly=True,
     )
     problem = fields.Char(readonly=True)
-    key = fields.Char(required=True, readonly=True, default=new_key, groups=fields.NO_ACCESS)
+    round = fields.Integer(readonly=True)
     tries = fields.Integer(readonly=True)
     started_at = fields.Datetime(readonly=True)
     next_try_at = fields.Datetime(readonly=True)
@@ -111,9 +107,16 @@ class BillingEmail(models.Model):
                 "problem": False,
                 "tries": 0,
                 "next_try_at": False,
-                "key": row["key"] if row["started_at"] else str(uuid4()),
+                "round": row["round"] + (0 if row["started_at"] else 1),
             }
         )
+
+    # Resend drops a second email with the same name. It's worked out, so no copy of this data holds a key.
+    @api.private
+    def resend_name(self) -> str:
+        parameters: Any = self.env["ir.config_parameter"].sudo()
+        press = f"{parameters.get_str('database.uuid')}-{self.ids[0]}-{self['round']}"
+        return sha256(press.encode()).hexdigest()[:32]
 
     @api.private
     def is_known(self) -> bool:
@@ -153,7 +156,7 @@ class PaperWithEmails(models.AbstractModel):
 
     def _email_to_client(self, message: models.BaseModel) -> None:
         contact = self["partner_id"]
-        address = client_address(contact)
+        address = reader_address(contact)
         if not address:
             raise UserError(f"This can't be sent: {contact['display_name']} can't sign in here.")
         if (message["partner_ids"] or contact) != contact or message["outgoing_email_to"]:
@@ -306,7 +309,7 @@ def send_one(registry: Registry, number: int, key: str) -> None:
             return
         paper = row._paper()
         problem = "" if key else "Launchplane has no key for sending billing emails."
-        if client_address(paper["partner_id"]) != row["address"] or paper["state"] not in ("sent", "sale", "posted"):
+        if reader_address(paper["partner_id"]) != row["address"] or paper["state"] not in ("sent", "sale", "posted"):
             problem = "The Client can't open this paper now. Check it, then send it again."
         if problem:
             row.stop(problem, may_be_out)
@@ -315,8 +318,8 @@ def send_one(registry: Registry, number: int, key: str) -> None:
     with registry.cursor() as cursor:
         row = email_in(cursor, number)
         files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
-        headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row['key']}"}
-        once = {"message_id": f"<{row['key']}@launchplane>", "headers": headers}
+        headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row.resend_name()}"}
+        once = {"message_id": f"<{row.resend_name()}@launchplane>", "headers": headers}
         try:
             hand_to_resend(row.env, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
         except Exception as error:  # noqa: BLE001
