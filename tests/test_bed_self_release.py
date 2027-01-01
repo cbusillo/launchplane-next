@@ -347,7 +347,7 @@ def give_rules(words: str, more: str = "", *, revision: str = "") -> bool:
 
 
 def rules() -> str:
-    said = on_control(f"curl -s -o /dev/null -D - --max-time 10 --cacert {FIXTURE}/ca.pem {SITE}/")
+    said = on_control(f"curl -s -o /dev/null -D - --max-time 10 --cacert {FIXTURE}/ca.pem {SITE}/ || true")
     return next((line.partition(": ")[2] for line in said.splitlines() if line.lower().startswith("x-rules: ")), "")
 
 
