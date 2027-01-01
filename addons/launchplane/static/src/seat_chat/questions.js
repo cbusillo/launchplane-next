@@ -7,7 +7,8 @@ import { DiscussApp } from "@mail/core/public_web/discuss_app/discuss_app_model"
 import { DiscussContent } from "@mail/core/public_web/discuss_content";
 import { ActionPanel } from "@mail/discuss/core/common/action_panel";
 import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
-import { Component, markup, onMounted, onWillDestroy, proxy, t, useOnChange, useProps } from "@odoo/owl";
+import { Component, markRaw, markup, onMounted, onWillDestroy, proxy, t, useOnChange, useProps } from "@odoo/owl";
+import { deserializeDateTime } from "@web/core/l10n/dates";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
@@ -15,15 +16,17 @@ import { patch } from "@web/core/utils/patch";
 
 const ACTION = "launchplane-questions";
 const CHAT_AND_QUESTIONS_WIDTH = 780;
+const ALL_AT_ONCE = 20;
+const REST_AFTER_A_SWITCH = 600;
 const LINK = { fields: {} };
 const SHOWN = {
     subject: {}, reason: {}, to_do: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
-    older_note: {}, current_id: LINK, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
+    older_note: {}, current_id: { fields: { confirmed_at: {} } }, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
 };
 
 class SeatQuestions {
     constructor(orm, seat) {
-        Object.assign(this, { orm, seat, loads: 0, state: proxy({ rows: [] }) });
+        Object.assign(this, { orm, seat, loads: 0, histories: new Set(), state: proxy({ rows: [] }) });
     }
 
     get waiting() {
@@ -39,10 +42,35 @@ class SeatQuestions {
         if (load === this.loads) {
             this.state.rows = found.records;
         }
+        await Promise.all([...this.histories].map((history) => history.load()));
     }
 
     recordOf(row) {
         return { resModel: "launchplane.question", resId: row.id, data: row, model: this, load: () => this.load() };
+    }
+}
+
+// Every question of a seat, for one open list. A question asked meanwhile would push the buttons down under a finger, so it
+// shows only when All opens again.
+class History {
+    constructor(list) {
+        Object.assign(this, { list, loads: 0, limit: ALL_AT_ONCE, state: proxy({ rows: null, hasMore: false }) });
+    }
+
+    async load() {
+        const load = ++this.loads;
+        const domain = [["create_uid", "=", this.list.seat], ...(this.upTo ? [["id", "<=", this.upTo]] : [])];
+        const options = { specification: SHOWN, order: "id desc", limit: this.limit };
+        const found = await this.list.orm.webSearchRead("launchplane.question", domain, options);
+        if (load === this.loads) {
+            this.upTo ||= found.records[0]?.id;
+            Object.assign(this.state, { rows: found.records, hasMore: found.length > found.records.length });
+        }
+    }
+
+    more() {
+        this.limit += ALL_AT_ONCE;
+        return this.load();
     }
 }
 
@@ -77,11 +105,13 @@ registry.category("services").add("launchplane.seat_questions", {
     start(env, { bus_service: bus, orm }) {
         seats.clear();
         const counts = new WaitingCounts(orm.silent);
-        bus.subscribe("launchplane.questions", ({ seat }) => {
-            seats.get(seat)?.load();
+        // An answer may replace one that another seat's list shows.
+        const load = (isMeant) => {
+            [...seats.values()].filter(isMeant).forEach((list) => list.load());
             counts.loads && counts.load();
-        });
-        bus.addEventListener("BUS:RECONNECT", () => counts.loads && counts.load());
+        };
+        bus.subscribe("launchplane.questions", ({ seat }) => load((list) => list.seat === seat || list.histories.size));
+        bus.addEventListener("BUS:RECONNECT", () => load(() => true));
         return {
             waitingFrom: (seats) => counts.from(seats),
             of(seat) {
@@ -113,7 +143,67 @@ class QuestionsPanel extends Component {
         this.props = useProps({ channel: t.object(), close: t.function().optional() });
         this.list = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
         this.markup = markup;
+        this.state = proxy({ history: null, settling: false });
         this.list.load({ fresh: true });
+        useOnChange(() => [this.showsAll], () => this.settle(), { initialRun: false });
+        onWillDestroy(() => {
+            clearTimeout(this.timer);
+            this.list.histories.delete(this.state.history);
+        });
+    }
+
+    // Until its rows are here, All still shows the open ones.
+    get showsAll() {
+        return Boolean(this.state.history?.state.rows);
+    }
+
+    get rows() {
+        return this.showsAll ? this.state.history.state.rows : this.list.state.rows;
+    }
+
+    get hasMore() {
+        return this.showsAll && this.state.history.state.hasMore;
+    }
+
+    get rests() {
+        return this.state.settling || (this.state.history && !this.showsAll);
+    }
+
+    get openText() {
+        return this.list.waiting ? _t("Open %s", this.list.waiting) : _t("Open");
+    }
+
+    // Another question's buttons may now stand where a finger is on its way to.
+    settle() {
+        clearTimeout(this.timer);
+        this.state.settling = true;
+        this.timer = setTimeout(() => (this.state.settling = false), REST_AFTER_A_SWITCH);
+    }
+
+    async showAll() {
+        if (this.state.history) {
+            return;
+        }
+        const history = markRaw(new History(this.list));
+        this.state.history = history;
+        this.list.histories.add(history);
+        try {
+            await history.load();
+        } catch (error) {
+            this.showOpen();
+            throw error;
+        }
+    }
+
+    showOpen() {
+        this.list.histories.delete(this.state.history);
+        this.state.history = null;
+        return this.list.load({ fresh: true });
+    }
+
+    answeredOn(row) {
+        const at = !row.reading_id && row.current_id?.confirmed_at;
+        return at ? deserializeDateTime(at).toLocaleString({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
     }
 }
 
