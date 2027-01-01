@@ -8,16 +8,15 @@ from launchplane.down_alert import eastern_time
 from launchplane.record import Stands
 
 from .people import who_acts
-from .requests import MoveRequest, as_request, waits_for_other_backup
+from .requests import MoveRequest, waits_for_other_backup
 
 LONG_AT_WORK: Final = timedelta(minutes=30)
 # Tries follow each other within seconds. A longer gap is a planned hour, a person or a restart.
 LONGEST_GAP: Final = timedelta(minutes=1)
-LONGEST_STEP: Final = 200
+# The session takes this as if its owner had typed it, so it holds no build, step or error: others can put words in those.
 STILL_AT_WORK: Final = """\
-This is Launchplane, not the Director. {work} has been at work since {since}. Most work takes less than 10 minutes.
-Its last finished step: {step}
-Read /requests/{number} to see where it stands. Nothing was stopped.
+This is Launchplane, not the Director. Request {number}, {work} {lane} of {product}, has been at work since {since}.
+Most work takes less than 10 minutes. Nothing was stopped. Look at where it stands.
 What you write here goes to the Director, so say here only what you found."""
 
 
@@ -46,14 +45,7 @@ class SlowWork(models.Model):
             command = f"slow-{row.id}"
             since = None if command in told else at_work_since(row, now)
             if since is not None and now - since >= LONG_AT_WORK:
-                return command, row._say_still_at_work(since, now)
+                started = eastern_time(since.replace(tzinfo=UTC), now.replace(tzinfo=UTC))
+                named = {"work": row["work"], "lane": row["lane"], "product": row["product"]}
+                return command, STILL_AT_WORK.format(number=row.id, since=started, **named)
         return None
-
-    def _say_still_at_work(self, since: datetime, now: datetime) -> str:
-        steps = [event["did"] for event in self["attempt_ids"]["event_ids"].sorted("id") if event["did"]]
-        return STILL_AT_WORK.format(
-            work=as_request(self).attempted(),
-            since=eastern_time(since.replace(tzinfo=UTC), now.replace(tzinfo=UTC)),
-            step=" ".join(steps[-1].split())[:LONGEST_STEP] if steps else "none yet",
-            number=self.id,
-        )
