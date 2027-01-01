@@ -150,7 +150,7 @@ OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
     ("GET", "/agent-session/connect"),
-    *(("GET", f"/lanes{rest}") for rest in ("", "/sample", "/sample/changes/12", "/sample/requests/345")),
+    *(("GET", f"/lanes{rest}") for rest in ("", "/sample", "/3d-shop", "/sample/changes/12", "/sample/requests/345")),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),

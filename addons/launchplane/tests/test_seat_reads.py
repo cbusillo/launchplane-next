@@ -8,7 +8,8 @@ from odoo import models
 from odoo.tests import HttpCase
 
 from launchplane.act import Work
-from launchplane.record import COMMAND_HISTORY_PREFIX, Stands
+from launchplane.product import ProductError
+from launchplane.record import Stands
 from launchplane.secret_boundary import JsonValue
 
 from .. import boundary, inventory, requests, seat_reads
@@ -16,7 +17,7 @@ from ..home import PublicCheck
 from ..preview_idle import PreviewReading
 from ..reports import LIVE
 from ..requests import MoveRequest, records
-from ..seat_reads import ABOUT_SETTINGS, NOT_CHECKED, NOTHING_HERE, UNKNOWN
+from ..seat_reads import LEFT_OUT, NOT_SEEN, UNKNOWN
 from .test_assistant_waits import AssistantCase
 from .test_home import TestHome
 from .test_seats import api_key
@@ -109,52 +110,61 @@ class TestSeatReads(AssistantCase):
         live = next(lane for lane in body["lanes"] if lane["lane"] == "production")
         self.assertEqual((live["state"], body["live_site_runs_here"]), ("Healthy", False))
 
-    def test_a_text_about_settings_is_left_out_whatever_the_setting_is_called(self) -> None:
-        plain = "The page did not open."
+    def test_a_failure_says_which_step_it_was_and_never_what_the_site_wrote(self) -> None:
+        log = "The new version failed its checks.\nIts last log lines:\nPat Example, 12 Main Street"
+        row = self._request(saved_error=log, saved_answer={"outcome": "check failed", "error": log})
+        early = self._request("testing", saved_error=log)
+        with patch.object(boundary, "mask_history", unfiltered):
+            told = [self._read(f"/bikes/requests/{each.id}") for each in (row, early)]
+            shown = [*told, self._read("/bikes"), self._change(PreviewReading(""))]
+        self.assertEqual(told[0]["failed"], "check failed")
+        self.assertNotEqual(told[1]["failed"], told[0]["failed"])
+        for body in shown:
+            self.assertNotIn("Pat Example", str(body))
+            self.assertIn(f"/{row.id}", str(shown[0]["page"]))
+
+    def test_a_wait_is_told_unless_it_is_about_settings_has_more_than_one_line_or_was_not_checked(self) -> None:
+        plain = "Waiting for room on the server."
         cases = {
-            "Testing setting us changed. Check its test value.": ABOUT_SETTINGS,
-            "Credential file billing-old could not be read.": ABOUT_SETTINGS,
-            "The value of SHOP_MODE is missing.": ABOUT_SETTINGS,
-            f"{plain}{COMMAND_HISTORY_PREFIX}one ran with us.": plain,
+            plain: True,
+            "Testing setting us changed.": False,
+            "Credential file old could not be read.": False,
+            "It said:\nus": False,
         }
-        for error, shown in cases.items():
-            row = self._request(saved_error=error)
-            with self.subTest(error=error), patch.object(boundary, "mask_history", unfiltered):
-                self.assertEqual(self._read(f"/bikes/requests/{row.id}")["error"], shown)
+        row = self._request(stands=Stands.WORKING, waiting_for="Control administrator")
+        path = f"/bikes/requests/{row.id}"
+        for said, is_told in cases.items():
+            row["saved_error"] = said
+            with self.subTest(said=said):
+                with patch.object(boundary, "mask_history", unfiltered):
+                    self.assertEqual(self._read(path)["waits_for"] == said, is_told)
+                unchecked = self._read(path)
+                self.assertNotIn(said, str(unchecked))
+                self.assertEqual((unchecked["waits_for"], unchecked["next"]), (LEFT_OUT, "An agent"))
 
-    def test_no_read_passes_on_a_text_that_was_not_checked_for_secrets(self) -> None:
-        private = "the-hidden-part"
-        row = self._request("testing", stands=Stands.WORKING, saved_error=private, needs_operator=True, waiting_for="Director")
-        failed = self._request(saved_error=private)
-        product = self._read("/bikes")
-        self.assertIn(row.id, [lane["request"]["request"] for lane in product["lanes"] if lane["request"]])
-        change, request = self._change(PreviewReading("")), self._read(f"/bikes/requests/{failed.id}")
-        self.assertEqual((change["request"]["error"], request["error"]), (NOT_CHECKED, NOT_CHECKED))
-        for body in (product, change, request):
-            self.assertNotIn(private, str(body))
+    def test_only_a_preview_that_answers_is_called_running(self) -> None:
+        def says(reading: PreviewReading) -> str:
+            return self._change(reading)["preview"]
 
-    def test_a_preview_is_called_missing_only_when_launchplane_knows_it(self) -> None:
-        unread, silent = PreviewReading(None), PreviewReading("")
-        self.assertEqual(self._change(unread)["preview"], UNKNOWN)
-        never_asked = self._change(silent)
-        self.assertEqual((never_asked["preview"], never_asked["request"]), ("None", None))
-        cases = {Stands.FAILED: "None", Stands.CANCELLED: "None", Stands.DONE: UNKNOWN}
-        for stands, preview in cases.items():
-            with self.subTest(stands=stands):
-                row = self._request(stands=stands)
+        silent, serving = PreviewReading(""), PreviewReading("image@sha256:1")
+        for stands in (None, Stands.FAILED, Stands.CANCELLED, Stands.DONE, Stands.WAITING):
+            with self.subTest(last_request=stands):
+                row = self._request(stands=stands) if stands else None
                 told = self._change(silent)
-                self.assertEqual((told["preview"], told["request"]["request"]), (preview, row.id))
-                self.assertEqual(self._change(unread)["preview"], UNKNOWN)
+                self.assertEqual(told["request"] and told["request"]["request"], row and row.id)
+                self.assertTrue(told["why"] and told["next"] and told["solve"])
+                states = says(PreviewReading(None)), says(silent), says(serving)
+                self.assertEqual(states, (UNKNOWN, NOT_SEEN, "Running"))
 
-    def test_an_older_version_that_still_runs_is_not_taken_for_the_newest(self) -> None:
+    def test_a_running_preview_says_when_its_newest_version_failed(self) -> None:
         self._request(stands=Stands.DONE)
         running = PreviewReading("image@sha256:1", address="pr-12.bikes.example")
         told = self._change(running)
-        self.assertEqual((told["preview"], told["version"]["run"], told["address"]), ("Running", "7", "pr-12.bikes.example"))
+        self.assertEqual((told["version"]["run"], told["address"], told["why"]), ("7", "pr-12.bikes.example", ""))
         self._request(run="8", build="image@sha256:2")
         behind = self._change(running)
-        self.assertNotEqual(behind["preview"], told["preview"])
         self.assertEqual((behind["version"]["run"], behind["request"]["run"]), ("7", "8"))
+        self.assertTrue(behind["why"])
 
     def test_a_wait_on_a_person_is_not_called_something_launchplane_does_by_itself(self) -> None:
         self._request(stands=Stands.WAITING)
@@ -164,7 +174,14 @@ class TestSeatReads(AssistantCase):
         self.assertEqual((by_itself["next"], needs_someone["next"]), ("Launchplane", "An agent"))
         self.assertNotEqual(by_itself["solve"], needs_someone["solve"])
 
-    def test_a_lane_nobody_set_up_is_not_called_unknown(self) -> None:
-        records(self.env, type(self.testing)).search([("product_id", "=", self.boats.id)]).unlink()
-        states = {lane["lane"]: lane["state"] for lane in self._read("/boats", self.boats_seat)["lanes"]}
-        self.assertEqual(states["testing"], NOTHING_HERE)
+    def test_a_lane_without_evidence_is_unknown_and_not_empty_or_fine(self) -> None:
+        self.boats.write({"production_use": LIVE, "public_address": "https://boats.example"})
+        body = self._read("/boats", self.boats_seat)
+        self.assertEqual({lane["state"] for lane in body["lanes"]}, {UNKNOWN})
+        self.assertEqual({str(lane["version"]) for lane in body["lanes"]}, {UNKNOWN})
+
+    def test_a_broken_description_of_another_product_is_said_and_not_hidden(self) -> None:
+        with patch.object(seat_reads, "home_rows", side_effect=ProductError("private words")):
+            status, body = self._get("/bikes")
+        self.assertEqual(status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertNotIn("private words", str(body))

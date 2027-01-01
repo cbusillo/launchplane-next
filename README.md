@@ -569,11 +569,11 @@ seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/c
 ```
 
 - **All of the seat's products:** `GET /lanes` lists each with `waits_for_agent`, true when one of its requests waits for an agent. It asks no server, so a site that is down doesn't show here.
-- **A product:** each lane with its `state` as Home shows it, `why`, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run. That run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its health is then only what its public address says.
-- **A change:** `preview` is `Running`, `An older version runs`, `Asleep`, `None` or `Unknown`. `why` gives the reason in the words of the site's page where it has some, `next` says whose move it is, and `solve` what would help. Launchplane doesn't look at GitHub for this, so it can't say whether the pull request's build passed.
-- **A request:** `stands`, what it `waits_for`, who is `next`, and the `error` when it failed.
+- **A product:** each lane with its `state` as Home shows it, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run, and that run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its state is then only what its public address says.
+- **A change:** `preview` is `Running`, `Asleep`, `Not seen running` or `Unknown`. `why` says what the last request for it did, in the words of the site's page where it has some. `next` says whose move it is, and `solve` what would help. Launchplane doesn't look at GitHub for this, so it can't say whether the pull request's build passed.
+- **A request:** `stands`, what it `waits_for`, who is `next`, and at which step it `failed`. `page` is its page in Launchplane.
 
-`read_at` is when Launchplane answered. What it could not read says `Unknown`, and `unread_servers` counts the servers that didn't answer. A request's text goes through the same check for secrets as on the page. A text that couldn't be checked, or that is about settings, keys, services or jobs, is left out, and the answer says which.
+`read_at` is when Launchplane answered. What it could not read says `Unknown`, and `unread_servers` counts the servers that didn't answer. Why a request failed can hold lines from the site's own log, so the text stays on its page. So does a wait that is about settings or keys, or that couldn't be checked for secrets. A release that only waits for the Client's answer doesn't show here.
 
 ### Look a person up
 
