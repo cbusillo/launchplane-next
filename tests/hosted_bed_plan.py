@@ -54,13 +54,15 @@ def hosted_groups(groups: dict[str, list[str]], on_studio: set[str]) -> dict[str
     hosted = {job: [case for case in everything if case.startswith(module)] for job, module in SCENARIOS.items()}
     for shard, (count, prefixes) in SHARDS.items():
         shared: list[str] = []
+        alone: list[list[str]] = []
         for name, cases in groups.items():
             own = [case for case in cases if case.startswith(prefixes) and case not in on_studio]
-            module, _, isolated = name.removeprefix("tests/test_bed_").partition(".py::")
-            if not isolated:
+            if "::" not in name:
                 shared += own
             elif own == cases:
-                hosted[f"{shard}-{module}-{isolated}"] = own
+                alone.append(own)
+        # GitHub cuts a long job name short, and the release suite finds each job by its whole name.
+        hosted |= {f"{shard}-alone-{number}": cases for number, cases in enumerate(alone, start=1)}
         for number in range(count):
             hosted[f"{shard}-{number + 1}"] = shared[len(shared) * number // count : len(shared) * (number + 1) // count]
     # A job without a case of its own would run every case.
