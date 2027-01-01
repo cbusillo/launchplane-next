@@ -266,7 +266,8 @@ def test_a_release_replaces_only_an_old_database_server_and_only_after_its_merge
     def ended_with(number: int, stands: str) -> None:
         ended = request_ended(number, seconds=600)
         assert ended["stands"] == stands, ended
-        assert database_of(site) == database
+        running = on_scratch(f"docker ps --filter name=^/{site.name}-production-database- --format '{{{{.Names}}}}'").split()
+        assert running == [database]
         assert in_database(database, "SELECT word FROM carried") == "before"
 
     old = make_old_server(on_scratch, database)
