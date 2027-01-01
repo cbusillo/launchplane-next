@@ -126,6 +126,34 @@ class TestSessionLine(SessionLineCase):
         self.assertEqual(self._shown(), [("seat", "Typed in the terminal:\nTyped <b>here</b>\ntwice"), ("seat", "All done.")])
         self.assertIsNone(self._next())
 
+    def test_nothing_else_that_starts_a_turn_gets_the_directors_name(self) -> None:
+        self._hears("user_message", message="Half-hourly check: look at the queue.")
+        self._hears("user_message", message="<new-kind>Something</new-kind>", typed_by="harness")
+        self._hears("user_message", message='<cross-session-message from="x">Hi</cross-session-message>', typed_by="peer")
+        self.assertEqual({who for who, _text in self._shown()}, {"seat"})
+        self._hears("session_end")
+        with patch.object(session_line, "is_test_copy", return_value=True):
+            self._begins("first", session_kind="spawned")
+        self._hears("user_message", message="An agent's trial says it's a person.", typed_by="human")
+        self.assertEqual({who for who, _text in self._shown()}, {"seat"})
+
+    def test_a_typed_line_does_not_tick_a_message_that_still_waits(self) -> None:
+        self._writes("Still on its way")
+        self._hears("user_message", message="Typed meanwhile", typed_by="human")
+        self.assertEqual(self._ticked(), "")
+
+    def test_what_stands_above_a_typed_line_is_read_and_the_answer_below_it_is_not(self) -> None:
+        member: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
+        reader: Any = self.env["discuss.channel.member"].with_user(self.director).search(member)
+        self._hears("turn_complete", assistant_message="First answer.")
+        self.assertEqual(reader.message_unread_counter, 1)
+        self._hears("user_message", message="Thanks", typed_by="human")
+        reader.invalidate_recordset()
+        self.assertEqual(reader.message_unread_counter, 0)
+        self._hears("turn_complete", assistant_message="Second answer.")
+        reader.invalidate_recordset()
+        self.assertEqual(reader.message_unread_counter, 1)
+
     def test_only_the_director_signed_in_can_write_to_a_session(self) -> None:
         for user, authorization in ((self.seat, None), (self.director, "Bearer key")):
             with (
@@ -352,6 +380,26 @@ class TestTypedAnswers(SessionLineCase):
         self.assertEqual(self._answers_to(paint), [None])
         self.assertNotIn("cross-session", " ".join(text for _, text in self._shown()))
 
+    def test_a_line_a_person_typed_stands_under_the_directors_name_and_wakes_nobody(self) -> None:
+        paint = self._asks("Paint it?")
+        self._hears("turn_complete", assistant_message="Shall I?")
+        self._hears("user_message", message=f"Q{paint} yes", typed_by="human")
+        name, words = self.director["name"], f"Q{paint} yes"
+        self.assertEqual([who for who, _text in self._shown()], ["seat", name, "seat"])
+        self.assertEqual(self._shown()[1][1], words)
+        self.assertIn(f"Settled in the terminal: Q{paint}, Yes.", self._shown()[2][1])
+        self.assertIsNone(self._next())
+        self.assertEqual((self._answers_to(paint), self._ticked()), (["Yes"], words))
+
+    def test_a_line_the_client_says_nobody_typed_answers_nothing_and_leaves_the_question_asked(self) -> None:
+        paint = self._asks("Paint it?")
+        self._hears("turn_complete", assistant_message=f"Q{paint}: Shall I paint it?")
+        for prompt in (f"Q{paint} yes", "yes"):
+            self._hears("user_message", message=prompt, typed_by="unknown")
+        self.assertEqual(self._answers_to(paint), [None])
+        self._hears("user_message", message="yes", typed_by="human")
+        self.assertEqual(self._answers_to(paint), ["Yes"])
+
     def test_nothing_typed_in_an_agents_own_trial_settles_anything(self) -> None:
         paint = self._asks("Paint it?")
         self._hears("session_end")
@@ -502,6 +550,18 @@ class TestTypedAnswers(SessionLineCase):
         told = str(self._next())
         self.assertEqual(len(told), session_line.LONGEST_REPLY)
         self.assertTrue(told.endswith("The rest is on the question."))
+
+    def test_the_seats_session_hears_that_an_answer_was_retracted(self) -> None:
+        paint = self._asks("Paint it?")
+        question = records(self.env, Question).with_user(self.director).browse(paint)
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.action_choose(0)
+            self.assertEqual(self._next(), f"Q{paint}: Yes")
+            self._answers()
+            question.with_context({"current_id": question["current_id"].id}).action_retract()  # pyright: ignore[reportUnknownMemberType]
+        told = f"Q{paint}: I take back “Yes”. Don't act on it. If you already have, tell me what you did."
+        self.assertEqual(self._next(), told)
+        self.assertEqual(self._answers_to(paint), [None])
 
     def test_a_pressed_answer_counts_even_when_the_session_cannot_be_told(self) -> None:
         def presses(name: str) -> None:

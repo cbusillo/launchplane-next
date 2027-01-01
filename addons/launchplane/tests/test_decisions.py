@@ -687,6 +687,107 @@ class TestDecisions(TransactionCase):
         self.assertEqual(talk.xpath("//a/@href"), ["https://seats.example.test"])
         self.assertEqual(talk.xpath("//code/text()"), ["that"])
 
+    def test_a_retracted_answer_leaves_the_question_waiting_and_the_record_whole(self) -> None:
+        self._device()
+        self._press(self.question, "action_choose", 0)
+        self._press(self.question, "action_choose", 1, changing=True)
+        self._press(self.question, "action_retract")
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self.assertEqual((self._on_the_clock(), self._in_force()), (self.question.ids, set()))
+        kept = self.question.sudo()["decision_ids"]
+        self.assertEqual(set(kept.mapped("state")), {"retracted"})
+        self.assertIn("Retracted: Keep both", str(self.question.with_user(self.director)["conversation"]))
+        self._press(self.question, "action_choose", 0)
+        self.assertEqual((self._waiting_on(self.question), self.question["answer"]), ("answered", "Use the short name"))
+
+    def test_words_written_before_an_answer_do_not_hand_the_question_back_when_it_is_retracted(self) -> None:
+        self._write(self.question, "Either is fine, I think.")
+        self._press(self.question, "action_choose", 0)
+        self._press(self.question, "action_retract")
+        self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_retracting_brings_back_the_decision_that_answer_replaced(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        newer = self._newer(older)
+        self._press_seen(newer, "action_choose", 0)
+        with TestCase.assertRaisesRegex(self, UserError, "Change it there"):
+            self._press_seen(self.question, "action_retract")
+        self._press_seen(newer, "action_retract")
+        self.assertEqual(self._in_force(), {older.id})
+        self.assertEqual((self._waiting_on(newer), self._waiting_on(self.question)), ("you", "answered"))
+
+    def test_a_newer_question_stands_by_itself_once_the_answer_it_would_replace_is_retracted(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self._waiting_on(newer)), ("you", "you"))
+        self.assertIn("You retracted", str(newer.with_user(self.director)["older_note"]))
+        self._press_seen(newer, "action_choose", 1)
+        self.assertEqual(self._in_force(), set())
+        self._press_seen(newer, "action_choose", 0, changing=True)
+        self.assertEqual(self._in_force(), {newer["current_id"].id})
+        self._press_seen(self.question, "action_choose", 1)
+        self.assertEqual(self._in_force(), {newer["current_id"].id, self.question["current_id"].id})
+
+    def _reads(self, question: decisions.Question, reading: str, entry: str, **values: object) -> None:
+        turn, _known = self._capture("As you think.", entry=entry)
+        self.decisions.create([{"question_id": question.ids[0], "reading": reading, "turn_id": turn.id, **values}])
+
+    def test_retracting_asks_with_the_choices_again_not_with_an_earlier_reading(self) -> None:
+        for entry in ("first", "second"):
+            self._reads(self.question, f"The {entry} one.", entry)
+        self._press(self.question, "action_confirm_reading")
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self.question["reading_id"].ids), ("you", []))
+        self._reads(self.question, "The third one.", "third")
+        self._press(self.question, "action_confirm_reading")
+        self.assertEqual((self._waiting_on(self.question), self.question["answer"]), ("answered", "The third one."))
+
+    def test_after_a_retraction_a_question_is_about_the_decision_that_stands_again(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        first = self.question["current_id"]
+        middle = self._newer(first)
+        self._press_seen(middle, "action_choose", 0)
+        last = self._newer(middle["current_id"], subject="And now?")
+        self._press_seen(middle, "action_retract")
+        self.env.invalidate_all()
+        self.assertEqual(last["older_id"], first)
+        self._press_seen(last, "action_choose", 0)
+        self.assertEqual(self._in_force(), {last["current_id"].id})
+
+    def test_a_withdrawn_question_goes_back_to_withdrawn(self) -> None:
+        self.question.withdraw("It settled itself.")
+        for entry in ("first", "second"):
+            self._reads(self.question, f"The {entry} one.", entry)
+        self._press(self.question, "action_confirm_reading")
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self.question["reading_id"].ids), ("withdrawn", []))
+
+    def test_two_answers_that_stand_side_by_side_do_not_claim_to_replace_each_other(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._press(self.question, "action_retract")
+        self._press_seen(newer, "action_choose", 0)
+        self._press_seen(self.question, "action_choose", 1)
+        self.env.invalidate_all()
+        self.assertIn("In force:", str(newer.with_user(self.director)["older_note"]))
+
+    def test_a_reading_that_keeps_the_older_answer_counts_for_nothing_once_that_is_retracted(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._reads(newer, "Keep it.", "keeps", replaces=False)
+        self._press(self.question, "action_retract")
+        self._press_seen(newer, "action_confirm_reading")
+        self.assertEqual(self._in_force(), set())
+
+    def test_only_the_director_retracts_and_only_an_answer_that_is_there(self) -> None:
+        with TestCase.assertRaisesRegex(self, UserError, "This changed"):
+            self._press(self.question, "action_retract")
+        self._press(self.question, "action_choose", 0)
+        with self._session(self.agent.ids[0]), TestCase.assertRaises(self, AccessError):
+            self.question.action_retract()
+
     def test_a_question_that_is_not_saved_yet_can_be_shown(self) -> None:
         draft = self.questions.with_user(self.director).new(self._question_values())
         shown = [draft[name] for name in ("number", "source", "waiting_on", "conversation", "brief", "older_note")]
