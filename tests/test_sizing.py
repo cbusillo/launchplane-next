@@ -11,7 +11,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.docker_sizing import ConfiguredLimit, UsageSample, observed_limit
 from launchplane.instance import LaneBuild
 from launchplane.product import Product
-from launchplane.sizing import MIB, ODOO_BASE_MIB, Limit, OdooSize, Size
+from launchplane.sizing import DATABASE_OPEN_FILES, MIB, ODOO_BASE_MIB, POSTGRES, Limit, OdooSize, Size
 from launchplane.steps import Outcome
 from launchplane.storage import Storage
 from launchplane.telling import Witness
@@ -76,6 +76,19 @@ def test_web_and_new_database_ask_docker_for_their_own_share() -> None:
         assert call.kwargs["nano_cpus"] == limit.nano_cpus
         assert call.kwargs["mem_limit"] == call.kwargs["memswap_limit"] == limit.memory
     assert db.args[1] == database.postgres()
+
+
+@pytest.mark.parametrize("limit", [None, Limit(1000, 2048 * MIB)])
+def test_a_database_with_or_without_a_size_has_room_for_its_open_files(limit: Limit | None) -> None:
+    docker = RecordingDocker()
+    with patch.object(docker.containers, "create", wraps=docker.containers.create) as made:
+        ContainerHost(docker.as_client(), "sizing-test").create_database(
+            "shop", "testing", "data", "net", "volume", "postgres", limit=limit
+        )
+    (_, command), options = made.call_args
+    [files] = options["ulimits"]
+    assert (files.name, files.soft, files.hard) == ("nofile", DATABASE_OPEN_FILES, DATABASE_OPEN_FILES)
+    assert command[: len(POSTGRES)] == list(POSTGRES)
 
 
 def test_docker_configuration_is_not_proof_of_the_kernel_limits() -> None:
