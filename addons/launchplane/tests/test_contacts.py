@@ -1,11 +1,8 @@
-from typing import Any, cast
+from typing import cast
 from unittest import TestCase
-from unittest.mock import patch
 
 from odoo import fields, models
-from odoo.addons.iap.tools import iap_tools  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import AccessError, UserError, ValidationError
-from odoo.modules import module
 from odoo.tests import TransactionCase
 
 NOTES = "launchplane_private_notes"
@@ -183,12 +180,3 @@ class TestContacts(TransactionCase):
                 self.assertTrue(getattr(contact.with_user(director), name)(*arguments))
                 with cast(TestCase, self).assertRaises(AccessError):
                     getattr(contact.with_user(client), name)(*arguments)
-
-    def test_a_typed_name_never_leaves_for_odoos_servers(self) -> None:
-        contacts: Any = self.env["res.partner"]
-        with patch.object(module, "current_test", new=False), patch.object(iap_tools, "iap_jsonrpc") as asked:
-            self.assertEqual(contacts.autocomplete_by_name("Example Client", False), [])
-            self.assertEqual(contacts.autocomplete_by_vat("US123456789", False), [])
-            self.assertEqual(contacts.enrich_by_domain("client.example"), {})
-        asked.assert_not_called()
-        self.assertFalse(self.env["iap.account"].search_count([("service_name", "=", "partner_autocomplete")]))

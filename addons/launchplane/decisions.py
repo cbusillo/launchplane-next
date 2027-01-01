@@ -494,40 +494,21 @@ class Question(models.Model):
         questions._ring()  # pyright: ignore[reportPrivateUsage]
         return questions
 
-    # Odoo's own queue sends it once the question is saved, so a device that doesn't answer never holds up the seat.
     def _ring(self) -> None:
         now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
         asked: Any = self.sudo()
-        director: Any = self.env["res.users"].sudo().browse(production_id(self.env, "admin"))
-        if not self or not director.partner_id or asked.search_count([("rang_at", ">", now - ONE_RING_WITHIN)], limit=1):
+        if not self or asked.search_count([("rang_at", ">", now - ONE_RING_WITHIN)], limit=1):
             return
-        devices: Any = self.env["mail.push.device"].sudo().search([("partner_id", "=", director.partner_id.id)], order="id")
+        devices: Any = self.env["mail.push.device"]
+        devices = devices.the_directors()
         if not devices:
             return
         # Of questions filed at the same moment, one writes this row. The others start again and see that it rings.
         self.env.cr.execute("UPDATE mail_push_device SET write_date = write_date WHERE id = %s", (devices.ids[0],))  # pyright: ignore[reportUnknownMemberType]
         first = asked[0]
         first.rang_at = now
-        clock: Any = director.with_user(director)
-        # noinspection PyProtectedMember
-        waiting = sum(group["total_count"] for group in clock._get_activity_groups())
         asker = "Launchplane" if first.create_uid.id == api.SUPERUSER_ID else first.create_uid.name
-        # noinspection PyProtectedMember
-        payload = first._web_push_truncate_payload(
-            {
-                "title": self.env._("%s asks", asker),  # pyright: ignore[reportUnknownMemberType]
-                "options": {
-                    "body": first.subject,
-                    "icon": "/launchplane/app/icon-192.png",
-                    "silent": True,
-                    "data": {"model": "launchplane.question", "res_id": first.id, "waiting": waiting},
-                },
-            }
-        )
-        pushes = [{"mail_push_device_id": device, "payload": json.dumps(payload)} for device in devices.ids]
-        self.env["mail.push"].sudo().create(pushes)
-        sender: Any = self.env.ref("mail.ir_cron_web_push_notification").sudo()
-        sender._trigger()
+        devices.ring(self.env._("%s asks", asker), first.subject, first)  # pyright: ignore[reportUnknownMemberType]
 
     # Every question that waits for the Director is an activity of his, so Odoo's clock counts it on every page.
     @api.model
