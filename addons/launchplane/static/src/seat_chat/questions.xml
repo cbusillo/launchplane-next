@@ -16,11 +16,6 @@
             </section>
         </ActionPanel>
     </t>
-    <t t-name="launchplane.QuestionsBar">
-        <button t-if="this.list.waiting" type="button" class="lp_chat_questions_bar btn btn-primary rounded-0 d-flex align-items-center justify-content-between flex-shrink-0 w-100 px-3" t-on-click="() => this.props.open()">
-            <span t-out="this.label"/><i class="oi" data-icon="chevron_right" aria-hidden="true"/>
-        </button>
-    </t>
     <t t-inherit="mail.Discuss" t-inherit-mode="extension">
         <xpath expr="//ResizablePanel" position="attributes">
             <attribute name="t-if" add="this.store.discuss.showsChatList" separator=" and "/>
@@ -30,9 +25,6 @@
         <xpath expr="//Thread/../.." position="attributes">
             <attribute name="t-if">!hasActivePanel or (!this.ui.isSmall and this.store.discuss.fitsQuestions)</attribute>
         </xpath>
-        <xpath expr="//Thread/.." position="before">
-            <QuestionsBar t-if="!this.store.discuss.fitsQuestions" channel="this.thread.channel" open="() => this.openQuestions()"/>
-        </xpath>
         <xpath expr="//div[hasclass('o-mail-DiscussContent-panelContainer')]" position="attributes">
             <attribute name="t-att-class">{ 'w-100': this.ui.isSmall or !this.store.discuss.fitsQuestions, 'lp_chat_covered': !this.store.discuss.fitsQuestions }</attribute>
         </xpath>
@@ -40,11 +32,6 @@
     <t t-inherit="mail.ActionPanel.content" t-inherit-mode="extension">
         <xpath expr="//button" position="attributes">
             <attribute name="t-if">this.props.close and (this.env.inChatWindow or this.env.hasPreviousActionPanel?.() or (this.env.inDiscussApp and !this.store.discuss.fitsQuestions))</attribute>
-        </xpath>
-    </t>
-    <t t-inherit="mail.ChatWindow" t-inherit-mode="extension">
-        <xpath expr="//Thread" position="before">
-            <QuestionsBar t-if="this.channel.session_seat" channel="this.channel" open="() => this.openQuestions()"/>
         </xpath>
     </t>
 </templates>

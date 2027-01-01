@@ -32,6 +32,7 @@ LONGEST_REPLY = 16_000
 NOTHING = Markup("")
 # More stands under the Director's name than he wrote, such as Launchplane's wording of a press. Only these are his words.
 TYPED = Markup('<span class="lp_typed" style="white-space: pre-wrap">%s</span>')
+FINISHED = '<div class="lp_formatted'
 WRITTEN = Markup('<div class="lp_written">%s</div>')
 LEFT_OUT = "[Not copied: this looked like it had a secret in it.]"
 UNCHECKED = "[Not copied: this couldn't be checked for secrets. It is in the terminal.]"
@@ -219,13 +220,21 @@ class SessionLine(models.Model):
         if event.type == "user_message":
             self._copy_what_was_typed(event)
         elif event.type == "turn_complete" and event.assistant_message:
-            self._show_body(formatted(without_secrets(event.assistant_message)))
+            self._show_finished(event.assistant_message)
         elif event.type != "turn_complete" and event.message:
             self._show(without_secrets(event.message))
         if event.type == "notice":
             self["just_asked_id"] = False
         elif event.type == "turn_complete":
             self._note_what_it_asks(event.assistant_message or "")
+
+    def _show_a_prompt(self, event: Event, text: str) -> None:
+        # noinspection PyProtectedMember
+        body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
+        self._show(text, before=body, is_new=False)
+
+    def _show_finished(self, answer: str) -> None:
+        self._show_body(formatted(without_secrets(answer)))
 
     # The client reports a message from another session as typed too.
     def _copy_what_was_typed(self, event: Event) -> None:
@@ -240,9 +249,7 @@ class SessionLine(models.Model):
                 self._show_body(told, is_new=False)
             self["just_asked_id"] = False
         else:
-            # noinspection PyProtectedMember
-            body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
-            self._show(without_secrets(text), before=body, is_new=False)
+            self._show_a_prompt(event, without_secrets(text))
 
     # Notices, scheduled prompts and messages from other sessions start a turn like a typed line does. Only what the harness
     # recorded as a person's gets his name and can answer. Everything else, a kind nobody knows yet included, stays the seat's.
@@ -340,7 +347,7 @@ class SessionLine(models.Model):
         return self.env["mail.message"]
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
-        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id), ("message_type", "=", "comment")]
+        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id)]
         return [*chat, ("author_id", "=", author["partner_id"].id)]
 
     def _keep_line_as_a_turn(self, line: models.BaseModel) -> Turn:
@@ -356,9 +363,11 @@ class SessionLine(models.Model):
         # Notices and receipts stand under the seat's name too. Only a finished answer is what it said.
         before: Any = [
             *self._in_the_chat(self["seat_id"]),
+            # In the terminal he saw everything, in the chat only what isn't folded away.
+            *([] if was_typed else [("message_type", "=", "comment")]),
             ("id", "<", line.ids[0]),
             ("date", ">", self["create_date"]),
-            ("body", "=like", '<div class="lp_formatted"%'),
+            ("body", "=like", f"{FINISHED}%"),
         ]
         answered = self.env["mail.message"].sudo().search(before, order="id desc", limit=1)
         said = {
@@ -411,9 +420,9 @@ class SessionLine(models.Model):
     def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
         self._show_body(before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after, is_new=is_new)
 
-    def _show_body(self, body: Markup, *, is_new: bool = True) -> None:
+    def _show_body(self, body: Markup, *, is_new: bool = True, kind: str = "comment") -> None:
         # noinspection PyProtectedMember
-        self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
+        self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new, kind=kind)
 
     # What was lost may be the Director's, so their next plain choice may answer something else.
     def _say_it_was_not_copied(self, event: Event) -> bool:
@@ -551,15 +560,13 @@ class SessionChat(models.Model):
             parent._notify_thread_by_web_push(message, recipients_data, **kwargs)
 
     # Odoo marks a chat as read for whoever posts, so neither of the two posts these lines.
-    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool) -> None:
+    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool, kind: str = "comment") -> None:
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
         # noinspection PyProtectedMember
         director = [("channel_id", "=", self.id), ("partner_id", "=", self._line()._director()["partner_id"].id)]  # pyright: ignore[reportPrivateUsage]
         reader: Any = self.env["discuss.channel.member"].sudo().search(cast(Any, director))
         has_read_all = reader["seen_message_id"].id == self.sudo()["message_ids"][:1].id
-        message = parent.message_post(
-            body=body, author_id=seat["partner_id"].id, message_type="comment", subtype_xmlid="mail.mt_comment"
-        )
+        message = parent.message_post(body=body, author_id=seat["partner_id"].id, message_type=kind, subtype_xmlid="mail.mt_comment")
         if has_read_all and not is_new:
             reader._mark_as_read(message.id)
 
