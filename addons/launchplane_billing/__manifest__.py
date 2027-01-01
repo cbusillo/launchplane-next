@@ -14,5 +14,6 @@
         "data/weeks.xml",
         "views/agreement.xml",
         "views/emails.xml",
+        "views/weeks.xml",
     ],
 }

@@ -27,8 +27,10 @@ from launchplane.proxy import CheckFailed
 from launchplane.steps import MoveResult, Outcome, OverlayStep
 from launchplane.storage import DATA
 from launchplane.telling import Witness
+from launchplane.worker import Worker
 from tests.odoo_product import BUILD_A, BUILD_B, TK
 from tests.pretend_host import EARLIER, GENERATION, PretendHost, PretendProxy, lanes_on
+from tests.test_act import WORKING
 from tests.test_updating import (
     CONTROL_PRODUCT,
     ControlRelease,
@@ -234,6 +236,37 @@ def ask_a_slow_docker(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, numb
 @pytest.mark.parametrize("start", [product_release, control_release])
 def test_a_release_leaves_a_working_site_whichever_storage_check_docker_answers_too_late(start: Start, call: str) -> None:
     sweep(start, partial(ask_a_slow_docker, call=call), worker=True, may_return=True)
+
+
+# The worker of a product's release, with everything but the move itself asked of the same pretend host.
+def worked_by(proxy: PretendProxy, go: Callable[[int], MoveResult]) -> Mock:
+    lanes, record = Mock(wraps=lanes_on(proxy, TK)), Mock()
+    asked = WORKING.model_copy(update={"product": BUILD_B.product, "lane": "production", "build": BUILD_B.build})
+    record.read.return_value, record.cancel_asked.return_value = asked, False
+
+    def move(_target: LaneBuild, _generation: str, attempt: int, _by: Witness) -> MoveResult:
+        return go(attempt)
+
+    lanes.move.side_effect = move
+    worker = Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset())))
+    worker.ended_or_left_open(asked, 1, worker.witness_of(asked, 1, lambda: True, again=False), again=False)
+    return record
+
+
+@pytest.mark.parametrize("operation", ["seal", "merge"])
+def test_one_unknown_error_behind_back_soon_does_not_leave_the_site_closed(monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    proxy, address, _, go = product_release(monkeypatch, worker=True)
+    take, left = proxy.host.overlay_step, [KeyError("unheard of")]
+
+    def overlay_step(step: OverlayStep) -> None:
+        if step.operation == operation and left:
+            raise left.pop()
+        take(step)
+
+    monkeypatch.setattr(proxy.host, "overlay_step", overlay_step)
+    worked_by(proxy, go).end.assert_called_once()
+    assert not left
+    assert proxy.loaded_to(address) in proxy.host.instances
 
 
 def test_a_control_release_stopped_after_its_database_opened_goes_on_when_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
