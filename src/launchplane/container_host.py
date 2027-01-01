@@ -21,7 +21,7 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
-from docker.types import EndpointConfig
+from docker.types import EndpointConfig, Ulimit
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
 from requests.adapters import HTTPAdapter
@@ -155,7 +155,7 @@ from launchplane.odoo import FOUND_EMPTY, JOBS_COMMAND, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
-from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
+from launchplane.sizing import DATABASE_OPEN_FILES, MIB, MILLICPU, POSTGRES, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import (
     DATA,
@@ -271,6 +271,7 @@ class RunOptions:
     restart: RestartPolicy = STAYS_STOPPED_WHEN_STOPPED
     user: str | None = None
     limit: Limit | None = None
+    open_files: int | None = None
     entrypoint: list[str] | None = None
     private_volume: str | None = None
     scoped_mounts: tuple[Mount, ...] = ()
@@ -315,7 +316,9 @@ def database_options(
         container=f"{product}-{lane}-database-{data_set}",
         labels=data_set_labels(product, lane, data_set) | marks,
         networks={network: list(dict.fromkeys([DATABASE_ADDRESS, address or DATABASE_ADDRESS]))},
+        command=list(POSTGRES),
         volumes={volume: DATA_PATH},
+        open_files=DATABASE_OPEN_FILES,
     )
 
 
@@ -940,6 +943,7 @@ class ContainerHost:
             nano_cpus=limit.nano_cpus if limit else None,
             mem_limit=limit.memory if limit else None,
             memswap_limit=limit.memory if limit else None,
+            ulimits=[Ulimit(name="nofile", soft=files, hard=files)] if (files := options.open_files) else None,
         )
 
     def run_part(

@@ -232,6 +232,8 @@ See [the inventory response](what-is-running.md#the-answer) for how the API pres
 
 A web part, a background service and a database server are each made with the restart policy `unless-stopped`: see [what stays stopped](maintenance.md#what-stays-stopped).
 
+A database server may hold 8,192 files open, and each of its processes 4,096. A server made before this rule keeps its old limits until a release or a data refresh makes a new one on a copy. No site is restarted for it.
+
 ## Known and not fixed
 
 - **With a lane's route removed by hand**, no instance is the one the lane serves from. A background service is then shown as belonging to an instance that receives no visitors, and the judgement does not say whether it is of the right build or has stayed up.
