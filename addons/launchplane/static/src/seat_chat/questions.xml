@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <templates xml:space="preserve">
     <t t-name="launchplane.QuestionsPanel">
+        <QuestionsOfChat t-key="this.props.channel.id" channel="this.props.channel" close="this.props.close"/>
+    </t>
+    <t t-name="launchplane.QuestionsOfChat">
         <ActionPanel close="this.props.close" title.translate="Questions" icon="'help'" minWidth="280" initialWidth="420">
             <div class="btn-group px-2 pt-1" role="group" aria-label="Which questions">
                 <button type="button" class="btn btn-sm" t-att-class="this.state.history ? 'btn-secondary' : 'btn-primary'" t-att-aria-pressed="this.state.history ? 'false' : 'true'" t-out="this.openText" t-on-click="() => this.showOpen()"/>

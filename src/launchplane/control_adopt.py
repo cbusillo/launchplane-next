@@ -13,7 +13,7 @@ from launchplane.act import run_update
 from launchplane.adoption import backing_path, environment, read_container
 from launchplane.container_host import ContainerHost
 from launchplane.control_entry import control_guest
-from launchplane.control_release import CONTROL_ACTOR, PRODUCT
+from launchplane.control_release import CONTROL_ACTOR, PRODUCT, REPOSITORY
 from launchplane.control_roles import BACKGROUND_ROLES, ControlRoles, control_background_name
 from launchplane.data_set import variable_value
 from launchplane.docker_answers import GENERATION_LABEL, LANE_LABEL, PRODUCT_LABEL, ContainerHostRefused
@@ -49,7 +49,7 @@ LEGACY_DATABASE: Final = "launchplane_odoo"
 
 
 ODOO: Final = Odoo(
-    repository="cbusillo/launchplane-next",
+    repository=REPOSITORY,
     workflow=".github/workflows/ci.yml",
     image="ghcr.io/cbusillo/launchplane-next",
     addons_path=["/opt/project/addons", "/opt/extra_addons", "/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"],

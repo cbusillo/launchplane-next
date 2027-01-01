@@ -139,8 +139,8 @@ class ChatAnswerBox extends AnswerBox {
     }
 }
 
-class QuestionsPanel extends Component {
-    static template = "launchplane.QuestionsPanel";
+class QuestionsOfChat extends Component {
+    static template = "launchplane.QuestionsOfChat";
     static components = { ActionPanel, ChatAnswerBox };
 
     setup() {
@@ -225,6 +225,13 @@ class QuestionsPanel extends Component {
         const at = !row.reading_id && row.current_id?.confirmed_at;
         return at ? deserializeDateTime(at).toLocaleString({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
     }
+}
+
+// Odoo keeps one panel open from chat to chat, and each chat has its own list.
+class QuestionsPanel extends Component {
+    static template = "launchplane.QuestionsPanel";
+    static components = { QuestionsOfChat };
+    props = useProps({ channel: t.object(), close: t.function().optional() });
 }
 
 registerThreadAction(ACTION, {

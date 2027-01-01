@@ -6,10 +6,13 @@ from typing import Any, cast
 from odoo import api, fields, models
 from odoo.http import request
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome
+from launchplane.outside_watch import read_watch
 
 from .controllers import current
 from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck, copied_at
+from .recovery import eastern
 from .reports import LIVE, Product
 from .requests import records
 
@@ -71,21 +74,36 @@ def percent(spans: Spans, now: datetime) -> str:
 
 
 # Half a day at a time, with a break where nobody checked. Only an outage of five minutes, or one going on now, makes it drop.
-# An ordinary update or one missed check takes less. The percentage counts those too.
-def week_line(spans: Spans, since: datetime) -> str:
+# An ordinary update or one missed check takes less. The percentage counts those too. The second line runs through the breaks.
+def week_lines(spans: Spans, since: datetime) -> tuple[str, str]:
     step = WEEK / HALF_DAYS
     outages = [
         (up, start, end) for up, start, end in spans if not up and (end - start >= OUTAGE or since + WEEK - end < CHECK_FRESHNESS)
     ]
-    line, drawing = "", False
+    heights: list[float | None] = []
     for part in range(HALF_DAYS):
         _, checked = time_up(spans, since + step * part, since + step * (part + 1))
-        if checked:
-            _, down = time_up(outages, since + step * part, since + step * (part + 1))
-            drop = max(6, 11 * (down / checked)) if down else 0
-            line += f"{'L' if drawing else 'M'}{part * 72 / (HALF_DAYS - 1):.1f},{13 + drop:.1f}h0"
-        drawing = bool(checked)
-    return line
+        _, down = time_up(outages, since + step * part, since + step * (part + 1))
+        heights.append((13 + (max(6, 11 * (down / checked)) if down else 0)) if checked else None)
+    points = [f"{part * 72 / (HALF_DAYS - 1):.1f},{height or 13:.1f}" for part, height in enumerate(heights)]
+    line = "".join(f"{'L' if part and heights[part - 1] else 'M'}{points[part]}h0" for part, height in enumerate(heights) if height)
+    breaks = "".join(
+        f"{'L' if None in heights[max(part - 1, 0) : part + 1] and part else 'M'}{at}" for part, at in enumerate(points)
+    )
+    return line, breaks
+
+
+# A site whose server could not be read for a while was still watched before that.
+def watched_since(env: api.Environment, products: list[int], since: datetime) -> dict[int, str]:
+    checks = records(env, PublicCheck).sudo()
+    # noinspection PyProtectedMember
+    grouped = cast(Any, checks)._read_group([("product_id", "in", products)], ["product_id"], ["observed:min"])
+    first = cast(list[tuple[Product, datetime]], grouped)
+    return {product.ids[0]: since_day(at) for product, at in first if at > since}
+
+
+def since_day(at: datetime) -> str:
+    return f"Watched since {eastern(at, show_date=True).partition(' at ')[0]}"
 
 
 class UptimeRow(models.Model):
@@ -131,8 +149,27 @@ class SiteUptime(models.Model):
             return shown
         now = (copied_at(self.env) or datetime.now(UTC)).replace(tzinfo=None)
         live = records(self.env, Product).search([("production_use", "=", LIVE)])
-        spans = week_spans(self.env, live.ids, now - WEEK)
+        # Launchplane can't see itself being down, so its own line only ever comes from the check outside.
+        own = live.filtered(lambda product: product.name == CONTROL_PRODUCT).ids
+        others = [number for number in live.ids if number not in own]
+        spans = week_spans(self.env, others, now - WEEK)
+        notes = watched_since(self.env, others, now - WEEK)
+        watch = read_watch(now) if own else None
+        if watch:
+            spans[own[0]] = watch.spans(now - WEEK)
+            first = since_day(watch.first_look) if watch.first_look > now - WEEK else ""
+            notes[own[0]] = ". ".join(
+                filter(None, [first, f"Last checked {eastern(watch.last_look)}" if watch.is_late(now) else ""])
+            )
         for row in shown["rows"]:
-            if share := percent(seen := spans.get(row["id"], []), now):
-                row["week"] = {"line": week_line(seen, now - WEEK), "label": f"{share} up in the last 7 days"}
+            if row["id"] in live.ids:
+                line, breaks = week_lines(seen := spans.get(row["id"], []), now - WEEK)
+                share = percent(seen, now)
+                said = f"{share} up in the last 7 days" if share else "Not checked in the last 7 days"
+                row["week"] = {
+                    "line": line,
+                    "breaks": breaks,
+                    "label": ". ".join(filter(None, [said, notes.get(row["id"])])),
+                    "unsure": row["id"] in own and not (watch and watch.says_up(now)),
+                }
         return shown | {"week": percent([span for site in spans.values() for span in site], now)}
