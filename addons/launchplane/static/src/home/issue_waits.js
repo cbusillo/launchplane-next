@@ -33,7 +33,7 @@ class IssueWaitField extends HtmlField {
     static components = { ...HtmlField.components, HtmlViewer: IssueWaitViewer };
 
     getReadonlyConfig() {
-        return { ...super.getReadonlyConfig(), product: this.props.record.resId };
+        return Object.assign(super.getReadonlyConfig(), { product: this.props.record.resId });
     }
 }
 
