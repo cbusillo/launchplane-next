@@ -65,6 +65,7 @@ MOST_LANES_AT_ONCE: Final = 4
 SECONDS_BEFORE_TAKING_UP_AGAIN: Final = 5.0
 # How long every attempt of a request may end without the host's answer before the request ends.
 LONGEST_SILENCE: Final = timedelta(minutes=10)
+UNANSWERED: Final = "Docker gave no answer for 10 minutes. It can be asked for again."
 HOST_UNREAD: Final = (ContainerHostError, ProxyError)
 STOPPED: Final = (*HOST_UNREAD, ProductError, Stopped)
 NOT_A_SUCCESS: Final = {
@@ -448,10 +449,7 @@ class Worker:
     # A site that is closed, a switch that may still come and a live site's half-done work wait for the host instead.
     def unanswered_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
         product, lane, generation = request.product, request.lane, request.generation
-        minutes = LONGEST_SILENCE // timedelta(minutes=1)
-        why = (
-            f"{request.attempted()} stopped: Docker gave no answer for {minutes} minutes. It can be asked for again. {ending.error}"
-        )
+        why = f"{request.attempted()} stopped: {UNANSWERED} {ending.error}"
         failed = replace(ending, wait=None, error=why)
         try:
             verdict = self.lanes.fence(product, lane, generation, attempt).verdict

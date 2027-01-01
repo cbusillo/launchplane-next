@@ -30,7 +30,7 @@ from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, Attempt, Event, Kept, Stands
 from launchplane.steps import Command, MaintenanceOutcome, Outcome, Retire, RetireOutcome
 from launchplane.telling import NOBODY, Witness
-from launchplane.worker import Worker, previous_commands
+from launchplane.worker import UNANSWERED, Worker, previous_commands
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -445,7 +445,6 @@ def test_a_lost_docker_result_after_the_switch_is_reconciled_without_a_second_sw
 
 SILENT: Final = NoAnswer("Removing the earlier helper busy_name on tcp://server failed: Read timed out.")
 TEN_MINUTES: Final = timedelta(minutes=10)
-ENDED: Final = "Docker gave no answer for 10 minutes. It can be asked for again."
 
 
 def silent_lanes(*, verdict: Verdict = Verdict.NONE, closed: bool = False, left: Exception | None = None) -> Mock:
@@ -469,7 +468,7 @@ def test_a_request_without_an_answer_for_ten_minutes_ends_and_names_what_is_left
     record = worked(lanes)
     record.leave_open.assert_not_called()
     _, stands, _, error = record.end.call_args.args
-    assert stands is Stands.FAILED and f"{ENDED} {SILENT}" in error
+    assert stands is Stands.FAILED and f"{UNANSWERED} {SILENT}" in error
     assert error.endswith(f"What it made is left: {left}") is (left is not None)
     lanes.clean_up.assert_called_once()
 
@@ -502,7 +501,7 @@ def test_a_silence_a_check_reports_as_its_own_wait_still_ends_it() -> None:
     waiting = RefreshWaiting(str(SILENT), "Testing operator")
     waiting.__cause__ = SILENT
     lanes.refresh.side_effect = waiting
-    assert ENDED in worked(lanes, work=Work.CHECK).end.call_args.args[3]
+    assert UNANSWERED in worked(lanes, work=Work.CHECK).end.call_args.args[3]
 
 
 def test_silence_is_counted_over_tries_and_from_the_start_again_after_any_other_end() -> None:
