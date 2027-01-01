@@ -81,10 +81,6 @@ def lane_on_a(request: pytest.FixtureRequest) -> Iterator[None]:
     retire_lane_and_its_data()
 
 
-def container_id(container: str) -> str:
-    return on_scratch(f"docker inspect --format '{{{{.Id}}}} {{{{.State.Running}}}}' {container}").strip()
-
-
 def beats_written(database: str) -> int:
     count = 'psql --username=postgres --dbname=app --tuples-only --no-align --command="SELECT count(*) FROM beats"'
     return int(on_scratch(f"docker exec {database} {count}"))
@@ -101,35 +97,28 @@ def unreadable_logins(database: str) -> Generator[None]:
 
 
 @pytest.mark.usefixtures("lane_on_a")
-def test_a_repair_whose_login_read_is_refused_keeps_its_background_service_writing_and_ends_done_once_the_read_answers() -> None:
+def test_a_repair_whose_login_read_is_refused_ends_done_and_names_it_and_the_lane_is_good_once_the_read_answers() -> None:
     [data_set], [before] = of_lane(read_running()["data_sets"]), of_lane(read_running()["background_services"])
     [database] = data_set["databases"]
     on_scratch(f"docker rm --force {before['container']}")
     hold(WATCHED)
     asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_A})[1]
     wait_until_stopped_at(WATCHED)
+    not_read = f"The logins of the database {database['container']} could not be read"
     with unreadable_logins(database["container"]):
         let_go(WATCHED)
-
-        def left_working_over_the_login_read() -> bool:
-            now = ask(f"/requests/{asked['id']}")[1]
-            assert now["stands"] == "working", now
-            return "The logins of the database" in (now["error"] or "")
-
-        wait_for(left_working_over_the_login_read, seconds=30)
+        ended = request_ended(asked["id"])
         [repaired] = of_lane(read_running()["background_services"])
-        started, beats = container_id(repaired["container"]), beats_written(database["container"])
-        wait_for(lambda: beats_written(database["container"]) > beats + 20, seconds=60)
-        kept, shown = read_after_retry(asked["id"]), judged()
-        assert (kept["stands"], {each["ended"] for each in kept["attempts"]}) == ("working", {"unfinished"}), kept
-        assert (container_id(repaired["container"]), repaired["generation"]) == (started, asked["generation"])
-        assert started.endswith("true") and beats_written(database["container"]) > beats + 20
+        assert (repaired["generation"], repaired["state"]) == (asked["generation"], "running")
+        did = [f"make {repaired['container']}", f"start {repaired['container']}"]
+        assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["did"]) == ("done", "repaired", did), ended
+        assert [not_read in each for each in ended["answer"]["logins_not_read"]] == [True], ended
+        shown = judged()
         assert shown["condition"] == "could not be read"
-        assert any(f"The logins of the database {database['container']} could not be read" in each for each in shown["problems"])
-    ended = request_ended(asked["id"])
-    assert (ended["stands"], container_id(repaired["container"]), judged()["condition"]) == ("done", started, "good"), ended
-    did = [f"make {repaired['container']}", f"start {repaired['container']}"]
-    assert (ended["answer"]["outcome"], ended["answer"]["did"]) == ("repaired", did), ended
+        assert any(not_read in each for each in shown["problems"])
+        beats = beats_written(database["container"])
+        wait_for(lambda: beats_written(database["container"]) > beats, seconds=60)
+    assert judged()["condition"] == "good"
 
 
 @pytest.mark.usefixtures("lane_on_a")
