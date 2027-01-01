@@ -113,6 +113,9 @@
                         <button name="action_details" type="object" string="Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
                     </div>
+                    <div groups="launchplane.group_director" class="mb-2" invisible="not site_issue_waits">
+                        <field name="site_issue_waits" widget="html" readonly="1"/>
+                    </div>
                     <notebook>
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
                             <field name="releases_held" groups="base.group_system" invisible="1"/>

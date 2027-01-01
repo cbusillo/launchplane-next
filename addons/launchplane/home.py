@@ -70,6 +70,7 @@ from .reviews import open_rejection_incidents
 from .signin import HOME
 from .sizing_status import request_restart
 from .store import began
+from .work_counts import work_rows
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -1303,6 +1304,7 @@ class HomeProduct(models.Model):
         incidents = open_incidents(self.env, products.ids)
         holds = product_holds(products)
         waits = product_waits(products) if is_director_session(self.env) else {}
+        work = work_rows(products)
         rows = home_rows(products, None, Observed(pending=True))
         shown: dict[str, Any]
         copied = copied_at(self.env)
@@ -1318,6 +1320,7 @@ class HomeProduct(models.Model):
                 | {
                     "incidents": incidents.get(row["id"], []),
                     "holds": holds[row["id"]],
+                    "work": work.get(row["id"]),
                     "waits": waits.get(row["id"], {}),
                 }
                 for row in shown["rows"]

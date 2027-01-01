@@ -66,6 +66,7 @@
     }
 
     summary .lp_home_grid { min-height: 68px; }
+    .lp_home_work { grid-column: 1 / -1; }
 
     .lp_home_name {
         position: relative;
@@ -250,7 +251,7 @@
 
             .lp_home_grid { display: flex !important; gap: 8px; padding-block: 0 !important; }
             .lp_home_name { flex: 1; a { font-size: 14px; } }
-            summary .small, .lp_home_label, .lp_home_age, .lp_home_updated, .lp_home_cell { display: none; }
+            summary .small:not(.lp_home_work), .lp_home_label, .lp_home_age, .lp_home_updated, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }
         }

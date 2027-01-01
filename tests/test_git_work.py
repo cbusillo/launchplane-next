@@ -1,0 +1,73 @@
+from datetime import UTC, datetime, timedelta
+from threading import Event
+from typing import Any
+
+import pytest
+from githubkit import GitHub
+
+from launchplane import git_work
+from launchplane.git_host import GitHostError
+
+
+def issue(status: str = "", comments: list[dict[str, Any]] | None = None) -> git_work.OpenIssue:
+    return git_work.OpenIssue.model_validate(
+        {
+            "title": "Open work",
+            "number": 1,
+            "author": None,
+            "body": status,
+            "comments": {"nodes": comments or [], "pageInfo": {"hasPreviousPage": False}},
+        }
+    )
+
+
+def test_a_finished_claim_goes_back_into_the_unclaimed_work() -> None:
+    claim = {
+        "fullDatabaseId": "8271344879",
+        "body": 'Claimed by worker\n\n<!-- github-plan:claim {"worker":"worker"} -->',
+        "author": {"login": "shiny-code-app"},
+    }
+    release = claim | {"fullDatabaseId": "8271344889", "body": "Released claim 8271344879"}
+    issues = [
+        issue("## Current Status\nNext actor: person:owner"),
+        issue("## Current Status\nNext actor: person:client"),
+        issue("## Current Status\nNext actor: agent:builder", [claim]),
+        issue("## Current Status\nNext actor: agent:builder", [claim, release]),
+        issue(),
+    ]
+    assert git_work.waiting_counts(issues) == {"you": 1, "client": 1, "agent": 1, "nobody": 2}
+
+
+def test_weekly_change_uses_whether_the_issue_was_open_at_the_start() -> None:
+    cutoff = datetime(2026, 12, 20, tzinfo=UTC)
+    old = {"title": "Work", "author": None, "createdAt": cutoff - timedelta(days=1), "transfer": {"totalCount": 0}}
+    rows: list[dict[str, Any]] = [
+        old | {"state": "OPEN", "transition": {"nodes": []}},
+        old | {"state": "OPEN", "transition": {"nodes": [{"__typename": "ReopenedEvent"}]}},
+        old | {"state": "OPEN", "transition": {"nodes": [{"__typename": "ClosedEvent"}]}},
+        old | {"state": "CLOSED", "transition": {"nodes": [{"__typename": "ClosedEvent"}]}},
+        old | {"state": "OPEN", "createdAt": cutoff + timedelta(days=1), "transition": {"nodes": []}},
+    ]
+    counts = [git_work.HistoryIssue.model_validate(row).change_since(cutoff) for row in rows]
+    assert counts == [0, 1, 0, -1, 1]
+
+
+def test_partial_issue_pages_do_not_publish_a_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    def incomplete_page(*_args: object, **_values: object) -> dict[str, Any]:
+        return {
+            "issues": {
+                "totalCount": 4,
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [{"number": 2}],
+            },
+        }
+
+    monkeypatch.setattr(git_work, "repository_data", incomplete_page)
+    with GitHub() as client, pytest.raises(GitHostError, match="changed during the read"):
+        list(git_work.issue_pages(client, "example/shop", git_work.OPEN_ISSUES, Event()))
+
+
+def test_dependency_dashboard_does_not_count_ordinary_issues_with_its_name() -> None:
+    report = {"title": "Dependency Dashboard", "author": {"login": "developer"}}
+    assert not git_work.Issue.model_validate(report).is_dashboard()
+    assert git_work.Issue.model_validate(report | {"author": {"login": "renovate"}}).is_dashboard()

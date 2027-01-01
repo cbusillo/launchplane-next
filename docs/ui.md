@@ -12,9 +12,9 @@ The home screen is a dashboard, not a to-do list.
 - **Last 7 days** is the share of checked time that the live sites were up. It is rounded down, so a short outage never reads 100%. Time nobody checked, a planned pause and an update are left out. The numbers come from the same record as **Uptime** on the site's page.
 - Home is Odoo's own kanban view with styling. Only what keeps it live is ours: it fills the rows, reads each server by itself every 20 seconds, and orders them.
 - Under the product name, Prelaunch and Going live identify sites still preparing for real use. The production check shows whether the site answers independently.
-- A row opens in place and closes again, and several can be open. A closed row is only the row, never a third line. An open one leads with one box in its color: what is wrong, what it waits for, its main button and at most one other. Anything else that waits stands under it. Then come the last versions, the backup and check, and links. It is the site's own form, laid out for a row, so its buttons ask the same questions and make the same checks. A closed row asks no server and not the git host. A site that is down when Home opens starts open. An open row keeps its place in the form when its site moves, and is still open after going to another page and back. The name opens the site's page. A site on hold says so in its lane, and its hold ends from the open row. When a site is down and an earlier version is ready, the box has **Go back**.
+- A row opens in place and closes again, and several can be open. A closed row keeps the site's summary. The Director also sees open issue and pull request counts with the change in issues over seven days. An open one leads with one box in its color: what is wrong, what it waits for, its main button and at most one other. Anything else that waits stands under it. Then come the last versions, the backup and check, and links. It is the site's own form, laid out for a row, so its buttons ask the same questions and make the same checks. A closed row asks no server and not the git host. A site that is down when Home opens starts open. An open row keeps its place in the form when its site moves, and is still open after going to another page and back. The name opens the site's page. A site on hold says so in its lane, and its hold ends from the open row. When a site is down and an earlier version is ready, the box has **Go back**.
 - A person who waits for an answer from a test site's House Assistant shows in the site's open row, with who, where and since when, and counts under **Needs you**. It appears and goes as soon as Launchplane knows, on every open Home. It adds **No seat is listening** while that is so. That goes as soon as a seat starts, and comes back within three minutes after one stops. Only the Director sees it.
-- On a phone the same rows stand under **Needs a look** and **Calm**. A calm site is one line.
+- On a phone the same rows stand under **Needs a look** and **Calm**. A calm site is one line, with the Director's GitHub counts below it.
 - Odoo’s app menu opens Sites, Helpdesk and Administration. A Client’s has Sites and Helpdesk. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
 ## Sites
@@ -114,6 +114,21 @@ For a Live site, set **Website** in Administration under Registration. Use the f
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
 With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. After the production lane is registered, Home combines the public result with the host check. Either route can show Down. Both must pass for recovery. A failure on the second route during the same outage sends no second Down notice. Bots keep their private heartbeat and sites without a public address keep their host check. Routine releases and intentional maintenance or pauses stay quiet. When a Live release waits for a person, the existing “Can’t check” notice names the next action. If the reason changes before a healthy check, open the site for the current action. A confirmed outage gets its own notice. A waiting release can still be serving. Stale observations cannot count as Down. Launchplane sends one “Can’t check” notice after two minutes of consecutive checks that could not verify production from its host. Notices use the product's display name and Eastern time. An outage notice includes the saved release title when the host identifies that release. A recovery notice includes the outage duration when the checks establish it. Managed notices link to the site row on Home. When no check reaches a verdict for a Live product for five minutes, housekeeping sends one “Can’t check” notice. It sends another when a fresh verdict returns, even if that verdict is Down. The worker allows five minutes on startup and after the product record changes, including when it becomes Live. Prelaunch stays quiet. If the last check saw production intentionally paused, housekeeping verifies the pause is still in effect before suppressing a gap notice. The outside timer checks Launchplane's own address. It cannot detect a stopped worker or sweep while that address still answers.
+
+## GitHub work counts
+
+Home and the site page show the Director the counts Launchplane last read from
+the site's publisher repository. The site page shows issues waiting for the
+Director, the Client, an agent with an active claim, or nobody. The links open
+the repository's issue and pull request lists. The automatic dependency
+dashboard is excluded from the issue counts.
+
+The worker reads GitHub every five minutes and keeps a recent answer for up
+to 20 minutes. A read that fails shows the age of any recent answer it can
+still show. Without one, it says the count is unavailable. Issue history and
+pull request counts can be unavailable independently. GitHub can make issues
+in a private repository unavailable to Launchplane's existing App even when
+the pull request count is readable.
 
 ## Known limits
 

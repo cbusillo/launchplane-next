@@ -79,6 +79,7 @@ class LaneWorker(Command):
             from ..production_secrets import serve_private_settings
             from ..self_move import BedLanes
             from ..store import RequestStore
+            from ..work_counts import run_work_counts
         else:
             from odoo.addons.launchplane.assistant_waits import run_assistant_looks
             from odoo.addons.launchplane.boundary import process_secrets
@@ -89,6 +90,7 @@ class LaneWorker(Command):
             from odoo.addons.launchplane.production_secrets import serve_private_settings
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
+            from odoo.addons.launchplane.work_counts import run_work_counts
 
         from launchplane.docker_answers import ContainerHostError
         from launchplane.proxy import TraefikProxy
@@ -113,6 +115,7 @@ class LaneWorker(Command):
                 testing_updates = Thread(target=run_testing_updates, args=(registry, stopped), name="testing-updates", daemon=True)
                 assistant_looks = Thread(target=run_assistant_looks, args=(registry, stopped), name="assistant-looks", daemon=True)
                 processors = (*processors, testing_updates)
+                Thread(target=run_work_counts, args=(registry, stopped), name="work-counts", daemon=True).start()
                 background = (*processors, public_checks, private_settings, assistant_looks)
             start_processors(background, stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}

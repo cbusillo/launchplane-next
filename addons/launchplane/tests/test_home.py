@@ -29,6 +29,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
+from launchplane.git_work import WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -56,6 +57,7 @@ from .. import (
     requests,
     snapshot_retention,
     store,
+    work_counts,
 )
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
@@ -80,6 +82,53 @@ QUESTION = {
 
 
 class TestHome(TransactionCase):
+    def test_github_counts_require_the_directors_browser_session(self) -> None:
+        product = self._product("with-github-work")
+        product.description = {
+            "publisher": {
+                "repository": "example/shop",
+                "workflow": ".github/workflows/build.yml",
+                "image": "ghcr.io/example/shop",
+            }
+        }
+        now = datetime.now(UTC)
+        saved = work_counts.CachedWork(
+            newest=WorkCounts(at=now, issues=3, change=-1, changes=2, groups={"nobody": 3, "you": 0, "client": 0, "agent": 0})
+        )
+        admin = self.env.ref("base.user_admin")
+        request = SimpleNamespace(session=SimpleNamespace(uid=admin.id), httprequest=SimpleNamespace(headers=Headers()))
+        with (
+            patch.object(decisions, "http", SimpleNamespace(request=request)),
+            patch.object(work_counts, "load_counts", return_value={"example/shop": saved}),
+        ):
+            self.assertIsNone(next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id))
+            director = self._director()
+            row = next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(row["issues"], "3 issues")
+            self.assertIn("3 unclaimed", product.with_user(director)["site_issue_waits"])
+            request.httprequest.headers["Authorization"] = "Bearer fixture"
+            self.assertIsNone(next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id))
+            product.invalidate_recordset(["site_issue_waits"])
+            self.assertFalse(product.with_user(director)["site_issue_waits"])
+
+    def test_unreadable_github_keeps_recent_counts_with_their_age(self) -> None:
+        now = datetime.now(UTC)
+        before = WorkCounts(at=now - timedelta(minutes=7), issues=0)
+        current = work_counts.CachedWork(newest=before).refreshed(WorkCounts(at=now, changes=2))
+        shown = work_counts.shown_counts(self.env, "example/shop", current)
+        self.assertEqual(shown["issues"], "0 issues")
+        self.assertTrue(shown["issues_age"])
+        self.assertFalse(shown["changes_age"])
+        self.assertEqual(shown["changes"], "2 changes open")
+        self.assertEqual(
+            work_counts.shown_counts(
+                self.env,
+                "example/shop",
+                current.model_copy(update={"last_issues": before.model_copy(update={"at": now - timedelta(hours=1)})}),
+            )["issue_note"],
+            "Issues unavailable",
+        )
+
     def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
         row = self._external_host("release-host")
         now = datetime.now(UTC)
