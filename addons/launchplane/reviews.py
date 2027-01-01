@@ -41,6 +41,8 @@ class ReleaseReview(models.Model):
     rejection_host_failed_at = fields.Datetime(readonly=True, copy=False)
     # The Client's own yes that a second try of the same build stands on.
     first_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
+    # They want this version after all, and it is being checked again. Their no stands until they are asked.
+    asks_again = fields.Boolean(readonly=True, copy=False)
     reopened_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
 
     def _is_current(self) -> bool:

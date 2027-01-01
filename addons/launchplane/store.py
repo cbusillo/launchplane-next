@@ -255,9 +255,11 @@ def put_on_testing_since(review: ReleaseReview) -> MoveRequest:
     )
 
 
+# A refresh names the version it kept only in its answer.
 def has_testing_left(review: ReleaseReview) -> bool:
     later = put_on_testing_since(review)
-    return bool(later) and later.build != review.build
+    answer: dict[str, object] = later["saved_answer"] or {}
+    return bool(later) and (later.build or answer.get("build")) != review.build
 
 
 # The same version with the same settings is still what the Client was asked about.
@@ -266,7 +268,7 @@ def was_review_testing_replaced(review: ReleaseReview) -> bool:
         return False
     serving = testing_description(RequestStore.description(review["product_id"]), later)
     same_settings = isinstance(serving, Product) and serving.matches_revision(review.testing_settings or None, "testing")
-    return later.build != review.build or not same_settings
+    return has_testing_left(review) or not same_settings
 
 
 def protects_release(row: MoveRequest) -> bool:

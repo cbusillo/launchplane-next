@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from threading import Event
-from typing import Final, Literal
+from typing import Literal
 
 from docker.errors import DockerException
 from markupsafe import Markup
@@ -133,6 +133,7 @@ DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this revie
 AFTER_ALL = "accept_after_all"
 CANNOT_GO_LIVE = "This version can't go live anymore."
 ASKED_AGAIN = "We need to check this version again first. It takes a few minutes, and then we ask you once more."
+REASON_NOT_SAVED = "Stopped while the server was away. The reason wasn't saved."
 REJECTION_OUTAGE_MESSAGE = "We can't reach your site and we've been alerted. Your answer was not saved."
 RELEASE_INPUT = "Choose Accept or Reject. Enter a reason for Reject."
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
@@ -364,7 +365,7 @@ def invitation_evidence(
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
     proof = lanes.tested_proof(testing, registration, build, at, production=production)
     if proof is None:
-        raise NeedsFreshCheck("This version needs a new check on fresh data. Request the release again.", "Release requester")
+        raise ReviewOutdated("This version needs a new check on fresh data. Request the release again.", "Release requester")
     return proof
 
 
@@ -375,7 +376,7 @@ class ReviewNotReady(Refused):
 
 
 # The version may be good, but what was checked for this question no longer proves it.
-class NeedsFreshCheck(ReviewNotReady):
+class ReviewOutdated(ReviewNotReady):
     pass
 
 
@@ -481,6 +482,7 @@ def publish_review(
         )
         if (
             decided
+            and not decided.asks_again
             and decided["addresses"] == addresses
             and decided.sudo()["adoption"] == adoption
             and reusable_decision(decided, pending, baseline, intent)
@@ -527,6 +529,8 @@ def publish_review(
             "invited_at": values["invited_at"],
         }
     )
+    if pending.asks_again and pending.build == review.build:
+        pending.write({"reopened_review_id": review.id, "asks_again": False})
     return review
 
 
@@ -982,7 +986,8 @@ def is_request_open(intent: MoveRequest) -> bool:
     if type(number) is not int:
         return True
     review = invitation_review(intent, number)
-    return review._is_current() and not review.decision and not review_expired(review)  # pyright: ignore[reportPrivateUsage]
+    waits = review.asks_again if review.decision else not review_expired(review)
+    return review._is_current() and waits  # pyright: ignore[reportPrivateUsage]
 
 
 def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:
@@ -1198,23 +1203,16 @@ def decision_reason_store(env: api.Environment, review: ReleaseReview) -> Reques
     return store
 
 
-# Their reason can't be checked now, so no rejection is saved. Their yes still ends, and the question is open again.
-def stop_accepted_release(env: api.Environment, number: int) -> bool:
+# Their reason can't be checked now, so it isn't saved. The release they planned must still stop.
+def stop_planned_release(env: api.Environment, number: int) -> Reply | None:
+    review = review_for(env, number)
+    planned = not review.temporary_hotfix and decision_request(review).stands == Stands.WAITING
+    if not planned or not takes_back_acceptance(review, env.uid, "reject"):
+        return None
     store = RequestStore(env.registry, Gate(process_secrets))
-    actor = env.uid
-    with store.transaction() as transaction:
-        client = transaction(user=actor, su=False)
-        review_lock(review_for(client, number)["product_id"])
-        review = review_for(client, number)
-        if review.temporary_hotfix or not takes_back_acceptance(review, actor, "reject"):
-            return False
-        planned = decision_request(review)
-        lock_requests(planned)
-        if planned.stands != Stands.WAITING or decision_refusal(review, actor, "reject"):
-            return False
-        take_back_acceptance(store, review, actor)
-        review.write(UNDECIDED)
-        return True
+    reply = save_decision(store, env.uid, number, "reject", REASON_NOT_SAVED)
+    body = reply.body if isinstance(reply.body, dict) else {}
+    return reply.model_copy(update={"body": body | {"reason_not_saved": True}})
 
 
 def record_rejection_incident(env: api.Environment, number: int) -> bool:
@@ -1264,9 +1262,11 @@ def unavailable_decision(env: api.Environment, number: int, decision: str, error
     body: dict[str, JsonValue] = {"error": "Could not confirm the release. Retry this review."}
     if decision == "reject" and isinstance(error, (ContainerHostError, DockerException, OSError)):
         try:
-            if stop_accepted_release(env, number):
-                body["release_stopped"] = True
+            if stopped := stop_planned_release(env, number):
+                return stopped
             alerted = record_rejection_incident(env, number)
+        except Refused as refused:
+            return Reply(status=409, body={"error": str(refused)})
         except AccessError, NotFound:
             alerted = False
         except DatabaseError, RecordError:
@@ -1349,27 +1349,22 @@ def accept_after_all(env: api.Environment, review: ReleaseReview, release_at: da
         raise Refused(REVIEW_REPLACED)
     if not can_accept_after_all(review, actor):
         raise Refused(CANNOT_GO_LIVE)
+    invited = datetime.now(UTC).replace(microsecond=0) if review_expired(review) else invitation_time(review)
     try:
-        reading = observe(env, review["product_id"], str(review.build), invited_at=fresh_invitation(review))
-        return save_decision(reading.store, actor, number, "accept", "", reading, release_at, replaces, after_all=True)
-    except NeedsFreshCheck as error:
+        reading = observe(env, review["product_id"], str(review.build), invited_at=invited)
+        return save_decision(reading.store, actor, number, "accept", "", reading, release_at, replaces, asked_anew=invited)
+    except ReviewOutdated as error:
         if not check_again(env, number):
             raise Refused(CANNOT_GO_LIVE) from error
         raise ReviewNotReady(ASKED_AGAIN, "Launchplane") from error
-
-
-def fresh_invitation(review: ReleaseReview) -> datetime:
-    return datetime.now(UTC).replace(microsecond=0) if review_expired(review) else invitation_time(review)
-
-
-UNDECIDED: Final = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
 
 
 def reopen_rejected(store: RequestStore, review: ReleaseReview, actor: int, invited: datetime) -> ReleaseReview:
     if not can_accept_after_all(review, actor):
         raise Refused(CANNOT_GO_LIVE)
     cancel_earlier_acceptance(store, review, actor)
-    reopened = copy_review(review, {**UNDECIDED, "invited_at": invited.replace(tzinfo=None)})
+    undecided = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
+    reopened = copy_review(review, {**undecided, "invited_at": invited.replace(tzinfo=None)})
     review["reopened_review_id"] = reopened.id
     return reopened
 
@@ -1389,9 +1384,10 @@ def check_again(env: api.Environment, number: int) -> bool:
         lock_requests(intent)
         if not intent or intent.build != review.build or opening_refusal(intent, review["product_id"]):
             return False
-        now = datetime.now(UTC)
-        reopen_rejected(store, review, actor, now)
-        intent.retry_at = now.replace(tzinfo=None)
+        if not can_accept_after_all(review, actor):
+            return False
+        review.asks_again = True
+        intent.retry_at = datetime.now(UTC).replace(tzinfo=None)
         return True
 
 
@@ -1405,7 +1401,7 @@ def save_decision(
     release_at: datetime | None = None,
     replaces: int | None = None,
     *,
-    after_all: bool = False,
+    asked_anew: datetime | None = None,
 ) -> Reply:
     if (decision == "accept") != (reading is not None):
         raise Refused("Acceptance needs a verified release reading.")
@@ -1413,8 +1409,8 @@ def save_decision(
         initial = review_for(env(user=actor, su=False), number)
         review_lock(initial["product_id"])
         review = review_for(env(user=actor, su=False), number)
-        if after_all:
-            review = reopen_rejected(store, review, actor, fresh_invitation(review))
+        if asked_anew:
+            review = reopen_rejected(store, review, actor, asked_anew)
         taking_back = takes_back_acceptance(review, actor, decision)
         if taking_back:
             lock_requests(decision_request(review))
@@ -1457,17 +1453,17 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     proof = reading.proof
     product: Product = review["product_id"]
     if reading.baseline != (review.baseline or "") or (review["baseline_id"].generation or "") != reading.original:
-        raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
+        raise ReviewOutdated("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
-        raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
+        raise ReviewOutdated("The build or tested backup changed. A new release review is needed.", "Testing operator")
     if review["addresses"] and (not reading.addresses or review["addresses"] != reading.addresses.model_dump(mode="json")):
-        raise ReviewNotReady("The production address changed. Request a new release review.", "Release requester")
+        raise ReviewOutdated("The production address changed. Request a new release review.", "Release requester")
     adoption = taken_over(proof)
     if adoption != review.sudo()["adoption"]:
-        raise ReviewNotReady("The staged live adoption changed. Request a new release review.", "Production operator")
+        raise ReviewOutdated("The staged live adoption changed. Request a new release review.", "Production operator")
     invited = invitation_time(review)
     if isinstance(proof, InvitationBackup) and proof.snapshot and proof.snapshot.needs_refresh_at(invited):
-        raise ReviewNotReady("The tested backup is too old. Request a new release review.", "Release requester")
+        raise ReviewOutdated("The tested backup is too old. Request a new release review.", "Release requester")
     backup: Backup = review["backup_id"]
     same_testing = is_same_testing(review, reading)
     if isinstance(proof, InvitationBackup) and proof.snapshot is not None:
@@ -1476,11 +1472,11 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
             or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
             or not reading.store.matches_check(backup, proof)
         ):
-            raise NeedsFreshCheck("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
+            raise ReviewOutdated("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
     elif backup:
-        raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
+        raise ReviewOutdated("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
     elif not same_testing:
-        raise NeedsFreshCheck("The build serving testing changed. Request a new release review.", "Testing operator")
+        raise ReviewOutdated("The build serving testing changed. Request a new release review.", "Testing operator")
     return replace(proof, invited_at=invited)
 
 
@@ -1938,7 +1934,8 @@ def open_answers(review: ReleaseReview) -> OpenAnswers:
     env = review.env(su=False)
     if review.decision == "reject" and not review.temporary_hotfix:
         accepts = can_accept_after_all(review, env.uid)
-        return OpenAnswers(accepts, False, "" if accepts or review["reopened_review_id"] else CANNOT_GO_LIVE)
+        alert = ASKED_AGAIN if review.asks_again else CANNOT_GO_LIVE
+        return OpenAnswers(accepts, False, "" if review["reopened_review_id"] or (accepts and not review.asks_again) else alert)
     if review.decision:
         takes_back = takes_back_acceptance(review, env.uid, "reject")
         refusal = decision_refusal(review, env.uid, "reject") if takes_back else None

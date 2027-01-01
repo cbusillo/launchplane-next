@@ -4656,6 +4656,27 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((review.decision, accepted.decision, accepted.build), ("reject", "accept", BUILD))
         self.assertTrue(accepted._request())  # pyright: ignore[reportPrivateUsage]
 
+    def test_a_refresh_of_testing_keeps_the_question_and_the_way_back(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review["testing_settings"] = self.store.description(self.product).settings_revision_for("testing")
+        refresh = self._testing_request(BUILD, requested=False, refresh=True)
+        refresh.write(
+            {
+                "build": False,
+                "answer": {"build": BUILD},
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+                "ended_at": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        self.assertFalse(was_review_testing_replaced(review))
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("reject", reason="Keep the current layout.").status_code, 200)
+        self.assertTrue(self._record()["can_agree"])
+        refresh["answer"] = {"build": BASELINE}
+        self.assertFalse(self._record()["can_agree"])
+
     def test_a_rejected_version_testing_has_left_says_it_cannot_go_live(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         self._sign_in(self.client)
@@ -4738,13 +4759,18 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "decision_reason_store", side_effect=ContainerHostError("Host unavailable")),
         ):
             row = self._accept_scheduled_release()
+            told = self._send(self._window("reject"), "The totals are wrong")["error"]["data"]
+            self.assertIn("RedirectWarning", told["name"])
+            self.assertEqual(told["arguments"][0], client_questions.RELEASE_STOPPED)
+            # The test shares one transaction with the page, so the page's message also undid the answer.
             answer = self._post("reject", reason="The totals are wrong")
-        self.assertEqual((answer.status_code, answer.json()["release_stopped"]), (503, True))
+        self.assertEqual(answer.status_code, 200, answer.text)
         self.assertEqual((row.stands, row["cancel_asked_by_id"]), (Stands.CANCELLED, self.client))
         self.assertIsNone(self.store.take_up(row.ids[0]))
-        self.assertEqual((review.decision, review.reason), (False, False))
+        self.assertEqual((review.decision, review.reason), ("reject", release_reviews.REASON_NOT_SAVED))
         self.assertEqual(self._kept_acceptance(review).decision, "accept")
-        self.assertFalse(records(self.env, ReleaseReview).search_count([("reason", "ilike", "totals")]))
+        record = self._record()
+        self.assertEqual((record["state"], record["can_agree"]), ("Rejected", True))
 
     def test_queued_agent_moves_wait_for_a_later_staff_hold_before_starting(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
@@ -6677,7 +6703,7 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(intent, self.reading)
         review = records(self.env, ReleaseReview).browse(intent["saved_answer"]["release_review"]["review"])
         self._sign_in(self.client)
-        stale = release_reviews.NeedsFreshCheck("This version needs a new check on fresh data.", "Release requester")
+        stale = release_reviews.ReviewOutdated("This version needs a new check on fresh data.", "Release requester")
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", side_effect=stale) as observe,
@@ -6687,7 +6713,8 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(
                 self._post(release_reviews.AFTER_ALL, number=review.ids[0]).json()["error"], release_reviews.ASKED_AGAIN
             )
-            self.assertFalse(review["reopened_review_id"].decision, "A yes never waits for a check.")
+            self.assertFalse(review["reopened_review_id"], "Their no stands until the version has passed again.")
+            self.assertIn(release_reviews.ASKED_AGAIN, self._record(review.ids[0])["details"])
             observe.side_effect = self._needs_check()
             release_reviews.retry_due_opening(self.store)
             check = records(self.env, MoveRequest).browse(intent["saved_answer"]["release_review"]["check"])
@@ -6698,7 +6725,7 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(check, replace(self.reading, proof=proof, testing=str(intent.generation)))
         asked = records(self.env, ReleaseReview).browse(intent["saved_answer"]["release_review"]["review"])
         self.assertFalse(asked.decision)
-        self.assertNotIn(asked, review | review["reopened_review_id"])
+        self.assertEqual(review["reopened_review_id"], asked)
         self.assertTrue(asked["notice_id"])
 
     def test_a_confirmed_abandoned_switch_no_longer_blocks_rejection(self) -> None:

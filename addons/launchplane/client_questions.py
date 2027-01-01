@@ -59,7 +59,7 @@ TITLES = {
     "accept": {"change": "Looks right?", "release": "Accept this version?", "urgent": "Keep this version?"},
     "reject": {"change": "What's wrong?", "release": "What's wrong?", "urgent": "What's wrong?"},
 }
-RELEASE_STOPPED = "We can't reach your site, so your reason was not saved. This release is stopped and won't go live."
+RELEASE_STOPPED = "This release is stopped. The server is away, so your reason wasn't saved. Tell us if it matters."
 KINDS = [("change", "Change"), ("release", "New version"), ("urgent", "Urgent fix")]
 
 
@@ -319,13 +319,14 @@ class ClientQuestion(models.Model):
         said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or ""), "replaces": str(replaces or "")}
         reply = send_decision(self.env, values | {name: value for name, value in said.items() if value})
         body = reply.body if isinstance(reply.body, dict) else {}
+        contact = leave_for(product_report_link(self["product_id"]))
+        if body.get("reason_not_saved") is True:
+            raise RedirectWarning(RELEASE_STOPPED, contact, "Contact us")
         if reply.status < HTTPStatus.BAD_REQUEST:
             answered = body.get("review")
             return 2 * (answered if isinstance(answered, int) else release.ids[0]) + 1
-        stopped = body.get("release_stopped") is True
-        if stopped or body.get("incident_reported") is True:
-            message = RELEASE_STOPPED if stopped else REJECTION_OUTAGE_MESSAGE
-            raise RedirectWarning(message, leave_for(product_report_link(self["product_id"])), "Contact us")
+        if body.get("incident_reported") is True:
+            raise RedirectWarning(REJECTION_OUTAGE_MESSAGE, contact, "Contact us")
         raise UserError(client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status))
 
 
