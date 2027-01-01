@@ -5,11 +5,12 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from fcntl import LOCK_EX, flock
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from itertools import pairwise
 from json import dumps, loads
 from pathlib import Path
-from sys import argv
+from sys import argv, stderr
 from time import time
-from typing import Final
+from typing import Any, Final
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,9 @@ EASTERN: Final = "America/New_York"
 NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
+HISTORY_KEPT: Final = 8 * 24 * 60 * 60
+MISSED_LOOKS: Final = 90
+MOST_CHANGES: Final = 2000
 # After an update or restart the worker needs a moment for its first checks.
 CHECKS_GRACE: Final = 4 * 60
 CHECKS_HEADER: Final = "X-Launchplane-Checks"
@@ -27,6 +31,7 @@ BACK_SOON_TITLE: Final = "<title>Back soon</title>"
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
 CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
 REQUEST_ERRORS = (OSError, HTTPException, ValueError)
+BROKEN_HISTORY: Final = (FileNotFoundError, ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError)
 
 
 class Outcome(StrEnum):
@@ -200,6 +205,40 @@ def save_watch(path: Path, watch: Watch) -> None:
     pending.replace(path)
 
 
+# What a visitor got, for the line Launchplane draws of itself. An update that takes too long alerts, and is still an update.
+SEEN_BY_VISITORS: Final = {
+    Door.ANSWERING: "up",
+    Door.CHECKS_STOPPED: "up",
+    Door.RELEASE: "updating",
+    Door.NEEDS_PERSON: "unknown",
+    Door.FAILED: "down",
+}
+
+
+def add_look(history: dict[str, Any], word: str, now: int) -> dict[str, Any]:
+    seen = [(int(at), str(said)) for at, said in history["seen"]] if history["looked"] <= now else []
+    if seen and now - history["looked"] > MISSED_LOOKS:
+        seen.append((history["looked"], "unknown"))
+    if not seen or seen[-1][1] != word:
+        seen.append((now, word))
+    kept = [entry for entry, following in pairwise(seen) if following[0] > now - HISTORY_KEPT] + seen[-1:]
+    return {"looked": now, "seen": kept[-MOST_CHANGES:]}
+
+
+# The history only draws a line, so a broken one starts afresh.
+def keep_history(path: Path, word: str, now: int) -> None:
+    try:
+        try:
+            history = add_look(loads(path.read_text()), word, now)
+        except BROKEN_HISTORY:
+            history = add_look({"looked": now, "seen": []}, word, now)
+        pending = path.with_suffix(".tmp")
+        pending.write_text(dumps(history))
+        pending.replace(path)
+    except OSError as error:
+        stderr.write(f"Could not keep the history of the Launchplane address. {error}\n")
+
+
 def watch_once(address: str, state_path: Path, webhook: str) -> bool:
     with state_path.with_suffix(".lock").open("a") as lock:
         flock(lock, LOCK_EX)
@@ -208,16 +247,20 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
             saved = replace(saved, confirmed=Outcome(saved.confirmed), notified=Outcome(saved.notified))
         else:
             saved = Watch()
-        door = read_door(address)
-        watch, sample = saved.observe(door, time())
+        door, now = read_door(address), time()
+        watch, sample = saved.observe(door, now)
         save_watch(state_path, watch)
-        if watch.confirmed == sample and watch.confirmed != watch.notified:
-            message = STOPPED_NOTICE if door is Door.CHECKS_STOPPED else ""
-            link = urljoin(address, CONTROL_PRODUCT_PAGE)
-            if not post_notice(webhook, "Launchplane", watch.confirmed, link=link, message=message):
-                return False
-            save_watch(state_path, replace(watch, notified=watch.confirmed))
-        return True
+        try:
+            if watch.confirmed == sample and watch.confirmed != watch.notified:
+                message = STOPPED_NOTICE if door is Door.CHECKS_STOPPED else ""
+                link = urljoin(address, CONTROL_PRODUCT_PAGE)
+                if not post_notice(webhook, "Launchplane", watch.confirmed, link=link, message=message):
+                    return False
+                save_watch(state_path, replace(watch, notified=watch.confirmed))
+            return True
+        finally:
+            # Last, so nothing about the history can hold up a notice.
+            keep_history(state_path.with_name("history.json"), SEEN_BY_VISITORS[door], int(now))
 
 
 if __name__ == "__main__":

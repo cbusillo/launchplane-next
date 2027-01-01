@@ -6,7 +6,9 @@ from typing import Any, cast
 from odoo import api, fields, models
 from odoo.http import request
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome
+from launchplane.outside_watch import read_watch
 
 from .controllers import current
 from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck, copied_at
@@ -97,9 +99,11 @@ def watched_since(env: api.Environment, products: list[int], since: datetime) ->
     # noinspection PyProtectedMember
     grouped = cast(Any, checks)._read_group([("product_id", "in", products)], ["product_id"], ["observed:min"])
     first = cast(list[tuple[Product, datetime]], grouped)
-    return {
-        product.ids[0]: f"Watched since {eastern(at, show_date=True).partition(' at ')[0]}" for product, at in first if at > since
-    }
+    return {product.ids[0]: since_day(at) for product, at in first if at > since}
+
+
+def since_day(at: datetime) -> str:
+    return f"Watched since {eastern(at, show_date=True).partition(' at ')[0]}"
 
 
 class UptimeRow(models.Model):
@@ -145,12 +149,27 @@ class SiteUptime(models.Model):
             return shown
         now = (copied_at(self.env) or datetime.now(UTC)).replace(tzinfo=None)
         live = records(self.env, Product).search([("production_use", "=", LIVE)])
-        spans = week_spans(self.env, live.ids, now - WEEK)
-        new = watched_since(self.env, live.ids, now - WEEK)
+        # Launchplane can't see itself being down, so its own line only ever comes from the check outside.
+        own = live.filtered(lambda product: product.name == CONTROL_PRODUCT).ids
+        others = [number for number in live.ids if number not in own]
+        spans = week_spans(self.env, others, now - WEEK)
+        notes = watched_since(self.env, others, now - WEEK)
+        watch = read_watch(now) if own else None
+        if watch:
+            spans[own[0]] = watch.spans(now - WEEK)
+            first = since_day(watch.first_look) if watch.first_look > now - WEEK else ""
+            notes[own[0]] = ". ".join(
+                filter(None, [first, f"Last checked {eastern(watch.last_look)}" if watch.is_late(now) else ""])
+            )
         for row in shown["rows"]:
             if row["id"] in live.ids:
                 line, breaks = week_lines(seen := spans.get(row["id"], []), now - WEEK)
                 share = percent(seen, now)
                 said = f"{share} up in the last 7 days" if share else "Not checked in the last 7 days"
-                row["week"] = {"line": line, "breaks": breaks, "label": ". ".join(filter(None, [said, new.get(row["id"])]))}
+                row["week"] = {
+                    "line": line,
+                    "breaks": breaks,
+                    "label": ". ".join(filter(None, [said, notes.get(row["id"])])),
+                    "unsure": row["id"] in own and not (watch and watch.says_up(now)),
+                }
         return shown | {"week": percent([span for site in spans.values() for span in site], now)}
