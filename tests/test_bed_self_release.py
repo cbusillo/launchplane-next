@@ -298,3 +298,91 @@ def test_an_update_leaves_the_version_that_serves_and_the_one_before_it() -> Non
     print(on_control(f"journalctl -u {SERVICE} -o short-iso --no-pager | grep -E 'request|images'"))  # noqa: T201 how long it took
     assert {repaired, last} <= left
     assert not {steady, failed} & left
+
+
+# Asks about thirty times a second through the outside HTTPS proxy, which answers 502 when nobody is at the door.
+ASKER = f"""
+import http.client, ssl, time
+context = ssl.create_default_context(cafile="{FIXTURE}/ca.pem")
+with open("{FIXTURE}/asked", "w", buffering=1) as said:
+    while True:
+        try:
+            door = http.client.HTTPSConnection("release-proof.invalid", context=context, timeout=4)
+            door.request("GET", "/launchplane/release-status?revision=1")
+            said.write(f"{{door.getresponse().status}}\\n")
+            door.close()
+        except OSError as error:
+            said.write(type(error).__name__ + "\\n")
+        time.sleep(0.03)
+"""
+
+
+@contextmanager
+def constant_requests() -> Generator[list[tuple[str, int]]]:
+    """Fills the list, when it ends, with each answer and how often it came in a row."""
+    seen: list[tuple[str, int]] = []
+    on_control(f"cat > {FIXTURE}/ask.py", given=ASKER)
+    on_control(f"rm -f {FIXTURE}/asked; systemd-run --unit=drill-asker python3 {FIXTURE}/ask.py")
+    try:
+        yield seen
+        seen += [(answer, len(list(times))) for answer, times in groupby(on_control(f"cat {FIXTURE}/asked").split())]
+        print(seen)  # noqa: T201 the practice's record
+    finally:
+        on_control("systemctl stop drill-asker")
+
+
+def door() -> str:
+    return on_control("docker inspect --format '{{.Id}}' launchplane-odoo-door-1").strip()
+
+
+def give_rules(words: str, more: str = "", *, revision: str = "") -> bool:
+    """Puts other rules in place as the last step of an update does. They say `words` in every answer."""
+    line = f"absolute_redirect off; add_header X-Rules {words} always; {more}"
+    on_control(
+        f"cd {DEPLOY}; test -e {FIXTURE}/door.conf || cp production/door.conf {FIXTURE}/door.conf; "
+        f"sed 's|absolute_redirect off;|{line}|' {FIXTURE}/door.conf > production/door.conf"
+    )
+    asked = f"source production/door.sh; refresh_door {revision or serving()} && echo took || echo kept"
+    return on_control(f"cd {DEPLOY}; bash -c 'set -euo pipefail; umask 077; {asked}' | tail -1").strip() == "took"
+
+
+def rules() -> str:
+    said = on_control(f"curl -s -o /dev/null -D - --max-time 10 --cacert {FIXTURE}/ca.pem {SITE}/")
+    return next((line.partition(": ")[2] for line in said.splitlines() if line.lower().startswith("x-rules: ")), "")
+
+
+@pytest.mark.isolated_bed(shared_as="own_door")
+def test_an_update_never_leaves_the_door_without_an_answer() -> None:
+    standing = door()
+    with constant_requests() as seen:
+        release("steady")
+        ends_by_itself()
+    assert [answer for answer, _ in seen] == ["200", "503", "200"]
+    assert door() == standing
+
+
+@pytest.mark.isolated_bed(shared_as="own_door")
+def test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones_when_they_fail() -> None:
+    standing = door()
+    with constant_requests() as seen:
+        assert give_rules("first")
+        assert rules() == "first"
+        assert not give_rules("broken", "nonsense;")
+        assert give_rules("second")
+    assert [answer for answer, _ in seen] == ["200"]
+
+    with constant_requests() as seen:
+        assert not give_rules("silent", "if ($arg_revision) { return 404; }")
+    assert {answer for answer, _ in seen} == {"200", "404"}
+    assert (rules(), door()) == ("second", standing)
+
+
+@pytest.mark.isolated_bed(shared_as="own_door")
+def test_the_door_answers_after_the_server_stopped_while_its_rules_were_written() -> None:
+    private, revision = f"{DEPLOY}/private", serving()
+    on_control(f"cp {private}/production-door.conf {private}/door.before")
+    on_control(f"head -c 3000 {private}/door.before > {private}/production-door.conf; systemctl restart docker", timeout=180)
+    behind = f"cd {DEPLOY}; bash -c 'source production/door.sh; routed_revision' || true"
+    wait_for(lambda: on_control(behind).strip() == revision, 180)
+    assert give_rules("third", revision=revision)
+    wait_for(lambda: rules() == "third", 60)

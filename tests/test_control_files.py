@@ -1,7 +1,6 @@
 import os
 import shutil
 import subprocess
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,11 @@ case "$*" in
     "image inspect"*) cat "$SERVING" ;;
     "run "*" recover "*) ;;
     "run "*) [[ -z ${STUCK:-} ]] || exit 1; echo "$AFTER" > "$SERVING"; rm "$STATE"; exit "$RESULT" ;;
-    *" up -d "*) grep -o 'DOOR_CONFIG=.*' .env | cut -d= -f2 > "$DOOR" ;;
+    *" --force-recreate door") cp private/production-door.conf "$DOOR" ;;
+    *" exec -T door cat "*) [[ -z ${UNSEEN:-} ]] || echo other; cat private/production-door.conf production/session-headers.conf ;;
+    *" exec -T door pgrep "*) cat "$DOOR.workers" ;;
+    *" exec -T door nginx -s reload")
+        if [[ -z ${REFUSED:-} ]]; then cp private/production-door.conf "$DOOR"; echo "$RANDOM$RANDOM" > "$DOOR.workers"; fi ;;
 esac"""
 
 
@@ -51,7 +54,8 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         executable(tools / name, code)
     serving, door = tmp_path / "serving", tmp_path / "door"
     serving.write_text(OLD)
-    door.write_text(sha256(b"old door\nheaders\n").hexdigest())
+    door.write_text("old door\n")
+    Path(f"{door}.workers").write_text("7\n8\n")
     settings = {
         "PATH": f"{tools}:{os.environ['PATH']}",
         "CALLS": str(tmp_path / "calls"),
@@ -134,7 +138,7 @@ def test_an_interrupted_change_of_the_servers_files_finishes_at_the_next_boot(se
     (server / "private/production-door.conf").write_text("new door\n")
     assert resume(server) == 0
     assert installed(server) == ("new", "new door\n")
-    assert Path(os.environ["DOOR"]).read_text().strip() == sha256(b"new door\nheaders\n").hexdigest()
+    assert Path(os.environ["DOOR"]).read_text().strip() == "new door"
 
 
 def test_a_door_that_does_not_answer_for_the_new_build_is_put_back(server: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,7 +146,19 @@ def test_a_door_that_does_not_answer_for_the_new_build_is_put_back(server: Path,
     monkeypatch.setenv("DOOR_ANSWER", OLD)
     assert resume(server) == 1
     assert installed(server) == ("new", "old door\n")
-    assert Path(os.environ["DOOR"]).read_text().strip() == sha256(b"old door\nheaders\n").hexdigest()
+    assert Path(os.environ["DOOR"]).read_text().strip() == "old door"
+
+
+@pytest.mark.parametrize("why", ["", "UNSEEN", "REFUSED"])
+def test_the_door_is_replaced_only_when_it_cannot_take_the_new_rules_while_it_runs(
+    server: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    saved(server)
+    if why:
+        monkeypatch.setenv(why, "1")
+    assert resume(server) == 0
+    assert Path(os.environ["DOOR"]).read_text() == "new door\n"
+    assert ("--force-recreate door" in Path(os.environ["CALLS"]).read_text()) == bool(why)
 
 
 def test_a_saved_release_never_runs_an_image_it_does_not_pin(server: Path) -> None:

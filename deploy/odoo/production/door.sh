@@ -10,14 +10,28 @@ render_control_door() {
     python3 production/settings.py --render-control-door "$1/private/production-sign-in.json" "$port"
 }
 
-# Compose makes a new door when its own settings or this digest of the two files it reads change.
+door_workers() { docker compose exec -T door pgrep -f 'nginx: worker process *$'; }
+
+# It sees another file when one was put in its place instead of written into it. Nginx keeps the earlier rules, and says so
+# only in its log, when it can't take the new ones while it runs. New workers show that it took them.
+door_takes_new_rules() {
+    local before now
+    docker compose exec -T door cat /etc/nginx/conf.d/default.conf /etc/nginx/launchplane-session-headers.conf |
+        cmp -s - <(cat "$door" production/session-headers.conf) &&
+        before=$(door_workers) && docker compose exec -T door nginx -s reload || return
+    for _ in {1..20}; do
+        if now=$(door_workers) && ! grep -qxF "$before" <<< "$now"; then return; fi
+        sleep 0.25
+    done
+    return 1
+}
+
+# The running door reads its new rules, so nobody notices. One that can't is replaced, and is gone for a moment.
 use_door() {
-    local digest
     docker compose run --rm --no-deps -v "$PWD/$1:/etc/nginx/conf.d/default.conf:ro" --entrypoint nginx door -t -q &&
-        digest=$(cat "$1" production/session-headers.conf | sha256sum) &&
-        cp "$1" "$door.new" && mv "$door.new" "$door" &&
-        set_variable LAUNCHPLANE_DOOR_CONFIG "${digest%% *}" &&
-        docker compose up -d --no-deps --wait door
+        cp "$1" "$door.new" && sync -f "$door.new" && cat "$door.new" > "$door" && sync -f "$door" && rm "$door.new" || return
+    if docker compose up -d --no-deps --wait door && door_takes_new_rules; then return; fi
+    docker compose up -d --no-deps --wait --force-recreate door
 }
 
 public_hostname() {

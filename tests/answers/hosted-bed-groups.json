@@ -289,5 +289,10 @@
   ],
   "production-release-images": [
     "tests/test_bed_self_release.py::test_an_update_leaves_the_version_that_serves_and_the_one_before_it"
+  ],
+  "production-release-door": [
+    "tests/test_bed_self_release.py::test_an_update_never_leaves_the_door_without_an_answer",
+    "tests/test_bed_self_release.py::test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones_when_they_fail",
+    "tests/test_bed_self_release.py::test_the_door_answers_after_the_server_stopped_while_its_rules_were_written"
   ]
 }

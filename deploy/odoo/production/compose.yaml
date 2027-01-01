@@ -27,6 +27,10 @@ services:
       service: reader
   door:
     image: nginx:stable-alpine
+    # Connections that stay open get the new rules within this time.
+    command: ["nginx", "-g", "daemon off; worker_shutdown_timeout 30s;"]
+    # A door that is replaced doesn't wait for them. Nobody is answered until the next one listens.
+    stop_signal: SIGTERM
     labels:
       launchplane.door.config: "${LAUNCHPLANE_DOOR_CONFIG:?Set by the production installer}"
     restart: unless-stopped
