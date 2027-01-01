@@ -120,7 +120,8 @@ With the worker's Discord sender configured, two consecutive Down results send o
 Home shows the open issue count and any seven-day change. It also shows
 finished changes if merging is on hold or a finished change has waited over
 a day. Launchplane uses the readiness and check times it can verify for the
-current head.
+current head. Sites with no known source repository have no work-count line on
+Home.
 
 The site page lists issues that name the Director next, then issues that name
 the Client. Each title opens its specific GitHub issue. The oldest known wait

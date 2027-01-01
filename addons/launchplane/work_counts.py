@@ -294,6 +294,7 @@ def work_rows(products: Product, *, product_page: bool = False) -> dict[int, dic
     return {
         number: shown_counts(products.env, repository, cache.get(repository), product_page=product_page)
         for number, repository in repositories.items()
+        if repository or product_page
     }
 
 
