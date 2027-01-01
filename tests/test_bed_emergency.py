@@ -98,6 +98,17 @@ def in_site(script: str) -> str:
     return on_control(f"docker exec -i {web} /odoo/odoo-bin shell --no-http --log-level=error", given=script).strip()
 
 
+# A failed update's reason ends with what Odoo said. Launchplane keeps it on the request, and its own log leaves it out.
+def every_release() -> str:
+    return in_site(
+        """
+for row in env["launchplane.request"].search([("product", "=", "launchplane")], order="id"):
+    answer = row.saved_answer or {}
+    print("RELEASE", row.id, row.stands, answer.get("outcome"), answer.get("error") or row.error or "")
+"""
+    )
+
+
 def write_today(words: str) -> None:
     in_site(
         f"""
