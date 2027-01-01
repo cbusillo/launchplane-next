@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import chain, repeat
 from threading import Event as Signal
-from typing import Final
+from typing import Any, Final, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -443,14 +443,9 @@ def test_a_lost_docker_result_after_the_switch_is_reconciled_without_a_second_sw
     assert event.action is not None and proxy.loaded_to(WEB_ADDRESS) == event.action.to
 
 
-STEP: Final = "Removing the earlier helper busy_name on tcp://server"
-SILENT: Final = NoAnswer(f"{STEP} failed: Read timed out. <connection at 0x2>")
-LONG_AGO: Final = timedelta(minutes=11)
-
-
-def unanswered(*, lane: str = "testing", step: str = STEP, since: timedelta = LONG_AGO) -> Kept:
-    waiting = {"error": f"{step} failed: Read timed out. <connection at 0x1>", "wait_since": datetime.now(UTC) - since}
-    return WORKING.model_copy(update={"lane": lane} | waiting)
+SILENT: Final = NoAnswer("Removing the earlier helper busy_name on tcp://server failed: Read timed out.")
+TEN_MINUTES: Final = timedelta(minutes=10)
+ENDED: Final = "Docker gave no answer for 10 minutes. It can be asked for again."
 
 
 def silent_lanes(*, verdict: Verdict = Verdict.NONE, closed: bool = False, left: Exception | None = None) -> Mock:
@@ -459,37 +454,37 @@ def silent_lanes(*, verdict: Verdict = Verdict.NONE, closed: bool = False, left:
     return Mock(move=Mock(side_effect=SILENT), fence=gate, is_closed=Mock(return_value=closed), clean_up=clean_up)
 
 
-def worked(lanes: Mock, request: Kept) -> Mock:
+def worked(lanes: Mock, *, silent_for: timedelta = TEN_MINUTES, **changed: object) -> Mock:
+    request = WORKING.model_copy(update=changed)
     worker, record = switch_worker(lanes)
     record.read.return_value = request
+    worker.silent_since[request.id] = datetime.now(UTC) - silent_for
     worker.ended_or_left_open(request, 2, worker.witness_of(request, 2, lambda: True, again=True), again=True)
     return record
 
 
 @pytest.mark.parametrize("left", [None, SILENT])
-def test_a_request_whose_step_got_no_answer_for_ten_minutes_ends_and_names_what_is_left(left: Exception | None) -> None:
+def test_a_request_without_an_answer_for_ten_minutes_ends_and_names_what_is_left(left: Exception | None) -> None:
     lanes = silent_lanes(left=left)
-    record = worked(lanes, unanswered())
+    record = worked(lanes)
     record.leave_open.assert_not_called()
     _, stands, _, error = record.end.call_args.args
-    assert stands is Stands.FAILED
-    assert f"{STEP} got no answer for 10 minutes. It can be asked for again." in error
+    assert stands is Stands.FAILED and f"{ENDED} {SILENT}" in error
     assert error.endswith(f"What it made is left: {left}") is (left is not None)
     lanes.clean_up.assert_called_once()
 
 
 @pytest.mark.parametrize(
-    ("lanes", "request_"),
+    ("lanes", "changed"),
     [
-        pytest.param(silent_lanes(), unanswered(since=timedelta(minutes=9)), id="not yet ten minutes"),
-        pytest.param(silent_lanes(), unanswered(step="Starting web on tcp://server"), id="another step"),
-        pytest.param(silent_lanes(closed=True), unanswered(), id="the site is on back soon"),
-        pytest.param(silent_lanes(verdict=Verdict.COMMITTED), unanswered(), id="the switch happened"),
-        pytest.param(silent_lanes(left=SILENT), unanswered(lane="production"), id="a live site's clean-up is not done"),
+        pytest.param(silent_lanes(), {"silent_for": timedelta(minutes=9)}, id="not yet ten minutes"),
+        pytest.param(silent_lanes(closed=True), {}, id="the site is on back soon"),
+        pytest.param(silent_lanes(verdict=Verdict.COMMITTED), {}, id="the switch happened"),
+        pytest.param(silent_lanes(left=SILENT), {"lane": "production"}, id="a live site's clean-up is not done"),
     ],
 )
-def test_an_unanswered_request_stays_open_where_ending_it_could_leave_a_site_wrong(lanes: Mock, request_: Kept) -> None:
-    record = worked(lanes, request_)
+def test_an_unanswered_request_stays_open_where_ending_it_could_leave_a_site_wrong(lanes: Mock, changed: dict[str, Any]) -> None:
+    record = worked(lanes, **changed)
     record.end.assert_not_called()
     record.leave_open.assert_called_once()
 
@@ -499,19 +494,22 @@ def test_a_silence_a_check_reports_as_its_own_wait_still_ends_it() -> None:
     waiting = RefreshWaiting(str(SILENT), "Testing operator")
     waiting.__cause__ = SILENT
     lanes.refresh.side_effect = waiting
-    record = worked(lanes, unanswered().model_copy(update={"work": Work.CHECK}))
-    assert f"{STEP} got no answer for 10 minutes." in record.end.call_args.args[3]
+    assert ENDED in worked(lanes, work=Work.CHECK).end.call_args.args[3]
+
+
+def test_silence_is_counted_over_tries_and_from_the_start_again_after_any_other_end() -> None:
+    worker, _ = switch_worker(Mock())
+    assert not worker.has_gone_unanswered(1, SILENT)
+    worker.silent_since[1] -= TEN_MINUTES
+    assert worker.has_gone_unanswered(1, NoAnswer("Starting another_name on tcp://server failed: Read timed out."))
+    assert not worker.has_gone_unanswered(1, None)
+    assert not worker.has_gone_unanswered(1, SILENT)
 
 
 def test_finished_work_is_not_called_failed_because_only_its_last_look_got_no_answer() -> None:
     lanes, _ = lanes_serving(BUILD_A, "a")
-    request = unanswered().model_copy(update={"build": BUILD_A.build})
-    worker, record = switch_worker(lanes)
-    silence = f"{STEP} failed: Read timed out."
-    first = f"It was done. It is not ended yet: {silence}"
-    request = request.model_copy(update={"error": first})
-    with patch.object(lanes, "fence", side_effect=[NoAnswer(silence), Mock(verdict=Verdict.NONE)]):
-        worker.ended_or_left_open(request, 1, worker.witness_of(request, 1, lambda: True, again=False), again=False)
+    with patch.object(lanes, "fence", side_effect=[SILENT, Mock(verdict=Verdict.NONE)]):
+        record = worked(cast("Mock", lanes), build=BUILD_A.build)
     record.end.assert_not_called()
     record.leave_open.assert_called_once()
 
@@ -519,13 +517,13 @@ def test_finished_work_is_not_called_failed_because_only_its_last_look_got_no_an
 def test_a_live_sites_request_stays_open_while_its_clean_up_reports_something_left() -> None:
     lanes = silent_lanes()
     lanes.clean_up.return_value = ["The bot could not be started again."]
-    worked(lanes, unanswered(lane="production")).end.assert_not_called()
+    worked(lanes, lane="production").end.assert_not_called()
 
 
 def test_an_unanswered_request_stays_open_while_the_gate_gives_no_answer() -> None:
     lanes = silent_lanes()
     lanes.fence.side_effect = SILENT
-    worked(lanes, unanswered()).end.assert_not_called()
+    worked(lanes).end.assert_not_called()
 
 
 def test_a_lane_is_closed_only_behind_the_back_soon_page() -> None:

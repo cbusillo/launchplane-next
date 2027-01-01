@@ -27,7 +27,6 @@ from launchplane.docker_answers import (
     LoginRemovalRefused,
     NoAnswer,
     RollbackAddonsMissing,
-    step_of,
 )
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
@@ -64,7 +63,7 @@ SECONDS_BETWEEN_LOOKS: Final = 0.5
 MOST_LANES_AT_ONCE: Final = 4
 # How long a request that could not be ended is left before it is taken up again.
 SECONDS_BEFORE_TAKING_UP_AGAIN: Final = 5.0
-# How long the host may leave one step without an answer before the request ends.
+# How long every attempt of a request may end without the host's answer before the request ends.
 LONGEST_SILENCE: Final = timedelta(minutes=10)
 HOST_UNREAD: Final = (ContainerHostError, ProxyError)
 STOPPED: Final = (*HOST_UNREAD, ProductError, Stopped)
@@ -115,11 +114,6 @@ def silence_behind(error: BaseException | None) -> NoAnswer | None:
     while error is not None and not isinstance(error, NoAnswer):
         error = error.__cause__
     return error
-
-
-def went_unanswered(request: Request, error: str) -> bool:
-    is_same_step = step_of(request.error or "") == step_of(error)
-    return is_same_step and request.wait_since is not None and datetime.now(UTC) - request.wait_since >= LONGEST_SILENCE
 
 
 def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness) -> Answer:
@@ -272,6 +266,7 @@ class Worker:
         self.asked = threading.Condition()
         self.times_asked = 0
         self.stopping = False
+        self.silent_since: dict[int, datetime] = {}
 
     def start(self) -> list[threading.Thread]:
         threads = [
@@ -442,12 +437,21 @@ class Worker:
             return replace(ending, wait=Waiting(why), error=why)
         return replace(ending, verdict=verdict)
 
+    # An attempt that ends in any other way starts the count again, and so does a restart of the worker.
+    def has_gone_unanswered(self, request: int, silence: NoAnswer | None) -> bool:
+        if silence is None:
+            self.silent_since.pop(request, None)
+            return False
+        now = datetime.now(UTC)
+        return now - self.silent_since.setdefault(request, now) >= LONGEST_SILENCE
+
     # A site that is closed, a switch that may still come and a live site's half-done work wait for the host instead.
-    def unanswered_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending, step: str) -> Ending:
+    def unanswered_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
         product, lane, generation = request.product, request.lane, request.generation
         minutes = LONGEST_SILENCE // timedelta(minutes=1)
-        before = (ending.error or "").removesuffix(str(ending.wait)) or f"{request.attempted()} stopped: "
-        why = f"{before}{step} got no answer for {minutes} minutes. It can be asked for again."
+        why = (
+            f"{request.attempted()} stopped: Docker gave no answer for {minutes} minutes. It can be asked for again. {ending.error}"
+        )
         failed = replace(ending, wait=None, error=why)
         try:
             if self.lanes.fence(product, lane, generation, attempt).verdict is not Verdict.NONE:
@@ -468,9 +472,9 @@ class Worker:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.verdict is Verdict.NONE and request.work.switches_route:
             came_to = self.fenced_ending(request, attempt, witness, came_to)
-        silence = silence_behind(came_to.wait) if came_to.stands is Stands.FAILED else None
-        if silence is not None and went_unanswered(request, came_to.error or ""):
-            came_to = self.unanswered_ending(request, attempt, witness, came_to, step_of(str(silence)))
+        silence = silence_behind(came_to.wait)
+        if self.has_gone_unanswered(request.id, silence) and came_to.stands is Stands.FAILED:
+            came_to = self.unanswered_ending(request, attempt, witness, came_to)
         recheck = came_to.unexpected and came_to.verdict is Verdict.COMMITTED
         if recheck:
             witness.hold()

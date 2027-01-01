@@ -49,7 +49,6 @@ UNFINISHED_LABEL: Final = "launchplane.unfinished"
 GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE: Final = "isolated"
 MOST_READS: Final = 3
-UNANSWERED: Final = " failed: "
 NO_REPLY: Final = (DockerException, requests.RequestException, ConnectionError, TimeoutError)
 
 type DockerState = Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
@@ -113,11 +112,6 @@ def refused_read(error: APIError) -> bool:
     return request is not None and request.method == "GET"
 
 
-# What was being done where, without the error's own words, which can differ each time.
-def step_of(error: str) -> str:
-    return error.partition(UNANSWERED)[0]
-
-
 @contextmanager
 def attempting(action: str, address: str) -> Generator[None]:
     try:
@@ -125,7 +119,7 @@ def attempting(action: str, address: str) -> Generator[None]:
     except APIError as error:
         raise ContainerHostRefused(f"{action} on {address} was refused: {error}") from error
     except NO_REPLY as error:
-        raise NoAnswer(f"{action} on {address}{UNANSWERED}{error}") from error
+        raise NoAnswer(f"{action} on {address} failed: {error}") from error
 
 
 # One command for one named container: its line is written before it is sent, and answered before anything else is sent.
