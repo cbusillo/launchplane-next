@@ -8,6 +8,7 @@ from odoo import api, fields, http
 
 from launchplane.act import Work
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
+from launchplane.git_host import GitHostError, Standing, change_standing
 from launchplane.instance import Verdict
 from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, Stands
@@ -32,6 +33,12 @@ NOT_HELD: Final = "This seat doesn't hold that product."
 NO_SUCH_REQUEST: Final = "This product has no request with that number."
 UNKNOWN: Final = "Unknown"
 NOT_SEEN: Final = "Not seen running"
+NO_SUCH_CHANGE: Final = "GitHub has no pull request with that number here."
+# A change that is over needs no preview, whatever its last request says.
+OVER: Final = {
+    Standing.MERGED: ("It is merged, so it needs no preview.", "", "Nothing."),
+    Standing.CLOSED: ("Its pull request is closed.", "An agent", "Reopen the pull request only if it is still wanted."),
+}
 # Any other text may hold a setting's name, a line from a site's log or another product's address. So only these are told.
 CANT_TELL: Final = "Launchplane can't tell this here. It is on the request's page."
 WAITS: Final = {
@@ -203,8 +210,20 @@ def explain_last_request(row: MoveRequest, asked: dict[str, JsonValue]) -> tuple
     if row.stands == Stands.CANCELLED and row.work == Work.MOVE:
         return PREVIEW_CANCELLED, "An agent", "Push a new version, unless a newer run than this request's has finished."
     if row.work == Work.RETIRE and row.stands == Stands.DONE:
-        return "It was removed.", "An agent", "Reopen the pull request if it was closed."
+        return "It was removed.", "An agent", "Push a new version if the pull request is open."
     return "Launchplane couldn't confirm that it answers.", "An agent", "Open its address. Ask again in a minute."
+
+
+class NoSuchChange(Exception):
+    pass
+
+
+def read_standing(product: Product, number: int) -> Standing | None:
+    source = RequestStore.description(product).publishing_source
+    try:
+        return change_standing(source, number) if source else None
+    except GitHostError:
+        return None
 
 
 def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
@@ -215,16 +234,24 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     asked = describe_request(last) if last else None
     found: dict[str, JsonValue] = {"request": asked}
     reading = read_preview(product.env, product, number)
+    # A request that isn't over already says what happens next.
+    under_way = last.stands in (Stands.WAITING, Stands.WORKING)
+    standing = None if reading.build or reading.paused or under_way else read_standing(product, number)
+    if standing and (over := OVER.get(standing)):
+        return explain(UNKNOWN if reading.build is None and reading.has_server else NOT_SEEN, *over) | found
+    if standing == Standing.MISSING:
+        raise NoSuchChange
     if not reading.has_server:
         return explain(NOT_SEEN, NEEDS_SERVER, "Director", "The Director chooses a server on the product's page.") | found
     if reading.build is None:
         return explain(UNKNOWN, "Its server didn't answer.", "Launchplane", "Ask again in a minute.") | found
-    if reading.paused and last.stands not in (Stands.WAITING, Stands.WORKING):
+    if reading.paused and not under_way:
         return explain("Asleep", "Nobody used it for a while.", "Anyone", "Open it. That wakes it.") | found
     solve = (
         "Check that the pull request is open, comes from this repository, and that its build passed. A preview starts after that."
     )
-    never = "Launchplane has not been asked for one yet.", UNKNOWN, solve
+    unsure = "" if standing else " It can't tell whether the pull request is open."
+    never = f"Launchplane has not been asked for one yet.{unsure}", UNKNOWN, solve
     told = explain_last_request(last, asked) if asked else never
     if not reading.build:
         return explain(NOT_SEEN, *told) | found
@@ -240,6 +267,8 @@ def answer(body: dict[str, JsonValue]) -> http.Response:
 def answer_about(product: Product, describe: Callable[[Product], dict[str, JsonValue]]) -> http.Response:
     try:
         return answer(describe(product))
+    except NoSuchChange:
+        return json_response({"error": NO_SUCH_CHANGE}, HTTPStatus.NOT_FOUND)
     except ProductError:
         return json_response({"error": "Unknown. This product's description could not be read."}, HTTPStatus.SERVICE_UNAVAILABLE)
 
