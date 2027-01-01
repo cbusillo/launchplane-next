@@ -4,7 +4,7 @@ import sys
 from ast import literal_eval
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -20,6 +20,7 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import patch
 
+from freezegun import freeze_time  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from lxml import etree
 from markupsafe import Markup
 from odoo import api, fields, models, sql_db
@@ -147,6 +148,48 @@ class TestDecisions(TransactionCase):
         self.question.message_post(body="Here is more.", message_type="comment")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         self.question.withdraw("It settled itself.")
         self.assertEqual(self._rings(), [])
+
+    def _morning(self, at: str) -> list[dict[str, Any]]:
+        self.env["mail.push"].search([]).unlink()
+        job: Any = self.env.ref("launchplane.morning_alert")
+        with freeze_time(at):
+            job.ir_actions_server_id.run()
+        return self._rings()
+
+    def test_the_directors_own_morning_rings_once_for_what_is_due_that_day(self) -> None:
+        self._device()
+        self.director["tz"] = "America/New_York"
+        contact: Any = self.director["partner_id"]
+        winter, summer = date(2027, 1, 31), date(2027, 7, 31)
+        for day in (winter, summer):
+            contact.activity_schedule("mail.mail_activity_data_todo", day, "Send the invoice", user_id=self.director.id)
+        for at, rings in (
+            ("2027-01-31 12:30", 0),
+            ("2027-01-31 13:00", 1),
+            ("2027-01-31 14:00", 0),
+            ("2027-02-01 13:00", 0),
+            ("2027-07-31 12:00", 1),
+        ):
+            with self.subTest(at=at):
+                self.assertEqual(len(self._morning(at)), rings)
+        (alert,) = self._rings()
+        self.assertEqual(
+            (alert["title"], alert["options"]["body"], alert["options"]["silent"]), ("Due today", "Send the invoice", True)
+        )
+        self.assertEqual(alert["options"]["data"]["res_id"], contact.id)
+
+    def test_a_morning_with_several_things_rings_once_and_a_question_is_not_one_of_them(self) -> None:
+        self._device()
+        self.director["tz"] = "UTC"
+        self.questions.create([self._question_values()])
+        self.assertTrue(self._on_the_clock())
+        self.assertEqual(self._morning(f"{datetime.now(UTC).date()} 08:00"), [], "A question already rang when it was asked.")
+        contact: Any = self.director["partner_id"]
+        for words in ("Send the invoice", "Send the invoice", "Call back"):
+            contact.activity_schedule("mail.mail_activity_data_todo", date(2027, 1, 31), words, user_id=self.director.id)
+        contact.activity_schedule("mail.mail_activity_data_todo", date(2027, 1, 31), "Not the Director's", user_id=self.agent.id)
+        (alert,) = self._morning("2027-01-31 08:00")
+        self.assertEqual((alert["title"], alert["options"]["body"]), ("3 things are due today", "Send the invoice, Call back"))
 
     def _on_the_clock(self) -> list[int]:
         director: Any = self.director.with_user(self.director)
@@ -634,6 +677,125 @@ class TestDecisions(TransactionCase):
         talk = etree.HTML(str(self.question.with_user(self.director)["conversation"]))
         self.assertEqual(talk.xpath("//a/@href"), ["https://seats.example.test"])
         self.assertEqual(talk.xpath("//code/text()"), ["that"])
+
+    def test_a_retracted_answer_leaves_the_question_waiting_and_the_record_whole(self) -> None:
+        self._device()
+        self._press(self.question, "action_choose", 0)
+        self._press(self.question, "action_choose", 1, changing=True)
+        self._press(self.question, "action_retract")
+        self.assertEqual(self._waiting_on(self.question), "you")
+        self.assertEqual((self._on_the_clock(), self._in_force()), (self.question.ids, set()))
+        kept = self.question.sudo()["decision_ids"]
+        self.assertEqual(set(kept.mapped("state")), {"retracted"})
+        self.assertIn("Retracted: Keep both", str(self.question.with_user(self.director)["conversation"]))
+        self._press(self.question, "action_choose", 0)
+        self.assertEqual((self._waiting_on(self.question), self.question["answer"]), ("answered", "Use the short name"))
+
+    def test_words_written_before_an_answer_do_not_hand_the_question_back_when_it_is_retracted(self) -> None:
+        self._write(self.question, "Either is fine, I think.")
+        self._press(self.question, "action_choose", 0)
+        self._press(self.question, "action_retract")
+        self.assertEqual(self._waiting_on(self.question), "you")
+
+    def test_retracting_brings_back_the_decision_that_answer_replaced(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        older = self.question["current_id"]
+        newer = self._newer(older)
+        self._press_seen(newer, "action_choose", 0)
+        with TestCase.assertRaisesRegex(self, UserError, "Change it there"):
+            self._press_seen(self.question, "action_retract")
+        self._press_seen(newer, "action_retract")
+        self.assertEqual(self._in_force(), {older.id})
+        self.assertEqual((self._waiting_on(newer), self._waiting_on(self.question)), ("you", "answered"))
+
+    def test_a_newer_question_stands_by_itself_once_the_answer_it_would_replace_is_retracted(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self._waiting_on(newer)), ("you", "you"))
+        self.assertIn("You retracted", str(newer.with_user(self.director)["older_note"]))
+        self._press_seen(newer, "action_choose", 1)
+        self.assertEqual(self._in_force(), set())
+        self._press_seen(newer, "action_choose", 0, changing=True)
+        self.assertEqual(self._in_force(), {newer["current_id"].id})
+        self._press_seen(self.question, "action_choose", 1)
+        self.assertEqual(self._in_force(), {newer["current_id"].id, self.question["current_id"].id})
+
+    def _reads(self, question: decisions.Question, reading: str, entry: str, **values: object) -> None:
+        turn, _known = self._capture("As you think.", entry=entry)
+        self.decisions.create([{"question_id": question.ids[0], "reading": reading, "turn_id": turn.id, **values}])
+
+    def test_retracting_asks_with_the_choices_again_not_with_an_earlier_reading(self) -> None:
+        for entry in ("first", "second"):
+            self._reads(self.question, f"The {entry} one.", entry)
+        self._press(self.question, "action_confirm_reading")
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self.question["reading_id"].ids), ("you", []))
+        self._reads(self.question, "The third one.", "third")
+        self._press(self.question, "action_confirm_reading")
+        self.assertEqual((self._waiting_on(self.question), self.question["answer"]), ("answered", "The third one."))
+
+    def test_after_a_retraction_a_question_is_about_the_decision_that_stands_again(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        first = self.question["current_id"]
+        middle = self._newer(first)
+        self._press_seen(middle, "action_choose", 0)
+        last = self._newer(middle["current_id"], subject="And now?")
+        self._press_seen(middle, "action_retract")
+        self.env.invalidate_all()
+        self.assertEqual(last["older_id"], first)
+        self._press_seen(last, "action_choose", 0)
+        self.assertEqual(self._in_force(), {last["current_id"].id})
+
+    def test_a_withdrawn_question_goes_back_to_withdrawn(self) -> None:
+        self.question.withdraw("It settled itself.")
+        for entry in ("first", "second"):
+            self._reads(self.question, f"The {entry} one.", entry)
+        self._press(self.question, "action_confirm_reading")
+        self._press(self.question, "action_retract")
+        self.assertEqual((self._waiting_on(self.question), self.question["reading_id"].ids), ("withdrawn", []))
+
+    def test_two_answers_that_stand_side_by_side_do_not_claim_to_replace_each_other(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._press(self.question, "action_retract")
+        self._press_seen(newer, "action_choose", 0)
+        self._press_seen(self.question, "action_choose", 1)
+        self.env.invalidate_all()
+        self.assertIn("In force:", str(newer.with_user(self.director)["older_note"]))
+
+    def test_a_reading_that_keeps_the_older_answer_counts_for_nothing_once_that_is_retracted(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self._reads(newer, "Keep it.", "keeps", replaces=False)
+        self._press(self.question, "action_retract")
+        self._press_seen(newer, "action_confirm_reading")
+        self.assertEqual(self._in_force(), set())
+
+    def test_only_the_director_retracts_and_only_an_answer_that_is_there(self) -> None:
+        with TestCase.assertRaisesRegex(self, UserError, "This changed"):
+            self._press(self.question, "action_retract")
+        self._press(self.question, "action_choose", 0)
+        with self._session(self.agent.ids[0]), TestCase.assertRaises(self, AccessError):
+            self.question.action_retract()
+
+    def test_a_question_that_is_not_saved_yet_can_be_shown(self) -> None:
+        draft = self.questions.with_user(self.director).new(self._question_values())
+        shown = [draft[name] for name in ("number", "source", "waiting_on", "conversation", "brief", "older_note")]
+        self.assertEqual((shown[0], shown[2]), (False, "you"))
+
+    def test_a_question_is_found_by_its_number_and_sorted_by_it(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "SELECT setval('launchplane_question_id_seq', GREATEST(last_value, 9999)) FROM launchplane_question_id_seq"
+        )
+        late = self.questions.create(self._question_values())
+        number = f"Q{late.ids[0]}"
+        self.assertEqual(late["number"], number)
+        for typed in (number, number.lower(), number[1:]):
+            self.assertEqual(self.questions.search([("number", "=ilike", typed if typed[0] in "Qq" else f"%{typed}")]), late)
+        self.assertEqual(
+            self.questions.search([("id", "in", (self.question | late).ids)], order="number desc"), late | self.question
+        )
 
     def test_a_button_answer_reads_back_through_the_seats_api(self) -> None:
         self.assertEqual(self._waiting_on(self.question), "you")

@@ -1,10 +1,10 @@
 import logging
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from smtplib import SMTPRecipientsRefused, SMTPResponseException
 from threading import Event
 from typing import Any, Final, cast
-from uuid import uuid4
 
 from odoo import api, fields, models
 from odoo.addons.launchplane.client import is_client
@@ -27,10 +27,6 @@ BETWEEN_TRIES: Final = timedelta(minutes=1)
 # Resend knows a repeated email by its key for 24 hours.
 KNOWN_FOR: Final = timedelta(hours=23)
 _logger = logging.getLogger(__name__)
-
-
-def new_key(_emails: models.BaseModel) -> str:
-    return str(uuid4())
 
 
 def right_now() -> datetime:
@@ -66,7 +62,7 @@ class BillingEmail(models.Model):
         readonly=True,
     )
     problem = fields.Char(readonly=True)
-    key = fields.Char(required=True, readonly=True, default=new_key, groups=fields.NO_ACCESS)
+    round = fields.Integer(readonly=True)
     tries = fields.Integer(readonly=True)
     started_at = fields.Datetime(readonly=True)
     next_try_at = fields.Datetime(readonly=True)
@@ -111,9 +107,18 @@ class BillingEmail(models.Model):
                 "problem": False,
                 "tries": 0,
                 "next_try_at": False,
-                "key": row["key"] if row["started_at"] else str(uuid4()),
+                "round": row["round"] + (0 if row["started_at"] else 1),
             }
         )
+
+    # Resend drops a second email with the same name. It's worked out, so no copy of this data holds a key.
+    @api.private
+    def resend_name(self) -> str:
+        parameters: Any = self.env["ir.config_parameter"].sudo()
+        # After going back to a backup, the same number can belong to another email.
+        written = f"{self['create_date']:%Y-%m-%d %H:%M:%S}"
+        press = f"{parameters.get_str('database.uuid')}-{self.ids[0]}-{written}-{self['round']}"
+        return sha256(press.encode()).hexdigest()[:32]
 
     @api.private
     def is_known(self) -> bool:
@@ -320,8 +325,8 @@ def send_one(registry: Registry, number: int, key: str) -> None:
     with registry.cursor() as cursor:
         row = email_in(cursor, number)
         files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
-        headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row['key']}"}
-        once = {"message_id": f"<{row['key']}@launchplane>", "headers": headers}
+        headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row.resend_name()}"}
+        once = {"message_id": f"<{row.resend_name()}@launchplane>", "headers": headers}
         try:
             hand_to_resend(row.env, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
         except Exception as error:  # noqa: BLE001

@@ -51,15 +51,6 @@ class Contact(models.Model):
         return architecture, view
 
 
-class CompanyLookup(models.AbstractModel):
-    _inherit = "iap.autocomplete.api"
-
-    # Odoo sends what someone types as a contact's name to its own servers for suggestions. Names stay here.
-    @api.model
-    def _request_partner_autocomplete(self, _action: str, _asked: dict[str, object], **_options: object) -> tuple[bool, bool]:
-        return False, False
-
-
 class ExternalId(models.Model):
     _inherit = "external.id"
 

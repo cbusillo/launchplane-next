@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from odoo.addons.launchplane import client_email
+from odoo.addons.launchplane.tests import test_release_reviews
 from odoo.addons.launchplane.tests.test_client_bar import ClientBarCase
 from odoo.exceptions import UserError
 from odoo.fields import Command
@@ -121,9 +122,45 @@ class TestBillingEmails(BillingCase):
             self.assertEqual(len(self._work(problem=ConnectionError("fixture"))), 1)
             self._later()
         self.assertEqual((self.invoice.launchplane_email_stands, self._work()), ("unsure", []), "The last try may have got through.")
-        key = self.invoice.launchplane_email_id.sudo().key
+        name = self.invoice.launchplane_email_id.sudo().resend_name()
         self.invoice.action_try_email_again()
-        self.assertIn(key, self._work()[0]["Resend-Idempotency-Key"])
+        self.assertIn(name, self._work()[0]["Resend-Idempotency-Key"])
+
+    def test_only_a_new_try_after_a_refusal_is_a_new_email_to_resend(self) -> None:
+        names: list[str] = []
+        for paper in (self.invoice, self.invoice, self.papers["first"]["agreement"]):
+            self._email_button(paper)
+            (refused,) = self._work(problem=SMTPDataError(550, b"No"))
+            paper.action_try_email_again()
+            (sent,) = self._work()
+            names += [refused["Resend-Idempotency-Key"], sent["Resend-Idempotency-Key"]]
+        self.assertEqual(len(set(names)), 6)
+
+    def test_a_number_given_out_again_after_a_backup_is_another_email_to_resend(self) -> None:
+        self._email_button(self.invoice)
+        row = self.invoice.launchplane_email_id.sudo()
+        first = row.resend_name()
+        self.assertEqual(row.resend_name(), first)
+        row.flush_recordset()
+        database: Any = self.env.cr
+        database.execute(
+            "UPDATE launchplane_billing_email SET create_date = create_date - interval '1 hour' WHERE id = %s", [row.id]
+        )
+        row.invalidate_recordset()
+        self.assertNotEqual(row.resend_name(), first)
+
+    def test_a_copy_of_a_month_of_billing_passes_the_cleaning_and_its_check(self) -> None:
+        agreement = self.papers["first"]["agreement"]
+        self._sign_in("first")
+        self.assertNotIn("error", self._sign(agreement)["result"])
+        for stands in ("waiting", "sending", "sent", "refused", "unsure", "copy"):
+            self._email_button(self.invoice)
+            self.invoice.launchplane_email_id.sudo().write({"stands": stands, "tries": 1, "started_at": emails.right_now()})
+        payment = {"payment_type": "inbound", "partner_type": "customer", "partner_id": self.invoice.partner_id.id, "amount": 100}
+        paid: Any = self.env["account.payment"].create([payment])
+        paid.action_post()
+        self.env.flush_all()
+        test_release_reviews.TestReleaseReviews._apply_testing_update(cast(Any, self))  # pyright: ignore[reportPrivateUsage]
 
     def test_restarts_never_add_tries(self) -> None:
         self._email_button(self.invoice)
