@@ -478,6 +478,7 @@ This opens one private chat between the Director and the seat. Point the client'
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
 - Permission prompts stay in the terminal, and the chat says that the session waits there.
+- The session also hears when [someone waits for the House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant) on a product the seat holds. That line says it isn't from the Director and doesn't show in the chat.
 
 Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
@@ -532,6 +533,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, or its answer with the Director's own `words`, and `read` or `search_read` every answer. |
+| `POST /json/2/launchplane.assistant.wait/…` | `read_chat` and `answer`: [a person who waits](docs/odoo.md#read-a-question-and-answer-it) for the House Assistant on a product the seat holds. |
 
 Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
 

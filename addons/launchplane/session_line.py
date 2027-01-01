@@ -1,6 +1,6 @@
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Self, cast
@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from launchplane.instance import is_test_copy
 from launchplane.secret_scan import SecretScanUnavailable, transcript_matches
 
+from .assistant_waits import AssistantWait
 from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
@@ -411,19 +412,22 @@ class SessionLine(models.Model):
             self._show(UNCHECKED)
         return True
 
-    def _next_message(self, connection: str) -> dict[str, object] | None:
+    def _next_message(self, connection: str, told: Collection[str] = ()) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:
             return None
-        waiting = self._first_waiting()
-        if not waiting:
+        if waiting := self._first_waiting():
+            command, text = f"{COMMAND}{waiting.id}", waiting.text
+        elif person := records(self.env, AssistantWait).with_user(self["seat_id"])._first_untold(told):  # pyright: ignore[reportPrivateUsage]
+            command, text = person
+        else:
             return None
         return {
             "type": "command",
             "kind": "reply",
-            "command_id": f"{COMMAND}{waiting.id}",
+            "command_id": command,
             "session_id": self.session,
             "session_epoch": self.epoch,
-            "text": waiting.text,
+            "text": text,
             "issued_by": "Launchplane",
         }
 
