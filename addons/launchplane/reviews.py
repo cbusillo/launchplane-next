@@ -22,6 +22,7 @@ class ReleaseReview(models.Model):
     notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
     emailed_at = fields.Datetime(readonly=True, copy=False)
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
+    testing_settings = fields.Char(readonly=True)
     baseline_id = fields.Many2one("launchplane.request", string="Production request", ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", ondelete="restrict")
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, readonly=True)  # pyright: ignore[reportArgumentType]
@@ -40,6 +41,8 @@ class ReleaseReview(models.Model):
     rejection_host_failed_at = fields.Datetime(readonly=True, copy=False)
     # The Client's own yes that a second try of the same build stands on.
     first_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
+    # They want this version after all, and it is being checked again. Their no stands until they are asked.
+    asks_again = fields.Boolean(readonly=True, copy=False)
     reopened_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
 
     def _is_current(self) -> bool:

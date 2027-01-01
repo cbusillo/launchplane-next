@@ -32,6 +32,7 @@
                     <button t-if="this.data.answer" type="button" class="btn btn-link" t-on-click="() => this.changing = false">Keep it</button>
                 </div>
             </t>
+            <button t-if="this.leadsToChat" type="button" class="btn btn-link p-0 mt-3" t-on-click="() => this.showInChat()">In the chat</button>
         </div>
         <div t-else="" class="d-flex align-items-end gap-2 mt-3">
             <textarea class="form-control" rows="2" placeholder="Or write back" t-att-value="this.draft"

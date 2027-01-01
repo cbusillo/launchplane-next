@@ -239,24 +239,36 @@ def agreed_replacement(pending: MoveRequest, number: int | None) -> MoveRequest:
     return planned
 
 
-def was_review_testing_replaced(review: ReleaseReview) -> bool:
-    invited = review["invited_at"]
-    if not isinstance(invited, datetime):
-        return False
-    return bool(
-        records(review.env, MoveRequest).search_count(
-            [
-                ("product_id", "=", review["product_id"].id),
-                ("lane", "=", "testing"),
-                ("id", "!=", review["testing_id"].id),
-                ("work", "in", [Work.MOVE, Work.REFRESH]),
-                ("stands", "=", Stands.DONE),
-                ("release_verdict", "=", Verdict.COMMITTED),
-                ("ended_at", ">", invited),
-            ],
-            limit=1,
-        )
+def put_on_testing_since(review: ReleaseReview) -> MoveRequest:
+    return records(review.env, MoveRequest).search(
+        [
+            ("product_id", "=", review["product_id"].id),
+            ("lane", "=", "testing"),
+            ("id", "!=", review["testing_id"].id),
+            ("work", "in", [Work.MOVE, Work.REFRESH]),
+            ("stands", "=", Stands.DONE),
+            ("release_verdict", "=", Verdict.COMMITTED),
+            ("ended_at", ">", review["invited_at"]),
+        ],
+        order="ended_at desc, id desc",
+        limit=1,
     )
+
+
+# A refresh names the version it kept only in its answer.
+def has_testing_left(review: ReleaseReview) -> bool:
+    later = put_on_testing_since(review)
+    answer: dict[str, object] = later["saved_answer"] or {}
+    return bool(later) and (later.build or answer.get("build")) != review.build
+
+
+# The same version with the same settings is still what the Client was asked about.
+def was_review_testing_replaced(review: ReleaseReview) -> bool:
+    if not (later := put_on_testing_since(review)):
+        return False
+    serving = testing_description(RequestStore.description(review["product_id"]), later)
+    same_settings = isinstance(serving, Product) and serving.matches_revision(review.testing_settings or None, "testing")
+    return has_testing_left(review) or not same_settings
 
 
 def protects_release(row: MoveRequest) -> bool:

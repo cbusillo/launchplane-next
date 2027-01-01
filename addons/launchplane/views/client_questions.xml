@@ -24,7 +24,8 @@
                     <!-- Not in the header: a phone shows only the first header button. -->
                     <div class="d-flex flex-wrap gap-2 my-3" invisible="not (can_agree or can_refuse or can_change_time or can_retry or can_undo or can_report)">
                         <button name="action_agree" type="object" string="Looks right" class="btn-primary" invisible="not can_agree or kind != 'change'"/>
-                        <button name="action_agree" type="object" string="Accept" class="btn-primary" invisible="not can_agree or kind != 'release'"/>
+                        <button name="action_agree" type="object" string="Accept" class="btn-primary" invisible="not can_agree or kind != 'release' or state == 'Rejected'"/>
+                        <button name="action_agree" type="object" string="Accept after all" class="btn-secondary" invisible="not can_agree or kind != 'release' or state != 'Rejected'"/>
                         <button name="action_agree" type="object" string="Keep" class="btn-primary" invisible="not can_agree or kind != 'urgent'"/>
                         <button name="action_refuse" type="object" string="Not right" class="btn-secondary" invisible="not can_refuse or kind != 'change'"/>
                         <button name="action_change_time" type="object" string="Change time" class="btn-secondary" invisible="not can_change_time"/>

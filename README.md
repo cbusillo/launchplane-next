@@ -311,9 +311,9 @@ A normal testing move has no release intent. When the Client must decide, a pass
 
 If a Client-accepted release fails or is cancelled before sending the switch, request the same build again from testing. Launchplane keeps the Client's decision and runs the production checks again. If production changed or Launchplane cannot confirm where the earlier attempt stopped, the Client gets a new review once Launchplane verifies what is serving production.
 
-An unanswered review expires 24 hours after the original invitation. Testing can move on and the release requester can send a fresh review. The Client can undo a rejection during the original review window.
+An unanswered review expires 24 hours after the original invitation. Testing can move on and the release requester can send a fresh review. The Client can still accept a version they rejected, however late, with **Accept after all** on that version. It is a new answer, checked like any other. If the version needs a new check on fresh data first, which takes a few minutes, the page says so and Launchplane asks the Client once more when it passes. A yes never waits for a check. Once Testing has another version, or a newer release took its place, the page says that it can't go live anymore. Putting the same version on Testing again with the same settings keeps the review.
 
-The Client can change **Accept** to **Reject** until the accepted release starts, or if it ended before the switch. Rejecting cancels a waiting release. Launchplane keeps both answers with their words, times and exact build. While the release runs and after it is live, the page says it is too late to reject.
+The Client can change **Accept** to **Reject** until the accepted release starts, or if it ended before the switch. Rejecting cancels a waiting release. While a server is away, a reason can't be checked for passwords and keys, so it isn't saved. A release that waits for its time still stops, and the page says so at once. Any other rejection has to be sent again later. Launchplane keeps both answers with their words, times and exact build. While the release runs and after it is live, the page says it is too late to reject.
 
 Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and releases it without asking the Client. If a hold stopped the request before standing acceptance was recorded, the request ends and says so. Clear the hold and request the release again.
 
@@ -361,7 +361,7 @@ Setting **Live** straight from Prelaunch doesn't open the site to search engines
 
 To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Stage** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 
-For a product with a database, the invitation gate needs a pass of the requested build on [fresh data](#check-a-version-on-fresh-data). If there is none, it queues a check. No review opens and no release starts until that check passes. A website without a database and a bot have no data to check on, so this never holds them. A first Prelaunch release has no production data yet, and a takeover checks its own copy of the old site's data. A temporary hotfix needs no pass. The Client gets the full review window once the build passes. Undoing a rejection keeps the same proof. Acceptance saves the accepted description and the proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
+For a product with a database, the invitation gate needs a pass of the requested build on [fresh data](#check-a-version-on-fresh-data). If there is none, it queues a check. No review opens and no release starts until that check passes. A website without a database and a bot have no data to check on, so this never holds them. A first Prelaunch release has no production data yet, and a takeover checks its own copy of the old site's data. A temporary hotfix needs no pass. The Client gets the full review window once the build passes. Accepting after a rejection keeps the same proof during the original review window. Acceptance saves the accepted description and the proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
 When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both the first live release and later Live releases. The same production checks and release hold apply. A hold stops the next change and never keeps a site closed.
 
@@ -457,6 +457,8 @@ A seat takes back its own unanswered question with `withdraw`, sending `ids` and
 
 A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director can answer: in a signed-in browser session, or with what he types in [the seat's own terminal](#a-live-conversation-with-one-seat): a numbered answer, or his own words that the seat names. Confirming a seat's reading takes the signed-in page. Clients do not see questions or decisions.
 
+`lines` is the question's conversation as data, oldest first. Each line has `id`, `from` (`seat`, `director` or `launchplane`), `kind`, `text` and `at`. Launchplane's own lines are a `reading`, an `answer`, a `retraction`, a `withdrawal` or a `note`; the rest are a `message`. An `answer` also has its `decision_id`, and `stands`, which is false once that answer was replaced or retracted. An answer that keeps an older decision stands too; `GET /decisions` lists the older one.
+
 ### A live conversation with one seat
 
 A seat's Claude Code session can talk with the Director in Launchplane's own chat, through [Discord Blue's Claude client](https://github.com/cbusillo/discord-blue). It is off until the seat is switched on:
@@ -479,12 +481,15 @@ This opens one private chat between the Director and the seat. Point the client'
 - The seat's open questions stand beside the chat with their buttons. Where there is no room, a waiting question takes the card's place and leads to them, and the list of chats folds away. A numbered answer written in the chat counts by the same rules as one typed in the terminal. The choice alone doesn't count there. An answer pressed on a question, here or on its page, is written into the chat in the Director's name, so the session hears it.
 - The Director's seats have their own tab, **Seats**, in Discuss and in the chat menu, in a fixed order by name. They no longer stand under **Chats**. The blue mark beside a seat counts its questions that wait for him, also where he muted the chat.
 - **All**, beside **Open** at the top of that list, shows every question of the seat, newest first, with its answer and when, or why it was withdrawn. An answer can be changed or retracted there. The list starts at **Open** each time.
+- The Director can add pictures to a message: PNG, JPEG, WebP or GIF, up to 10 MB each. The session gets the words and, for each picture, a line that says where to fetch it. Launchplane can't check a picture for secrets, and it deletes each one after 30 days; the words stay.
+- A question's number in a seat's answer, such as `Q2001`, leads to the question. **In the chat** on the question's page, and the small button beside each question in the list, lead back: to the first line that names it, or else to where the chat was when it was asked.
 - Questions in Launchplane start at 2001, so no number is also that of a decision recorded on GitHub.
-- Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. When a different session takes over the chat, what waited for the one before isn't handed to it, and the chat says so. What he writes while no session is there goes to the next one. Files, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
+- Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. When a different session takes over the chat, what waited for the one before isn't handed to it, and the chat says so. What he writes while no session is there goes to the next one. Files other than pictures, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
 - Permission prompts stay in the terminal, and the chat says that the session waits there.
 - The session also hears when [someone waits for the House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant) on a product the seat holds. That line says it isn't from the Director and doesn't show in the chat.
+- Each session hears once about each request on those products that has been at work for 30 minutes: its number, what it is and since when. Time spent waiting in line, for a planned hour or for a person doesn't count. Nothing is stopped, and that line doesn't show in the chat either.
 
 Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
@@ -534,6 +539,11 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | Call | What it does |
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
+| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
+| `GET /lanes` | The products the seat holds. |
+| `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
+| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. |
+| `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
 | `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
@@ -561,6 +571,22 @@ What a seat may read, it may search, and the Director's own seats read each othe
 The Seat role is only for the Director's own agents. A Client's agents must get a role of their own, with its own rows in `addons/launchplane/security/decisions/ir.access.csv` that name only their products. `/decisions` refuses every other role until then.
 
 The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
+
+### Read the state of a product
+
+A seat reads the state of the products it holds ([Chris, December 31, 2026](https://github.com/cbusillo/launchplane-next/issues/1108): "Yes, read only"). These calls change nothing. A product that the seat doesn't hold gets the same refusal as one that doesn't exist.
+
+```sh
+seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop
+seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/changes/12
+```
+
+- **All of the seat's products:** `GET /lanes` lists each with `waits_for_agent`, true when one of its requests waits for an agent. It asks no server, so a site that is down doesn't show here.
+- **A product:** each lane with its `state` as Home shows it, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run, and that run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its state is then only what its public address says.
+- **A change:** `preview` is `Running`, `Asleep`, `Not seen running` or `Unknown`. `why` says what the last request for it did, in the words of the site's page where it has some. `next` says whose move it is, and `solve` what would help. Launchplane doesn't look at GitHub for this, so it can't say whether the pull request's build passed.
+- **A request:** `stands`, what it `waits_for`, who is `next`, and when it failed, `failed` and `solve`. `page` is its page in Launchplane, which only people can open.
+
+`read_at` is when Launchplane answered. What it could not read says `Unknown`, and `unread_servers` counts the servers that didn't answer. Waits and failures come only in Launchplane's fixed sentences. The full text can hold a setting's name, a line from the site's log or another product's address, so it stays on the page, and the answer says that Launchplane can't tell it here. These calls cover requests only. A release that waits for the Client's answer doesn't show, so an empty list doesn't mean that nothing waits for the Client.
 
 ### Look a person up
 

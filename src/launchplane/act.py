@@ -2120,6 +2120,11 @@ class Lanes:
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY) -> GateAnswer:
         return self.gate(by).fence(web_address_of(product, lane), generation, attempt)
 
+    # A route that cannot be read may be the back soon page's.
+    def is_closed(self, product: str, lane: str, generation: str) -> bool:
+        route = self.read(ROUTES_ONLY).proxy.route_of(web_address_of(product, lane))
+        return BACK_SOON in route.names or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)
+
     # A cancel of a move, carried to the gate by whoever asks. Why it came too late, or None when it won there.
     def abandon(self, product: str, lane: str, generation: str) -> str | None:
         web_address = web_address_of(product, lane)

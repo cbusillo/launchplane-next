@@ -6,9 +6,11 @@ from typing import Any
 from unittest.mock import DEFAULT, Mock
 
 import pytest
+from requests.exceptions import ReadTimeout
 
 from launchplane import act
 from launchplane.act import MOST_STORAGE_READS, PUBLIC_REREADS, NeedsOperator, RefreshWaiting, ReleaseWriteCheck, Stopped, Waiting
+from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import (
     BACK_SOON,
@@ -23,7 +25,8 @@ from launchplane.instance import (
 )
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
-from launchplane.steps import MoveResult, Outcome
+from launchplane.steps import MoveResult, Outcome, OverlayStep
+from launchplane.storage import DATA
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK
 from tests.pretend_host import EARLIER, GENERATION, PretendHost, PretendProxy, lanes_on
@@ -208,6 +211,30 @@ def test_a_release_switches_whichever_storage_read_fails_once(start: Start, *, w
 @pytest.mark.parametrize("start", [product_release, control_release])
 def test_a_release_leaves_a_working_site_whichever_answer_is_lost(start: Start, *, worked: bool) -> None:
     sweep(start, partial(lose_answer, worked=worked), worker=True, may_return=True)
+
+
+# The pretend host answers with Launchplane's own errors. The real storage check meets the Docker library's.
+def ask_a_slow_docker(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy, number: int, *, call: str) -> list[str]:
+    docker = Mock()
+    docker.api.containers.return_value = []
+    docker.api.volumes.return_value = {"Volumes": []}
+    host = ContainerHost(docker, "test", storage_root=str(DATA))
+    take, calls = proxy.host.overlay_step, list[str]()
+
+    def overlay_step(step: OverlayStep) -> None:
+        calls.append(step.operation)
+        getattr(docker.api, call).side_effect = ReadTimeout(UNREAD) if len(calls) == number else None
+        host.require_idle_storage(step.destination, ())
+        take(step)
+
+    monkeypatch.setattr(proxy.host, "overlay_step", overlay_step)
+    return calls
+
+
+@pytest.mark.parametrize("call", ["containers", "volumes"])
+@pytest.mark.parametrize("start", [product_release, control_release])
+def test_a_release_leaves_a_working_site_whichever_storage_check_docker_answers_too_late(start: Start, call: str) -> None:
+    sweep(start, partial(ask_a_slow_docker, call=call), worker=True, may_return=True)
 
 
 def test_a_control_release_stopped_after_its_database_opened_goes_on_when_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:

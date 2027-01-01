@@ -71,6 +71,7 @@ class PreviewReading:
     paused: bool = False
     address: str = ""
     has_server: bool = True
+    generation: str = ""
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -431,8 +432,16 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
         return PreviewReading("")
     reading = inventory.LaneInventory.model_validate_json(snapshot.body)
     if build := snapshot.serving_builds.get(key, ""):
-        return PreviewReading(build, address=serving_address(reading, web_address_of(*key)))
+        address = web_address_of(*key)
+        serves = next((each.sends_to_container for each in reading.web_addresses if each.web_address == address), None)
+        runs = next((own_generation(each) for each in reading.instances if each.container == serves), "")
+        return PreviewReading(build, address=serving_address(reading, address), generation=runs)
     return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
+
+
+# A copy made with another image than its label says tells nothing about the request that made it.
+def own_generation(part: RunningInstance) -> str:
+    return part.generation if isinstance(part.generation, str) and not part.other_image else ""
 
 
 def serving_address(reading: inventory.LaneInventory, web_address: str) -> str:
