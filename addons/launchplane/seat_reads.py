@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any, Final, cast
 
@@ -8,7 +8,7 @@ from odoo import api, fields, http
 
 from launchplane.act import Work
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
-from launchplane.git_host import GitHostError, Standing, change_standing
+from launchplane.git_host import GitHostError, PublishedCommits, Standing, change_standing, published_commits
 from launchplane.instance import Verdict
 from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, Stands
@@ -24,6 +24,7 @@ from .hosts import host_connection
 from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, read_preview
 from .people import can_operate, can_work_on, who_acts
 from .preview_idle import own_generation
+from .release_start import UNSURE, LiveVersion, Why, read_live, read_release, testing_run
 from .reports import Product, product_named
 from .requests import BACKING_UP, KEEPS_CRASHING, OTHER_BACKUP, MoveRequest, records
 from .site_changes import REASONS
@@ -64,6 +65,37 @@ FAILED: Final = {
     Outcome.NOT_UPDATED: ("Its data couldn't be updated to the new version.", "Run the update on a copy, then push a fix."),
     Outcome.BACKGROUND_SERVICE_FAILED: ("Its scheduled jobs didn't start.", "Run the jobs part of the version, then push a fix."),
 }
+
+
+RELEASE_NEXT: Final = {
+    Why.UNSURE: "",
+    Why.NO_WORKFLOW: "An agent",
+    Why.NO_BUILD: "An agent",
+    Why.UNKNOWN_LIVE: "",
+    Why.ITSELF: "Launchplane",
+    Why.UNDER_WAY: "Launchplane",
+    Why.CURRENT: "",
+    Why.PLANNED: "Launchplane",
+    Why.REJECTED: "An agent",
+    Why.CLIENT: "Client",
+    Why.CLIENT_BUSY: "Client",
+    Why.FAILED: "An agent",
+    Why.NOT_RUNNING: "An agent",
+    Why.ON_HOLD: "Whoever holds Testing",
+    Why.NOT_YET: "Launchplane",
+    Why.REFUSED: "Director",
+    Why.NOT_WORKING: "An agent",
+    Why.BEING_TESTED: "Launchplane",
+    Why.CANNOT_TEST: "An agent",
+    Why.OLD_CHECK: "Director",
+    Why.FAILED_CHECK: "An agent",
+    Why.NO_CHECK: "Director",
+    Why.NO_NOTE: "An agent",
+    Why.PAUSED: "Director",
+}
+# Each answer asks GitHub several times, so a seat that asks again at once gets the last one with its time.
+ASK_AGAIN_AFTER: Final = timedelta(seconds=30)
+recent_releases: Final[dict[tuple[str, int, int], tuple[datetime, dict[str, JsonValue]]]] = {}
 
 
 # The page says "You" to the Director. A seat reads who that is.
@@ -260,8 +292,57 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     return explain("Running", *(("", "", "") if is_newest else told)) | found
 
 
+def read_runs(product: Product) -> tuple[LiveVersion, int | None]:
+    try:
+        return read_live(product), testing_run(product)
+    except ContainerHostError, inventory.InventoryUnavailable:
+        return LiveVersion(known=False), None
+
+
+def read_commits(product: Product, live: int | None, testing: int | None) -> PublishedCommits:
+    source = RequestStore.description(product).publishing_source
+    try:
+        return published_commits(source, live, testing) if source else PublishedCommits()
+    except GitHostError:
+        return PublishedCommits()
+
+
+# Whether a release is offered is the product page's own judgment. Its text stays there, because it may quote the Client.
+def describe_release(product: Product) -> dict[str, JsonValue]:
+    site = product.sudo()
+    release = read_release(site)
+    why = cast(Why | None, release.get("why"))
+    row = records(product.env, MoveRequest).search([("id", "=", release.get("request_id") or 0), ("product_id", "=", product.id)])
+    waits_for = str(describe_request(row)["next"]) if row and why == Why.UNDER_WAY else ""
+    live, testing = read_runs(site)
+    commits = read_commits(site, live.run, testing)
+    nothing_live = live.known and not live.build
+    return {
+        "can_release": None if why and why.startswith(UNSURE) else not why,
+        "why": str(why or ""),
+        "next": waits_for or (RELEASE_NEXT[why] if why else "Director"),
+        "request": row.ids[0] if row else None,
+        "live": None if nothing_live else {"run": str(live.run or UNKNOWN), "commit": commits.live or UNKNOWN},
+        "testing": {"run": str(testing or UNKNOWN), "commit": commits.testing or UNKNOWN},
+        "testing_commits_ahead": commits.ahead,
+    }
+
+
+def describe_release_once(product: Product) -> dict[str, JsonValue]:
+    asked, now = (product.env.cr.dbname, product.env.uid, product.ids[0]), datetime.now(UTC)
+    if (kept := recent_releases.get(asked)) and now - kept[0] < ASK_AGAIN_AFTER:
+        return kept[1]
+    told = {"read_at": told_at(now), **describe_release(product)}
+    recent_releases[asked] = now, told
+    return told
+
+
+def told_at(now: datetime) -> str:
+    return now.replace(microsecond=0).isoformat()
+
+
 def answer(body: dict[str, JsonValue]) -> http.Response:
-    return json_response({"read_at": datetime.now(UTC).replace(microsecond=0).isoformat(), **body})
+    return json_response({"read_at": told_at(datetime.now(UTC)), **body})
 
 
 def answer_about(product: Product, describe: Callable[[Product], dict[str, JsonValue]]) -> http.Response:
@@ -292,6 +373,12 @@ class SeatReads(http.Controller):
         if not (held := self._held(current.env, product)):
             return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
         return answer_about(held, describe_product)
+
+    @bearer_get("/lanes/<product>/release")
+    def read_release(self, product: str) -> http.Response:
+        if not (held := self._held(current.env, product)):
+            return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
+        return answer_about(held, lambda row: {"product": product} | describe_release_once(row))
 
     @bearer_get("/lanes/<product>/changes/<int:number>")
     def read_change(self, product: str, number: int) -> http.Response:

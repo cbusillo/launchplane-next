@@ -319,6 +319,33 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}")
 
 
+# The commits that two runs published, and how many commits the newer one has that the other doesn't.
+@dataclass(frozen=True)
+class PublishedCommits:
+    live: str = ""
+    testing: str = ""
+    ahead: int | None = None
+
+
+def published_commits(source: Publisher, live_run: int | None, testing_run: int | None) -> PublishedCommits:
+    owner, name = source.repository.split("/")
+    with explain_failed_reads(), reader(source.repository, events=True) if has_reader() else public_reader() as client:
+
+        def commit_of(run: int | None) -> str:
+            try:
+                return client.rest.actions.get_workflow_run(owner, name, run).parsed_data.head_sha if run else ""
+            except RequestFailed as error:
+                if error.response.status_code != HTTPStatus.NOT_FOUND:
+                    raise
+                return ""
+
+        live, testing = commit_of(live_run), commit_of(testing_run)
+        if not live or not testing:
+            return PublishedCommits(live, testing)
+        compared = client.rest.repos.compare_commits(owner, name, f"{live}...{testing}", per_page=1).parsed_data
+        return PublishedCommits(live, testing, compared.ahead_by)
+
+
 TRAIN_BRANCHES: Final = "launchplane/train/"
 
 

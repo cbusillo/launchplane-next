@@ -59,7 +59,7 @@ class TestSeatReads(AssistantCase):
 
     def test_another_seats_product_and_one_that_does_not_exist_get_the_same_refusal(self) -> None:
         number = self._request().id
-        for rest in ("", "/changes/12", f"/requests/{number}"):
+        for rest in ("", "/release", "/changes/12", f"/requests/{number}"):
             with self.subTest(rest=rest):
                 self._read(f"/bikes{rest}")
                 refused = self._get(f"/bikes{rest}", self.boats_seat)

@@ -1,6 +1,7 @@
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from http import HTTPStatus
 from typing import Any, cast
 
@@ -55,8 +56,39 @@ from .store import (
 RELEASE_LANES = ("testing", "production")
 FIRST_LIVE = "The version running now."
 UNSURE = "Can't check for a new version."
-BEING_TESTED = "The new version is being tested."
-CANNOT_TEST = "Can't test the new version."
+
+
+# Why no release is offered. Each says it without a name, a Client's words or a line from a site, so a seat may read it.
+class Why(StrEnum):
+    UNSURE = UNSURE
+    NO_WORKFLOW = f"{UNSURE} No build workflow."
+    NO_BUILD = f"{UNSURE} No finished build."
+    UNKNOWN_LIVE = f"{UNSURE} Running version unknown."
+    ITSELF = RELEASES_ITSELF
+    UNDER_WAY = "Work on this product is under way."
+    CURRENT = "Up to date"
+    PLANNED = "Already planned."
+    REJECTED = "The Client rejected the new version."
+    CLIENT = "Waiting for the Client."
+    CLIENT_BUSY = "A new version waits. The Client is reviewing the last one."
+    FAILED = "The new version failed on Testing."
+    NOT_RUNNING = "There's a new version, but it isn't running on Testing. Ask an agent."
+    ON_HOLD = "A new version waits. Testing is on hold."
+    NOT_YET = "The new version isn't on Testing yet."
+    REFUSED = "The new version couldn't go to Testing. The product's page says why."
+    NOT_WORKING = "The new version isn't working on Testing."
+    BEING_TESTED = "The new version is being tested."
+    CANNOT_TEST = "Can't test the new version."
+    OLD_CHECK = "The new version passed on data that is now over a day old."
+    FAILED_CHECK = "The new version failed on fresh data."
+    NO_CHECK = "The new version hasn't passed on fresh data."
+    NO_NOTE = "New version ready, but it needs a description for the Client. Ask an agent."
+    PAUSED = "Updates are paused."
+
+
+# The page may say more than a seat reads, such as the Client's name.
+def blocked(why: Why, page: str = "", **more: object) -> dict[str, object]:
+    return {"why": why, "blocked": page or str(why), **more}
 
 
 @dataclass(frozen=True)
@@ -85,6 +117,20 @@ def build_left(live: MoveRequest) -> str:
     return str(origin["rollback_of_id"].build or "") if went_back else ""
 
 
+def published_run(product: Product, build: str) -> int | None:
+    published = records(product.env(su=True), MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "=", "testing"), ("build", "=", build), ("run", "!=", False)],
+        order="id desc",
+        limit=1,
+    )
+    return int(published.run) if published.run else None
+
+
+def testing_run(product: Product) -> int | None:
+    check = read_lane(product, "testing")
+    return published_run(product, str(check.active.build)) if check and check.active else None
+
+
 def read_live(product: Product) -> LiveVersion:
     env = product.env
     check = read_lane(product, "production")
@@ -94,14 +140,9 @@ def read_live(product: Product) -> LiveVersion:
     live = observed_move(model, product, "production", check)
     if not live:
         return LiveVersion(known=False)
-    published = model.search(
-        [("product_id", "=", product.id), ("lane", "=", "testing"), ("build", "=", live.build), ("run", "!=", False)],
-        order="id desc",
-        limit=1,
-    )
     return LiveVersion(
         str(live.build),
-        int(published.run) if published.run else None,
+        published_run(product, str(live.build)),
         left=build_left(live),
         instance=check.active if check else None,
     )
@@ -180,7 +221,7 @@ def client_answer(product: Product, build: str) -> dict[str, object]:
         order="id desc",
         limit=1,
     )
-    return {"blocked": f"Waiting for {product['client_id'].display_name}.", "request_id": asked.id}
+    return blocked(Why.CLIENT, f"Waiting for {product['client_id'].display_name}.", request_id=asked.id)
 
 
 def on_release_lanes(product: Product) -> fields.Domain:
@@ -196,7 +237,7 @@ def passed_on_testing(product: Product, build: str, check: LaneCheck | None) -> 
 
 def moving_line(row: MoveRequest) -> str:
     moving = automatic_request(row) and row.next_actor in (False, "Lane worker")
-    return BEING_TESTED if moving else str(row["work_progress"])
+    return str(Why.BEING_TESTED if moving else row["work_progress"])
 
 
 def untested(product: Product, build: str, check: LaneCheck | None) -> dict[str, object]:
@@ -204,9 +245,9 @@ def untested(product: Product, build: str, check: LaneCheck | None) -> dict[str,
         return {}
     move = last_testing_move(product.env(su=True), product.ids[0], build)
     if move.stands == Stands.FAILED:
-        return {"blocked": "The new version failed on Testing.", "request_id": move.id}
+        return blocked(Why.FAILED, request_id=move.id)
     if move.stands == Stands.CANCELLED or not (check and check.active):
-        return {"blocked": "There's a new version, but it isn't running on Testing. Ask an agent."}
+        return blocked(Why.NOT_RUNNING)
     return held_off_testing(product) or on_its_way(product, build, check.active)
 
 
@@ -219,38 +260,39 @@ def unchecked(product: Product, build: str, live: LiveVersion, check: LaneCheck 
     if description.database is None or nothing_live or requests.browse(last_switch(product) or ()).work != Work.MOVE:
         return {}
     if not description.cleans_copies:
-        return {"blocked": CANNOT_TEST}
+        return blocked(Why.CANNOT_TEST)
     serving = observed_move(requests, product, "testing", check)
     testing = testing_description(description, serving)
     if live.instance is None or not isinstance(testing, Description):
-        return {"blocked": f"{UNSURE} Running version unknown."}
+        return blocked(Why.UNKNOWN_LIVE)
     if passed := passed_check(product.with_env(env), build, testing, live.instance):
         if not passed[1].needs_refresh_at(datetime.now(UTC)):
             return {}
-        return {"blocked": "The new version passed on data that is now over a day old.", "check": build}
+        return blocked(Why.OLD_CHECK, check=build)
     if build_due_for_check(product.with_env(env), description) == build:
-        return {"blocked": BEING_TESTED}
+        return blocked(Why.BEING_TESTED)
     last = checks_of(product.with_env(env), build)[:1]
     if last.stands == Stands.FAILED:
-        return {"blocked": "The new version failed on fresh data.", "request_id": last.id, "check": build}
-    return {"blocked": "The new version hasn't passed on fresh data.", "check": build}
+        return blocked(Why.FAILED_CHECK, request_id=last.id, check=build)
+    return blocked(Why.NO_CHECK, check=build)
 
 
 def held_off_testing(product: Product) -> dict[str, object]:
     env = product.env(su=True)
     if is_testing_held(env, product.ids[0]):
-        return {"blocked": "A new version waits. Testing is on hold."}
+        return blocked(Why.ON_HOLD)
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if not has_standing_acceptance(product) and can_still_answer(review):
-        return {"blocked": f"A new version waits. {product['client_id'].display_name} is reviewing the last one."}
+        return blocked(Why.CLIENT_BUSY, f"A new version waits. {product['client_id'].display_name} is reviewing the last one.")
     return {}
 
 
 def on_its_way(product: Product, build: str, active: InstanceAnswer) -> dict[str, object]:
     if active.build != build:
-        return {"blocked": f"The new version isn't on Testing yet. {product.sudo().testing_refused or ''}".strip()}
+        refused = product.sudo().testing_refused
+        return blocked(Why.REFUSED, f"{Why.NOT_YET} {refused}") if refused else blocked(Why.NOT_YET)
     serving = records(product.env(su=True), MoveRequest).search([("generation", "=", active.generation)], limit=1)
-    return {"blocked": "The new version isn't working on Testing.", "request_id": serving.id}
+    return blocked(Why.NOT_WORKING, request_id=serving.id)
 
 
 def offer(product: Product, live: LiveVersion, update: Update) -> dict[str, object]:
@@ -271,26 +313,26 @@ def waiting_work(product: Product) -> dict[str, object]:
     unfinished = on_release_lanes(product) & fields.Domain("stands", "in", ACTIVE)
     busy = records(product.env, MoveRequest).search(unfinished, order="lane, id desc")
     if pending := busy.filtered(lambda row: not is_planned(row.sudo()))[:1]:
-        return {"blocked": moving_line(pending), "request_id": pending.id}
+        return blocked(Why.UNDER_WAY, moving_line(pending), request_id=pending.id)
     return {}
 
 
 def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     source = RequestStore.description(product).publishing_source
     if source is None:
-        return {"blocked": f"{UNSURE} No build workflow."}
+        return blocked(Why.NO_WORKFLOW)
     if not live.known and product.production_use == LIVE:
-        return {"blocked": f"{UNSURE} Running version unknown."}
+        return blocked(Why.UNKNOWN_LIVE)
     update = newest_update(source, live.run)
     if update is None:
-        return {"blocked": f"{UNSURE} No finished build."}
+        return blocked(Why.NO_BUILD)
     first_live = product.production_use == FIRST_LIVE_RELEASE
     if not (first_live or (update.newer and update.build != live.build)):
-        return {"blocked": "Up to date"}
+        return blocked(Why.CURRENT)
     if planned_release(product).build == update.build:
-        return {"blocked": "Already planned."}
+        return blocked(Why.PLANNED)
     if rejected := rejection(product, update.build):
-        return {"blocked": rejection_line(rejected)}
+        return blocked(Why.REJECTED, rejection_line(rejected))
     if answered := client_answer(product, update.build):
         return answered
     check = read_lane(product, "testing")
@@ -298,18 +340,18 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return waiting
     if not update.changes and update.build != live.build and not has_standing_acceptance(product):
         client = product["client_id"].display_name
-        return {"blocked": f"New version ready, but it needs a description for {client}. Ask an agent."}
-    held = {"blocked": "Updates are paused."} if product.releases_held else {}
+        return blocked(Why.NO_NOTE, f"New version ready, but it needs a description for {client}. Ask an agent.")
+    held = blocked(Why.PAUSED) if product.releases_held else {}
     return offer(product, live, update) | held
 
 
 def read_release(product: Product) -> dict[str, Any]:
     if product.name == CONTROL_PRODUCT:
-        return {"blocked": RELEASES_ITSELF}
+        return blocked(Why.ITSELF)
     try:
         return waiting_work(product) or newest_release(product, read_live(product))
     except (ContainerHostError, GitHostError, InventoryUnavailable, ProductError) as error:
-        return {"blocked": f"{UNSURE} {error}"}
+        return blocked(Why.UNSURE, f"{UNSURE} {error}")
 
 
 class ReleaseProduct(models.Model):
