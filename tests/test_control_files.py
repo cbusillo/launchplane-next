@@ -18,7 +18,7 @@ case "$*" in
     "image inspect"*) cat "$SERVING" ;;
     "run "*" recover "*) ;;
     "run "*) [[ -z ${STUCK:-} ]] || exit 1; echo "$AFTER" > "$SERVING"; rm "$STATE"; exit "$RESULT" ;;
-    *" --force-recreate door") cp private/production-door.conf "$DOOR" ;;
+    *" --force-recreate door" | "compose restart door") cp private/production-door.conf "$DOOR" ;;
     *" exec -T door cat "*) [[ -z ${UNSEEN:-} ]] || echo other; cat private/production-door.conf production/session-headers.conf ;;
     *" exec -T door pgrep "*) cat "$DOOR.workers" ;;
     *" exec -T door nginx -s reload")
@@ -135,7 +135,8 @@ def test_the_servers_files_stay_as_they_were_until_the_new_build_serves(
 def test_an_interrupted_change_of_the_servers_files_finishes_at_the_next_boot(server: Path) -> None:
     Path(os.environ["SERVING"]).write_text(NEW)
     (server / "compose.yaml").write_text("new")
-    (server / "private/production-door.conf").write_text("new door\n")
+    for name in ("production-door.conf", "production-door.conf.ready"):
+        (server / "private" / name).write_text("new door\n")
     assert resume(server) == 0
     assert installed(server) == ("new", "new door\n")
     assert Path(os.environ["DOOR"]).read_text().strip() == "new door"
@@ -149,6 +150,17 @@ def test_a_door_that_does_not_answer_for_the_new_build_is_put_back(server: Path,
     assert Path(os.environ["DOOR"]).read_text().strip() == "old door"
 
 
+def test_half_written_rules_are_finished_at_the_next_start_even_if_nothing_else_answers(
+    server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SILENT", "1")
+    (server / "private/production-door.conf").write_text("new d")
+    (server / "private/production-door.conf.ready").write_text("new door\n")
+    assert resume(server) == 1
+    assert installed(server)[1] == Path(os.environ["DOOR"]).read_text() == "new door\n"
+    assert not (server / "private/production-door.conf.ready").exists()
+
+
 @pytest.mark.parametrize("why", ["", "UNSEEN", "REFUSED"])
 def test_the_door_is_replaced_only_when_it_cannot_take_the_new_rules_while_it_runs(
     server: Path, monkeypatch: pytest.MonkeyPatch, why: str
@@ -159,6 +171,14 @@ def test_the_door_is_replaced_only_when_it_cannot_take_the_new_rules_while_it_ru
     assert resume(server) == 0
     assert Path(os.environ["DOOR"]).read_text() == "new door\n"
     assert ("--force-recreate door" in Path(os.environ["CALLS"]).read_text()) == bool(why)
+
+
+def test_a_door_whose_rules_stay_the_same_is_left_alone(server: Path) -> None:
+    saved(server)
+    (server / "private/production-door.conf").write_text("new door\n")
+    assert resume(server) == 0
+    calls = Path(os.environ["CALLS"]).read_text()
+    assert "nginx -s reload" not in calls and "--force-recreate door" not in calls
 
 
 def test_a_saved_release_never_runs_an_image_it_does_not_pin(server: Path) -> None:

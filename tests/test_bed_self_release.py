@@ -354,11 +354,12 @@ def rules() -> str:
 @pytest.mark.isolated_bed(shared_as="own_door")
 def test_an_update_never_leaves_the_door_without_an_answer() -> None:
     standing = door()
-    with constant_requests() as seen:
-        release("steady")
-        ends_by_itself()
-    assert [answer for answer, _ in seen] == ["200", "503", "200"]
-    assert door() == standing
+    for name, new_rules in (("steady", ""), ("repaired", "repaired")):
+        with constant_requests() as seen:
+            release(name)
+            ends_by_itself()
+        assert [answer for answer, _ in seen] == ["200", "503", "200"]
+        assert (rules(), door()) == (new_rules, standing)
 
 
 @pytest.mark.isolated_bed(shared_as="own_door")
@@ -377,12 +378,35 @@ def test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones
     assert (rules(), door()) == ("second", standing)
 
 
+# The server stopped in the last step of an update: its files are still set aside and the door's file is half written.
 @pytest.mark.isolated_bed(shared_as="own_door")
-def test_the_door_answers_after_the_server_stopped_while_its_rules_were_written() -> None:
+def test_the_service_that_runs_at_every_start_repairs_half_written_rules_by_itself() -> None:
     private, revision = f"{DEPLOY}/private", serving()
-    on_control(f"cp {private}/production-door.conf {private}/door.before")
-    on_control(f"head -c 3000 {private}/door.before > {private}/production-door.conf; systemctl restart docker", timeout=180)
-    behind = f"cd {DEPLOY}; bash -c 'source production/door.sh; routed_revision' || true"
-    wait_for(lambda: on_control(behind).strip() == revision, 180)
-    assert give_rules("third", revision=revision)
-    wait_for(lambda: rules() == "third", 60)
+    aside, rules_line = f"{private}/control-release-files", "absolute_redirect off;"
+    unpack = f"tar -x -C {aside}/files --strip-components"
+    on_control(
+        f"""
+install -d {aside}/files
+cd {FIXTURE}/source.git
+git archive {revision} deploy/odoo | {unpack}=2
+git archive {revision} src/launchplane/__init__.py src/launchplane/host_tls.py | {unpack}=1
+sed -i 's|{rules_line}|{rules_line} add_header X-Rules third always;|' {aside}/files/production/door.conf
+echo {revision} > {aside}/revision
+cd {private}
+cp production-door.conf door.before
+cp production-door.conf production-door.conf.ready
+head -c 3000 door.before > production-door.conf
+systemctl restart docker
+# The stand-in for the outside proxy doesn't start by itself.
+docker start step43-edge
+""",
+        timeout=180,
+    )
+    assert on_control("systemctl is-enabled launchplane-control-move.service").strip() == "enabled"
+
+    on_control(f"systemctl start --no-block {SERVICE}")
+    ends_by_itself()
+
+    assert (serving(), rules()) == (revision, "third")
+    left = on_control(f"ls {private}").split()
+    assert not {"door.before", "production-door.conf.ready", "control-release-files"} & set(left)
