@@ -12,7 +12,7 @@ from socketserver import UnixStreamServer
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import cast, override
+from typing import Any, cast, override
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 from zipfile import ZipFile
@@ -440,8 +440,9 @@ class TestAnswerBoundary(HttpCase):
                 "error": f"Stopped: {UNANSWERED} {WITNESS}",
             }
         )
-        reader = new_test_user(self.env, login="silent-staff", groups="launchplane.group_staff")  # pyright: ignore[reportUnknownVariableType]
-        self.assertEqual(row.with_user(reader).error, UNANSWERED)
+        reader = cast(models.BaseModel, new_test_user(self.env, login="silent-staff", groups="launchplane.group_staff"))
+        shown: Any = row.with_user(reader)
+        self.assertEqual(shown.error, UNANSWERED)
 
     def test_the_native_request_form_shows_a_saved_wait_while_scratch_is_unreachable(self) -> None:
         witness = WITNESS + "-form"
