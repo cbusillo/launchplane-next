@@ -19,7 +19,9 @@ class TestPageFiles(TransactionCase):
         def tell(_bus: object, _to: object, kind: str, _message: object) -> None:
             self.told.append(kind)
 
-        self.startPatcher(patch.object(bus, "_sendone", tell))
+        telling = patch.object(bus, "_sendone", tell)
+        telling.start()
+        self.addCleanup(telling.stop)  # pyright: ignore[reportUnknownMemberType]
 
     def _starts(self, *updated: str, lane: str = "prod") -> None:
         pages: Any = self.env["ir.qweb"]
