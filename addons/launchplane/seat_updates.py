@@ -110,15 +110,6 @@ class SeatUpdates(models.Model):
         self.owes_a_result = started_by == DIRECTOR
         self._show_body(shown)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
-    # In the terminal the folded question is the last one asked, in the chat it isn't. So a plain choice settles neither.
-    def _note_what_it_asks(self, text: str) -> None:
-        before = self["just_asked_id"]
-        parent: Any = super()
-        parent._note_what_it_asks(text)
-        newest = self["chat_id"]["message_ids"][:1]
-        if self["just_asked_id"] != before and str(newest["body"]).startswith(FOLDED):
-            self["just_asked_id"] = False
-
     def _tell_the_card(self) -> None:
         # noinspection PyProtectedMember
         self._director()["partner_id"]._bus_send("launchplane.updates", {"seat": self["seat_id"].id})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]

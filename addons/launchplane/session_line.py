@@ -21,7 +21,7 @@ from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
 from .requests import records
-from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
+from .seat_answers import Answer, answers_in, numbers_answered_in
 from .session_markdown import formatted
 
 _logger = logging.getLogger(__name__)
@@ -124,11 +124,6 @@ class SessionLine(models.Model):
     stream = fields.Char(help="The client run that numbers what it sends.")
     last_stored = fields.Integer(help="The last number of that run whose line is in the chat.")
     is_an_agents_trial = fields.Boolean()
-    just_asked_id = fields.Many2one(
-        "launchplane.question",
-        ondelete="set null",
-        help="The one question the session last asked, until it asks something else or the Director writes.",
-    )
 
     _one_for_each_seat = models.UniqueIndex("(seat_id, scope)")
 
@@ -164,7 +159,6 @@ class SessionLine(models.Model):
         self._wait_for_a_turn()
         if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
-        is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
         self._keep_back_what_was_meant_for_another(hello.session_id)
         self.write(
             {
@@ -174,7 +168,6 @@ class SessionLine(models.Model):
                 "heard_at": now(),
                 "takes_messages": "reply" in hello.capabilities,
                 "is_an_agents_trial": was_started_by_an_agent(hello),
-                "just_asked_id": self["just_asked_id"].id if is_the_same else False,
             }
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
@@ -225,10 +218,6 @@ class SessionLine(models.Model):
             self._show_finished(event.assistant_message)
         elif event.type != "turn_complete" and event.message:
             self._show(without_secrets(event.message))
-        if event.type == "notice":
-            self["just_asked_id"] = False
-        elif event.type == "turn_complete":
-            self._note_what_it_asks(event.assistant_message or "")
 
     def _show_a_prompt(self, event: Event, text: str) -> None:
         # noinspection PyProtectedMember
@@ -256,7 +245,6 @@ class SessionLine(models.Model):
             self["chat_id"]._post_what_was_typed(self, without_secrets(text))
             if told:
                 self._show_body(told, is_new=False)
-            self["just_asked_id"] = False
         else:
             self._show_a_prompt(event, without_secrets(text))
 
@@ -264,21 +252,6 @@ class SessionLine(models.Model):
     # recorded as a person's gets his name and can answer. Everything else, a kind nobody knows yet included, stays the seat's.
     def _is_the_directors_own(self, event: Event) -> bool:
         return event.typed_by == "human" and not self["is_an_agents_trial"]
-
-    # A line about a closed question is a report. One about a question Launchplane doesn't know may still ask it.
-    def _note_what_it_asks(self, text: str) -> None:
-        named, asks_more = questions_put_in(text)
-        known = records(self.env, Question).sudo().search([("id", "in", list(named))])
-        put = named - set(known.filtered(lambda row: row["current_id"] or row["withdrawn"]).ids)
-        if put or asks_more:
-            own = known.filtered(lambda row: {row.ids[0]} == put and row["create_uid"] == self["seat_id"])
-            self["just_asked_id"] = own if not asks_more else False
-
-    def _answers_typed_in(self, text: str) -> list[Answer]:
-        asked = records(self.env, Question).sudo().browse(self["just_asked_id"].ids)
-        if asked and (label := only_label_in(text, self._labels(asked))):
-            return [Answer(asked.ids[0], label)]
-        return self._numbered_answers_in(text)
 
     def _numbered_answers_in(self, text: str) -> list[Answer]:
         if not (numbers := numbers_answered_in(text)):
@@ -292,7 +265,7 @@ class SessionLine(models.Model):
 
     def _settle_what_was_typed(self, text: str) -> Markup:
         source = {"harness": "claude_code", "session": str(self.session), "entry": uuid4().hex}
-        return self._settle_answers(self._answers_typed_in(text), source | {"text": text}, "terminal")
+        return self._settle_answers(self._numbered_answers_in(text), source | {"text": text}, "terminal")
 
     # The Director wrote this in the chat, signed in. What came of it shows under it.
     def _settle_what_was_written(self, text: str, message: models.BaseModel) -> None:
@@ -433,12 +406,10 @@ class SessionLine(models.Model):
         # noinspection PyProtectedMember
         self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new, kind=kind)
 
-    # What was lost may be the Director's, so their next plain choice may answer something else.
     def _say_it_was_not_copied(self, event: Event) -> bool:
         if not self._is_from_its_session(event):
             return False
         if not self._has_stored(event):
-            self["just_asked_id"] = False
             self._show(UNCHECKED)
         return True
 
@@ -541,7 +512,6 @@ class SessionChat(models.Model):
         # noinspection PyProtectedMember
         line._wait_for_a_turn()  # pyright: ignore[reportPrivateUsage]
         message = cast(models.BaseModel, parent.message_post(**post))
-        line["just_asked_id"] = False
         records(self.env, SessionMessage).sudo().create(
             [{"line_id": line.id, "message_id": message.id, "text": text, "session": line._session_here()}]  # pyright: ignore[reportPrivateUsage]
         )

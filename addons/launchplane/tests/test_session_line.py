@@ -471,16 +471,6 @@ class TestSeatUpdates(SessionLineCase):
         self.assertTrue(self._begins("second"))
         self.assertEqual((self.line.turn_started_by, self.line.owes_a_result), (False, False))
 
-    def test_a_question_in_a_folded_answer_is_not_settled_by_a_plain_choice(self) -> None:
-        asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
-        questions: Any = records(self.env, Question).with_user(self.seat).create([asked, asked])
-        seen, folded = questions
-        self._turn(f"Q{seen.id}: Should I paint it?", "human")
-        self.line.owes_a_result = False
-        self._turn(f"Q{folded.id}: Should I paint it too?", "unknown")
-        self._hears("user_message", message="yes", typed_by="human")
-        self.assertEqual(questions.sudo().mapped("answer"), [False, False])
-
     def test_a_line_launchplane_sent_for_somebody_else_never_counts_as_the_directors(self) -> None:
         self._hears("command_ack", command_id="person-5-1")
         self._turn("I answered the person there.")
@@ -570,15 +560,16 @@ class TestTypedAnswers(SessionLineCase):
         self.assertEqual(author, "seat")
         self.assertIn(f"Settled in the terminal: Q{paint}, Yes. Change answer", shown)
 
-    def test_a_line_that_does_not_say_a_person_typed_it_answers_nothing(self) -> None:
+    def test_only_a_numbered_line_that_a_person_typed_answers_and_a_plain_choice_never_does(self) -> None:
         paint = self._asks("Paint it?")
+        self._hears("turn_complete", assistant_message=f"Q{paint}: Should I paint it?")
         for more in ({}, {"typed_by": "unknown"}, {"typed_by": "a new kind"}):
             with self.subTest(**more):
-                self._says(f"Q{paint}: Should I paint it?")
                 self._hears("user_message", message=f"Q{paint} yes", **more)
-                self._hears("user_message", message="yes", **more)
                 self.assertEqual(self._answers_to(paint), [None])
         self._hears("user_message", message="yes", typed_by="human")
+        self.assertEqual(self._answers_to(paint), [None])
+        self._hears("user_message", message=f"Q{paint} yes", typed_by="human")
         self.assertEqual(self._answers_to(paint), ["Yes"])
 
     def test_a_typed_answer_counts_over_a_seats_reading_but_never_changes_an_answer(self) -> None:
@@ -625,16 +616,6 @@ class TestTypedAnswers(SessionLineCase):
         self.assertIsNone(self._next())
         self.assertEqual((self._answers_to(paint), self._ticked()), (["Yes"], words))
 
-    def test_a_line_the_client_says_nobody_typed_answers_nothing_and_leaves_the_question_asked(self) -> None:
-        paint = self._asks("Paint it?")
-        self._hears("user_message", message="What's next?", typed_by="human")
-        self._hears("turn_complete", assistant_message=f"Q{paint}: Shall I paint it?")
-        for prompt in (f"Q{paint} yes", "yes"):
-            self._hears("user_message", message=prompt, typed_by="unknown")
-        self.assertEqual(self._answers_to(paint), [None])
-        self._hears("user_message", message="yes", typed_by="human")
-        self.assertEqual(self._answers_to(paint), ["Yes"])
-
     def test_nothing_typed_in_an_agents_own_trial_settles_anything(self) -> None:
         paint = self._asks("Paint it?")
         self._hears("session_end")
@@ -673,76 +654,6 @@ class TestTypedAnswers(SessionLineCase):
     def _says(self, *answers: str) -> None:
         for answer in answers:
             self._hears("turn_complete", assistant_message=answer)
-
-    def test_a_plain_choice_answers_the_question_just_asked_through_ten_quiet_answers_and_a_reconnect(self) -> None:
-        forms = {
-            "a colon": "Q%s: Should I paint it?",
-            "the usual form": "Ready.\n\n**Q%s. Should I paint it?**\n\nI recommend yes.",
-            "a link": "**[Q%s](https://example.com/1): Should v3.5 go out?**",
-        }
-        for name, ask in forms.items():
-            with self.subTest(form=name):
-                paint = self._asks("Paint it?")
-                self._hears("user_message", message="What's next?", typed_by="human")
-                self._says(ask % paint)
-                for check in range(10):
-                    self._hears(
-                        "user_message",
-                        message='<cross-session-message from="x">\nIt is done.\n</cross-session-message>',
-                        typed_by="unknown",
-                    )
-                    self._says(f"Check {check}: all is well. Q{paint} is still open.")
-                self.assertTrue(self._begins("first", connection="again"))
-                self._hears("user_message", connection="again", message="Yes.", typed_by="human")
-                self.assertTrue(self._begins("first"))
-                self.assertEqual(self._answers_to(paint), ["Yes"])
-                self.assertIn(f"Settled in the terminal: Q{paint}, Yes.", self._shown()[-1][1])
-
-    def test_a_plain_choice_settles_nothing_when_it_could_mean_something_else(self) -> None:
-        paint, sell = self._asks("Paint it?"), self._asks("Sell it?")
-        ask = f"Q{paint}: Should I paint it?"
-        cases: dict[str, tuple[list[str], str]] = {
-            "a question beside an open one": ([f"The bars are ready, do they look right? Q{paint} is still open."], "yes"),
-            "a question after an open one": ([f"Still open: Q{paint}. Do the bars look right?"], "yes"),
-            "a question about an open one": ([f"Shall I drop Q{paint}?"], "yes"),
-            "a link beside an open one": ([f"Q{paint}: https://example.com/build?id=42\nDo the bars look right?"], "yes"),
-            "a quoted question": ([f"> {ask}\n\nThat went out this morning."], "yes"),
-            "a report": ([f"Q{paint} is still open."], "yes"),
-            "two questions": ([f"{ask} Q{sell}: Should I sell it?"], "yes"),
-            "two on one line": ([f"**{ask}** **Q{sell}: Sell it.**"], "yes"),
-            "two in one": ([f"Yes to both Q{paint} and Q{sell}?"], "yes"),
-            "another question in the same answer": ([f"{ask} And do the bars look right?"], "yes"),
-            "another question later": ([ask, "Do the bars look right?"], "yes"),
-            "more words": ([ask], "yes, but wait"),
-            "a question back": ([ask], "yes?"),
-        }
-        for name, (answers, words) in cases.items():
-            with self.subTest(name):
-                self._says(*answers)
-                self._hears("user_message", message=words, typed_by="human")
-                self.assertEqual(self._answers_to(paint, sell), [None, None])
-        between: dict[str, Callable[[], object]] = {
-            "typed": lambda: self._hears("user_message", message="Wait a moment.", typed_by="human"),
-            "written in the chat": lambda: self._writes("And the fence?"),
-            "waiting in the terminal": lambda: self._hears("notice", message="Waiting for permission."),
-            "a lost line": lambda: self.line._say_it_was_not_copied(
-                Event(type="user_message", session_id="first", session_epoch="one")
-            ),
-            "a new session": lambda: (self._hears("session_end"), self._begins("first")),
-        }
-        for name, happens in between.items():
-            with self.subTest(name):
-                self._says(ask)
-                happens()
-                self._hears("user_message", message="yes", typed_by="human")
-                self.assertEqual(self._answers_to(paint), [None])
-
-    def test_a_question_put_without_a_question_mark_takes_the_place_of_the_one_before(self) -> None:
-        paint, sell, keep = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Keep a month of backups.")
-        self._hears("user_message", message=f"Q{sell} yes", typed_by="human")
-        self._says(f"Q{paint}: Should I paint it?", f"**Q{keep}: Keep a month of backups.**", f"Q{sell}: answered.")
-        self._hears("user_message", message="yes", typed_by="human")
-        self.assertEqual(self._answers_to(paint, keep), [None, "Yes"])
 
     def test_a_numbered_answer_written_in_the_chat_counts_and_still_reaches_the_session(self) -> None:
         paint, sell = self._asks("Paint it?"), self._asks("Sell it?")
