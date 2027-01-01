@@ -142,13 +142,15 @@ def monitored_repositories(registry: Registry) -> dict[str, ProductMerges]:
         sources = {product.ids[0]: repo for product in products if (repo := product_repository(product))}
         counts = Counter(sources.values())
         waiting = pending_merges(env, products)
-        return {
-            repo: (waiting.get(product.ids[0], {}), product.name == CONTROL_PRODUCT or merges_without_client(product))
-            if counts[repo] == 1
-            else ({}, False)
-            for product in products
-            if (repo := sources.get(product.ids[0]))
-        }
+        repositories: dict[str, ProductMerges] = {}
+        for product in products:
+            number = product.ids[0]
+            repository = sources.get(number)
+            if not repository:
+                continue
+            director_client = product.name == CONTROL_PRODUCT or merges_without_client(product)
+            repositories[repository] = (waiting.get(number, {}), director_client) if counts[repository] == 1 else ({}, False)
+        return repositories
 
 
 def run_work_counts(registry: Registry, stopped: Event) -> None:

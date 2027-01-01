@@ -123,6 +123,13 @@ class MergeReading:
     client_wait: bool = False
 
 
+@dataclass(frozen=True)
+class MergeSources:
+    native: Mapping[int, MergeReading]
+    checks: bool
+    director_client: bool
+
+
 class FinishedChanges(BaseModel):
     waiting: int
     reasons: tuple[str, ...] = ()
@@ -359,23 +366,15 @@ def ready_to_wait(
     reviewed = director_client and any(finish_note(comment) == REVIEWED and finish_head(comment, pull.head) for comment in comments)
     if same is None and not (declared or (reviewed and checks == "SUCCESS")):
         return (None if known or reviewed or pull.comments.earlier else False), ""
+    reason = same.reason if same else ""
     if hold and hold.casefold() != "the client's acceptance" and (heads or declared):
-        return True, f"Waiting for {hold}"
-    if any(label.name == "merge-blocked" for label in pull.labels):
-        return True, "Merging is on hold"
-    return True, same.reason if same else ""
+        reason = f"Waiting for {hold}"
+    elif any(label.name == "merge-blocked" for label in pull.labels):
+        reason = "Merging is on hold"
+    return True, reason
 
 
-def finished_changes(
-    client: GitHub[Any],
-    repository: str,
-    total: int,
-    stopped: Event,
-    native: Mapping[int, MergeReading],
-    *,
-    checks: bool,
-    director_client: bool,
-) -> FinishedChanges:
+def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: Event, sources: MergeSources) -> FinishedChanges:
     cursor = None
     seen: set[int] = set()
     waiting, incomplete = 0, False
@@ -383,7 +382,7 @@ def finished_changes(
     for _ in range(PAGE_LIMIT):
         if stopped.is_set():
             break
-        data = repository_data(client, repository, OPEN_CHANGES, cursor=cursor, checks=checks)
+        data = repository_data(client, repository, OPEN_CHANGES, cursor=cursor, checks=sources.checks)
         default = data.get("defaultBranchRef")
         if not default:
             break
@@ -396,7 +395,7 @@ def finished_changes(
                 message = "The pull request list changed during the read."
                 raise GitHostError(message)
             seen.add(pull.number)
-            ready, reason = ready_to_wait(pull, default["name"], native, director_client=director_client)
+            ready, reason = ready_to_wait(pull, default["name"], sources.native, director_client=sources.director_client)
             waiting += int(ready is True)
             incomplete |= ready is None
             if reason:
@@ -527,15 +526,8 @@ def read_work(
                 read_problem(repository, "changes", error, answer)
             if answer.changes is not None and not stopped.is_set():
                 try:
-                    answer.finished = finished_changes(
-                        client,
-                        repository,
-                        answer.changes,
-                        stopped,
-                        native or {},
-                        checks=not private,
-                        director_client=director_client,
-                    )
+                    sources = MergeSources(native=native or {}, checks=not private, director_client=director_client)
+                    answer.finished = finished_changes(client, repository, answer.changes, stopped, sources)
                 except READ_ERRORS as error:
                     read_problem(repository, "finished changes", error, answer)
             if not (stopped.is_set() or answer.repository_denied or answer.retry_after is not None):

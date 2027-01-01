@@ -158,7 +158,9 @@ def test_finished_changes_use_current_head_evidence_and_keep_the_hold_reason() -
     }
     pull = git_work.OpenPull.model_validate(base | {"comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [ready, hold]}})
     assert git_work.ready_to_wait(pull, "main", {}) == (True, "Waiting for the Director's merge word")
-    assert git_work.ready_to_wait(pull, "main", {38: git_work.MergeReading(head, True, "Another merge is in progress.")}) == (
+    assert git_work.ready_to_wait(
+        pull, "main", {38: git_work.MergeReading(head, ready=True, reason="Another merge is in progress.")}
+    ) == (
         True,
         "Waiting for the Director's merge word",
     )
@@ -166,7 +168,10 @@ def test_finished_changes_use_current_head_evidence_and_keep_the_hold_reason() -
     assert git_work.ready_to_wait(pull, "main", {}) == (True, "")
     pull.head = "b" * 40
     assert git_work.ready_to_wait(pull, "main", {}) == (False, "")
-    assert git_work.ready_to_wait(pull, "main", {38: git_work.MergeReading(head, True, "An obsolete merge wait.")}) == (None, "")
+    assert git_work.ready_to_wait(pull, "main", {38: git_work.MergeReading(head, ready=True, reason="An obsolete merge wait.")}) == (
+        None,
+        "",
+    )
 
 
 def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> None:
@@ -198,7 +203,7 @@ def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> Non
     pull.commits[0].state = "SUCCESS"
     assert git_work.ready_to_wait(pull, "main", {}) == (True, "")
     assert git_work.ready_to_wait(pull, "main", {}, director_client=False) == (False, "")
-    declined = {38: git_work.MergeReading("b" * 40, False, client_wait=True)}
+    declined = {38: git_work.MergeReading("b" * 40, ready=False, client_wait=True)}
     assert git_work.ready_to_wait(pull, "main", declined) == (False, "")
     pull.comments.nodes.append(
         pull.comments.nodes[0].model_copy(
@@ -210,7 +215,7 @@ def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> Non
     )
     assert git_work.ready_to_wait(pull, "main", {}) == (False, "")
 
-    approved = {38: git_work.MergeReading(head, True, "Another merge is in progress.")}
+    approved = {38: git_work.MergeReading(head, ready=True, reason="Another merge is in progress.")}
     assert git_work.ready_to_wait(pull, "main", approved, director_client=False) == (True, "Another merge is in progress.")
     pull.commits[0].state = "FAILURE"
     assert git_work.ready_to_wait(pull, "main", approved, director_client=False) == (False, "")
