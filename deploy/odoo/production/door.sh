@@ -64,13 +64,14 @@ door_answers_for() {
 
 # The earlier rules are kept until the door has answered with the new ones, also over an interruption.
 refresh_door() {
-    render_control_door "$PWD" > private/door.next || return
+    # It stays empty when this fails.
+    render_control_door "$PWD" > private/door.next || true
     if [[ ! -e private/door.before ]]; then
         if cmp -s private/door.next "$(current_rules)" && docker compose up -d --no-deps --wait door && door_sees_its_files &&
             door_answers_for "$1"; then return; fi
         cp "$(current_rules)" private/door.before.new && mv private/door.before.new private/door.before || return
     fi
-    if use_door private/door.next && door_answers_for "$1"; then
+    if [[ -s private/door.next ]] && use_door private/door.next && door_answers_for "$1"; then
         rm private/door.before
         return
     fi
