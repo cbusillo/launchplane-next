@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from math import inf
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -16,7 +17,6 @@ from typing import TextIO
 from uuid import uuid4
 
 import docker
-import requests
 from docker.errors import APIError, DockerException, NotFound
 from docker.models.containers import Container
 from docker.models.networks import Network
@@ -93,16 +93,24 @@ def remove_all[Made: (Container, Network)](find: Callable[[], Sequence[Made]], r
                 sleep(0.2)
 
 
-def networks(client: docker.DockerClient, mark: str) -> list[Network]:
-    return client.networks.list(filters={"label": mark})  # pyright: ignore[reportUnknownMemberType]
+def networks(client: docker.DockerClient) -> list[Network]:
+    return client.networks.list(filters={"label": MARK})  # pyright: ignore[reportUnknownMemberType]
 
 
-def remove_marked(client: docker.DockerClient, mark: str) -> None:
+def remove_runs(client: docker.DockerClient, chosen: Callable[[str], bool]) -> None:
+    def chosen_networks() -> list[Network]:
+        return [network for network in networks(client) if chosen(network.attrs["Labels"][MARK])]
+
+    def chosen_containers() -> list[Container]:
+        marked = client.containers.list(all=True, filters={"label": MARK}, ignore_removed=True)
+        return [container for container in marked if chosen(container.labels[MARK])]
+
+    # A run that is still going ends when it misses the network with its own name, so that one goes first.
     remove_all(
-        lambda: client.containers.list(all=True, filters={"label": mark}, ignore_removed=True),
-        lambda container: container.remove(force=True),
+        lambda: [each for each in chosen_networks() if each.name == each.attrs["Labels"][MARK]], lambda network: network.remove()
     )
-    remove_all(lambda: networks(client, mark), lambda network: network.remove())
+    remove_all(chosen_containers, lambda container: container.remove(force=True))
+    remove_all(chosen_networks, lambda network: network.remove())
 
 
 class Run:
@@ -114,18 +122,18 @@ class Run:
         self.finished = 0
 
     # Docker has few private networks to give, and real work on the server needs them. These addresses are reserved for benchmarks.
-    def create_network(self, name: str, block: int) -> Network:
-        addresses = IPAMConfig(pool_configs=[IPAMPool(subnet=f"198.18.{block}.0/29")])
+    def create_network(self, name: str, block: str) -> Network:
+        addresses = IPAMConfig(pool_configs=[IPAMPool(subnet=f"{block}.0/29")])
         return self.client.networks.create(name, labels=self.labels, ipam=addresses)
 
     def may_go_on(self) -> bool:
         self.lines.write(f"look whether network {self.name} is still there")
-        return any(network.name == self.name for network in networks(self.client, MARK))
+        return any(network.name == self.name for network in networks(self.client))
 
     def start_and_stop_one(self, number: int) -> None:
         name = f"{self.name}-{number}"
         self.lines.write(f"create network {name}")
-        network = self.create_network(name, 1 + number % 255)
+        network = self.create_network(name, f"198.18.{number % 256}")
         self.lines.write(f"create container {name}")
         container = self.client.containers.create(
             IMAGE, WRITE_AND_END, name=name, network=name, labels=self.labels, use_config_proxy=False
@@ -139,6 +147,7 @@ class Run:
         container.remove()
         self.lines.write(f"remove network {name}")
         network.remove()
+        self.lines.write(f"done with {name}")
         self.finished += 1
 
     def why_end(self, interrupted: Interrupted, ends: float) -> str | None:
@@ -151,10 +160,11 @@ class Run:
     def repeat(self, interrupted: Interrupted, ends: float, apart: float) -> str:
         running: set[Future[None]] = set()
         number = 0
+        due = monotonic()
         with ThreadPoolExecutor(AT_ONCE) as pool:
             while (outcome := self.why_end(interrupted, ends)) is None:
                 number += 1
-                due = monotonic() + apart
+                due = max(due + apart, monotonic())
                 running.add(pool.submit(self.start_and_stop_one, number))
                 running = finish(running, until_below=AT_ONCE)
                 interrupted.wait_until(min(due, ends))
@@ -164,24 +174,26 @@ class Run:
     def repeat_until_stopped(self, interrupted: Interrupted, ends: float, apart: float) -> str:
         try:
             return self.repeat(interrupted, ends, apart)
-        except APIError as error:
+        except DockerException as error:
             if self.may_go_on():
                 raise
-            return f"asked to stop in the middle of a step ({error.explanation})"
+            return f"asked to stop in the middle of a step ({error})"
 
     def go(self, interrupted: Interrupted, minutes: float, apart: float) -> str:
         self.lines.write(f"start: a container every {apart:.2f} s for {minutes:g} minutes")
         began = monotonic()
         try:
-            self.lines.write("remove what an earlier run left")
-            remove_marked(self.client, MARK)
             self.lines.write(f"create network {self.name}")
-            self.create_network(self.name, 0)
+            self.create_network(self.name, f"198.19.{uuid4().int % 256}")
+            self.lines.write("end and remove any earlier run")
+            remove_runs(self.client, lambda name: name != self.name)
             outcome = self.repeat_until_stopped(interrupted, began + minutes * 60, apart)
             took = monotonic() - began
         finally:
-            self.lines.write("remove everything this run made")
-            remove_marked(self.client, f"{MARK}={self.name}")
+            try:
+                self.lines.write("remove everything this run made")
+            finally:
+                remove_runs(self.client, lambda name: name == self.name)
         summary = f"{outcome}: {self.finished} containers in {took:.0f} s, {self.finished * 60 / took:.0f} a minute, nothing is left"
         self.lines.write(summary)
         return summary
@@ -198,6 +210,12 @@ def finish(running: set[Future[None]], *, until_below: int) -> set[Future[None]]
         wait(running, return_when=FIRST_COMPLETED)
 
 
+def above_zero(given: str) -> float:
+    if not 0 < (number := float(given)) < inf:
+        raise argparse.ArgumentTypeError("Give a number above zero.")
+    return number
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -206,19 +224,19 @@ def main() -> None:
     for each in (starting, stopping):
         each.add_argument("server", help="user@host for ssh, or unix:///path/to/docker.sock on this computer")
     starting.add_argument("lines", type=Path, help="file on this computer that gets one line before each step")
-    starting.add_argument("--minutes", type=float, default=10)
-    starting.add_argument("--per-minute", type=float, default=REFRESH_PER_MINUTE)
+    starting.add_argument("--minutes", type=above_zero, default=10)
+    starting.add_argument("--per-minute", type=above_zero, default=REFRESH_PER_MINUTE)
     asked = parser.parse_args()
     try:
         with docker_address(asked.server) as address:
             client = docker.DockerClient(base_url=address, timeout=ANSWER_SECONDS)
             if asked.command == "stop":
-                remove_marked(client, MARK)
+                remove_runs(client, lambda _name: True)
                 print("Nothing is left.")  # noqa: T201
                 return
             with asked.lines.open("a") as file:
                 print(Run(client, Lines(file)).go(Interrupted(), asked.minutes, 60 / asked.per_minute))  # noqa: T201
-    except (DockerException, requests.RequestException) as error:
+    except (DockerException, OSError) as error:
         sys.exit(f"A step on {asked.server} failed: {error}\nIf anything is left there, stop removes it.")
 
 
