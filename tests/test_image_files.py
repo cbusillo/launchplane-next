@@ -16,7 +16,11 @@ FILES: dict[str, str | bytes] = {
     "opt/project/addons/page.py": "same",
     "opt/project/door.conf": "same",
 }
-CONFIG = {"Env": ["PATH=/bin"], "User": "ubuntu", "Labels": {"org.opencontainers.image.revision": TESTED, "kept": "yes"}}
+CONFIG: dict[str, Any] = {
+    "Env": ["PATH=/bin", f"ODOO_RELEASE_COMMIT={TESTED}"],
+    "User": "ubuntu",
+    "Labels": {"org.opencontainers.image.revision": TESTED, "kept": "yes"},
+}
 
 
 def packed(entries: dict[str, str | bytes], *, when: int = 0, **owner: int) -> bytes:
@@ -49,7 +53,10 @@ def saved(path: Path, layers: list[bytes], config: dict[str, Any]) -> Path:
     return path
 
 
-OWN = {"Labels": {"org.opencontainers.image.revision": MERGE, "kept": "yes"}}
+OWN: dict[str, Any] = {
+    "Env": ["PATH=/bin", f"ODOO_RELEASE_COMMIT={MERGE}"],
+    "Labels": {"org.opencontainers.image.revision": MERGE, "kept": "yes"},
+}
 MERGED = FILES | {"opt/project/revision": f"{MERGE}\n"}
 
 
@@ -62,9 +69,11 @@ MERGED = FILES | {"opt/project/revision": f"{MERGE}\n"}
         pytest.param([packed(MERGED, uid=7)], OWN, sorted(FILES), id="an owner"),
         pytest.param([packed(MERGED), packed({"opt/late": ""})], OWN, ["opt/late"], id="one more layer"),
         pytest.param([packed(MERGED)], OWN | {"User": "root"}, ["setting User"], id="a setting"),
-        pytest.param([packed(MERGED)], {"Labels": OWN["Labels"] | {"kept": "no"}}, ["setting Labels"], id="a label"),
+        pytest.param([packed(MERGED)], OWN | {"Env": CONFIG["Env"]}, ["setting Env"], id="another commit's variable"),
+        pytest.param([packed(MERGED)], OWN | {"Env": [*OWN["Env"], "MORE=1"]}, ["setting Env"], id="one more variable"),
+        pytest.param([packed(MERGED)], OWN | {"Labels": OWN["Labels"] | {"kept": "no"}}, ["setting Labels"], id="a label"),
         pytest.param([packed(FILES | {"opt/project/revision": "x"})], OWN, ["opt/project/revision"], id="a wrong commit file"),
-        pytest.param([packed(MERGED)], {}, ["setting Labels"], id="another commit's label"),
+        pytest.param([packed(MERGED)], OWN | {"Labels": CONFIG["Labels"]}, ["setting Labels"], id="another commit's label"),
     ],
 )
 def test_two_images_are_the_same_only_if_nothing_but_the_builds_name_differs(
@@ -90,7 +99,7 @@ def test_odoos_version_may_name_another_commit_and_nothing_else(tmp_path: Path) 
     changed = odoo_version(tmp_path, MERGE, 2_000_000, "series = 1")
 
     def found(published: dict[str, str | bytes]) -> list[str]:
-        plain = CONFIG | {"Labels": {}}
+        plain: dict[str, Any] = {"Env": [], "Labels": {}}
         first, second = saved(tmp_path / "1.tar", [packed(tested)], plain), saved(tmp_path / "2.tar", [packed(published)], plain)
         return differences((first, TESTED), (second, MERGE))
 

@@ -12,6 +12,7 @@ from typing import Any, Final, NamedTuple
 NAMES_THE_COMMIT: Final = ("opt/project/revision", "odoo/odoo/release.py", "odoo/odoo/__pycache__/release.cpython-*.pyc")
 SHORT_COMMIT: Final = 12
 REVISION_LABEL: Final = "org.opencontainers.image.revision"
+COMMIT_VARIABLE: Final = "ODOO_RELEASE_COMMIT"
 RUN_LABELS: Final = {"launchplane.run-id", "launchplane.run-attempt"}
 DATES: Final = {"mtime", "atime", "ctime"}
 
@@ -62,6 +63,9 @@ def read_settings(archive: tarfile.TarFile, commit: str) -> tuple[dict[str, Any]
     labels: dict[str, str] = image["config"].get("Labels") or {}
     named = {name: "its own" if (name, value) == (REVISION_LABEL, commit) else value for name, value in labels.items()}
     settings = image["config"] | {"Labels": {name: value for name, value in named.items() if name not in RUN_LABELS}}
+    variables: list[str] = settings.get("Env") or []
+    own = f"{COMMIT_VARIABLE}={commit}"
+    settings["Env"] = [f"{COMMIT_VARIABLE}=its own" if variable == own else variable for variable in variables]
     settings |= {name: image.get(name) for name in ("architecture", "os")}
     return settings, list(zip(image["rootfs"]["diff_ids"], manifest["Layers"], strict=True))
 
