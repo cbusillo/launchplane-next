@@ -1,3 +1,4 @@
+import ast
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -8,8 +9,10 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from lxml import etree
 from odoo import api, fields, http, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools.safe_eval import safe_eval  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
 from launchplane.act import Status
@@ -375,29 +378,79 @@ class TestReleaseStart(HttpCase):
 
     def _ask_again(self, product: Product) -> dict[str, Any]:
         cast(HttpCase, self).authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
-        answer = self.url_open(f"/lanes/{product.name}/release", headers={"Authorization": f"Bearer {api_key(self.people['seat'])}"})  # pyright: ignore[reportUnknownMemberType]
+        with patch.object(requests, "executor_running", return_value=True):
+            headers = {"Authorization": f"Bearer {api_key(self.people['seat'])}"}
+            answer = self.url_open(f"/lanes/{product.name}/release", headers=headers)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(answer.status_code, HTTPStatus.OK, answer.text)
         return answer.json()
+
+    # Whether the Director's own page shows one of its buttons that start a release.
+    def _page_offers(self, product: Product) -> bool:
+        self.env.flush_all()
+        self.env.invalidate_all()
+        self._sign_in("admin")
+        products = cast(Any, self.env["launchplane.product"].with_user(self.people["admin"]))
+        form: dict[str, str] = products.get_view(self.env.ref("launchplane.product_form").id)
+        buttons = etree.fromstring(form["arch"]).xpath("//button[@name='action_release_update']")
+        hidden_by = [[node.get("invisible") for node in (each, *each.iterancestors()) if node.get("invisible")] for each in buttons]
+        words = {
+            word.id for rules in hidden_by for rule in rules for word in ast.walk(ast.parse(rule)) if isinstance(word, ast.Name)
+        }
+        context = {"site_update_reading": product.ids[0]}
+        with patch.object(requests, "executor_running", return_value=True):
+            answer = self._call("launchplane.product", "read", product.ids[0], fields=sorted(words), context=context)
+        self.assertIn("result", answer, answer)
+        [page] = answer["result"]
+        return any(not any(safe_eval(rule, dict(page)) for rule in rules) for rules in hidden_by)
+
+    def _seat_agrees_with_the_page(self, product: Product) -> dict[str, Any]:
+        offers = self._page_offers(product)
+        told = self._seat_reads(product)
+        self.assertEqual(bool(told["can_release"]), offers, told)
+        return told
 
     def test_a_seat_reads_a_release_as_offered_only_when_the_page_offers_it(self) -> None:
         commits = PublishedCommits("live-commit", "tested-commit", 3)
         with self._live(self.bot) as newest, patch.object(seat_reads, "published_commits", return_value=commits):
             before = records(self.env, MoveRequest).search_count([]), records(self.env, ReleaseReview).search_count([])
-            offered = self._seat_reads(self.bot)
+            offered = self._seat_agrees_with_the_page(self.bot)
             self.assertEqual((offered["can_release"], offered["why"], offered["next"]), (True, "", "Director"))
             self.assertEqual((offered["live"]["commit"], offered["testing"]["commit"]), ("live-commit", "tested-commit"))
             self.assertEqual(offered["testing_commits_ahead"], 3)
             self.bot.releases_held = True
-            self.assertEqual(self._seat_reads(self.bot)["can_release"], False)
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "Director")
             self.bot.releases_held = False
             newest.return_value = replace(UPDATE, newer=False)
-            self.assertEqual(self._seat_reads(self.bot)["can_release"], False)
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["can_release"], False)
             newest.side_effect = GitHostError("owner/secret is not shared with the App.")
-            unknown = self._seat_reads(self.bot)
+            unknown = self._seat_agrees_with_the_page(self.bot)
             self.assertIsNone(unknown["can_release"])
             self.assertNotIn("secret", str(unknown))
+            newest.side_effect, newest.return_value = None, UPDATE
+            with patch.object(release_start, "read_from_host", side_effect=InventoryUnavailable("secret.example did not answer.")):
+                unread = self._seat_agrees_with_the_page(self.bot)
+            self.assertIsNone(unread["can_release"])
+            self.assertNotIn("secret", str(unread))
             after = records(self.env, MoveRequest).search_count([]), records(self.env, ReleaseReview).search_count([])
             self.assertEqual(after, before, "Reading started something.")
+
+    def test_a_release_under_way_is_not_offered_to_a_seat_either_and_a_stuck_one_names_who_is_needed(self) -> None:
+        with self._live(self.bot), patch.object(seat_reads, "published_commits", return_value=PublishedCommits()):
+            self._press(self._open(self.bot))
+            release = self._releases(self.bot)
+            going = self._seat_agrees_with_the_page(self.bot)
+            self.assertEqual((going["can_release"], going["next"], going["request"]), (False, "Launchplane", release.id))
+            release.write({"stands": Stands.WORKING, "saved_error": "Help.", "waiting_for": "Control administrator"})
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "An agent")
+
+    def test_a_question_that_could_not_be_asked_yet_keeps_the_release_back_for_a_seat_too(self) -> None:
+        with self._live(self.site), patch.object(seat_reads, "published_commits", return_value=PublishedCommits()):
+            self.assertTrue(self._seat_agrees_with_the_page(self.site)["can_release"])
+            later = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
+            asked = {"saved_release_changes": "Shipping totals", "retry_at": later}
+            question = self._request(self.site, "testing", build=BUILD, **asked)
+            told = self._seat_agrees_with_the_page(self.site)
+            self.assertEqual((told["can_release"], told["request"]), (False, question.id))
 
     def test_a_seat_that_asks_again_at_once_gets_the_last_answer_with_its_time(self) -> None:
         with self._live(self.bot) as newest, patch.object(seat_reads, "published_commits", return_value=PublishedCommits()):

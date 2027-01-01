@@ -68,6 +68,7 @@ class Why(StrEnum):
     UNDER_WAY = "Work on this product is under way."
     CURRENT = "Up to date"
     PLANNED = "Already planned."
+    RELEASING = "Another release is under way."
     REJECTED = "The Client rejected the new version."
     CLIENT = "Waiting for the Client."
     CLIENT_BUSY = "A new version waits. The Client is reviewing the last one."
@@ -117,20 +118,6 @@ def build_left(live: MoveRequest) -> str:
     return str(origin["rollback_of_id"].build or "") if went_back else ""
 
 
-def published_run(product: Product, build: str) -> int | None:
-    published = records(product.env(su=True), MoveRequest).search(
-        [("product_id", "=", product.id), ("lane", "=", "testing"), ("build", "=", build), ("run", "!=", False)],
-        order="id desc",
-        limit=1,
-    )
-    return int(published.run) if published.run else None
-
-
-def testing_run(product: Product) -> int | None:
-    check = read_lane(product, "testing")
-    return published_run(product, str(check.active.build)) if check and check.active else None
-
-
 def read_live(product: Product) -> LiveVersion:
     env = product.env
     check = read_lane(product, "production")
@@ -140,9 +127,14 @@ def read_live(product: Product) -> LiveVersion:
     live = observed_move(model, product, "production", check)
     if not live:
         return LiveVersion(known=False)
+    published = model.search(
+        [("product_id", "=", product.id), ("lane", "=", "testing"), ("build", "=", live.build), ("run", "!=", False)],
+        order="id desc",
+        limit=1,
+    )
     return LiveVersion(
         str(live.build),
-        published_run(product, str(live.build)),
+        int(published.run) if published.run else None,
         left=build_left(live),
         instance=check.active if check else None,
     )
@@ -317,7 +309,18 @@ def waiting_work(product: Product) -> dict[str, object]:
     return {}
 
 
-def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
+# What the servers run, read once, so that what is judged and what is told are the same.
+@dataclass(frozen=True)
+class SeenLanes:
+    live: LiveVersion
+    testing: LaneCheck | None
+
+
+def see_lanes(product: Product) -> SeenLanes:
+    return SeenLanes(read_live(product), read_lane(product, "testing"))
+
+
+def newest_release(product: Product, live: LiveVersion, seen: SeenLanes | None = None) -> dict[str, object]:
     source = RequestStore.description(product).publishing_source
     if source is None:
         return blocked(Why.NO_WORKFLOW)
@@ -335,7 +338,7 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
         return blocked(Why.REJECTED, rejection_line(rejected))
     if answered := client_answer(product, update.build):
         return answered
-    check = read_lane(product, "testing")
+    check = seen.testing if seen else read_lane(product, "testing")
     if waiting := untested(product, update.build, check) or unchecked(product, update.build, live, check):
         return waiting
     if not update.changes and update.build != live.build and not has_standing_acceptance(product):
@@ -345,11 +348,11 @@ def newest_release(product: Product, live: LiveVersion) -> dict[str, object]:
     return offer(product, live, update) | held
 
 
-def read_release(product: Product) -> dict[str, Any]:
+def read_release(product: Product, seen: SeenLanes | None = None) -> dict[str, Any]:
     if product.name == CONTROL_PRODUCT:
         return blocked(Why.ITSELF)
     try:
-        return waiting_work(product) or newest_release(product, read_live(product))
+        return waiting_work(product) or newest_release(product, seen.live if seen else read_live(product), seen)
     except (ContainerHostError, GitHostError, InventoryUnavailable, ProductError) as error:
         return blocked(Why.UNSURE, f"{UNSURE} {error}")
 

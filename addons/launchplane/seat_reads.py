@@ -24,7 +24,9 @@ from .hosts import host_connection
 from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, read_preview
 from .people import can_operate, can_work_on, who_acts
 from .preview_idle import own_generation
-from .release_start import UNSURE, LiveVersion, Why, read_live, read_release, testing_run
+from .release_box import follow_release, followed_request, keeps_next_back
+from .release_start import UNSURE, LiveVersion, Why, read_release, see_lanes
+from .release_time import planned_release
 from .reports import Product, product_named
 from .requests import BACKING_UP, KEEPS_CRASHING, OTHER_BACKUP, MoveRequest, records
 from .site_changes import REASONS
@@ -76,6 +78,7 @@ RELEASE_NEXT: Final = {
     Why.UNDER_WAY: "Launchplane",
     Why.CURRENT: "",
     Why.PLANNED: "Launchplane",
+    Why.RELEASING: "Launchplane",
     Why.REJECTED: "An agent",
     Why.CLIENT: "Client",
     Why.CLIENT_BUSY: "Client",
@@ -292,13 +295,6 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     return explain("Running", *(("", "", "") if is_newest else told)) | found
 
 
-def read_runs(product: Product) -> tuple[LiveVersion, int | None]:
-    try:
-        return read_live(product), testing_run(product)
-    except ContainerHostError, inventory.InventoryUnavailable:
-        return LiveVersion(known=False), None
-
-
 def read_commits(product: Product, live: int | None, testing: int | None) -> PublishedCommits:
     source = RequestStore.description(product).publishing_source
     try:
@@ -310,20 +306,31 @@ def read_commits(product: Product, live: int | None, testing: int | None) -> Pub
 # Whether a release is offered is the product page's own judgment. Its text stays there, because it may quote the Client.
 def describe_release(product: Product) -> dict[str, JsonValue]:
     site = product.sudo()
-    release = read_release(site)
-    why = cast(Why | None, release.get("why"))
-    row = records(product.env, MoveRequest).search([("id", "=", release.get("request_id") or 0), ("product_id", "=", product.id)])
-    waits_for = str(describe_request(row)["next"]) if row and why == Why.UNDER_WAY else ""
-    live, testing = read_runs(site)
-    commits = read_commits(site, live.run, testing)
-    nothing_live = live.known and not live.build
+    try:
+        seen = see_lanes(site)
+    except ContainerHostError, inventory.InventoryUnavailable:
+        seen = None
+    release, box = read_release(site, seen), follow_release(site)
+    why = cast(Why | None, release.get("why")) or (None if seen else Why.UNSURE)
+    row = records(site.env, MoveRequest).browse(release.get("request_id") or ())
+    if why is None and box and keeps_next_back(box):
+        why, row = Why.RELEASING, followed_request(site)
+    if why == Why.PLANNED:
+        row = planned_release(site)
+    # A release that waits for a person names them. The reason alone can't.
+    waits_for = str(describe_request(row)["next"]) if row and why in (Why.UNDER_WAY, Why.RELEASING, Why.PLANNED) else ""
+    live = seen.live if seen else LiveVersion(known=False)
+    testing = seen.testing.active if seen and seen.testing else None
+    version = describe_version(site, "testing", str(testing.build), own_generation(testing)) if testing else UNKNOWN
+    run = UNKNOWN if isinstance(version, str) else str(version["run"])
+    commits = read_commits(site, live.run, int(run) if run.isdecimal() else None)
     return {
         "can_release": None if why and why.startswith(UNSURE) else not why,
         "why": str(why or ""),
         "next": waits_for or (RELEASE_NEXT[why] if why else "Director"),
         "request": row.ids[0] if row else None,
-        "live": None if nothing_live else {"run": str(live.run or UNKNOWN), "commit": commits.live or UNKNOWN},
-        "testing": {"run": str(testing or UNKNOWN), "commit": commits.testing or UNKNOWN},
+        "live": None if live.known and not live.build else {"run": str(live.run or UNKNOWN), "commit": commits.live or UNKNOWN},
+        "testing": {"run": run, "commit": commits.testing or UNKNOWN},
         "testing_commits_ahead": commits.ahead,
     }
 
