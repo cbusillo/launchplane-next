@@ -29,7 +29,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
-from launchplane.git_work import FinishedChanges, WaitingOn, WorkCounts
+from launchplane.git_work import FinishedChanges, WaitingIssue, WaitingOn, WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -113,6 +113,7 @@ class TestHome(TransactionCase):
             director = self._director()
             row = next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["issues"], "3 issues")
+            self.assertNotIn("waiting_issues", row)
             breakdown = product.with_user(director)["site_issue_waits"]
             self.assertIn("3 not started", breakdown)
             self.assertIn("1 finished, waiting to merge", breakdown)
@@ -122,6 +123,31 @@ class TestHome(TransactionCase):
             self.assertIsNone(next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id))
             product.invalidate_recordset(["site_issue_waits"])
             self.assertFalse(product.with_user(director)["site_issue_waits"])
+
+    def test_issue_titles_are_escaped_and_only_exact_issues_link(self) -> None:
+        now = datetime.now(UTC)
+        waiting = tuple(
+            WaitingIssue(
+                number=number,
+                title="<img src=x onerror=alert(1)>" if number == 1 else f"Issue {number}",
+                person="you",
+                since=now - timedelta(days=9) if number == 1 else None,
+            )
+            for number in range(1, 8)
+        )
+        reading = WorkCounts(at=now, issues=9, changes=0, groups={"you": 7, "agent": 1, "nobody": 1}, waiting_issues=waiting)
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=reading), product_page=True)
+        breakdown = work_counts.issue_breakdown(self.env, shown)
+        self.assertIn("<strong>7 issues name you next</strong>", breakdown)
+        self.assertIn('href="https://github.com/example/shop/issues/1"', breakdown)
+        self.assertIn("&lt;img", breakdown)
+        self.assertNotIn("<img", breakdown)
+        self.assertEqual(breakdown.count('class="lp_issue_age"'), 1)
+        self.assertIn("9 days", breakdown)
+        self.assertIn("<summary>and 3 more</summary>", breakdown)
+        self.assertIn("<div>1 being worked on · 1 not started</div>", breakdown)
+        self.assertEqual(breakdown.count("/issues?"), 1)
+        self.assertIn("All 9 issues on GitHub", breakdown)
 
     def test_a_said_ready_change_stays_finished_when_the_worker_will_update_it(self) -> None:
         self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))
@@ -180,7 +206,8 @@ class TestHome(TransactionCase):
         answer = WorkCounts(at=datetime.now(UTC), issues=0, change=0, changes=0)
         shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
         self.assertFalse(shown["issues"] or shown["issue_note"] or shown["home_finished"])
-        self.assertFalse(work_counts.issue_breakdown(self.env, shown))
+        product = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer), product_page=True)
+        self.assertFalse(work_counts.issue_breakdown(self.env, product))
 
     def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
         row = self._external_host("release-host")

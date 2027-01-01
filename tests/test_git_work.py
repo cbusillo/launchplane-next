@@ -40,7 +40,9 @@ def test_a_finished_claim_goes_back_into_the_unclaimed_work() -> None:
         issue("## Current Status\nNext actor: agent:builder", [claim, release]),
         issue(),
     ]
-    assert git_work.waiting_counts(issues) == {"you": 1, "client": 1, "agent": 1, "nobody": 2, "unknown": 0}
+    answer = git_work.WorkCounts(at=CREATED)
+    git_work.add_issue_waits(answer, issues)
+    assert answer.groups == {"you": 1, "client": 1, "agent": 1, "nobody": 2, "unknown": 0}
 
 
 def test_a_completed_replacement_claim_does_not_reactivate_its_predecessor() -> None:
@@ -56,9 +58,9 @@ def test_a_completed_replacement_claim_does_not_reactivate_its_predecessor() -> 
         "body": '## Current Status\n\n<!-- github-plan:claim {"worker":"new","resume_from":"40"} -->',
     }
     release = old | {"fullDatabaseId": "42", "body": "Released claim 41", "createdAt": CREATED + timedelta(hours=2)}
-    assert git_work.open_actor(issue("Next actor: agent:builder", [old, replacement, release])) == "nobody"
+    assert git_work.issue_wait(issue("Next actor: agent:builder", [old, replacement, release]))[0] == "nobody"
     rival = replacement | {"body": 'Claimed by rival\n\n<!-- github-plan:claim {"worker":"rival"} -->'}
-    assert git_work.open_actor(issue("Next actor: agent:builder", [old, rival, release])) == "agent"
+    assert git_work.issue_wait(issue("Next actor: agent:builder", [old, rival, release]))[0] == "agent"
 
 
 def test_body_status_supersedes_an_older_comment_and_ignores_quoted_examples() -> None:
@@ -72,8 +74,8 @@ def test_body_status_supersedes_an_older_comment_and_ignores_quoted_examples() -
         "Test notes\n\n> - Next actor: agent:supervisor\n\n## Current Status\r\nNext actor: person:owner (merge word)", [comment]
     )
     updated.edited = CREATED + timedelta(hours=2)
-    assert git_work.open_actor(updated) == "you"
-    assert git_work.open_actor(issue("Next actor: person:someone-else")) == "unknown"
+    assert git_work.issue_wait(updated)[0] == "you"
+    assert git_work.issue_wait(issue("Next actor: person:someone-else"))[0] == "unknown"
 
 
 def test_work_waits_for_the_latest_actual_status() -> None:
@@ -85,17 +87,65 @@ def test_work_waits_for_the_latest_actual_status() -> None:
     }
     without_status = issue("A corrected typo.", [reply])
     without_status.edited = CREATED + timedelta(hours=2)
-    assert git_work.open_actor(without_status) == "you"
+    assert git_work.issue_wait(without_status)[0] == "you"
     updated_reply = reply | {"lastEditedAt": CREATED + timedelta(hours=3)}
     edited_body = issue("## Current Status\nNext actor: agent:builder", [updated_reply])
     edited_body.edited = CREATED + timedelta(hours=2)
-    assert git_work.open_actor(edited_body) == "you"
+    assert git_work.issue_wait(edited_body)[0] == "you"
+
+
+def test_the_current_wait_starts_after_the_last_actor_change() -> None:
+    names = ["person:client", "person:owner", "Chris"]
+    comments = [
+        {
+            "fullDatabaseId": 10 + day,
+            "createdAt": CREATED + timedelta(days=day),
+            "body": f"## Current Status\nNext actor: {actor}",
+            "author": {"login": "shiny-code-app"},
+        }
+        for day, actor in enumerate(names, start=1)
+    ]
+    row = issue("## Current Status\nNext actor: person:owner", comments)
+    person, details = git_work.issue_wait(row)
+    assert person == "you"
+    assert details is not None and details.since == CREATED + timedelta(days=2)
+
+
+def test_a_body_edited_without_a_change_of_actor_keeps_the_start_from_github() -> None:
+    first = "## Current Status\nNext actor: agent:builder"
+    waiting = "## Current Status\nNext actor: person:client"
+    body = waiting + "\nNext action: Try the preview."
+    row = issue(body)
+    row.id = "I_fixture"
+    row.edited = CREATED + timedelta(days=4)
+    person, details = git_work.issue_wait(row)
+    assert person == "client"
+    assert details is not None and details.since is None
+    history = git_work.StatusHistory.model_validate(
+        {
+            "id": row.id,
+            "userContentEdits": {
+                "totalCount": 3,
+                "nodes": [
+                    {"editedAt": row.edited, "diff": body, "deletedAt": None},
+                    {"editedAt": CREATED + timedelta(days=2), "diff": waiting, "deletedAt": None},
+                    {"editedAt": CREATED, "diff": first, "deletedAt": None},
+                ],
+            },
+        }
+    )
+    assert git_work.restored_since(row, {row.id: history}) == CREATED + timedelta(days=2)
+    assert git_work.restored_since(row, {row.id: history.model_copy(update={"total": 4})}) is None
+    history.versions[1].body = None
+    assert git_work.restored_since(row, {row.id: history}) is None
 
 
 def test_an_unread_discussion_does_not_hide_other_issues() -> None:
     unread = issue()
     unread.comments.earlier = True
-    assert git_work.waiting_counts([unread, issue()]) == {"you": 0, "client": 0, "agent": 0, "nobody": 1, "unknown": 1}
+    answer = git_work.WorkCounts(at=CREATED)
+    git_work.add_issue_waits(answer, [unread, issue()])
+    assert answer.groups == {"you": 0, "client": 0, "agent": 0, "nobody": 1, "unknown": 1}
 
 
 def test_weekly_change_uses_whether_the_issue_was_open_at_the_start() -> None:

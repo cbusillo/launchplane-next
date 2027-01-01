@@ -122,11 +122,16 @@ finished changes if merging is on hold or a finished change has waited over
 a day. Launchplane uses the readiness and check times it can verify for the
 current head.
 
-The site page puts issues waiting for the Director first and in bold, followed
-by the Client, work in progress, and planned work nobody has started. Finished
-changes have their own line. A merge hold or an unanswered merge server appears
-beside that count. Zero counts and empty lines disappear. Each count opens the
-repository’s issue or pull request list. The dependency dashboard is excluded.
+The site page lists issues that name the Director next, then issues that name
+the Client. Each title opens its specific GitHub issue. The oldest known wait
+comes first. When more than five issues name the same person, **and … more**
+opens the rest on the page. An issue with an unreadable start has no age. The
+worker uses dated status lines and, where available, GitHub's versions of
+edited status lines to find when the issue last began naming the same person.
+Work in progress and work nobody has started have plain counts followed by
+one link to all open GitHub issues. The dependency dashboard is excluded.
+Finished changes keep their own line and link. A merge hold or an unanswered
+merge server appears beside that count. Zero counts and empty lines disappear.
 
 The worker reads GitHub every five minutes and holds a recent answer for up
 to 20 minutes. When a read fails and a recent answer is still visible, its age

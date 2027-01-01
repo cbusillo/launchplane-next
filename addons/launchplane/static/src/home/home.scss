@@ -189,7 +189,6 @@
     }
 
     @include media-breakpoint-down(md) {
-        @at-root .o_web_client .lp_product_work .o_field_html { font-size: 11.5px; letter-spacing: -.03em; }
         .lp_home_work { font-size: 12px; letter-spacing: -.02em; }
 
         --lp-side: 12px;
@@ -267,5 +266,31 @@
     }
 }
 
-.o_web_client .lp_product_work a,
 .o_web_client .lp_home_work a { color: var(--lp-link); }
+
+.o_web_client .lp_product_work {
+    a, summary { color: var(--lp-link); }
+    summary { cursor: pointer; }
+
+    .lp_issue_group {
+        max-inline-size: 32.5rem;
+        margin-block-end: .5rem;
+    }
+
+    .lp_issue_wait {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: .75rem;
+
+        a { overflow-wrap: anywhere; }
+        .lp_issue_age { white-space: nowrap; }
+    }
+
+    @media (any-pointer: coarse) {
+        a, summary { min-block-size: 24px; }
+        a { display: inline-flex; align-items: center; }
+        .lp_issue_wait a, summary { min-block-size: 44px; }
+        summary { padding-block: 10px; }
+    }
+}

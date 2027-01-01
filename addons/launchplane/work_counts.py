@@ -21,6 +21,8 @@ from launchplane.git_work import (
     MERGING_HELD,
     FinishedChanges,
     MergeReading,
+    PersonWaiting,
+    WaitingIssue,
     WorkCounts,
     issue_list,
     pull_request_list,
@@ -52,6 +54,7 @@ REFRESH = timedelta(minutes=5)
 LONG_MERGE_WAIT = timedelta(days=1)
 KEEP = timedelta(minutes=20)
 MISSING_REFRESH_AGE = 2 * REFRESH
+VISIBLE_WAIT_LINES = 5
 CACHE = SOCKET.with_name("work-counts.json")
 _logger = logging.getLogger(__name__)
 
@@ -234,7 +237,7 @@ def home_finished(_: Callable[..., str], finished: FinishedChanges | None, now: 
     return _("1 finished change waiting") if count == 1 else _("%(count)s finished changes waiting", count=count)
 
 
-def shown_counts(env: api.Environment, repository: str, cached: CachedWork | None) -> dict[str, Any]:
+def shown_counts(env: api.Environment, repository: str, cached: CachedWork | None, *, product_page: bool = False) -> dict[str, Any]:
     _ = cast(Callable[..., str], env._)  # pyright: ignore[reportUnknownMemberType]
     if not repository:
         return {"note": _("No source repository")}
@@ -257,7 +260,7 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     missed_refresh = now - cached.newest.at >= MISSING_REFRESH_AGE
     stale_issues = issues if issue_label and (missed_refresh or cached.newest.issues is None) else None
     stale_changes = finished_answer if finished and finished.waiting and (missed_refresh or cached.newest.finished is None) else None
-    return {
+    result = {
         "issues": issue_label,
         "issue_note": issue_note,
         "trend": render_trend(_, issues.change) if issues and issue_count else "",
@@ -271,38 +274,80 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
         "site_issue_age": stale_age(_, stale_issues) if not stale_changes else "",
         "site_change_age": stale_age(_, stale_issues, stale_changes) if stale_changes else "",
     }
+    if product_page:
+        result.update(repository=repository, issue_count=issue_count, waiting_issues=issues.waiting_issues if issues else ())
+    return result
 
 
-def work_rows(products: Product) -> dict[int, dict[str, Any]]:
+def work_rows(products: Product, *, product_page: bool = False) -> dict[int, dict[str, Any]]:
     if not is_director_session(products.env):
         return {}
     cache = load_counts()
     repositories = {product.ids[0]: product_repository(product) for product in products if product.ids}
-    return {number: shown_counts(products.env, repository, cache.get(repository)) for number, repository in repositories.items()}
+    return {
+        number: shown_counts(products.env, repository, cache.get(repository), product_page=product_page)
+        for number, repository in repositories.items()
+    }
 
 
 def work_link(url: str, label: str) -> Markup:
     return Markup('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>') % (url, label)
 
 
-def wait_links(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
+def issue_rows(_: Callable[..., str], repository: str, issues: list[WaitingIssue], now: datetime) -> Markup:
+    rows: list[Markup] = []
+    for issue in issues:
+        link = work_link(f"https://github.com/{repository}/issues/{issue.number}", issue.title)
+        age = ""
+        if issue.since is not None:
+            days = max(0, (now - issue.since).days)
+            age = _("today") if not days else (_("1 day") if days == 1 else _("%(days)s days", days=days))
+        label = Markup('<span class="lp_issue_age">%s</span>') % age if age else Markup()
+        rows.append(Markup('<li class="lp_issue_wait">%s%s</li>') % (link, label))
+    return Markup('<ul class="list-unstyled m-0">%s</ul>') % Markup().join(rows) if rows else Markup()
+
+
+def issue_group(_: Callable[..., str], shown: dict[str, Any], person: PersonWaiting, count: int) -> Markup:
+    if person == "you":
+        heading = _("1 issue names you next") if count == 1 else _("%(count)s issues name you next", count=count)
+        title = Markup("<strong>%s</strong>") % heading
+    else:
+        title = Markup("%s") % _("%(count)s for the Client", count=count)
+    issues = [issue for issue in shown["waiting_issues"] if issue.person == person]
+    limit = VISIBLE_WAIT_LINES - int(len(issues) > VISIBLE_WAIT_LINES)
+    now = datetime.now(UTC)
+    visible = issue_rows(_, shown["repository"], issues[:limit], now)
+    if remaining := issues[limit:]:
+        visible += Markup("<details><summary>%s</summary>%s</details>") % (
+            _("and %(count)s more", count=len(remaining)),
+            issue_rows(_, shown["repository"], remaining, now),
+        )
+    return Markup('<div class="lp_issue_group"><div>%s</div>%s</div>') % (title, visible)
+
+
+def issue_lines(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
     groups = shown["groups"]
     if groups is None:
         note = shown["issue_note"] or (_("Issue breakdown unavailable") if shown["issues"] else "")
         return Markup("%s") % note
-    url = shown["issue_url"]
-    links: list[Markup] = []
+    lines: list[Markup] = []
     if count := groups.get("you"):
-        links.append(Markup("<strong>%s</strong>") % work_link(url, _("%(count)s waiting for you", count=count)))
+        lines.append(issue_group(_, shown, "you", count))
     if count := groups.get("client"):
-        links.append(work_link(url, _("%(count)s for the Client", count=count)))
+        lines.append(issue_group(_, shown, "client", count))
+    labels: list[str] = []
     if count := groups.get("agent"):
-        links.append(work_link(url, _("%(count)s being worked on", count=count)))
+        labels.append(_("%(count)s being worked on", count=count))
     if count := groups.get("unknown"):
-        links.append(work_link(url, _("%(count)s with an unknown wait", count=count)))
+        labels.append(_("%(count)s with an unknown wait", count=count))
     if count := groups.get("nobody"):
-        links.append(work_link(url, _("%(count)s not started", count=count)))
-    return Markup(" · ").join(links)
+        labels.append(_("%(count)s not started", count=count))
+    if labels:
+        lines.append(Markup("<div>%s</div>") % " · ".join(labels))
+    if count := shown["issue_count"]:
+        label = _("1 open issue on GitHub") if count == 1 else _("All %(count)s issues on GitHub", count=count)
+        lines.append(Markup("<div>%s</div>") % work_link(shown["issue_url"], label))
+    return Markup().join(lines)
 
 
 def finished_line(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
@@ -329,10 +374,15 @@ def issue_breakdown(env: api.Environment, shown: dict[str, Any]) -> Markup:
     if shown.get("note"):
         return Markup("%s") % shown["note"]
     lines: list[Markup] = []
-    for line, age in ((wait_links(_, shown), shown["site_issue_age"]), (finished_line(_, shown), shown["site_change_age"])):
-        if line:
-            lines.append(line + (Markup(" (%s)") % age if age else Markup()))
-    return Markup().join(Markup("<div>%s</div>") % line for line in lines)
+    issues = issue_lines(_, shown)
+    if issues:
+        lines.append(Markup("<div>%s</div>") % issues)
+        if age := shown["site_issue_age"]:
+            lines.append(Markup("<div>(%s)</div>") % age)
+    if finished := finished_line(_, shown):
+        age = shown["site_change_age"]
+        lines.append(Markup("<div>%s</div>") % (finished + (Markup(" (%s)") % age if age else Markup())))
+    return Markup().join(lines)
 
 
 class ProductWork(models.Model):
@@ -343,7 +393,7 @@ class ProductWork(models.Model):
     @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_site_issue_waits(self) -> None:
         products = records(self.env, Product).browse(self.ids)
-        shown = work_rows(products)
+        shown = work_rows(products, product_page=True)
         for product in self:
             row = shown.get(product.ids[0]) if product.ids else None
             product.site_issue_waits = issue_breakdown(self.env, row) if row else False

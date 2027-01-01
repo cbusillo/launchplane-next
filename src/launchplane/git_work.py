@@ -5,6 +5,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from itertools import pairwise
 from threading import Event
 from typing import Any, Final, Literal, cast
 from urllib.parse import urlencode
@@ -17,6 +18,7 @@ from pydantic import AliasChoices, AliasPath, AwareDatetime, BaseModel, Field, V
 from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, reader
 
 PAGE_LIMIT: Final = 6
+EDIT_DOCUMENT_LIMIT: Final = 50
 HISTORY: Final = timedelta(days=7)
 LIST_PARAGRAPH_LEVEL: Final = 2
 ACTOR: Final = re.compile(r"(?im)^(?:[-*][ \t]+)?(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
@@ -27,7 +29,8 @@ READY: Final = "Ready for the merge train"
 HELD: Final = "Engineering ready; waiting for "
 REVIEWED: Final = "Review result: weighed"
 MERGING_HELD: Final = "Merging is on hold"
-type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
+type PersonWaiting = Literal["you", "client"]
+type WaitingOn = Literal[PersonWaiting, "agent", "nobody", "unknown"]
 READ_ERRORS: Final = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
 markdown = MarkdownIt()
 _logger = logging.getLogger(__name__)
@@ -81,10 +84,10 @@ query OpenIssues($owner: String!, $repo: String!, $cursor: String) {
             totalCount
             pageInfo { hasNextPage endCursor }
             nodes {
-                number title body createdAt lastEditedAt author { login }
+                id number title body createdAt lastEditedAt author { login }
                 comments(last: 30) {
                     pageInfo { hasPreviousPage startCursor }
-                    nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
+                    nodes { id fullDatabaseId body createdAt lastEditedAt author { login } }
                 }
             }
         }
@@ -99,8 +102,22 @@ query OlderIssueComments($owner: String!, $repo: String!, $issue: Int!, $before:
         issue(number: $issue) {
             comments(last: 100, before: $before) {
                 pageInfo { hasPreviousPage startCursor }
-                nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
+                nodes { id fullDatabaseId body createdAt lastEditedAt author { login } }
             }
+        }
+    }
+}
+"""
+
+STATUS_EDITS: Final = """
+query WaitStatusEdits($ids: [ID!]!) {
+    nodes(ids: $ids) {
+        id
+        ... on Issue {
+            userContentEdits(first: 50) { totalCount nodes { editedAt diff deletedAt } }
+        }
+        ... on IssueComment {
+            userContentEdits(first: 50) { totalCount nodes { editedAt diff deletedAt } }
         }
     }
 }
@@ -149,6 +166,13 @@ class FinishedChanges(BaseModel):
     oldest: AwareDatetime | None = None
 
 
+class WaitingIssue(BaseModel):
+    number: int
+    title: str
+    person: PersonWaiting
+    since: AwareDatetime | None = None
+
+
 class WorkCounts(BaseModel):
     at: AwareDatetime
     issues: int | None = None
@@ -156,6 +180,7 @@ class WorkCounts(BaseModel):
     changes: int | None = None
     finished: FinishedChanges | None = None
     groups: dict[WaitingOn, int] | None = None
+    waiting_issues: tuple[WaitingIssue, ...] = ()
     issues_denied: bool = False
     repository_denied: bool = False
     retry_after: float | None = Field(default=None, exclude=True)
@@ -174,6 +199,7 @@ class Issue(BaseModel):
 
 
 class Comment(BaseModel):
+    id: str = ""
     number: int = Field(alias="fullDatabaseId")
     created: AwareDatetime = Field(alias="createdAt")
     edited: AwareDatetime | None = Field(default=None, alias="lastEditedAt")
@@ -216,6 +242,7 @@ class OpenPull(BaseModel):
 
 
 class OpenIssue(Issue):
+    id: str = ""
     number: int
     created: AwareDatetime = Field(alias="createdAt")
     edited: AwareDatetime | None = Field(alias="lastEditedAt")
@@ -263,35 +290,119 @@ def actor_line(body: str, *, needs_status: bool = False) -> str:
     return "" if in_status or needs_status else before_status
 
 
-def current_actor(issue: OpenIssue) -> str | None:
-    if issue.comments.earlier:
-        return None
-    actor = actor_line(issue.body)
-    latest = (issue.edited or issue.created) if actor else None
-    for comment in issue.comments.nodes:
-        at = comment.edited or comment.created
-        if latest is not None and at < latest:
-            continue
-        if is_planning_comment(comment) and (found := actor_line(comment.body, needs_status=True)):
-            actor, latest = found, at
-    return actor
+class StatusVersion(BaseModel):
+    at: AwareDatetime = Field(alias="editedAt")
+    body: str | None = Field(alias="diff")
+    deleted: AwareDatetime | None = Field(alias="deletedAt")
 
 
-def open_actor(issue: OpenIssue) -> WaitingOn | None:
-    actor = current_actor(issue)
-    if actor is None:
-        return None
+class StatusHistory(BaseModel):
+    id: str
+    total: int = Field(validation_alias=AliasPath("userContentEdits", "totalCount"))
+    versions: list[StatusVersion] = Field(validation_alias=AliasPath("userContentEdits", "nodes"))
+
+
+@dataclass(frozen=True)
+class IssueStatus:
+    at: datetime
+    role: str
+    edited: bool
+
+
+def status_role(actor: str) -> str:
     role = actor.strip().casefold().removeprefix("the ").partition(" ")[0]
     if role in {"person:owner", "person:director", "person:cbusillo", "director", "owner", "chris", "you"}:
         return "you"
-    if role in {"person:client", "client"} or role.startswith("client:"):
-        return "client"
-    if role in {"nobody", "none"}:
-        return "nobody"
-    if role.startswith(("person:", "event:")):
-        return "unknown"
-    claim = working_agent(issue)
-    return "unknown" if claim == "nobody" and role and role != "agent" and not role.startswith("agent:") else claim
+    return "client" if role in {"person:client", "client"} else role
+
+
+def status_documents(issue: OpenIssue) -> Iterator[OpenIssue | Comment]:
+    yield issue
+    yield from (comment for comment in issue.comments.nodes if is_planning_comment(comment))
+
+
+def document_role(document: OpenIssue | Comment, body: str) -> str:
+    return status_role(actor_line(body, needs_status=isinstance(document, Comment)))
+
+
+def issue_statuses(issue: OpenIssue) -> list[IssueStatus]:
+    return sorted(
+        (
+            IssueStatus(document.edited or document.created, document_role(document, document.body), document.edited is not None)
+            for document in status_documents(issue)
+        ),
+        key=lambda status: status.at,
+    )
+
+
+def named_since(statuses: list[IssueStatus], role: str) -> datetime | None:
+    since = None
+    for status in reversed(statuses):
+        if status.role and status.role != role:
+            break
+        if status.edited:
+            return None
+        if status.role == role:
+            since = status.at
+    return since
+
+
+def document_versions(document: OpenIssue | Comment, history: StatusHistory | None) -> list[tuple[datetime, str]]:
+    if document.edited is None:
+        return [(document.created, document_role(document, document.body))]
+    if history is None or not history.versions or history.total != len(history.versions):
+        return []
+    versions = history.versions[::-1]
+    if any(before.at > after.at for before, after in pairwise(versions)):
+        return []
+    if versions[0].at != document.created or versions[-1].at != document.edited or versions[-1].body != document.body:
+        return []
+    if any(version.body is None or version.deleted is not None for version in versions):
+        return []
+    return [(version.at, document_role(document, version.body or "")) for version in versions]
+
+
+def restored_since(issue: OpenIssue, histories: Mapping[str, StatusHistory]) -> datetime | None:
+    timeline: list[tuple[datetime, int, str]] = []
+    for index, document in enumerate(status_documents(issue)):
+        versions = document_versions(document, histories.get(document.id))
+        if not versions:
+            return None
+        timeline.extend((at, index, role) for at, role in versions)
+    visible: dict[int, tuple[int, str]] = {}
+    current = ""
+    since = None
+    for order, (at, index, role) in enumerate(sorted(timeline, key=lambda event: event[:2])):
+        if role:
+            visible[index] = (order, role)
+        else:
+            visible.pop(index, None)
+        latest = max(visible.values(), default=(-1, ""))[1]
+        if latest != current:
+            current, since = latest, at
+    return since
+
+
+def issue_wait(issue: OpenIssue) -> tuple[WaitingOn, WaitingIssue | None]:
+    if issue.comments.earlier:
+        return "unknown", None
+    statuses = issue_statuses(issue)
+    role = next((status.role for status in reversed(statuses) if status.role), "")
+    person: PersonWaiting
+    if role == "you":
+        person = "you"
+    elif role == "client" or role.startswith("client:"):
+        person = "client"
+    else:
+        if role in {"nobody", "none"}:
+            return "nobody", None
+        if role.startswith(("person:", "event:")):
+            return "unknown", None
+        claim = working_agent(issue)
+        if claim == "nobody" and role and role != "agent" and not role.startswith("agent:"):
+            return "unknown", None
+        return claim, None
+    return person, WaitingIssue(number=issue.number, title=issue.title, person=person, since=named_since(statuses, role))
 
 
 def is_planning_comment(comment: Comment) -> bool:
@@ -329,12 +440,20 @@ def working_agent(issue: OpenIssue) -> WaitingOn:
     return "nobody"
 
 
-def waiting_counts(issues: list[OpenIssue]) -> dict[WaitingOn, int]:
+def sort_waiting_issues(issues: list[WaitingIssue]) -> tuple[WaitingIssue, ...]:
+    return tuple(sorted(issues, key=lambda issue: (issue.since or datetime.max.replace(tzinfo=UTC), issue.number)))
+
+
+def add_issue_waits(answer: WorkCounts, issues: list[OpenIssue]) -> None:
     counts: dict[WaitingOn, int] = {"you": 0, "client": 0, "agent": 0, "nobody": 0, "unknown": 0}
+    waiting: list[WaitingIssue] = []
     for issue in issues:
-        actor: WaitingOn = open_actor(issue) or "unknown"
+        actor, details = issue_wait(issue)
         counts[actor] += 1
-    return counts
+        if details is not None:
+            waiting.append(details)
+    answer.groups = counts
+    answer.waiting_issues = sort_waiting_issues(waiting)
 
 
 def issue_list(repository: str) -> str:
@@ -521,7 +640,7 @@ def issue_pages(client: GitHub[Any], repository: str, query: str, stopped: Event
 def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], stopped: Event) -> None:
     reads = 0
     for issue in issues:
-        while open_actor(issue) is None:
+        while issue.comments.earlier:
             if stopped.is_set() or reads >= PAGE_LIMIT:
                 return
             if not issue.comments.cursor:
@@ -531,6 +650,32 @@ def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], st
             page.nodes.extend(issue.comments.nodes)
             issue.comments = page
             reads += 1
+
+
+def read_wait_dates(client: GitHub[Any], repository: str, answer: WorkCounts, issues: list[OpenIssue]) -> None:
+    missing = {waiting.number for waiting in answer.waiting_issues if waiting.since is None}
+    candidates = {issue.number: issue for issue in issues if issue.number in missing}
+    ids = list(
+        dict.fromkeys(
+            document.id for issue in candidates.values() for document in status_documents(issue) if document.edited and document.id
+        )
+    )
+    if not ids:
+        return
+    try:
+        nodes = client.graphql(STATUS_EDITS, {"ids": ids[:EDIT_DOCUMENT_LIMIT]})["nodes"]
+        histories = {history.id: history for node in nodes if node is not None and (history := StatusHistory.model_validate(node))}
+    except READ_ERRORS as error:
+        read_problem(repository, "wait dates", error, answer)
+        return
+    answer.waiting_issues = sort_waiting_issues(
+        [
+            waiting.model_copy(update={"since": restored_since(issue, histories)})
+            if (issue := candidates.get(waiting.number))
+            else waiting
+            for waiting in answer.waiting_issues
+        ]
+    )
 
 
 def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopped: Event) -> WorkCounts:
@@ -548,7 +693,7 @@ def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopp
         read_waits(client, repository, issues, stopped)
     except READ_ERRORS as error:
         read_problem(repository, "discussion", error, answer)
-    answer.groups = waiting_counts(issues)
+    add_issue_waits(answer, issues)
     if stopped.is_set() or answer.retry_after is not None:
         return answer
     cutoff = answer.at - HISTORY
@@ -559,6 +704,8 @@ def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopp
         )
     except READ_ERRORS as error:
         read_problem(repository, "history", error, answer)
+    if not (stopped.is_set() or answer.retry_after is not None):
+        read_wait_dates(client, repository, answer, issues)
     return answer
 
 
