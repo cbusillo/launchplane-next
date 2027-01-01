@@ -57,6 +57,7 @@ class Event(BaseModel):
     session_epoch: str = Field(pattern=NAME)
     session_kind: str = "spawned"
     message: str | None = None
+    typed_by: str | None = None
     assistant_message: str | None = None
     command_id: str | None = None
     reason: str | None = None
@@ -208,10 +209,25 @@ class SessionLine(models.Model):
         text = event.message or ""
         if not text.strip() or text.lstrip().startswith(FROM_ANOTHER_SESSION):
             return
-        # noinspection PyProtectedMember
-        body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
-        self._show(without_secrets(text), before=body, after=self._settle_what_was_typed(text), is_new=False)
-        self["just_asked_id"] = False
+        # A client that says who wrote a line can also say that nobody typed it. Then it answers nothing.
+        is_a_persons = event.typed_by in (None, "human")
+        told = self._settle_what_was_typed(text) if is_a_persons else NOTHING
+        if self._is_the_directors_own(event):
+            # noinspection PyProtectedMember
+            self["chat_id"]._post_what_was_typed(self, without_secrets(text))
+            if told:
+                self._show_body(told, is_new=False)
+        else:
+            # noinspection PyProtectedMember
+            body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
+            self._show(without_secrets(text), before=body, after=told, is_new=False)
+        if is_a_persons:
+            self["just_asked_id"] = False
+
+    # Notices, scheduled prompts and messages from other sessions start a turn like a typed line does. Only what the harness
+    # recorded as a person's gets his name. Everything else, a kind nobody knows yet included, stays the seat's.
+    def _is_the_directors_own(self, event: Event) -> bool:
+        return event.typed_by == "human" and not self["is_an_agents_trial"]
 
     # A line about a closed question is a report. One about a question Launchplane doesn't know may still ask it.
     def _note_what_it_asks(self, text: str) -> None:
@@ -271,7 +287,7 @@ class SessionLine(models.Model):
         question._make_a_withdrawal_retry()  # pyright: ignore[reportPrivateUsage]
         decisions = records(question.env, Decision)
         older = question["older_id"].sudo()
-        replaces = bool(older) and not any(row.keeps for row in choices_of(question["choices"]) if row.label == answer.label)
+        replaces = not any(row.keeps for row in choices_of(question["choices"]) if row.label == answer.label)
         # noinspection PyProtectedMember
         decisions._decide(question, answer.label, replaces=replaces, typed=turn)  # pyright: ignore[reportPrivateUsage]
         # noinspection PyProtectedMember
@@ -447,6 +463,20 @@ class SessionChat(models.Model):
         )
         if has_read_all and not is_new:
             reader._mark_as_read(message.id)
+
+    # He had the terminal in front of him, so he has read what stands above, and his line is with the session already.
+    def _post_what_was_typed(self, line: SessionLine, text: str) -> None:
+        parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
+        # noinspection PyProtectedMember
+        director = line._director()["partner_id"]  # pyright: ignore[reportPrivateUsage]
+        body = Markup('<span class="lp_typed" style="white-space: pre-wrap">%s</span>') % text
+        message = parent.message_post(body=body, author_id=director.id, message_type="comment", subtype_xmlid="mail.mt_comment")
+        members: Any = self.sudo()["channel_member_ids"]
+        members.filtered_domain([("partner_id", "=", director.id)])._mark_as_read(message.id)
+        # Odoo's ticks can't skip a message that still waits.
+        # noinspection PyProtectedMember
+        if not line._first_waiting():  # pyright: ignore[reportPrivateUsage]
+            members.filtered_domain([("partner_id", "=", line["seat_id"]["partner_id"].id)])._set_last_seen_message(message)
 
 
 class QuestionInChat(models.Model):

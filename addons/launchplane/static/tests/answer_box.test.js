@@ -84,3 +84,19 @@ test("what is left to do shows with its link once the question is answered", asy
     await open(2);
     expect("a[href='https://paint.example.test']").toHaveCount(1);
 });
+
+test("retracting sends the answer it takes back, and asks nothing first", async () => {
+    onRpc("launchplane.question", "read", () => [{ id: 2, message_ids: [] }]);
+    onRpc("launchplane.question", "action_retract", ({ args }) => {
+        expect.step(`retracts ${args[0]}`);
+        return true;
+    });
+    await mountView({
+        type: "form",
+        resModel: "launchplane.question",
+        resId: 2,
+        arch: /* language=XML */ `<form><field name="answer" invisible="1"/><field name="to_do" invisible="1"/><widget name="launchplane_answer_box" part="answer"/></form>`,
+    });
+    await contains("button:contains(Retract answer)").click();
+    await expect.waitForSteps(["retracts 2"]);
+});
