@@ -8,23 +8,18 @@ from odoo import models
 from odoo.tests import HttpCase
 
 from launchplane.act import Work
-from launchplane.product import ProductError
-from launchplane.record import Stands
-from launchplane.secret_boundary import JsonValue
+from launchplane.record import RELEASE_HELD, Stands
 
-from .. import boundary, inventory, requests, seat_reads
+from .. import inventory, requests, seat_reads
 from ..home import PublicCheck
 from ..preview_idle import PreviewReading
 from ..reports import LIVE
 from ..requests import MoveRequest, records
-from ..seat_reads import LEFT_OUT, NOT_SEEN, UNKNOWN
+from ..seat_reads import NOT_SEEN, UNKNOWN
+from ..store import ROOM_WAIT
 from .test_assistant_waits import AssistantCase
 from .test_home import TestHome
 from .test_seats import api_key
-
-
-def unfiltered(_row: MoveRequest, body: dict[str, JsonValue], _checks: object) -> dict[str, JsonValue]:
-    return body
 
 
 class TestSeatReads(AssistantCase):
@@ -110,37 +105,42 @@ class TestSeatReads(AssistantCase):
         live = next(lane for lane in body["lanes"] if lane["lane"] == "production")
         self.assertEqual((live["state"], body["live_site_runs_here"]), ("Healthy", False))
 
-    def test_a_failure_says_which_step_it_was_and_never_what_the_site_wrote(self) -> None:
-        log = "The new version failed its checks.\nIts last log lines:\nPat Example, 12 Main Street"
-        row = self._request(saved_error=log, saved_answer={"outcome": "check failed", "error": log})
-        early = self._request("testing", saved_error=log)
-        with patch.object(boundary, "mask_history", unfiltered):
-            told = [self._read(f"/bikes/requests/{each.id}") for each in (row, early)]
-            shown = [*told, self._read("/bikes"), self._change(PreviewReading(""))]
-        self.assertEqual(told[0]["failed"], "check failed")
-        self.assertNotEqual(told[1]["failed"], told[0]["failed"])
-        for body in shown:
-            self.assertNotIn("Pat Example", str(body))
-            self.assertIn(f"/{row.id}", str(shown[0]["page"]))
+    def test_a_failure_or_a_wait_is_told_only_in_launchplanes_fixed_sentences(self) -> None:
+        private = (
+            "The new version failed its checks.\nIts last log lines:\nPat Example, 12 Main Street",
+            "PLATFORM_INSTANCE must be set to us.",
+            "The websocket route of boats.example points to another instance.",
+        )
+        row = self._request(saved_answer={"outcome": "check failed"})
+        waits = self._request("testing", stands=Stands.WORKING, waiting_for="Control administrator")
+        for text in private:
+            row["saved_error"] = waits["saved_error"] = text
+            shown = [self._read(f"/bikes/requests/{each.id}") for each in (row, waits)]
+            with self.subTest(text=text):
+                self.assertEqual([each["next"] for each in shown], ["An agent", "An agent"])
+                self.assertTrue(shown[0]["failed"] and shown[0]["solve"] and shown[1]["waits_for"])
+                for body in (*shown, self._read("/bikes"), self._change(PreviewReading(""))):
+                    for line in text.splitlines():
+                        self.assertNotIn(line, str(body))
 
-    def test_a_wait_is_told_unless_it_is_about_settings_has_more_than_one_line_or_was_not_checked(self) -> None:
-        plain = "Waiting for room on the server."
-        cases = {
-            plain: True,
-            "Testing setting us changed.": False,
-            "Credential file old could not be read.": False,
-            "It said:\nus": False,
-        }
-        row = self._request(stands=Stands.WORKING, waiting_for="Control administrator")
-        path = f"/bikes/requests/{row.id}"
-        for said, is_told in cases.items():
-            row["saved_error"] = said
-            with self.subTest(said=said):
-                with patch.object(boundary, "mask_history", unfiltered):
-                    self.assertEqual(self._read(path)["waits_for"] == said, is_told)
-                unchecked = self._read(path)
-                self.assertNotIn(said, str(unchecked))
-                self.assertEqual((unchecked["waits_for"], unchecked["next"]), (LEFT_OUT, "An agent"))
+    def test_what_launchplane_has_a_sentence_for_is_told_apart_from_what_it_cannot_tell(self) -> None:
+        def failed(**kept: Any) -> tuple[str, str]:  # noqa: ANN401
+            body = self._read(f"/bikes/requests/{self._request(**kept).id}")
+            return body["failed"], body["solve"]
+
+        outcomes = [failed(saved_answer={"outcome": each}) for each in seat_reads.FAILED]
+        causes = [failed(saved_error=f"The start stopped. {each} More.") for each in seat_reads.CAUSES]
+        unknown = failed(saved_error="Something else.")
+        self.assertEqual(len({*outcomes, *causes, unknown}), len(outcomes) + len(causes) + 1)
+        row = self._request(stands=Stands.WAITING, saved_error=ROOM_WAIT, waiting_for="Launchplane")
+        row.stands = Stands.WORKING
+        self.assertEqual(self._read(f"/bikes/requests/{row.id}")["waits_for"], ROOM_WAIT)
+
+    def test_a_hold_on_releases_waits_for_the_director_and_not_for_an_agent(self) -> None:
+        held = {"stands": Stands.WORKING, "saved_error": RELEASE_HELD, "waiting_for": "Control administrator"}
+        row = self._request("production", **held)
+        self.assertEqual(self._read(f"/bikes/requests/{row.id}")["next"], "Director")
+        self.assertEqual(self._read("")["products"], [{"product": "bikes", "waits_for_agent": False}])
 
     def test_only_a_preview_that_answers_is_called_running(self) -> None:
         def says(reading: PreviewReading) -> str:
@@ -156,15 +156,20 @@ class TestSeatReads(AssistantCase):
                 states = says(PreviewReading(None)), says(silent), says(serving)
                 self.assertEqual(states, (UNKNOWN, NOT_SEEN, "Running"))
 
-    def test_a_running_preview_says_when_its_newest_version_failed(self) -> None:
-        self._request(stands=Stands.DONE)
-        running = PreviewReading("image@sha256:1", address="pr-12.bikes.example")
+    def test_a_running_preview_names_the_request_that_started_it_and_says_when_a_newer_one_failed(self) -> None:
+        first = self._request(stands=Stands.DONE)
+        self._request(run="8", stands=Stands.DONE)
+        running = PreviewReading("image@sha256:1", address="pr-12.bikes.example", generation=str(first.generation))
         told = self._change(running)
-        self.assertEqual((told["version"]["run"], told["address"], told["why"]), ("7", "pr-12.bikes.example", ""))
-        self._request(run="8", build="image@sha256:2")
+        self.assertEqual((told["version"]["run"], told["version"]["started_by_request"]), ("7", first.id))
+        self.assertEqual((told["address"], told["why"]), ("pr-12.bikes.example", ""))
+        self._request(run="9", build="image@sha256:2")
         behind = self._change(running)
-        self.assertEqual((behind["version"]["run"], behind["request"]["run"]), ("7", "8"))
+        self.assertEqual((behind["version"]["run"], behind["request"]["run"]), ("7", "9"))
         self.assertTrue(behind["why"])
+        refreshed = self._request(work=Work.REFRESH, run=False, stands=Stands.DONE)
+        again = self._change(PreviewReading("image@sha256:1", generation=str(refreshed.generation)))["version"]
+        self.assertEqual((again["run"], again["started_by_request"]), ("8", refreshed.id))
 
     def test_a_wait_on_a_person_is_not_called_something_launchplane_does_by_itself(self) -> None:
         self._request(stands=Stands.WAITING)
@@ -180,8 +185,10 @@ class TestSeatReads(AssistantCase):
         self.assertEqual({lane["state"] for lane in body["lanes"]}, {UNKNOWN})
         self.assertEqual({str(lane["version"]) for lane in body["lanes"]}, {UNKNOWN})
 
-    def test_a_broken_description_of_another_product_is_said_and_not_hidden(self) -> None:
-        with patch.object(seat_reads, "home_rows", side_effect=ProductError("private words")):
-            status, body = self._get("/bikes")
-        self.assertEqual(status, HTTPStatus.SERVICE_UNAVAILABLE)
-        self.assertNotIn("private words", str(body))
+    def test_a_broken_description_stops_only_its_own_product(self) -> None:
+        self.boats.write({"production_use": LIVE, "public_address": "https://boats.example"})
+        self.env.cr.execute("UPDATE launchplane_product SET description = '{\"old\": 1}' WHERE id = %s", (self.boats.id,))  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+        self._read("/bikes")
+        for path in ("/boats", "/boats/changes/12"):
+            self.assertEqual(self._get(path, self.boats_seat)[0], HTTPStatus.SERVICE_UNAVAILABLE)

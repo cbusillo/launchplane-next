@@ -7,35 +7,52 @@ from typing import Any, Final, cast
 from odoo import api, fields, http
 
 from launchplane.act import Work
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.product import ProductError
-from launchplane.record import Stands
+from launchplane.record import RELEASE_HELD, Stands
 from launchplane.secret_boundary import JsonValue
-from launchplane.steps import CopyOutcome, MaintenanceOutcome, Outcome, RetireOutcome
+from launchplane.steps import Outcome
+from launchplane.updating import COPY_REFUSED
 
 from . import inventory
 from .controllers import bearer_get, current, json_response
 from .holds import product_holds
 from .home import CHECKING, Observed, home_rows, host_rows, observe
 from .hosts import host_connection
-from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, PREVIEW_FAILED, read_preview
+from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, read_preview
 from .people import can_operate, can_work_on, who_acts
 from .reports import Product, product_named
-from .requests import MoveRequest, records
+from .requests import BACKING_UP, KEEPS_CRASHING, OTHER_BACKUP, MoveRequest, records
 from .site_changes import REASONS
-from .store import RequestStore, last_lane_request
+from .store import ROOM_WAIT, RequestStore, last_lane_request
 
 NOT_HELD: Final = "This seat doesn't hold that product."
 NO_SUCH_REQUEST: Final = "This product has no request with that number."
-LEFT_OUT: Final = "Left out here. It is on the request's page."
 UNKNOWN: Final = "Unknown"
 NOT_SEEN: Final = "Not seen running"
-STOPPED_EARLY: Final = "stopped before it finished"
-OUTCOMES: Final = {str(each) for kind in (Outcome, RetireOutcome, MaintenanceOutcome, CopyOutcome) for each in kind}
-# Launchplane's own sentence about a wait may name a setting, a key file, a service or a job, and then says which it is.
-NAMES_A_SETTING: Final = re.compile(
-    r"setting|service|private|credential|secret|variable|parameter|token|password|\bkeys?\b|\bjobs?\b|\bbot\b", re.IGNORECASE
-)
+# Any other text may hold a setting's name, a line from a site's log or another product's address. So only these are told.
+CANT_TELL: Final = "Launchplane can't tell this here. It is on the request's page."
+WAITS: Final = {
+    BACKING_UP,
+    KEEPS_CRASHING,
+    NO_PRIVATE_NETWORK,
+    OTHER_BACKUP,
+    RELEASE_HELD,
+    ROOM_WAIT,
+    "Launchplane's worker is stopped.",
+    "Waiting to start.",
+}
+WAITS_FOR_REQUEST: Final = re.compile(r"Waiting for request \d+\.")
+CAUSES: Final = {
+    NO_PRIVATE_NETWORK: "Remove a preview that nobody needs, then ask again.",
+    COPY_REFUSED: "Look at the server's disk, then ask again.",
+}
+FAILED: Final = {
+    Outcome.CHECK_FAILED: ("The new version didn't pass its checks.", "Run the version's own checks, then push a fix."),
+    Outcome.PUBLIC_CHECK_FAILED: ("Its public address didn't answer as it should.", "Open the address, then push a fix."),
+    Outcome.NOT_UPDATED: ("Its data couldn't be updated to the new version.", "Run the update on a copy, then push a fix."),
+    Outcome.BACKGROUND_SERVICE_FAILED: ("Its scheduled jobs didn't start.", "Run the jobs part of the version, then push a fix."),
+}
 
 
 # The page says "You" to the Director. A seat reads who that is.
@@ -50,16 +67,27 @@ def iso(moment: object) -> str | None:
     return moment.replace(tzinfo=UTC).isoformat() if isinstance(moment, datetime) else None
 
 
-def readable_wait(row: MoveRequest) -> str:
+def explain_wait(row: MoveRequest) -> str:
     said = row.wait_reason or ""
-    return LEFT_OUT if (row.sudo().wait_reason and not said) or "\n" in said or NAMES_A_SETTING.search(said) else said
+    return said if not said or said in WAITS or WAITS_FOR_REQUEST.fullmatch(said) else CANT_TELL
 
 
-# A failure's text may end with the site's own log, so a seat gets only which step it was. Who acts next is never a secret,
-# but a wait whose text could not be checked loses it.
+def explain_failure(row: MoveRequest) -> tuple[str, str]:
+    if row.stands != Stands.FAILED:
+        return "", ""
+    error = str(row["saved_error"] or "")
+    if cause := next((each for each in CAUSES if each in error), None):
+        return cause, CAUSES[cause]
+    outcome = cast(dict[str, Any], row["saved_answer"] or {}).get("outcome")
+    return FAILED.get(cast(Outcome, outcome), (CANT_TELL, "Ask the Director to open the request's page."))
+
+
+# These read the record as it was kept, because they give out only fixed sentences.
 def describe_request(row: MoveRequest) -> dict[str, JsonValue]:
     kept = row.sudo()
-    outcome = str(cast(dict[str, Any], kept["answer"] or {}).get("outcome", ""))
+    waits_for, (failed, solve) = explain_wait(kept), explain_failure(kept)
+    # Only the Director ends a hold on releases, whoever the request names.
+    actor = "Director" if waits_for == RELEASE_HELD else kept.next_actor
     return {
         "request": row.ids[0],
         "page": f"/odoo/{row.env.ref('launchplane.action_requests').sudo()['path']}/{row.ids[0]}",
@@ -69,12 +97,13 @@ def describe_request(row: MoveRequest) -> dict[str, JsonValue]:
         "asked_by": str(row.asked_by or ""),
         "asked_at": iso(row["create_date"]),
         "run": str(row.run or ""),
-        "waits_for": readable_wait(row),
-        "next": acts_next(kept.next_actor),
+        "waits_for": waits_for,
+        "next": acts_next(actor) or ("An agent" if failed else ""),
         "since": iso(kept.wait_since),
         "expected_by": iso(kept.expected_by),
         "late": bool(kept.overdue),
-        "failed": (outcome if outcome in OUTCOMES else STOPPED_EARLY) if row.stands == Stands.FAILED else "",
+        "failed": failed,
+        "solve": solve,
         "ended_at": iso(row.ended_at),
     }
 
@@ -84,18 +113,23 @@ def unfinished_requests(products: Product) -> MoveRequest:
     return records(products.env, MoveRequest).search(domain, order="id")
 
 
-def describe_version(product: Product, lane: str, build: str, generation: str = "") -> dict[str, JsonValue] | str:
+def describe_version(product: Product, lane: str, build: str, generation: str) -> dict[str, JsonValue] | str:
     if not build:
         return UNKNOWN
-    domain = fields.Domain([("product_id", "=", product.id), ("lane", "=", lane), ("build", "=", build), ("work", "=", Work.MOVE)])
-    domain &= fields.Domain("generation", "=", generation) if generation else fields.Domain("stands", "=", Stands.DONE)
-    move = records(product.env, MoveRequest).search(domain, order="id desc", limit=1)
-    source, run = RequestStore.description(product).publishing_source, str(move.run or "")
+    here = fields.Domain([("product_id", "=", product.id), ("lane", "=", lane), ("stands", "=", Stands.DONE)])
+    requests = records(product.env, MoveRequest)
+    put_here = moved = requests.search(here & fields.Domain("generation", "=", generation), limit=1)
+    if put_here and not put_here.run:
+        # A refresh of Testing's data starts the same version again, and only the move before it knows the run.
+        same_build = here & fields.Domain([("build", "=", build), ("work", "=", Work.MOVE), ("id", "<", put_here.ids[0])])
+        moved = requests.search(same_build, order="id desc", limit=1)
+    source, run = RequestStore.description(product).publishing_source, str(moved.run or "")
     return {
         "build": build.partition("@")[2] or build,
-        "run": run,
+        "run": run or UNKNOWN,
         "run_url": f"https://github.com/{source.repository}/actions/runs/{run}" if source and run else "",
-        "update_ended_at": iso(move.ended_at),
+        "started_by_request": put_here.ids[0] if put_here else UNKNOWN,
+        "update_ended_at": iso(put_here.ended_at) or UNKNOWN,
     }
 
 
@@ -155,9 +189,10 @@ def explain_last_request(row: MoveRequest, asked: dict[str, JsonValue]) -> tuple
         who = str(asked["next"] or "Launchplane")
         solve = "Nothing. Launchplane goes on by itself." if who == "Launchplane" else "See what the request waits for."
         return str(asked["waits_for"] or "Launchplane is working on it."), who, solve
-    if row.stands in (Stands.FAILED, Stands.CANCELLED) and row.work == Work.MOVE:
-        reason = PREVIEW_FAILED if row.stands == Stands.FAILED else PREVIEW_CANCELLED
-        return reason, "An agent", "Push a new version, unless a newer run than this request's has finished."
+    if row.stands == Stands.FAILED and row.work == Work.MOVE:
+        return str(asked["failed"]), str(asked["next"]), str(asked["solve"])
+    if row.stands == Stands.CANCELLED and row.work == Work.MOVE:
+        return PREVIEW_CANCELLED, "An agent", "Push a new version, unless a newer run than this request's has finished."
     if row.work == Work.RETIRE and row.stands == Stands.DONE:
         return "It was removed.", "An agent", "Reopen the pull request if it was closed."
     return "Launchplane couldn't confirm that it answers.", "An agent", "Open its address. Ask again in a minute."
@@ -184,7 +219,7 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     told = explain_last_request(last, asked) if asked else never
     if not reading.build:
         return explain(NOT_SEEN, *told) | found
-    found["address"], found["version"] = reading.address, describe_version(product, lane, reading.build)
+    found["address"], found["version"] = reading.address, describe_version(product, lane, reading.build, reading.generation)
     is_newest = last.stands == Stands.DONE or not last
     return explain("Running", *(("", "", "") if is_newest else told)) | found
 
@@ -193,12 +228,11 @@ def answer(body: dict[str, JsonValue]) -> http.Response:
     return json_response({"read_at": datetime.now(UTC).replace(microsecond=0).isoformat(), **body})
 
 
-# Home also looks at the public addresses of other products, so one of those may be the unreadable one.
 def answer_about(product: Product, describe: Callable[[Product], dict[str, JsonValue]]) -> http.Response:
     try:
         return answer(describe(product))
     except ProductError:
-        return json_response({"error": "Unknown. A product's description could not be read."}, HTTPStatus.SERVICE_UNAVAILABLE)
+        return json_response({"error": "Unknown. This product's description could not be read."}, HTTPStatus.SERVICE_UNAVAILABLE)
 
 
 class SeatReads(http.Controller):
@@ -211,7 +245,7 @@ class SeatReads(http.Controller):
         if not can_operate(current.env):
             return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
         products = records(current.env, Product).search([], order="name")
-        waiting = {row["product_id"].id for row in unfinished_requests(products) if acts_next(row.sudo().next_actor) == "An agent"}
+        waiting = {row["product_id"].id for row in unfinished_requests(products) if describe_request(row)["next"] == "An agent"}
         listed: list[JsonValue] = [{"product": str(each.name), "waits_for_agent": each.id in waiting} for each in products]
         return answer({"products": listed})
 
