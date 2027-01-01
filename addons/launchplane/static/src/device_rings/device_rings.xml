@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<templates xml:space="preserve">
-    <t t-inherit="mail.MessagingMenu" t-inherit-mode="extension">
-        <xpath expr="//t[@name='messagingMenuExtraItems']" position="before">
-            <div t-if="this.deviceIsRegistered" class="px-2 py-1 small text-muted" role="status">This device is registered for notifications.</div>
-        </xpath>
-    </t>
-</templates>
