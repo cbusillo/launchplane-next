@@ -64,7 +64,7 @@ from launchplane.odoo import DestinationCheck, Odoo, ProductionJobs
 from launchplane.overlay_copy import FolderRead
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, DestinationChecks, Product, WebsiteDestinationCheck
-from launchplane.proxy import CheckFailed, kind_check_failure
+from launchplane.proxy import CheckFailed, ProxySeen, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.sizing import MIB, Limit, WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
@@ -4231,17 +4231,25 @@ def work_to_its_end(
 ) -> tuple[Stands, str, list[str]]:
     record = Mock()
     record.read.return_value = None
-    record.cancel_asked.side_effect = lambda _request: cancel()
+
+    def cancel_asked(_request: int) -> bool:
+        return cancel()
+
+    def carry(_target: LaneBuild, generation: str, attempt: int, by: Witness) -> steps.MoveResult:
+        return move(target, generation, attempt, by)
+
+    record.cancel_asked.side_effect = cancel_asked
     worker = Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset())))
     request = Mock(id=1, work=Work.MOVE, product=target.product, lane=target.lane, build=target.build, generation=generation)
     again = attempt > 1
     by = worker.witness_of(request, attempt, lambda: True, again=again)
     move = lanes.move
-    with patch.object(lanes, "move", side_effect=lambda _target, *rest: move(target, *rest)):
+    with patch.object(lanes, "move", side_effect=carry):
         assert worker.ended_or_left_open(request, attempt, by, again)
     record.leave_open.assert_not_called()
-    _, stands, answer, error = record.end.call_args.args
-    return stands, error or "", (answer or {}).get("data_sets_kept", [])
+    _, stands, saved, error = record.end.call_args.args
+    answer: dict[str, list[str]] = saved or {}
+    return stands, str(error or ""), answer.get("data_sets_kept", [])
 
 
 def test_good_failed_cancelled_and_killed_updates_in_a_row_leave_only_the_data_the_site_runs_on(
@@ -4319,6 +4327,34 @@ def test_a_failed_update_clears_what_piled_up_and_still_says_why_it_failed(monke
     stands, error, _ = work_to_its_end(lanes, BUILD_B, GENERATION)
     assert (stands, "module not found" in error) == (Stands.FAILED, True)
     assert sorted(proxy.host.data_sets) == ["asked-for", "data-1", "left-3"]
+
+
+def test_a_cancelled_update_never_says_it_kept_a_copy_it_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _ = serving()
+    mount_release_overlays(monkeypatch, proxy)
+    read = proxy.read
+
+    def lose_the_server_once_the_copy_is_gone() -> ProxySeen:
+        if any(each.startswith("delete ") for each in proxy.host.actions):
+            raise ContainerHostError("the server did not answer")
+        return read()
+
+    monkeypatch.setattr(proxy, "read", lose_the_server_once_the_copy_is_gone)
+    stands, _, kept = work_to_its_end(
+        lanes, BUILD_B, GENERATION, cancel=lambda: any(each.startswith("update ") for each in proxy.host.actions)
+    )
+    assert (stands, kept, list(proxy.host.data_sets)) == (Stands.CANCELLED, [], ["data-1"])
+
+
+def test_a_copy_that_has_a_part_twice_is_never_cleared() -> None:
+    lanes, proxy, _ = serving()
+    copied = proxy.host.data_sets["data-1"].model_copy(
+        update={"data_set": "twice", "copy_of": "data-1", "generation": EARLIER, "release_copy": True}
+    )
+    proxy.host.data_sets["twice"] = copied.model_copy(update={"volumes": ("volume-twice", "volume-again"), "databases": ()})
+    proxy.host.updates_that_fail = {BUILD_B.build}
+    stands, _, _ = work_to_its_end(lanes, BUILD_B, GENERATION)
+    assert (stands, sorted(proxy.host.data_sets)) == (Stands.FAILED, ["data-1", "twice"])
 
 
 def test_a_live_sites_failed_update_leaves_its_copy_until_a_new_version_serves(monkeypatch: pytest.MonkeyPatch) -> None:

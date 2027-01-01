@@ -80,7 +80,7 @@ class Carries(Protocol):
     def restart(self, request: Request, witness: Witness, /) -> MaintenanceResult: ...
     def refresh(self, request: Request, attempt: int, witness: Witness, /) -> MoveResult: ...
     def clean_up(self, product: str, lane: str, generation: str, attempt: int, by: Witness, /, *, logins: bool) -> list[str]: ...
-    def clear_old_copies(self, product: str, lane: str, generation: str, attempt: int, by: Witness, /) -> set[str]: ...
+    def clear_old_copies(self, product: str, lane: str, generation: str, by: Witness, /) -> set[str]: ...
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, /) -> GateAnswer: ...
     def abandon(self, product: str, lane: str, generation: str, /) -> str | None: ...
     def retire(self, product: str, lane: str, delete_data_set: str | None, witness: Witness, /) -> RetireResult: ...
@@ -442,7 +442,7 @@ class Worker:
             return True
         known = came_to.stands is not Stands.DONE and not came_to.unexpected
         if known and request.work is Work.MOVE and request.lane != "production":
-            came_to = self.without_old_copies(request, attempt, witness, came_to)
+            came_to = self.without_old_copies(request, witness, came_to)
         kept = self.record.read(request.id) if (came_to.stands, came_to.answer) == (Stands.FAILED, None) else None
         error = came_to.error if kept is None else f"{came_to.error}{kept.commands_said()}"
         # The account is built here and nowhere else, once cleaning up has written its lines.
@@ -456,16 +456,11 @@ class Worker:
         return ended or self.cancel_carried_to_the_gate(request, attempt)
 
     # A failed or cancelled update's copy is no way back, so it goes too. The ending stands whatever could not be deleted.
-    def without_old_copies(self, request: Request, attempt: int, witness: Witness, came_to: Ending) -> Ending:
-        try:
-            left = self.lanes.clear_old_copies(request.product, request.lane, request.generation, attempt, witness)
-        except STOPPED as error:
-            why = cleaned(str(error), self.secrets.secrets_seen())
-            log.info("Old copies of %s/%s were left for the next update: %s", request.product, request.lane, why)
-            return came_to
+    def without_old_copies(self, request: Request, witness: Witness, came_to: Ending) -> Ending:
+        gone = self.lanes.clear_old_copies(request.product, request.lane, request.generation, witness)
         if not isinstance(came_to.answer, steps.PutBack):
             return came_to
-        kept = [name for name in came_to.answer.data_sets_kept if name in left]
+        kept = [name for name in came_to.answer.data_sets_kept if name not in gone]
         return replace(came_to, answer=came_to.answer.model_copy(update={"data_sets_kept": kept}))
 
     # The failure stands whatever cleaning up after it could not read or was refused, and its error says which.

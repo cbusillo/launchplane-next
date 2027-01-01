@@ -9,7 +9,7 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_own_production
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
-from launchplane.judge import Judgement, Kind, Work, bot_mount_of, is_loaded_as_written, judge
+from launchplane.judge import Judgement, Kind, Work, bot_mount_of, is_loaded_as_written, judge, subjects_of
 from launchplane.odoo import Odoo
 from launchplane.plan import Move
 from launchplane.product import Product
@@ -409,13 +409,22 @@ def why_kept(lane: LaneReading, found: DataSet) -> str | None:
     return None
 
 
-def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
-    lane = move.lane
+def old_copy_step(judged: Judgement, done: tuple[steps.Event, ...]) -> steps.DeleteDataSet | None:
+    lane = judged.lane
     # What did not answer may be marked to keep, or be what a copy is kept for.
     if any(found.storage_error for found in lane.data_sets):
         return None
-    refused = Counter(each.container for each in move.done if isinstance(each, steps.DeletionRefused))
-    old = next((each for each in lane.data_sets if why_kept(lane, each) is None and refused[each.data_set] < MOST_DELETIONS), None)
+    refused = Counter(each.container for each in done if isinstance(each, steps.DeletionRefused))
+    old = next(
+        (
+            each
+            for each in lane.data_sets
+            if why_kept(lane, each) is None
+            and refused[each.data_set] < MOST_DELETIONS
+            and not any(finding.kind == Kind.DOUBLED for finding in judged.about(subjects_of(each)))
+        ),
+        None,
+    )
     return steps.DeleteDataSet(old, automatic=True) if old is not None else None
 
 
@@ -478,7 +487,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
                 public_host=move.public_host if move.placed_data else move.previous_public_host,
             )
         return step
-    return (old_copy_step(move) or step) if isinstance(step, Done) else step
+    return (old_copy_step(move.judged, move.done) or step) if isinstance(step, Done) else step
 
 
 def finish_release_rollback(move: Move) -> Decided:
