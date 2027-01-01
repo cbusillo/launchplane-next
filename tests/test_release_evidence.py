@@ -14,7 +14,7 @@ import pytest
 from githubkit import GitHub
 
 from launchplane.git_host import GitHostError
-from tests import hosted_bed_plan, release_evidence
+from tests import release_evidence
 from tests.recorded_git_host import RUN, answers, publishing_job
 from tests.release_evidence import CI_WORKFLOW, DNS_MODULE, HOSTED_WORKFLOW, REPOSITORY, GitHubHalf, SignedInReads
 
@@ -51,16 +51,13 @@ class Actions:
 
 @pytest.fixture
 def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Actions:
-    assignment = tmp_path / "hosted.json"
-    assignment.write_text(json.dumps({"ordinary": [HOSTED]}))
-    monkeypatch.setattr(hosted_bed_plan, "GROUPS", assignment)
 
     def clean_checkout(_root: Path, command: str, *_: str) -> str:
         return SHA if command == "rev-parse" else ""
 
     monkeypatch.setattr(release_evidence, "git_read", clean_checkout)
     cases: dict[str, list[str]] = {HOSTED: [], DNS: [], SERVER: []}
-    half = GitHubHalf(SHA, cases, {node.partition("::")[0]: [node] for node in cases}, tmp_path / "reader")
+    half = GitHubHalf(SHA, cases, {"ordinary": [HOSTED]}, tmp_path / "reader")
 
     runs: dict[str, dict[str, Any]] = {}
     jobs: dict[int, list[dict[str, Any]]] = {}

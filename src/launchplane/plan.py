@@ -65,6 +65,7 @@ from launchplane.steps import (
     Outcome,
     OverlayStep,
     PutBack,
+    ReadLoginsAgain,
     ReadPageAgain,
     RemovalRefused,
     RemoveLogins,
@@ -93,6 +94,7 @@ from launchplane.steps import (
 type Step[Answer] = Action | Done[Answer] | Stop
 type StepBack = Step[PutBack] | TooLate
 MADE_READY: Final = {Kind.NO_NETWORK, Kind.NO_VOLUME, Kind.NO_FILES, Kind.NO_DATABASE, Kind.STOPPED, Kind.NOT_ACCEPTING}
+MOST_LOGIN_READS: Final = 3
 LOGINS_UNKNOWN: Final = {Kind.LOGINS_UNREAD, Kind.NOT_ACCEPTING, Kind.NOT_ASKED}
 WATCHED: Final = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
 
@@ -310,17 +312,25 @@ def left_for_a_move(judged: Judgement, serving: RunningInstance) -> list[Finding
     return [finding for finding in judged.findings if finding.kind not in LOGIN_KINDS and finding.subject not in of_other_data_sets]
 
 
+# Reading again starts over, so only what failed since then is still unread.
+def logins_unread(done: tuple[Event, ...]) -> dict[str, str]:
+    since = takewhile(lambda event: not isinstance(event, ReadLoginsAgain), reversed(done))
+    return {event.container: event.report for event in since if isinstance(event, LoginsUnread)}
+
+
 # A login no container holds goes, from every server that told its logins. One that did not is never taken to have none.
-# It holds up only a move that ends well and `needs` its data set. No other call waits or fails for a list: its answer names it.
-def login_step(judged: Judgement, done: tuple[Event, ...], needs: DataSet | None = None) -> RemoveLogins | Wait | None:
-    refused = {event.container: event.report for event in done if isinstance(event, LoginsUnread)}
+# A move that ends well and `needs` its data set reads the list a few more times. No call waits or fails for it: its answer
+# names the server, and the next call on the lane removes what is left.
+def login_step(judged: Judgement, done: tuple[Event, ...], needs: DataSet | None = None) -> RemoveLogins | ReadLoginsAgain | None:
+    unread = logins_unread(done)
     for pair in judged.lane.data_sets:
         for database in pair.databases:
-            if database.orphaned_logins and database.container not in refused:
+            if database.orphaned_logins and database.container not in unread:
                 return RemoveLogins(database.container, pair.release_copy_of)
     needed = [finding.sentence for finding in judged.about(subjects_of(needs)) if finding.kind in LOGINS_UNKNOWN]
-    untold = "; ".join([*needed, *(report for database, report in refused.items() if database in subjects_of(needs))])
-    return Wait(f"{untold}. Everything else is done and stays as it is. The call ends once they are read.") if untold else None
+    untold = [*needed, *(report for database, report in unread.items() if database in subjects_of(needs))]
+    asked = sum(isinstance(event, ReadLoginsAgain) for event in done)
+    return ReadLoginsAgain("; ".join(untold)) if untold and asked < MOST_LOGIN_READS else None
 
 
 def is_turned_back(cancel: Cancel | None) -> bool:

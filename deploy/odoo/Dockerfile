@@ -1,4 +1,4 @@
-FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:cff6dfbcff572f9542cdce097e3877f91e758ba36b7a25ce8bbdecae34e0eace AS production
+FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:ca6e21da1f300f68d5c1ea6e9cc2015ddcda0d91fa4b89fc5da18b851fbe343f AS production
 USER root
 WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
@@ -8,6 +8,7 @@ RUN uv export --frozen --no-dev --no-emit-project --no-hashes --output-file /tmp
        || { echo "If a package's versions clash above, uv.lock and the base image differ. Run: uv lock --upgrade-package NAME==THE_IMAGES_VERSION" >&2; exit 1; }; } \
     && rm /tmp/versions.txt
 COPY src/launchplane /opt/project/src/launchplane
+COPY deploy/odoo/production/door.conf /opt/project/door.conf
 COPY --from=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f /usr/bin/gitleaks /usr/local/bin/gitleaks
 COPY addons /opt/project/addons
 COPY --from=shared /authentik_sso /opt/extra_addons/authentik_sso

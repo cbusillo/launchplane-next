@@ -1,45 +1,42 @@
-import json
-from pathlib import Path
+from itertools import chain
 
-import pytest
+from tests.hosted_bed_plan import SCENARIOS, SHARDS, hosted_groups
 
-from tests import hosted_bed_plan
-from tests.nightly_results import group_plan_file
-
-ORDINARY = "tests/test_bed_example.py::test_one"
-ISOLATED = "tests/test_bed_example.py::test_two"
+COPY, MOVE, ODOO = (f"tests/test_bed_{module}.py" for module in ("copy", "move", "odoo"))
 
 
-def plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, groups: dict[str, list[str]]) -> Path:
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps(groups))
-    monkeypatch.setattr(hosted_bed_plan, "GROUPS", manifest)
-    collection = tmp_path / "collection.json"
-    collection.write_text(json.dumps({case: [] for case in (ORDINARY, ISOLATED)}))
-    group_plan_file(collection).write_text(json.dumps({"tests/test_bed_example.py": [ORDINARY], ISOLATED: [ISOLATED]}))
-    return collection
+def test_every_shared_case_runs_in_one_shard_and_a_new_one_needs_no_list() -> None:
+    cases = [f"{COPY}::test_{number}" for number in range(23)]
+    for some in (cases, cases[:1]):
+        shards = hosted_groups({COPY: some}, set())
+        assert list(chain(*shards.values())) == some
+        assert all(shards.values()), "A job without a case would run every case."
+        assert len(shards) == min(SHARDS["ordinary"][0], len(some))
 
 
-def test_hosted_plan_rejects_a_case_that_disappeared_from_the_tested_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"shard": ["tests/test_bed_example.py::test_deleted"]})
-    with pytest.raises(ValueError, match="absent from the tested commit"):
-        hosted_bed_plan.hosted_plan(collection, "shard")
+def test_an_isolated_scenario_keeps_a_machine_of_its_own_with_its_modules_fixture() -> None:
+    groups = {f"{module}::test_two": [f"{module}::test_two[a]", f"{module}::test_two[b]"] for module in (COPY, MOVE)}
+    first = f"{ODOO}::test_first_start_alone"
+    hosted = hosted_groups({MOVE: [f"{MOVE}::test_one"], first: [first]} | groups, set())
+    for cases in (*groups.values(), [first], [f"{MOVE}::test_one"]):
+        assert cases in hosted.values()
+    assert [job.startswith("public-odoo-") for job, cases in hosted.items() if cases == [first]] == [True]
+    assert len(hosted) == 4
 
 
-def test_hosted_plan_rejects_an_isolated_case_sharing_a_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"shard": [ORDINARY, ISOLATED]})
-    with pytest.raises(ValueError, match="on its own pair"):
-        hosted_bed_plan.hosted_plan(collection, "shard")
+def test_cases_that_set_up_their_own_server_all_run_on_github_and_each_scenario_gets_a_fresh_one() -> None:
+    for job, module in SCENARIOS.items():
+        name = module.removesuffix("::")
+        new, first, second, own = (f"{module}test_{case}" for case in ("new", "a", "b", "c"))
+        groups = {name: [new], f"{module}one": [first, second], f"{module}two": [own]}
+        hosted = hosted_groups(groups, {own})
+        assert list(hosted.values()) == list(groups.values())
+        assert all(each.startswith(f"{job}-") for each in hosted)
 
 
-def test_hosted_plan_rejects_a_case_assigned_to_two_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"first": [ORDINARY], "second": [ORDINARY]})
-    with pytest.raises(ValueError, match="repeat collected cases"):
-        hosted_bed_plan.hosted_plan(collection, "first")
-
-
-def test_new_case_outside_the_hosted_plan_is_visible(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"shard": [ORDINARY]})
-    cases, omitted = hosted_bed_plan.hosted_plan(collection, "shard")
-    assert cases == [ORDINARY]
-    assert omitted == [ISOLATED]
+def test_a_case_marked_for_the_studio_and_a_module_github_cannot_run_stay_there() -> None:
+    other = "tests/test_bed_providers.py"
+    pair = [f"{COPY}::test_pair[a]", f"{COPY}::test_pair[b]"]
+    groups = {MOVE: [f"{MOVE}::test_one", f"{MOVE}::test_two"], other: [f"{other}::test_a"], f"{COPY}::test_pair": pair}
+    hosted = hosted_groups(groups, {f"{MOVE}::test_two", pair[0]})
+    assert list(chain(*hosted.values())) == [f"{MOVE}::test_one"], "Cases that share one machine are never split."

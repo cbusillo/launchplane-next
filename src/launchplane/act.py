@@ -607,7 +607,7 @@ def settle[Answer](
             witness.refuse_cancel(step.reason)
             cancel = Cancel(refused=True)
             continue
-        unread = [each.report for each in done if isinstance(each, steps.LoginsUnread)]
+        unread = list(plan.logins_unread(tuple(done)).values())
         if isinstance(step, Done):
             return finished_answer(step.answer, judged, unread)
         if isinstance(step, steps.ReadPageAgain):
@@ -616,6 +616,11 @@ def settle[Answer](
             time.sleep(POLL_SECONDS)
             rereads += 1
             done.extend(step.remembered())
+            continue
+        if isinstance(step, steps.ReadLoginsAgain):
+            witness.hold()
+            time.sleep(POLL_SECONDS)
+            done.append(step)
             continue
         if isinstance(step, Stop):
             raise stopped_at(step, unread)

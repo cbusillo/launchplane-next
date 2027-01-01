@@ -20,6 +20,7 @@ from launchplane.instance import (
     OnHost,
     PageFailure,
     PageState,
+    Unread,
     web_address_of,
 )
 from launchplane.product import BackgroundService, Database, Product
@@ -333,6 +334,35 @@ def test_an_unread_leftover_is_never_deleted_and_never_keeps_a_site_closed(start
         # A first release takes what stays unread for data of a site, and stops before it has changed anything.
         assert outcome is Outcome.SWITCHED or (start is first_release and times > 1 and address not in proxy.loaded), where
         number += 1
+
+
+@pytest.mark.parametrize(("times", "named"), [(1, False), (100, True)])
+def test_a_release_reads_unread_logins_again_then_ends_and_names_them(
+    monkeypatch: pytest.MonkeyPatch, *, times: int, named: bool
+) -> None:
+    proxy, address, old, go = product_release(monkeypatch, worker=True)
+    read, left = proxy.host.read_for_move, times
+
+    def without_logins(pair: DataSet) -> DataSet:
+        unknown = {one.container: Unread(asked=f"The logins of {one.container}", why=UNREAD) for one in pair.databases}
+        databases = tuple(one.model_copy(update={"unheld_logins": unknown[one.container]}) for one in pair.databases)
+        return pair.model_copy(update={"databases": databases})
+
+    def read_for_move(lane: tuple[str, str] | str) -> OnHost:
+        nonlocal left
+        found = read(lane)
+        if proxy.loaded_to(address) in (None, old, BACK_SOON) or old in proxy.host.instances or not left:
+            return found
+        left -= 1
+        found.data_sets[:] = [without_logins(each) for each in found.data_sets]
+        return found
+
+    monkeypatch.setattr(proxy.host, "read_for_move", read_for_move)
+    result = go(1)
+    assert result.outcome is Outcome.SWITCHED
+    assert left < times
+    servers = [database.container for pair in proxy.host.data_sets.values() for database in pair.databases]
+    assert [any(server in line for server in servers) for line in result.logins_not_read] == [True] * named
 
 
 def test_a_release_never_says_done_while_the_live_site_runs_on_an_unmerged_copy(monkeypatch: pytest.MonkeyPatch) -> None:

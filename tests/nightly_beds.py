@@ -22,6 +22,7 @@ from tests.backup_fixture import Bed, allocated_control_url
 from tests.bed_booking import BookingLost, hold_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest
+from tests.hosted_bed_plan import read_hosted_plan
 from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
 from tests.release_evidence import GitHubHalf
 
@@ -442,8 +443,7 @@ def run_beside_github(github: GitHubHalf, run_studio: Callable[[Event], bool]) -
 
 def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
     revision, run = args.qualify
-    assignment = {group.name: group.cases for group in groups}
-    github = GitHubHalf(revision, collection, assignment, args.github_reader) if args.github_reader else None
+    github = GitHubHalf(revision, collection, read_hosted_plan(args.collection), args.github_reader) if args.github_reader else None
     elsewhere = github.cases if github else set[str]()
     server = [
         Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in elsewhere])
