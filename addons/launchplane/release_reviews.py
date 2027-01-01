@@ -1353,8 +1353,8 @@ def withdraw_rejection(env: api.Environment, number: int) -> int:
             raise Refused(CANNOT_GO_LIVE)
         cancel_earlier_acceptance(store, review, actor)
         invited = datetime.now(UTC).replace(tzinfo=None) if review_expired(review) else review["invited_at"]
-        undecided = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False, "invited_at": invited}
-        reopened = copy_review(review, undecided)
+        undecided = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
+        reopened = copy_review(review, {**undecided, "invited_at": invited})
         review["reopened_review_id"] = reopened.id
         return reopened.ids[0]
 
