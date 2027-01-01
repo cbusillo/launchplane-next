@@ -232,8 +232,8 @@ def test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page(site
         go_through(site, pages, database, notices)
 
 
+# It belongs on the server of the repaired site above, whose old alert must not come back.
 # Production's server is not Testing's here, so the check of production doesn't see the release.
-@pytest.mark.isolated_bed
 def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) -> None:
     pages = SitePage(browser, site)
     with bed_file("discord-notices") as notices, pages.explained():
