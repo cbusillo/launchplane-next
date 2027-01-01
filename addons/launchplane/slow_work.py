@@ -5,6 +5,7 @@ from typing import Final
 from launchplane.down_alert import eastern_time
 from launchplane.record import Stands
 
+from .assistant_waits import FROM_LAUNCHPLANE
 from .people import who_acts
 from .requests import MoveRequest, waits_for_other_backup
 
@@ -12,8 +13,8 @@ LONG_AT_WORK: Final = timedelta(minutes=30)
 # Tries follow each other within seconds. A longer gap is a planned hour, a person or a restart.
 LONGEST_GAP: Final = timedelta(minutes=1)
 # The session takes this as if its owner had typed it, so it holds no build, step or error: others can put words in those.
-STILL_AT_WORK: Final = """\
-This is Launchplane, not the Director. Request {number}, {work} {lane} of {product}, has been at work since {since}.
+STILL_AT_WORK: Final = f"""\
+{FROM_LAUNCHPLANE} Request {{number}}, {{work}} {{lane}} of {{product}}, has been at work since {{since}}.
 Most work takes less than 10 minutes. Nothing was stopped. Look at where it stands.
 What you write here goes to the Director, so say here only what you found."""
 
