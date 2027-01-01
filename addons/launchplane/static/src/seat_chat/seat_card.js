@@ -95,6 +95,10 @@ export class SeatCard extends Component {
     }
 }
 
+function isFolded(message) {
+    return String(message?.body || "").startsWith(FOLDED);
+}
+
 // The messages stay where they are. Only the chat leaves them out, so search finds them and a jump there shows them.
 patch(Thread.prototype, {
     setup() {
@@ -103,13 +107,22 @@ patch(Thread.prototype, {
             () => [this.messageHighlight?.highlightedMessageId],
             (id) => id && (this.state.lookedFor = id)
         );
+        // Odoo draws a folded message as a small centered note. Once he opens it, it reads like any other of the seat's.
+        useOnChange(
+            () => [this.opened, this.opened?.message_type],
+            (opened) => opened && (opened.message_type = "comment")
+        );
+    },
+    get opened() {
+        const message = this.store["mail.message"].get(this.state.lookedFor);
+        return this.props.thread.channel?.session_seat && isFolded(message) ? message : undefined;
     },
     get orderedMessages() {
         const messages = super.orderedMessages;
         if (!this.props.thread.channel?.session_seat) {
             return messages;
         }
-        return messages.filter((message) => message.id === this.state.lookedFor || !String(message.body || "").startsWith(FOLDED));
+        return messages.filter((message) => message.id === this.state.lookedFor || !isFolded(message));
     },
 });
 
