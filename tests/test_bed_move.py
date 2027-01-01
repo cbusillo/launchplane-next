@@ -98,6 +98,7 @@ def test_moving_to_a_new_build_switches_the_name_without_failing_a_request() -> 
     assert serving_builds() == [BUILD_B]
 
 
+@pytest.mark.studio_only
 @pytest.mark.usefixtures("lane_serving_a")
 def test_a_serving_copy_stopped_by_hand_shows_stopped_and_its_name_answers_nothing() -> None:
     assert lane_name_answer()["answers"] is True

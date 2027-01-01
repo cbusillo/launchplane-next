@@ -1,7 +1,6 @@
 import os
 import shutil
 import subprocess
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -11,7 +10,8 @@ from tests.test_production_release_branch import executable
 PRODUCTION = Path(__file__).resolve().parents[1] / "deploy/odoo/production"
 OLD, NEW = "1" * 40, "2" * 40
 HANDOFF = '{"working_image": "sha256:' + "3" * 64 + '"}'
-DOCKER = """echo "$*" >> "$CALLS"
+DOCKER = """active() { cat private/door/rules.conf 2>/dev/null || cat private/production-door.conf; }
+echo "$*" >> "$CALLS"
 if [[ $1 == run ]]; then cat > /dev/null; fi
 case "$*" in
     "ps -q"*) echo web ;;
@@ -19,7 +19,13 @@ case "$*" in
     "image inspect"*) cat "$SERVING" ;;
     "run "*" recover "*) ;;
     "run "*) [[ -z ${STUCK:-} ]] || exit 1; echo "$AFTER" > "$SERVING"; rm "$STATE"; exit "$RESULT" ;;
-    *" up -d "*) grep -o 'DOOR_CONFIG=.*' .env | cut -d= -f2 > "$DOOR" ;;
+    *" --force-recreate door") active > "$DOOR" ;;
+    *" exec -T door sh -c "*)
+        if [[ -n ${UNSEEN:-} ]]; then echo other; fi
+        cat private/production-door.conf production/session-headers.conf private/door/* || true ;;
+    *" exec -T door pgrep "*) cat "$DOOR.workers" ;;
+    *" exec -T door nginx -s reload")
+        if [[ -z ${REFUSED:-} ]]; then active > "$DOOR"; echo "$RANDOM$RANDOM" > "$DOOR.workers"; fi ;;
 esac"""
 
 
@@ -51,7 +57,8 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         executable(tools / name, code)
     serving, door = tmp_path / "serving", tmp_path / "door"
     serving.write_text(OLD)
-    door.write_text(sha256(b"old door\nheaders\n").hexdigest())
+    door.write_text("old door\n")
+    Path(f"{door}.workers").write_text("7\n8\n")
     settings = {
         "PATH": f"{tools}:{os.environ['PATH']}",
         "CALLS": str(tmp_path / "calls"),
@@ -88,7 +95,9 @@ def saved(server: Path) -> Path:
 
 
 def installed(server: Path) -> tuple[str, str]:
-    return (server / "compose.yaml").read_text(), (server / "private/production-door.conf").read_text()
+    rules = server / "private/door/rules.conf"
+    door = rules if rules.exists() else server / "private/production-door.conf"
+    return (server / "compose.yaml").read_text(), door.read_text()
 
 
 def test_the_servers_files_and_door_become_the_new_builds_once_it_serves(server: Path) -> None:
@@ -131,10 +140,12 @@ def test_the_servers_files_stay_as_they_were_until_the_new_build_serves(
 def test_an_interrupted_change_of_the_servers_files_finishes_at_the_next_boot(server: Path) -> None:
     Path(os.environ["SERVING"]).write_text(NEW)
     (server / "compose.yaml").write_text("new")
-    (server / "private/production-door.conf").write_text("new door\n")
+    (server / "private/door").mkdir()
+    (server / "private/door/rules.conf").write_text("new door\n")
+    (server / "private/door.before").write_text("old door\n")
     assert resume(server) == 0
     assert installed(server) == ("new", "new door\n")
-    assert Path(os.environ["DOOR"]).read_text().strip() == sha256(b"new door\nheaders\n").hexdigest()
+    assert Path(os.environ["DOOR"]).read_text().strip() == "new door"
 
 
 def test_a_door_that_does_not_answer_for_the_new_build_is_put_back(server: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,7 +153,38 @@ def test_a_door_that_does_not_answer_for_the_new_build_is_put_back(server: Path,
     monkeypatch.setenv("DOOR_ANSWER", OLD)
     assert resume(server) == 1
     assert installed(server) == ("new", "old door\n")
-    assert Path(os.environ["DOOR"]).read_text().strip() == sha256(b"old door\nheaders\n").hexdigest()
+    assert Path(os.environ["DOOR"]).read_text().strip() == "old door"
+
+
+@pytest.mark.parametrize("why", ["", "UNSEEN", "REFUSED"])
+def test_the_door_is_replaced_only_when_it_cannot_take_the_new_rules_while_it_runs(
+    server: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    saved(server)
+    if why:
+        monkeypatch.setenv(why, "1")
+    assert resume(server) == 0
+    assert Path(os.environ["DOOR"]).read_text() == "new door\n"
+    assert ("--force-recreate door" in Path(os.environ["CALLS"]).read_text()) == bool(why)
+
+
+def test_saved_rules_come_back_even_when_new_ones_cannot_be_written_out(server: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    Path(os.environ["SERVING"]).write_text(NEW)
+    (server / "private/door").mkdir()
+    (server / "private/door/rules.conf").write_text("interrupted door\n")
+    (server / "private/door.before").write_text("old door\n")
+    (server / "private/control-release-files/files/production/settings.py").write_text("raise SystemExit(1)")
+    assert resume(server) == 1
+    assert installed(server)[1] == Path(os.environ["DOOR"]).read_text() == "old door\n"
+
+
+def test_a_door_whose_rules_stay_the_same_is_left_alone(server: Path) -> None:
+    saved(server)
+    (server / "private/production-door.conf").write_text("new door\n")
+    assert resume(server) == 0
+    calls = Path(os.environ["CALLS"]).read_text()
+    assert "nginx -s reload" not in calls
+    assert "--force-recreate door" not in calls
 
 
 def test_a_saved_release_never_runs_an_image_it_does_not_pin(server: Path) -> None:

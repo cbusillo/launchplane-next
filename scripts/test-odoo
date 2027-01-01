@@ -29,7 +29,8 @@ if [[ ${GITHUB_ACTIONS:-} != true ]]; then
     if [[ -n ${ODOO_TEST_IMAGE:-} ]]; then
         echo "Using dependencies from $ODOO_TEST_IMAGE. Rebuild it after changing dependency or image pins."
         docker image inspect "$ODOO_TEST_IMAGE" >/dev/null
-        set -- --pull never -v "$root/addons:/opt/project/addons:ro" -v "$root/src:/opt/project/src:ro"
+        set -- --pull never -v "$root/addons:/opt/project/addons:ro" -v "$root/src:/opt/project/src:ro" \
+            -v "$root/deploy/odoo/production/door.conf:/opt/project/door.conf:ro"
     else
         export DOCKER_DEFAULT_PLATFORM=linux/amd64
         docker compose --env-file /dev/null -f "$root/deploy/odoo/compose.yaml" build odoo

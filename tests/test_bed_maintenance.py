@@ -203,6 +203,7 @@ def test_a_job_in_the_middle_of_its_work_finishes_and_saves_it_before_its_web_pa
     assert rows_read()[:3] == ["job began", "asked to stop", "job finished"]
 
 
+@pytest.mark.studio_only
 @pytest.mark.isolated_bed
 def test_a_ledger_lane_in_maintenance_takes_no_write_even_across_a_docker_restart_and_comes_out_with_every_row(
     ledger: LaneView,
