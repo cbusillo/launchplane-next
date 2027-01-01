@@ -4,7 +4,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
 from http import HTTPStatus
-from threading import Lock, Thread
+from threading import Lock, Thread, Timer
 from typing import Any
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ from .controllers import bearer_get, bearer_post, current, json_response
 from .people import has_only_a_key, is_for_own_sessions, is_seat, seat_scope
 from .requests import records
 from .session_line import ANSWERS, RECEIPTS, TRANSCRIPT, Event, SessionLine, needs_a_persons_label
+from .session_prompts import RINGS_AFTER, prompts_shown_to
 
 _logger = logging.getLogger(__name__)
 COPY = "/agent-session/line"
@@ -78,10 +79,18 @@ class SessionSocket(Websocket):
     def hand_over(self) -> None:
         with self.one_at_a_time:
             self.is_called = False
+            while decision := self.with_line(lambda line: line._next_decision(self.name)):
+                self.say(decision)
             message = self.with_line(lambda line: line._next_message(self.name, self.told))
             if message and message["command_id"] != self.on_its_way:
                 self.on_its_way = message["command_id"]
                 self.say(message)
+
+    def ring_later(self, prompt: str | None) -> None:
+        act: Callable[[Any], Any] = lambda line: line._ring_for_prompt(prompt)  # noqa: E731
+        ring = Timer(RINGS_AFTER.total_seconds(), self.with_line, [act])
+        ring.daemon = True
+        ring.start()
 
     def begin(self, hello: Event) -> None:
         if needs_a_persons_label(hello):
@@ -93,7 +102,8 @@ class SessionSocket(Websocket):
             self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
             return
         self.identity = {"session_id": hello.session_id, "session_epoch": hello.session_epoch}
-        self.say({"type": "hello_ack", "thread_id": chat, "features": [RECEIPTS] if hello.wants_receipts() else []})
+        features = [*([RECEIPTS] if hello.wants_receipts() else []), *prompts_shown_to(hello)]
+        self.say({"type": "hello_ack", "thread_id": chat, "features": features})
         self.with_line(self.listen)
         self.hand_over()
         if hello.title:
@@ -132,6 +142,8 @@ class SessionSocket(Websocket):
                 self.hang_up(CloseCode.TRY_LATER, "Launchplane can't take a line right now.")
                 return
             self.say({"type": "event_ack", **self.identity, "event_seq": event.event_seq})
+        if event.type == "approval_request" and stored:
+            self.ring_later(event.approval_id)
         if event.type == "heartbeat":
             self.on_its_way = None
         elif event.type in ANSWERS and stored and event.command_id:

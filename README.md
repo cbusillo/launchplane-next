@@ -487,11 +487,26 @@ This opens one private chat between the Director and the seat. Point the client'
 - Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. When a different session takes over the chat, what waited for the one before isn't handed to it, and the chat says so. What he writes while no session is there goes to the next one. Files other than pictures, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
-- Permission prompts stay in the terminal, and the chat says that the session waits there.
+- A session's permission prompt shows [in the chat too](#allow-what-a-session-asks). When it uses Claude Code's own question window, the chat says that it waits in the terminal.
+- When another run of the client takes over a conversation that hadn't ended, the chat says so.
 - The session also hears when [someone waits for the House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant) on a product the seat holds. That line says it isn't from the Director and doesn't show in the chat.
 - Each session hears once about each request on those products that has been at work for 30 minutes: its number, what it is and since when. Time spent waiting in line, for a planned hour or for a person doesn't count. Nothing is stopped, and that line doesn't show in the chat either.
 
 Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
+
+### Allow what a session asks
+
+When a seat's session or one of the Director's own asks for permission, its chat shows the session, the folder and the whole command, with **Don't allow** and **Allow once**. The prompt stands in the terminal at the same time, and the first answer counts. So nothing waits for Launchplane.
+
+- One press answers that one prompt, for exactly the words on the page. There is no "always allow". Several prompts each have their own buttons.
+- Only the Director can press, signed in on the live site. No key can, and words written in the chat or typed in the terminal never count. Testing and previews don't offer prompts.
+- The buttons take a press once the card has stood still for a second.
+- A prompt is left to the terminal when it is too long to show whole, may have a secret or characters in it that can't be seen, or would change how the session goes on, such as leaving plan mode. The chat then says so and why.
+- Nothing is allowed by waiting. A press goes to the session once. If the connection breaks before the session confirms it, it is void, and the buttons come back when the session offers the prompt again.
+- The card stays, with who answered and when.
+- A prompt that has waited 20 seconds rings once on the Director's devices, without saying what it is about, also when the chat is muted. An alert stays on the device after the prompt was answered elsewhere.
+
+What it can't prevent: whoever holds the Director's unlocked phone, or can use his signed-in browser, can press. And Launchplane shows what the client says that Claude Code will run.
 
 ### The Director's own sessions
 
@@ -508,7 +523,7 @@ Point the client's `server_url` and `token_file` at the same address and at this
 - A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
 - These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
 - A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
-- Turns, updates, Markdown, pictures and waiting messages work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
+- Turns, updates, Markdown, pictures, waiting messages and permission prompts work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
 - A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
