@@ -11,7 +11,7 @@
                 <t t-else="">No open questions<br/><button type="button" class="btn btn-link" t-on-click="() => this.showAll()">Show all</button></t>
             </div>
             <section t-foreach="this.rows" t-as="row" t-key="row.id" class="lp_chat_question px-2 py-3" t-att-class="{ lp_withdrawn: row.withdrawn and !row.answer, 'pe-none': this.rests }">
-                <h3 class="d-flex gap-2 m-0 fs-6 fw-bold"><span class="text-muted" t-out="'Q' + row.id"/><span t-out="row.subject"/></h3>
+                <h3 class="d-flex gap-2 m-0 fs-6 fw-bold"><span class="text-muted" t-out="'Q' + row.id"/><span class="flex-grow-1" t-out="row.subject"/><button type="button" class="btn btn-link p-0 lh-1 align-self-start" title="In the chat" t-on-click="() => this.showInChat(row)"><i class="oi" data-icon="forum" role="img" aria-label="In the chat"/></button></h3>
                 <p class="mt-2 mb-1 text-break" t-out="this.markup(row.reason)"/>
                 <div t-if="row.older_note" class="mt-2" t-out="this.markup(row.older_note)"/>
                 <p t-if="row.reading_id" class="mt-2 mb-0">I took that as: <strong t-out="row.reading_id.display_name"/></p>
