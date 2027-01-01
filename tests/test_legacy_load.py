@@ -1,13 +1,22 @@
 import subprocess
 from dataclasses import replace
 from pathlib import PurePosixPath
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
-from docker.errors import DockerException
+from docker.errors import APIError, DockerException, NotFound
+from requests import ReadTimeout, Response
 
-from launchplane.docker_answers import ContainerHostRefused
-from launchplane.legacy_load import COPY_SERVING, NO_ROOM, StoppedPair, copy_serving_pair, load_stopped_pair
+from launchplane.docker_answers import LONGEST_PATIENCE, ContainerHostRefused, NoAnswer
+from launchplane.legacy_load import (
+    COPY_SERVING,
+    NO_ROOM,
+    SECONDS_UNTIL_MADE,
+    StoppedPair,
+    copy_serving_pair,
+    load_stopped_pair,
+    run_loader,
+)
 from launchplane.storage import DATA, OVERLAY_IMAGE
 
 OLD_IMAGE, DECLARED = "sha256:" + "a" * 64, "postgres:18"
@@ -25,8 +34,7 @@ def host_whose_loaders_end(*statuses: int) -> tuple[Mock, list[tuple[str, list[s
     host.commands = list[str]()
 
     def create(image: str, command: list[str], *, mounts: list[dict[str, str]], network_mode: str, **_labels: object) -> Mock:
-        loader = Mock(status="exited")
-        loader.wait.return_value = {"StatusCode": statuses[len(started)]}
+        loader = Mock(status="exited", attrs={"State": {"ExitCode": statuses[len(started)]}})
         loader.logs.side_effect = [b"331\n"] if statuses[len(started)] == NO_ROOM else DockerException("This host keeps no logs.")
         started.append((image, [mount["Source"] for mount in mounts]))
         host.joined.append(network_mode)
@@ -101,3 +109,121 @@ pg_basebackup() { exit 0; }
         command = f"db={database} file_size={files} free={free}\n" + probe + COPY_SERVING
         result = subprocess.run(["/bin/bash", "-e"], input=command, text=True, check=False)
         assert result.returncode == expected
+
+
+# One stage in a Docker that answers late, each time at the named point. It counts how often the stage ran.
+class SlowLoader:
+    def __init__(self, *late: str) -> None:
+        self.late, self.status = list(late), "absent"
+        self.runs, self.looks, self.made = 0, 0, 0
+        self.ended_after = 0.0
+        self.searches = 0
+        self.attrs: dict[str, object] = {"State": {"ExitCode": 0}}
+
+    def answer(self, point: str) -> None:
+        if point in self.late:
+            self.late.remove(point)
+            raise ReadTimeout("Read timed out. (read timeout=5)")
+
+    def create(self, *_image: object, **_options: object) -> SlowLoader:
+        if "create, made later" in self.late:
+            raise ReadTimeout("Read timed out. (read timeout=5)")
+        self.answer("create, not made")
+        self.made, self.status = self.made + 1, "created"
+        self.answer("create")
+        return self
+
+    def get(self, _name: str) -> SlowLoader:
+        self.searches += 1
+        if "create, made later" in self.late and self.searches == 20:
+            self.late.remove("create, made later")
+            self.made, self.status = 1, "created"
+        if self.status == "absent":
+            raise NotFound("no such container")
+        return self
+
+    def run(self) -> None:
+        self.runs, self.status = self.runs + 1, "running"
+
+    def start(self) -> None:
+        if "start, done later" not in self.late:
+            self.run()
+        self.answer("start")
+        self.answer("start, done later")
+
+    def reload(self) -> None:
+        self.looks += 1
+        if self.status == "created" and self.looks == 4:
+            self.run()
+        if self.looks == 8:
+            self.status = "exited"
+        self.answer(f"look {self.looks}")
+
+    def remove(self, *, force: bool, v: bool) -> None:
+        assert force and v
+        if self.status == "going":
+            self.status = "gone"
+            response = Response()
+            response.status_code = 409
+            raise APIError("removal is already in progress", response=response)
+        if self.status == "gone":
+            raise NotFound("gone")
+        self.status = "going" if "remove" in self.late else "gone"
+        self.answer("remove")
+
+
+def loaded_slowly(loader: SlowLoader) -> float:
+    passed = [0.0]
+
+    def sleep(seconds: float) -> None:
+        passed.append(passed[-1] + seconds)
+
+    host = Mock(address="test", sleep=sleep, clock=lambda: passed[-1])
+    host.client.containers = loader
+    try:
+        run_loader(host, DECLARED, ["load"], [], WORK)
+    finally:
+        loader.ended_after = passed[-1]
+    return passed[-1]
+
+
+@pytest.mark.parametrize(
+    "late",
+    [
+        ["create"],
+        ["create, made later"],
+        ["start"],
+        ["start, done later"],
+        ["look 5"],
+        ["look 5", "look 6", "look 7"],
+        ["look 8"],
+        ["remove"],
+    ],
+    ids=" and ".join,
+)
+def test_a_long_load_goes_on_and_runs_once_when_an_answer_comes_late(late: list[str]) -> None:
+    loader = SlowLoader(*late)
+    loaded_slowly(loader)
+    assert (loader.made, loader.runs, loader.status, loader.late) == (1, 1, "gone", [])
+
+
+def test_a_load_ends_after_ten_minutes_without_an_answer_and_not_before() -> None:
+    loader = SlowLoader(*(f"look {number}" for number in range(3, 10_000)), "remove")
+    with pytest.raises(NoAnswer, match="Loading the fenced site's data on test failed"):
+        loaded_slowly(loader)
+    assert LONGEST_PATIENCE <= loader.ended_after <= LONGEST_PATIENCE + 5
+
+
+def test_a_loader_that_was_never_made_is_waited_for_no_longer_than_a_minute() -> None:
+    loader = SlowLoader("create, not made")
+    with pytest.raises(NoAnswer):
+        loaded_slowly(loader)
+    assert (loader.made, loader.ended_after) == (0, SECONDS_UNTIL_MADE)
+
+
+def test_a_refusal_during_a_load_is_not_asked_again() -> None:
+    loader = SlowLoader()
+    start = Mock(side_effect=APIError("no such image"))
+    with patch.object(loader, "start", start), pytest.raises(ContainerHostRefused, match="no such image"):
+        loaded_slowly(loader)
+    start.assert_called_once()

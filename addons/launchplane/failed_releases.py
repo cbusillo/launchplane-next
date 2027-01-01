@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from os import environ
 from threading import Event
 from typing import cast
@@ -10,7 +10,7 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.down_alert import Outcome, post_notice
+from launchplane.down_alert import Outcome, eastern_time, post_notice
 from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.record import Stands
@@ -19,8 +19,17 @@ from launchplane.updating import NOT_FINISHED
 
 from .control_request import PROXY_WENT_BACK
 from .controllers import product_form_path
-from .home import PublicCheck, fresh_observation, latest_public_checks, notified_outcomes, read_alert_webhook
-from .release_state import kept_the_old_version
+from .home import (
+    NEEDS_AGENT,
+    PAUSED_CHECK,
+    SHOWS_BACK_SOON,
+    PublicCheck,
+    fresh_observation,
+    latest_public_checks,
+    notified_outcomes,
+    read_alert_webhook,
+)
+from .release_state import closed_since, kept_the_old_version
 from .requests import LATE, MoveRequest, records, was_set_aside, why_not_started
 
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
@@ -43,7 +52,6 @@ def unreported_failures(env: api.Environment) -> MoveRequest:
             ("work", "=", Work.MOVE.value),
             ("stands", "=", Stands.FAILED),
             ("failure_notified", "=", False),
-            ("settings_source_id", "=", False),
             ("product_id.name", "!=", CONTROL_PRODUCT),
         ],
         order="id",
@@ -92,16 +100,17 @@ def goes_on_by_itself(row: MoveRequest) -> bool:
     return bool(row["replaced_by_id"] and not row.release_retry and str(row["saved_error"] or "").startswith(NOT_FINISHED))
 
 
+# A later change of keys follows only an earlier one.
 def later_releases(row: MoveRequest) -> MoveRequest:
-    return row.search(
+    later = row.search(
         [
             ("id", ">", row.id),
             ("product_id", "=", row["product_id"].id),
             ("lane", "=", "production"),
             ("work", "=", Work.MOVE.value),
-            ("settings_source_id", "=", False),
         ]
     )
+    return later if row["settings_source_id"] else later.filtered(lambda each: not each["settings_source_id"])
 
 
 def jobs_are_off(row: MoveRequest) -> bool:
@@ -123,11 +132,13 @@ def is_about_to_settle(later: MoveRequest, now: datetime) -> bool:
     return bool(began and not waits and now.replace(tzinfo=None) - began < RELEASE_GRACE)
 
 
+# A release that closed the site keeps since when, until the site is seen open. A planned pause is no failure of the release.
 # None while the site's next check or its next try may still settle it, or while a Down message is on its way instead.
 def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
     if went_live_since(row):
         return LATER
-    next_try = later_releases(row).filtered(lambda later: later.stands == Stands.WORKING)[:1]
+    going_on = later_releases(row).filtered(lambda later: later.stands in (Stands.WAITING, Stands.WORKING))
+    next_try = going_on.filtered(lambda later: later.stands == Stands.WORKING)[:1]
     if is_about_to_settle(next_try, now):
         return None
     ended = stopped_at(row)
@@ -135,12 +146,18 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
     outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
     if outcome == Outcome.DOWN:
         return None
+    closed = closed_since(row["release_review_id"], row)
+    left_closed = f"The site has been closed since {eastern_time(closed.replace(tzinfo=UTC), now)}. {NEEDS_AGENT}" if closed else ""
+    seen_closed = check and outcome == Outcome.STUCK and check.reason in (PAUSED_CHECK, SHOWS_BACK_SOON)
+    # Whoever started another release knows.
+    if left_closed and seen_closed and not going_on:
+        return left_closed
     if jobs_are_off(row):
         return JOBS_OFF
     kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
     if outcome == Outcome.HEALTHY:
         return EARLIER if kept and not next_try.release_switch_sent else UNKNOWN
-    return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else UNKNOWN
+    return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else left_closed or UNKNOWN
 
 
 def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
@@ -151,6 +168,8 @@ def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
 def what_happened(row: MoveRequest) -> str:
     if was_set_aside(row):
         return f"'s release didn't start.{why_not_started(row).removeprefix(LATE)}"
+    if row["settings_source_id"]:
+        return "'s key change failed."
     return " couldn't go back." if row["rollback_to_id"] else "'s release failed."
 
 

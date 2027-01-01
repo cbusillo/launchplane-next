@@ -1,4 +1,6 @@
 import argparse
+import json
+import os
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,6 +13,9 @@ from odoo import http, models
 from odoo.exceptions import AccessDenied
 from odoo.tests import HttpCase
 
+from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY
+from launchplane.seat_door import seat_refusal
+
 from .. import own_sessions, seats_tab, session_line, signin
 from ..cli import launchplane_seat
 from ..decisions import Question
@@ -20,6 +25,7 @@ from ..session_line import Event, SessionLine
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
 from .test_seat_files import PNG, sends, uploaded
+from .test_seats import api_key
 from .test_session_line import YES_NO, SessionLineCase, director, person
 
 OWN = "launchplane.group_own_sessions"
@@ -95,6 +101,29 @@ class TestOwnSessions(OwnSessionCase):
             return seats_tab.accounts_with_a_chat(self.env(user=reader.ids[0], su=False))
 
         self.assertEqual((told(self.director), told(self.seat)), (self.own.ids, []))
+
+    def test_a_session_is_silent_from_its_first_line_until_the_director_says_otherwise(self) -> None:
+        devices: Any = self.env["mail.push.device"]
+        devices.get_web_push_vapid_public_key()
+        devices.create([{"partner_id": self.director["partner_id"].id, "endpoint": "https://alerts.example/ipad", "keys": "{}"}])
+        with patch("odoo.addons.mail.models.mail_thread.push_to_end_point") as ring:
+            line = begun(self.own, "silent")
+            for answer in ("One.", "Two."):
+                here: dict[str, Any] = {"session_id": "silent", "session_epoch": "one"}
+                line._hear(Event(type="user_message", message="Go on", typed_by="human", **here), "now")
+                line._hear(Event(type="turn_complete", assistant_message=answer, **here), "now")
+            self.assertEqual(ring.call_count, 0)
+        self.assertEqual(line._membership().message_unread_counter, 1)
+        self.assertFalse(self._counts(line))
+        # He may turn the bell on, and a resumed session leaves it on.
+        line._membership()["mute_until_dt"] = False
+        begun(self.own, "silent", session_epoch="two")
+        self.assertTrue(self._counts(line))
+
+    # Only such chats count on the app's icon and on the tab when a page opens.
+    def _counts(self, line: Any) -> bool:  # noqa: ANN401
+        member = line._membership().with_user(self.director).sudo()
+        return member.is_pinned and member.is_unread and not member.mute_until_dt
 
     def test_a_session_that_vanished_leaves_after_a_day_and_a_seat_never_does(self) -> None:
         long_ago = session_line.now() - own_sessions.GONE_AFTER - timedelta(hours=1)
@@ -211,6 +240,34 @@ class TestTheSharedKey(HttpCase):
         for asked in (None, "/decisions", "/people", "/json/2/launchplane.question/create", "/seat-files/person-1-2"):
             with self.subTest(asked=asked):
                 self.assertEqual(answer(asked), 403)
+
+    def test_a_copy_refuses_it_everywhere_else_as_the_live_door_does(self) -> None:
+        test = {"Authorization": f"Bearer {api_key(self.own, TEST_KEY)}", "X-Forwarded-For": "203.0.113.9"}
+        live = {"Connection": "Upgrade", "Upgrade": "websocket"}
+
+        def answer(path: str, method: str = "GET", **more: str) -> tuple[int, str]:
+            body: dict[str, Any] = {"json": {}} if method == "POST" else {}
+            found = self.url_open(path, headers=test | more, method=method, **body)  # pyright: ignore[reportUnknownMemberType]
+            return found.status_code, found.text
+
+        question = "/json/2/launchplane.question"
+        for lane in ("testing", "preview"):
+            with patch.dict(os.environ, {SITE_LANE_VARIABLE: lane}):
+                for path, method in (
+                    ("/decisions", "GET"),
+                    ("/lanes", "GET"),
+                    ("/seat-files/person-1-2", "GET"),
+                    ("/people", "POST"),
+                    (f"{question}/create", "POST"),
+                    (f"{question}/search_read", "POST"),
+                ):
+                    with self.subTest(path=path, lane=lane):
+                        self.assertIn(answer(path, method)[0], (401, 403))
+                for path in ("/running", "/requests", "/web", "/launchplane/seat", "/no-such-page"):
+                    with self.subTest(path=path, lane=lane):
+                        self.assertEqual(answer(path), (404, json.dumps(seat_refusal())))
+                with patch.object(SessionHandler, "open", return_value=http.Response("Let in.")):
+                    self.assertEqual(answer("/agent-session/connect", **live)[0], 200)
 
     def test_it_connects_before_it_has_a_chat_and_speaks_only_in_a_session_that_began(self) -> None:
         live = {"Connection": "Upgrade", "Upgrade": "websocket"}

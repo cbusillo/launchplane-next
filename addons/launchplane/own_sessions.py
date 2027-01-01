@@ -1,5 +1,5 @@
 from collections.abc import Callable, Collection
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import PurePath
 from typing import Any, Final, Self
 
@@ -38,6 +38,8 @@ class OwnSessions(models.Model):
         known = {"own_session": hello.session_id, "folder": folder}
         new = known | {"seat_id": account.id, "chat_id": chat.id, "scope": seat_scope()}
         line = self.sudo().create([new])
+        # For Odoo it's a group, and a group rings at every message.
+        line._membership()["mute_until_dt"] = datetime.max  # noqa: DTZ901
         branch = f", on the branch {hello.branch}" if hello.branch else ""
         line._show(f"A Claude Code session that you started in {hello.cwd or 'an unknown folder'}{branch}.", is_new=False)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         return line

@@ -30,6 +30,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import TEST_KEY, is_test_copy
 from launchplane.record import Gate, Stands
+from launchplane.seat_door import is_open_to_seats, seat_refusal
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
 from launchplane.worker import UNANSWERED
 
@@ -503,8 +504,35 @@ def opens_to_own_sessions(path: str) -> bool:
     return path in {"/agent-session/connect", "/agent-session/line"} or path.startswith("/seat-files/chat-")
 
 
+# Launchplane calls itself too, and no door sees that. The proxy in front always says whom it asks for.
+def comes_from_outside(incoming: Request) -> bool:
+    return "HTTP_X_FORWARDED_FOR" in incoming.environ or incoming.environ.get("REMOTE_ADDR") not in ("127.0.0.1", "::1")
+
+
+# A copy has no front door, so it refuses by itself what the live site's door refuses, in the same words.
+def is_closed_to_this_seat(env: api.Environment, incoming: Request) -> bool:
+    key = bearer_key(incoming.headers.get("Authorization", ""))
+    if not (key and is_test_copy() and comes_from_outside(incoming)):
+        return False
+    if is_open_to_seats(incoming.method, incoming.environ.get("REQUEST_URI") or incoming.path):
+        return False
+    keys = cast(ApiKeys, cast(object, env["res.users.apikeys"].sudo()))  # pyright: ignore[reportUnknownMemberType]
+    # noinspection PyProtectedMember
+    return has_only_a_key(env(user=keys._check_credentials(scope=TEST_KEY, key=key) or 0))  # pyright: ignore[reportPrivateUsage]
+
+
 class IrHttp(models.AbstractModel):
     _inherit = "ir.http"
+
+    # Before Odoo looks for a page, so that one that doesn't exist gets the door's answer too.
+    @classmethod
+    def _match(cls, path_info: str) -> object:
+        # noinspection PyUnnecessaryCast
+        incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
+        if is_closed_to_this_seat(cast(api.Environment, request.env), incoming):
+            answer = request.make_json_response(seat_refusal(), status=HTTPStatus.NOT_FOUND, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
+            raise HTTPException(response=answer)
+        return super()._match(path_info)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
     @classmethod
     def _authenticate_explicit(cls, routing: dict[str, Any]) -> None:

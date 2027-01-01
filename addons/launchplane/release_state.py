@@ -63,7 +63,7 @@ def closed_since(review: ReleaseReview, move: MoveRequest) -> datetime | None:
 
 def kept_the_old_version(review: ReleaseReview, move: MoveRequest) -> bool:
     returned = never_switched(move) or move.release_rollback_verified
-    replaces = move["rollback_of_id"] or replaces_a_version(review)
+    replaces = move["rollback_of_id"] or move["settings_source_id"] or replaces_a_version(review)
     return bool(returned and replaces and not move.release_pause_observed_at and not failed_to_reopen(move))
 
 

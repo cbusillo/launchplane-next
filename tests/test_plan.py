@@ -18,7 +18,7 @@ from launchplane.instance import (
     Verdict,
 )
 from launchplane.judge import Judgement, Kind, Work, judge
-from launchplane.plan import Move, decide_clean_up, decide_move, decide_retire, too_late_to_cancel
+from launchplane.plan import MOST_LOGIN_READS, Move, decide_clean_up, decide_move, decide_retire, too_late_to_cancel
 from launchplane.product import Product
 from launchplane.steps import (
     Abandon,
@@ -42,9 +42,11 @@ from launchplane.steps import (
     EditRoute,
     Event,
     FreshNames,
+    LoginsUnread,
     MoveResult,
     Outcome,
     PutBack,
+    ReadLoginsAgain,
     RemovalRefused,
     RemoveLogins,
     Retire,
@@ -634,13 +636,20 @@ def test_a_retire_is_finished_and_neither_waits_nor_fails_over_a_running_server_
     assert isinstance(retire_step_with(found), Done)
 
 
-def test_a_move_that_has_done_everything_else_waits_and_does_not_stop_over_unread_logins_of_the_data_set_it_serves_from() -> None:
-    case = DataCase((NEW_ON_D1,), "new", (UNKNOWN_LOGINS["could not tell its logins"],), (), None, (NEW_BACKGROUND_SERVICE,))
-    step = next_data_move_step(case)
-    [unread] = given_data(case).judged(None).findings
-    assert isinstance(step, Wait)
-    assert unread.sentence == "The logins of the database database-d1 could not be read: psql: no such database"
-    assert unread.sentence in step.reason
+def test_a_move_that_has_done_everything_else_reads_unread_logins_a_few_times_and_then_ends() -> None:
+    unread = UNKNOWN_LOGINS["could not tell its logins"]
+    case = DataCase((NEW_ON_D1,), "new", (unread,), (), None, (NEW_BACKGROUND_SERVICE,))
+    again = next_data_move_step(case)
+    assert isinstance(again, ReadLoginsAgain)
+    assert isinstance(next_data_move_step(replace(case, done=(again,) * MOST_LOGIN_READS)), Done)
+
+
+def test_a_login_whose_holders_could_not_be_looked_up_is_removed_once_they_can() -> None:
+    lost = LoginsUnread("database-d1", "Who holds the logins is not known.")
+    again = next_data_move_step(replace(AT_REST_WITH_A_LOGIN_LEFT, done=(lost,)))
+    assert isinstance(again, ReadLoginsAgain)
+    assert next_data_move_step(replace(AT_REST_WITH_A_LOGIN_LEFT, done=(lost, again))) == RemoveLogins("database-d1")
+    assert isinstance(next_data_move_step(replace(AT_REST_WITH_A_LOGIN_LEFT, done=(*(again,) * MOST_LOGIN_READS, lost))), Done)
 
 
 @pytest.mark.parametrize("found", UNKNOWN_LOGINS.values(), ids=UNKNOWN_LOGINS.keys())

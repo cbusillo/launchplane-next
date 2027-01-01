@@ -10,4 +10,6 @@
 !deploy/
 !deploy/odoo/
 !deploy/odoo/launchplane-docker-tls.haproxy
+!deploy/odoo/production/
+!deploy/odoo/production/door.conf
 **/__pycache__
