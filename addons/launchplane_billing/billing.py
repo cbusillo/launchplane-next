@@ -186,15 +186,15 @@ class SendSeveral(models.TransientModel):
         return odoo.action_send_and_print(**options | {"force_synchronous": True})
 
 
-class SampleBooks(models.AbstractModel):
+class FirstBooks(models.AbstractModel):
     _inherit = "account.chart.template"
 
-    # Odoo's starting books put a sample 15% tax on every new line.
+    # Every country's starting books put a tax of their choice on each new product. Only a person decides on one.
     def _load(self, template_code: str, company: models.BaseModel, *args: Any, **options: Any) -> object:  # noqa: ANN401 Odoo's own options
         first = not company["chart_template"]
         # noinspection PyProtectedMember,PyUnresolvedReferences
         loaded = super()._load(template_code, company, *args, **options)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
-        if first and template_code == "generic_coa":
+        if first:
             company.write({"account_sale_tax_id": False, "account_purchase_tax_id": False})
         return loaded  # pyright: ignore[reportUnknownVariableType]
 
