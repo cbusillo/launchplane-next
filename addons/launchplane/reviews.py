@@ -22,6 +22,7 @@ class ReleaseReview(models.Model):
     notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
     emailed_at = fields.Datetime(readonly=True, copy=False)
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
+    testing_settings = fields.Char(readonly=True)
     baseline_id = fields.Many2one("launchplane.request", string="Production request", ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", ondelete="restrict")
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, readonly=True)  # pyright: ignore[reportArgumentType]

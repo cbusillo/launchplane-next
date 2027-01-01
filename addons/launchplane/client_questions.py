@@ -36,7 +36,6 @@ from .release_reviews import (
     REJECTION_OUTAGE_MESSAGE,
     accepting_means,
     bullets,
-    can_undo_rejection,
     client_release_message,
     decision_request,
     listed_changes,
@@ -60,7 +59,7 @@ TITLES = {
     "accept": {"change": "Looks right?", "release": "Accept this version?", "urgent": "Keep this version?"},
     "reject": {"change": "What's wrong?", "release": "What's wrong?", "urgent": "What's wrong?"},
 }
-STILL_GOING = "We can't reach your site. Your answer was not saved, so this release still goes ahead."
+RELEASE_STOPPED = "We can't reach your site, so your reason was not saved. This release is stopped and won't go live."
 KINDS = [("change", "Change"), ("release", "New version"), ("urgent", "Urgent fix")]
 
 
@@ -171,7 +170,7 @@ class ClientQuestion(models.Model):
                 asks = is_waiting(release)
                 asked_now = "Asked" if asks and open_answers(release).accept else "Waiting"
                 question.state = asked_now if asks else release_label(release, move)
-                question.can_undo = can_undo_rejection(release, self.env.uid)
+                question.can_undo = False
             else:
                 change = cast(MergeReceipt, asked["change_id"])
                 question.headline = change.title or f"Change {change.change}"
@@ -183,6 +182,8 @@ class ClientQuestion(models.Model):
     def action_undo(self) -> dict[str, Any]:
         self.ensure_one()
         self.check_access("read")
+        if self.kind != "change":
+            raise UserError(REPLACED)
         return self._answer("undo")
 
     def action_open(self) -> dict[str, Any]:
@@ -227,7 +228,7 @@ class ClientQuestion(models.Model):
             "said": release.reason,
             "details": release_details(release),
             "source_link": release.source_link,
-            "can_agree": still.accept and is_waiting(release),
+            "can_agree": still.accept and (is_waiting(release) or release.decision == "reject"),
             "can_refuse": still.reject,
             "can_change_time": can_change_time(move.with_env(self.env)),
             "can_retry": can_retry_rejection(release, self.env.uid),
@@ -313,7 +314,7 @@ class ClientQuestion(models.Model):
 
     def _answer_release(self, decision: str, reason: str, release_at: datetime | None, replaces: int | None) -> int:
         release = cast(ReleaseReview, self.sudo()["release_id"])
-        values: dict[str, JsonValue] = {"number": release.ids[0], "decision": "undo_rejection" if decision == "undo" else decision}
+        values: dict[str, JsonValue] = {"number": release.ids[0], "decision": decision}
         said: dict[str, JsonValue] = {"reason": reason, "release_at": str(release_at or ""), "replaces": str(replaces or "")}
         reply = send_decision(self.env, values | {name: value for name, value in said.items() if value})
         body = reply.body if isinstance(reply.body, dict) else {}
@@ -321,7 +322,7 @@ class ClientQuestion(models.Model):
             answered = body.get("review")
             return 2 * (answered if isinstance(answered, int) else release.ids[0]) + 1
         if body.get("incident_reported") is True:
-            message = STILL_GOING if release.decision == "accept" else REJECTION_OUTAGE_MESSAGE
+            message = RELEASE_STOPPED if release.decision == "accept" else REJECTION_OUTAGE_MESSAGE
             raise RedirectWarning(message, leave_for(product_report_link(self["product_id"])), "Contact us")
         raise UserError(client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status))
 

@@ -243,20 +243,18 @@ def was_review_testing_replaced(review: ReleaseReview) -> bool:
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
         return False
-    return bool(
-        records(review.env, MoveRequest).search_count(
-            [
-                ("product_id", "=", review["product_id"].id),
-                ("lane", "=", "testing"),
-                ("id", "!=", review["testing_id"].id),
-                ("work", "in", [Work.MOVE, Work.REFRESH]),
-                ("stands", "=", Stands.DONE),
-                ("release_verdict", "=", Verdict.COMMITTED),
-                ("ended_at", ">", invited),
-            ],
-            limit=1,
-        )
+    moved = fields.Domain(
+        [
+            ("product_id", "=", review["product_id"].id),
+            ("lane", "=", "testing"),
+            ("work", "=", Work.MOVE),
+            ("stands", "=", Stands.DONE),
+            ("release_verdict", "=", Verdict.COMMITTED),
+            ("ended_at", ">", invited),
+        ]
     )
+    newest = records(review.env, MoveRequest).search(moved, order="ended_at desc, id desc", limit=1)
+    return bool(newest) and newest.build != review.build
 
 
 def protects_release(row: MoveRequest) -> bool:
