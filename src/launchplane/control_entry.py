@@ -456,8 +456,8 @@ def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
         before = read_own_answers(proxy)
         if not before.bad:
             replace_proxy(host, before, partial(read_own_answers, proxy))
-    except SwapFailed:
-        sys.stderr.write("The new proxy did not work, so the old one is back.\n")
+    except SwapFailed as failure:
+        sys.stderr.write(f"The new proxy did not work, so the old one is back: {failure}\n")
         await_own_proxy(host, proxy)
     except ContainerHostError, ProxyError:
         sys.stderr.write("The host did not answer during the proxy update, so it is undone or finished now.\n")
