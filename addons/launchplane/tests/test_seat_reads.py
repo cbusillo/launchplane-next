@@ -8,6 +8,7 @@ from odoo import models
 from odoo.tests import HttpCase
 
 from launchplane.act import Work
+from launchplane.instance import Verdict
 from launchplane.record import RELEASE_HELD, Stands
 
 from .. import inventory, requests, seat_reads
@@ -131,6 +132,11 @@ class TestSeatReads(AssistantCase):
         outcomes = [failed(saved_answer={"outcome": each}) for each in seat_reads.FAILED]
         causes = [failed(saved_error=f"The start stopped. {each} More.") for each in seat_reads.CAUSES]
         unknown = failed(saved_error="Something else.")
+        quoted = failed(saved_answer={"outcome": "check failed"}, saved_error=f"It wrote: {next(iter(seat_reads.CAUSES))}")
+        self.assertIn(quoted, outcomes)
+        back = self._request("production", stands=Stands.DONE)
+        step_back = failed(saved_answer={"outcome": "check failed"}, rollback_to_id=back.id)
+        self.assertNotIn(step_back[1], [solve for _, solve in outcomes])
         self.assertEqual(len({*outcomes, *causes, unknown}), len(outcomes) + len(causes) + 1)
         row = self._request(stands=Stands.WAITING, saved_error=ROOM_WAIT, waiting_for="Launchplane")
         row.stands = Stands.WORKING
@@ -157,7 +163,7 @@ class TestSeatReads(AssistantCase):
                 self.assertEqual(states, (UNKNOWN, NOT_SEEN, "Running"))
 
     def test_a_running_preview_names_the_request_that_started_it_and_says_when_a_newer_one_failed(self) -> None:
-        first = self._request(stands=Stands.DONE)
+        first = self._request(stands=Stands.DONE, release_verdict=Verdict.COMMITTED)
         self._request(run="8", stands=Stands.DONE)
         running = PreviewReading("image@sha256:1", address="pr-12.bikes.example", generation=str(first.generation))
         told = self._change(running)
@@ -169,7 +175,9 @@ class TestSeatReads(AssistantCase):
         self.assertTrue(behind["why"])
         refreshed = self._request(work=Work.REFRESH, run=False, stands=Stands.DONE)
         again = self._change(PreviewReading("image@sha256:1", generation=str(refreshed.generation)))["version"]
-        self.assertEqual((again["run"], again["started_by_request"]), ("8", refreshed.id))
+        self.assertEqual((again["run"], again["started_by_request"]), ("7", refreshed.id), "Run 8 changed nothing.")
+        relabelled = self._change(PreviewReading("image@sha256:other", generation=str(first.generation)))["version"]
+        self.assertEqual(relabelled["run"], UNKNOWN)
 
     def test_a_wait_on_a_person_is_not_called_something_launchplane_does_by_itself(self) -> None:
         self._request(stands=Stands.WAITING)

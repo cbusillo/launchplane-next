@@ -8,6 +8,7 @@ from odoo import api, fields, http
 
 from launchplane.act import Work
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
+from launchplane.instance import Verdict
 from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, Stands
 from launchplane.secret_boundary import JsonValue
@@ -21,6 +22,7 @@ from .home import CHECKING, Observed, home_rows, host_rows, observe
 from .hosts import host_connection
 from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, read_preview
 from .people import can_operate, can_work_on, who_acts
+from .preview_idle import own_generation
 from .reports import Product, product_named
 from .requests import BACKING_UP, KEEPS_CRASHING, OTHER_BACKUP, MoveRequest, records
 from .site_changes import REASONS
@@ -43,12 +45,14 @@ WAITS: Final = {
     "Waiting to start.",
 }
 WAITS_FOR_REQUEST: Final = re.compile(r"Waiting for request \d+\.")
+ASK_DIRECTOR: Final = "Ask the Director to open the request's page."
+STEP_BACK: Final = "Tell the Director. This was a step back to an earlier version."
 CAUSES: Final = {
     NO_PRIVATE_NETWORK: "Remove a preview that nobody needs, then ask again.",
     COPY_REFUSED: "Look at the server's disk, then ask again.",
 }
 FAILED: Final = {
-    Outcome.CHECK_FAILED: ("The new version didn't pass its checks.", "Run the version's own checks, then push a fix."),
+    Outcome.CHECK_FAILED: ("The version didn't pass its checks.", "Run the version's own checks, then push a fix."),
     Outcome.PUBLIC_CHECK_FAILED: ("Its public address didn't answer as it should.", "Open the address, then push a fix."),
     Outcome.NOT_UPDATED: ("Its data couldn't be updated to the new version.", "Run the update on a copy, then push a fix."),
     Outcome.BACKGROUND_SERVICE_FAILED: ("Its scheduled jobs didn't start.", "Run the jobs part of the version, then push a fix."),
@@ -75,11 +79,12 @@ def explain_wait(row: MoveRequest) -> str:
 def explain_failure(row: MoveRequest) -> tuple[str, str]:
     if row.stands != Stands.FAILED:
         return "", ""
-    error = str(row["saved_error"] or "")
-    if cause := next((each for each in CAUSES if each in error), None):
-        return cause, CAUSES[cause]
+    # A text that comes with an outcome may quote the site, so there only the outcome says what happened.
     outcome = cast(dict[str, Any], row["saved_answer"] or {}).get("outcome")
-    return FAILED.get(cast(Outcome, outcome), (CANT_TELL, "Ask the Director to open the request's page."))
+    error = "" if outcome else str(row["saved_error"] or "")
+    cause = next((each for each in CAUSES if each in error), None)
+    told = (cause, CAUSES[cause]) if cause else FAILED.get(cast(Outcome, outcome), (CANT_TELL, ASK_DIRECTOR))
+    return (told[0], STEP_BACK) if row["rollback_to_id"] else told
 
 
 # These read the record as it was kept, because they give out only fixed sentences.
@@ -119,9 +124,13 @@ def describe_version(product: Product, lane: str, build: str, generation: str) -
     here = fields.Domain([("product_id", "=", product.id), ("lane", "=", lane), ("stands", "=", Stands.DONE)])
     requests = records(product.env, MoveRequest)
     put_here = moved = requests.search(here & fields.Domain("generation", "=", generation), limit=1)
+    if put_here.build and put_here.build != build:
+        put_here = moved = requests.browse()
     if put_here and not put_here.run:
-        # A refresh of Testing's data starts the same version again, and only the move before it knows the run.
-        same_build = here & fields.Domain([("build", "=", build), ("work", "=", Work.MOVE), ("id", "<", put_here.ids[0])])
+        # A refresh of Testing's data starts the same version again, and only the move that switched to it knows the run.
+        same_build = here & fields.Domain(
+            [("build", "=", build), ("release_verdict", "=", Verdict.COMMITTED), ("id", "<", put_here.ids[0])]
+        )
         moved = requests.search(same_build, order="id desc", limit=1)
     source, run = RequestStore.description(product).publishing_source, str(moved.run or "")
     return {
@@ -166,7 +175,7 @@ def describe_product(product: Product) -> dict[str, JsonValue]:
             cards |= {card["lane"]: card for card in (*shown, *part["previews"])}
         for (owner, lane), check in observe(snapshot).checks.items():
             if snapshot and check.active and owner == product.id:
-                served[lane] = snapshot.serving_builds.get((name, lane), ""), str(check.active.generation or "")
+                served[lane] = snapshot.serving_builds.get((name, lane), ""), own_generation(check.active)
     lanes = [describe_lane(product, card, served.get(lane, ("", ""))) for lane, card in cards.items()]
     here = [("product_id", "=", product.id), ("name", "=", "production")]
     return {
