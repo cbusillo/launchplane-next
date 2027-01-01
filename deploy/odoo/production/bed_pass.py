@@ -59,12 +59,25 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
+# A pass of the head that was merged counts for that one merge, when the merge changed none of its files.
+def is_merge_of(repository: Path, merge: str, tested: str) -> bool:
+    before, *merged = git_read(repository, "rev-list", "--parents", "--max-count=1", merge).split()[1:]
+    return (
+        merged == [tested]
+        and precedes(repository, before, tested)
+        and git_read(repository, "rev-parse", f"{merge}^{{tree}}") == git_read(repository, "rev-parse", f"{tested}^{{tree}}")
+    )
+
+
 def passed_revision(repository: Path, marker: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{40}", marker):
         raise ValueError("The bed receipt does not identify a commit.")
     parent = git_read(repository, "rev-parse", f"{marker}^1").strip()
     receipt: BedPass = json.loads(git_read(repository, "show", f"{marker}:bed-suite-pass"), object_pairs_hook=unique_fields)
-    check_pass(receipt, parent, bed_modules(repository, parent))
+    tested = receipt["revision"]
+    if not re.fullmatch(r"[0-9a-f]{40}", tested) or (tested != parent and not is_merge_of(repository, parent, tested)):
+        raise ValueError("The bed receipt is for other files than those of the build it names.")
+    check_pass(receipt, tested, bed_modules(repository, parent))
     return parent
 
 

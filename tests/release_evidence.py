@@ -33,6 +33,8 @@ HOSTED_WORKFLOW = ".github/workflows/odoo-bed-trial.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 DNS_MODULE = "tests/test_bed_dns.py"
 HOSTED_JOB = "hosted-bed-trial ("
+FULL_TRIAL = "Trial of hosted"
+PUBLISHER = Publisher(REPOSITORY, CI_WORKFLOW, f"ghcr.io/{REPOSITORY}")
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 POLL_SECONDS = 60
 GITHUB_SECONDS = 90 * 60
@@ -52,9 +54,16 @@ def expected_jobs(collection: dict[str, list[str]], hosted: dict[str, list[str]]
     }
 
 
-def completed_attempt(run: WorkflowRun, workflow: str, revision: str) -> int:
-    if not is_main_push(run, REPOSITORY, workflow, revision):
-        raise ValueError(f"Run {run.id} is not a push to main in {REPOSITORY} for {revision} from {workflow}.")
+def is_full_trial(run: WorkflowRun, revision: str) -> bool:
+    found = (run.event, run.display_title, run.head_sha, run.path, run.repository.full_name)
+    from_here = run.head_repository and run.head_repository.id == run.repository.id
+    return bool(from_here) and found == ("workflow_dispatch", FULL_TRIAL, revision, HOSTED_WORKFLOW, REPOSITORY)
+
+
+def completed_attempt(run: WorkflowRun, workflow: str, revision: str, *, early: bool = False) -> int:
+    if not (is_full_trial(run, revision) if early else is_main_push(run, REPOSITORY, workflow, revision)):
+        wanted = "full trial of a branch" if early else "push to main"
+        raise ValueError(f"Run {run.id} is not a {wanted} in {REPOSITORY} for {revision} from {workflow}.")
     if run.status != "completed":
         raise Unfinished(f"Run {run.id} from {workflow} is still going for {revision}.")
     if run.conclusion != "success":
@@ -76,7 +85,7 @@ def latest_jobs(jobs: list[Job], run: WorkflowRun, attempt: int, expected: dict[
         if (
             not isinstance(number, int)
             or not 1 <= number <= attempt
-            or (job.run_id, job.head_sha, job.head_branch) != (run.id, run.head_sha, "main")
+            or (job.run_id, job.head_sha, job.head_branch) != (run.id, run.head_sha, run.head_branch)
         ):
             raise ValueError(f"{job.name} has a result outside run {run.id} for {run.head_sha}.")
         key = (job.name, number)
@@ -140,7 +149,7 @@ def check_job(
             or not 0 < artifact.size_in_bytes <= MAX_REPORT_BYTES
             or not isinstance(origin, ArtifactPropWorkflowRun)
             or (origin.id, origin.head_sha, origin.head_branch, origin.repository_id, origin.head_repository_id)
-            != (run.id, run.head_sha, "main", run.repository.id, run.repository.id)
+            != (run.id, run.head_sha, run.head_branch, run.repository.id, run.repository.id)
         ):
             raise ValueError("The artifact is expired, oversized, or from a different run or commit.")
         report = client.rest.actions.download_artifact(OWNER, REPO, artifact_id, "zip").content
@@ -151,6 +160,16 @@ def check_job(
         return results
     except (zipfile.BadZipFile, zlib.error, EOFError, IndexError, KeyError, RuntimeError, TypeError, ValueError, OSError) as error:
         raise ValueError(f"{source}: {error} Assigned cases: {cases}") from None
+
+
+def full_trial(client: GitHub[Any], revision: str) -> WorkflowRun:
+    listed = client.rest.actions.list_workflow_runs(
+        OWNER, REPO, Path(HOSTED_WORKFLOW).name, event="workflow_dispatch", head_sha=revision, per_page=100
+    ).parsed_data
+    trials = [run for run in listed.workflow_runs if is_full_trial(run, revision)]
+    if not trials:
+        raise Unfinished(f"{HOSTED_WORKFLOW} has no full trial of {revision} yet.")
+    return max(trials, key=lambda run: run.id)
 
 
 def push_run(client: GitHub[Any], revision: str, workflow: str) -> WorkflowRun:
@@ -188,8 +207,10 @@ def check_progress(
     workflow: str,
     expected: dict[str, list[str]],
     collection: dict[str, list[str]],
+    *,
+    early: bool = False,
 ) -> None:
-    run = push_run(client, revision, workflow)
+    run = full_trial(client, revision) if early else push_run(client, revision, workflow)
     # GitHub's published schema rejects the "pending" steps it sends for a running job.
     for job in run_jobs(client, run, "latest", lambda page: page.json()["jobs"]):
         name, conclusion = job["name"], job["conclusion"]
@@ -199,7 +220,7 @@ def check_progress(
             with suppress(ValidationError, GitHubException):
                 check_job(client, run_artifacts(client, run), run, Job.model_validate(job), expected[name], collection)
         raise ValueError(f"{name}, run {run.id}, attempt {job['run_attempt']}: The job ended with {conclusion}.")
-    completed_attempt(run, workflow, revision)
+    completed_attempt(run, workflow, revision, early=early)
 
 
 def workflow_results(
@@ -208,9 +229,11 @@ def workflow_results(
     workflow: str,
     expected: dict[str, list[str]],
     collection: dict[str, list[str]],
+    *,
+    early: bool = False,
 ) -> dict[str, str | None]:
-    run = push_run(client, revision, workflow)
-    attempt = completed_attempt(run, workflow, revision)
+    run = full_trial(client, revision) if early else push_run(client, revision, workflow)
+    attempt = completed_attempt(run, workflow, revision, early=early)
     planner: dict[str, list[str]] = {"hosted-bed-plan": []} if workflow == HOSTED_WORKFLOW else {}
     selected = latest_jobs(run_jobs(client, run, "all", lambda page: page.parsed_data.jobs), run, attempt, expected | planner)
     if plan := selected.pop("hosted-bed-plan", None):
@@ -226,7 +249,7 @@ def workflow_results(
     for name, cases in expected.items():
         results.update(check_job(client, artifacts, run, selected[name], cases, collection))
     current = client.rest.actions.get_workflow_run(OWNER, REPO, run.id).parsed_data
-    if current.id != run.id or completed_attempt(current, workflow, revision) != attempt:
+    if current.id != run.id or completed_attempt(current, workflow, revision, early=early) != attempt:
         raise ValueError(f"Run {run.id} changed while checking its reports. Check the completed attempt again.")
     attempts = ", ".join(f"{job.name} attempt {job.run_attempt}" for job in selected.values())
     sys.stderr.write(f"Verified {len(results)} assigned cases from {workflow}, run {run.id}: {attempts}.\n")
@@ -252,12 +275,17 @@ class SignedInReads(httpx2.BaseTransport):
 
 
 class GitHubHalf:
-    def __init__(self, revision: str, collection: dict[str, list[str]], hosted: dict[str, list[str]], reader: Path) -> None:
+    def __init__(
+        self, revision: str, collection: dict[str, list[str]], hosted: dict[str, list[str]], reader: Path, *, early: bool = False
+    ) -> None:
         if git_read(Path.cwd(), "rev-parse", "HEAD").strip() != revision or git_read(Path.cwd(), "status", "--porcelain"):
             raise ValueError("Use the clean checkout of the commit under test and collect its cases afresh.")
-        self.revision, self.collection, self.reader = revision, collection, reader
+        self.revision, self.collection, self.reader, self.early = revision, collection, reader, early
         self.jobs = expected_jobs(collection, hosted)
         self.cases = {node for jobs in self.jobs.values() for cases in jobs.values() for node in cases}
+        if early:
+            # Only CI on main reports the DNS cases, so they join after the merge.
+            del self.jobs[CI_WORKFLOW]
         self.deadline = time.monotonic() + GITHUB_SECONDS
 
     def keep_asking[Answer](self, ask: Callable[[GitHub[Any]], Answer], stopped: Event) -> Answer:
@@ -283,7 +311,7 @@ class GitHubHalf:
             waiting: list[str] = []
             for workflow, expected in self.jobs.items():
                 try:
-                    check_progress(client, self.revision, workflow, expected, self.collection)
+                    check_progress(client, self.revision, workflow, expected, self.collection, early=self.early)
                 except Unfinished as unfinished:
                     waiting.append(str(unfinished))
             if waiting:
@@ -291,8 +319,11 @@ class GitHubHalf:
 
         self.keep_asking(look, stopped)
 
-    def verify(self, client: GitHub[Any]) -> tuple[dict[str, str | None], ProductionBuild]:
+    def reports(self, client: GitHub[Any]) -> dict[str, str | None]:
         results: dict[str, str | None] = {}
         for workflow, expected in self.jobs.items():
-            results |= workflow_results(client, self.revision, workflow, expected, self.collection)
-        return results, main_build(client, Publisher(REPOSITORY, CI_WORKFLOW, f"ghcr.io/{REPOSITORY}"), self.revision)
+            results |= workflow_results(client, self.revision, workflow, expected, self.collection, early=self.early)
+        return results
+
+    def verify(self, client: GitHub[Any]) -> tuple[dict[str, str | None], ProductionBuild]:
+        return self.reports(client), main_build(client, PUBLISHER, self.revision)

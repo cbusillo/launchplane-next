@@ -23,8 +23,9 @@ from tests.bed_booking import BookingLost, hold_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
 from tests.bed_host import ACTIVE_PAIRS, Guest
 from tests.hosted_bed_plan import read_hosted_plan
+from tests.merged_pass import without_dns
 from tests.nightly_results import has_case_started, nightly_receipt, read_group_plan, shard_results
-from tests.release_evidence import GitHubHalf
+from tests.release_evidence import DNS_MODULE, GitHubHalf
 
 PAIR_READY_SECONDS = 30
 SHARED_PAIRS = 5
@@ -401,9 +402,17 @@ def save_durations(output: Path) -> None:
 
 
 def write_receipt(
-    output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int, github: dict[str, str | None]
+    output: Path,
+    collection: dict[str, list[str]],
+    revision: str,
+    run: str,
+    group_count: int,
+    github: dict[str, str | None],
+    *,
+    early: bool,
 ) -> None:
-    receipt = nightly_receipt(output, collection, revision, run, bed_modules(Path.cwd(), revision), group_count, github=github)
+    modules = [module for module in bed_modules(Path.cwd(), revision) if not (early and module == DNS_MODULE)]
+    receipt = nightly_receipt(output, collection, revision, run, modules, group_count, github=github)
     backups = {node for node in collection if node.partition("::")[0] == BACKUP_MODULE}
     if not backups or not backups <= set(receipt["passed"]):
         raise ValueError("Every collected backup case must pass.")
@@ -443,7 +452,8 @@ def run_beside_github(github: GitHubHalf, run_studio: Callable[[Event], bool]) -
 
 def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str, list[str]]) -> bool:
     revision, run = args.qualify
-    github = GitHubHalf(revision, collection, read_hosted_plan(args.collection), args.github_reader) if args.github_reader else None
+    hosted = read_hosted_plan(args.collection) if args.github_reader else {}
+    github = GitHubHalf(revision, collection, hosted, args.github_reader, early=args.early) if args.github_reader else None
     elsewhere = github.cases if github else set[str]()
     server = [
         Group(group.name, remaining) for group in groups if (remaining := [node for node in group.cases if node not in elsewhere])
@@ -456,10 +466,12 @@ def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str,
     if not (run_beside_github(github, run_studio) if github else run_studio(Event())):
         return False
     results: dict[str, str | None] = {}
-    if github:
+    if github and args.early:
+        collection, results = without_dns(collection), github.keep_asking(github.reports, Event())
+    elif github:
         results, build = github.keep_asking(github.verify, Event())
         (args.output / "image.txt").write_text(f"{build.run} {build.attempt} {build.image}\n")
-    write_receipt(args.output, collection, revision, run, len(planned), results)
+    write_receipt(args.output, collection, revision, run, len(planned), results, early=args.early)
     return True
 
 
@@ -476,10 +488,13 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--group", action="append", help="Run a named group without producing a qualification receipt.")
     mode.add_argument("--qualify", nargs=2, metavar=("REVISION", "RUN"))
+    parser.add_argument("--early", action="store_true", help="The commit is a pull request's head. Leave the DNS cases to main.")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--durations", type=Path)
     parser.add_argument("--github-reader", type=Path, help="Count the cases GitHub runs for this commit, read with this client.")
     args = parser.parse_args()
+    if args.early and not (args.qualify and args.github_reader):
+        parser.error("--early needs --qualify and --github-reader.")
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)

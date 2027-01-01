@@ -122,6 +122,48 @@ def test_a_suite_receipt_counts_only_if_it_reports_every_case_of_its_own_commit(
     assert [name for name, marker in refused.items() if accepts(marker)] == []
 
 
+def test_a_pass_of_a_merged_head_counts_only_for_its_own_merge_with_the_same_files(tmp_path: Path) -> None:
+    def save(name: str, message: str) -> str:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(message)
+        git(tmp_path, "add", ".")
+        return commit(tmp_path, message)
+
+    def join(before: str, *merged: str, files: str) -> str:
+        parents = [part for parent in (before, *merged) for part in ("-p", parent)]
+        return git(tmp_path, "commit-tree", f"{files}^{{tree}}", *parents, "-m", "Merged")
+
+    git(tmp_path, "init", "-b", "main")
+    before = save("tests/test_bed_example.py", "Main before the merge")
+    tested = save("addon.py", "The tested head")
+    merge = join(before, tested, files=tested)
+    git(tmp_path, "switch", "--detach", before)
+    landed = save("other.py", "Landed while the suite ran")
+    node = "tests/test_bed_example.py::test_the_site_works"
+    record: BedPass = {
+        "revision": tested,
+        "run": "nightly-run-fixture1",
+        "collection": {node: []},
+        "passed": [node],
+        "skipped": {},
+    }
+
+    def counts_for(revision: str) -> bool:
+        command = [sys.executable, PRODUCTION / "bed_pass.py", tmp_path, receipt(tmp_path, revision, json.dumps(record))]
+        return subprocess.run(command, capture_output=True, check=False).returncode == 0  # noqa: S603
+
+    assert counts_for(tested) and counts_for(merge)
+    refused = {
+        "the next merge": join(merge, tested, files=tested),
+        "a later commit with the same files": join(merge, files=tested),
+        "a merge with other files": join(before, tested, files=landed),
+        "a merge after something else landed": join(landed, tested, files=tested),
+        "a merge of two heads": join(before, tested, landed, files=tested),
+        "the tested files without a merge": join(before, files=tested),
+    }
+    assert [name for name, revision in refused.items() if counts_for(revision)] == []
+
+
 def executable(path: Path, code: str) -> None:
     path.write_text("#!/bin/bash\nset -euo pipefail\n" + code)
     path.chmod(0o755)

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -111,6 +112,7 @@ def test_qualification_needs_both_halves_and_only_runs_the_remaining_groups(
     github = Mock(spec=GitHubHalf, cases={hosted, dns}, watch=watch, keep_asking=Mock(side_effect=[evidence]))
     arguments = Namespace(
         qualify=(revision, run),
+        early=False,
         github_reader=tmp_path / "reader",
         durations=None,
         pool=tmp_path / "pool.json",
@@ -206,7 +208,10 @@ def launcher_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: s
     if zsh is None:
         pytest.skip("the Studio launcher runs in zsh")
     launcher = Path(__file__).resolve().parents[1] / "scripts/nightly-bed-suite"
-    script = shutil.copy(launcher, tmp_path)
+    script = Path(shutil.copy(launcher, tmp_path))
+    evidence = re.search(r"^nightly=(.*)$", script.read_text(), re.MULTILINE)
+    assert evidence is not None
+    script.write_text(script.read_text().replace(evidence[1], str(tmp_path / "nightly")))
     lock = tmp_path / "lockf"
     lock.write_text(
         """#!/bin/sh
@@ -240,7 +245,10 @@ git() {
             if [[ "$3" == merge-base ]]; then shift 2; command git -C "$ZDOTDIR" "$@"
             else command git "$@"; fi ;;
         ls-remote) if [[ -n "$QUALIFIED" ]]; then print "$QUALIFIED"; fi ;;
+        grep) [[ "$FAILURE" != old-server ]] ;;
+        for-each-ref) [[ "$FAILURE" == outside-main ]] || print work/a-change ;;
         rev-parse)
+            if [[ "${@: -1}" == *'^2' ]]; then command git -C "$ZDOTDIR" "$@"; return; fi
             if [[ "$2" == HEAD || "${@: -1}" == "$CANDIDATE^{commit}" ]]; then print "$CANDIDATE"; else print "$SERVING"; fi ;;
 
         --no-pager) print 'The requested change' ;;
@@ -263,6 +271,9 @@ curl() {
     fi
 }
 python3() { print "$QUALIFIED"; }
+function "$HOME/Developer/codex-skills/skills/github/scripts/gh-with-env-token" {
+    if [[ "$1" == --reader ]]; then print false; else print "$*" >> "$ZDOTDIR/trial"; fi
+}
 function "$HOME/Developer/codex-skills/skills/github/scripts/git-push-as-bot" {
     [[ -d "$ZDOTDIR/locked" ]] || return 1
     print "${@: -1}" > "$ZDOTDIR/published"
@@ -287,6 +298,13 @@ uv() {
     if [[ "$4" == tests.nightly_results && "$5" == --collect ]]; then
         [[ "$FAILURE" != collection ]]
         return
+    fi
+    if [[ "$4" == tests.merged_pass ]]; then
+        print "$5 $6" > "$ZDOTDIR/carried"
+        [[ -n "${CARRY_STATUS:-}" ]] && return "$CARRY_STATUS"
+        mkdir -p "$out"
+        print '7 1 example' > "$out/image.txt"
+        return 0
     fi
     if [[ "$4" != tests.nightly_beds ]]; then
         return 99
@@ -407,6 +425,40 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
         second = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
         assert second.returncode != 0 and not published.exists()
         assert f"FAILED {candidate}" in result.stdout and f"FAILED {candidate}" in second.stdout
+
+
+@pytest.mark.parametrize("carry_status", [None, 3, 1, "old server"])
+def test_a_head_that_passed_is_not_run_again_after_its_merge_unless_something_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carry_status: int | str | None
+) -> None:
+    from tests.test_production_release_branch import git
+
+    command, head = launcher_command(tmp_path, monkeypatch, "early")
+    git(tmp_path, "update-ref", "origin/main", git(tmp_path, "rev-parse", f"{head}^"))
+
+    def launch() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)  # noqa: S603
+
+    first = launch()
+    assert first.returncode == 0, first.stdout
+    assert "PASSED EARLY" in first.stdout and not (tmp_path / "published").exists()
+    assert "--ref work/a-change" in (tmp_path / "trial").read_text()
+    (tmp_path / "tested").unlink()
+    assert launch().returncode == 0 and not (tmp_path / "tested").exists()
+
+    merge = git(tmp_path, "commit-tree", f"{head}^{{tree}}", "-p", f"{head}^", "-p", head, "-m", "Merged")
+    git(tmp_path, "update-ref", "origin/main", merge)
+    monkeypatch.setenv("CANDIDATE", merge)
+    if carry_status == "old server":
+        monkeypatch.setenv("FAILURE", "old-server")
+    elif carry_status:
+        monkeypatch.setenv("CARRY_STATUS", str(carry_status))
+    command[2] = merge
+    second = launch()
+
+    assert (tmp_path / "carried").exists() == (carry_status != "old server")
+    assert (tmp_path / "tested").exists() == (carry_status in {3, "old server"})
+    assert (second.returncode == 0) == (tmp_path / "published").exists() == (carry_status != 1), second.stdout
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:
