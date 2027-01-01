@@ -2,10 +2,6 @@
     border-top: 1px solid var(--border-color, #{$border-color});
 }
 
-.lp_chat_questions_bar {
-    min-height: 2.75rem;
-}
-
 .lp_chat_covered .o-mail-ActionPanel {
     width: 100% !important;
     max-width: none;
@@ -16,4 +12,8 @@
     .o_notification_manager:has(.lp_not_sent) {
         inset: ($o-navbar-height * 2.25) $o-notification-margin auto;
     }
+}
+
+.lp_withdrawn {
+    opacity: 0.75;
 }

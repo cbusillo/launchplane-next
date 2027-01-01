@@ -37,8 +37,8 @@ from .merges import (
 )
 from .people import AUTOMATIC, is_seat
 from .reports import Product
-from .requests import records
-from .store import RequestStore, last_lane_request
+from .requests import MoveRequest, records
+from .store import RequestStore, last_lane_request, last_start
 
 _logger = logging.getLogger(__name__)
 NEW_CLIENT = "The site's Client changed."
@@ -69,8 +69,16 @@ def find_ask(env: api.Environment, product: Product, change: int) -> ClientAsk:
 
 # The preview start that had already ended, so its end is not taken for the end of the next one.
 def ended_start(env: api.Environment, product: Product, change: int) -> int:
-    last = last_lane_request(env, product.ids[0], f"preview-{change}")
-    return last.ids[0] if last.stands in (Stands.CANCELLED, Stands.FAILED) else 0
+    asked = env, product.ids[0], f"preview-{change}"
+    ended = (
+        row.ids[0] for row in (last_lane_request(*asked), last_start(*asked)) if row.stands in (Stands.CANCELLED, Stands.FAILED)
+    )
+    return next(ended, 0)
+
+
+def was_asked_since(product: models.BaseModel, change: int, start: MoveRequest) -> bool:
+    ask = find_ask(product.env, cast(Product, product), change)
+    return bool(ask and not ask.stopped and ask.ended_request >= start.ids[0])
 
 
 def keep_ask(product: Product, client: models.BaseModel, change: int, head: str, ended: int, result: Result) -> None:

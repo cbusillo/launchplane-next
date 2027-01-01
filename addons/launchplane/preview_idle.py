@@ -39,7 +39,7 @@ from .hosts import Host, lane_host
 from .people import Configuration
 from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .store import PreviewPaused, RequestStore, automatic_request, lock_lane, reserved_previews, waits_for_room
+from .store import PreviewPaused, RequestStore, automatic_request, last_start, lock_lane, reserved_previews, waits_for_room
 
 _logger = logging.getLogger(__name__)
 type CommentReceipts = dict[tuple[str, int], tuple[str, datetime | None]]
@@ -51,9 +51,14 @@ class PreviewComment:
     source: Publisher
     build: str = ""
     run: int = 0
+    failed_lane: str = ""
 
     def body(self) -> str:
         link = f"[Open the preview](<{self.link}>)"
+        if self.failed_lane:
+            ask = f'send `{{"run": {self.run}}}` to `POST /lanes/{self.failed_lane}/move`'
+            failed = f"**The build of run {self.run} failed here and won't be tried again by itself.**"
+            return f"{link}\n\n{failed} Push a new version, or {ask}."
         if not self.build:
             return f"{link} · Preview unavailable"
         digest = self.build.partition("@")[2]
@@ -381,6 +386,9 @@ def preview_comments(
 
 def preview_comment(env: api.Environment, product: int, source: Publisher, link: str, lane: LaneReading) -> PreviewComment:
     active = preview_part(env, product, lane)
+    start = last_start(env, product, lane.lane)
+    if start.stands == Stands.FAILED and start.build and start.run and (active is None or active.build != start.build):
+        return PreviewComment(link, source, str(start.build), int(start.run), f"{lane.product}/{lane.lane}")
     if active is not None and (build := active.build) and not active.other_image and isinstance(active.generation, str):
         digest = build.removeprefix(f"{source.image}@")
         if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and build == f"{source.image}@{digest}":
@@ -503,6 +511,7 @@ class PreviewEntry(http.Controller):
                 "wake_on_visit": not waking,
                 "working": bool(pending),
                 "needs_room": waits_for_room(pending),
+                "failed": preview.build is not None and last_start(current.env, row.ids[0], lane).stands == Stands.FAILED,
             },
         )
 

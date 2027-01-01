@@ -30,6 +30,13 @@ OLD = replace(PROXY, image="traefik:v3.0.0")
 SITE = {"production.site.test": LoadedRoute("web", RouteStatus.ENABLED)}
 
 
+# As Traefik writes a visit, and why it can't start.
+SAID = (
+    b'{"RequestHost":"visitor.example","StartUTC":"2027-01-01T03:32:03.7Z","request_X-Launchplane-Probe":"\xc2\x85visitor.example"}',
+    b'{"level":"error","error":"cannot start with hunter2","time":"2027-01-01T03:32:00Z","message":"Command error"}',
+)
+
+
 class PowerCut(BaseException):
     pass
 
@@ -79,20 +86,33 @@ class Proxy:
     options: RunOptions
     status: str = "created"
     ran: bool = False
+    exit_code: int = 0
+    log: bytes | Exception = b""
     extra: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
 
     def __post_init__(self) -> None:
-        self.name, self.policy = self.options.container, self.options.restart
+        self.name, self.policy, self.labels = self.options.container, self.options.restart, self.options.labels
 
     @property
     def attrs(self) -> dict[str, Any]:
         helper = HelperContainer("", "", [], [], ports=self.options.ports)
         return {
+            "State": {"ExitCode": self.exit_code},
             "Config": {"Image": self.options.image, "Cmd": self.options.command},
             "HostConfig": {"PortBindings": port_bindings(helper), "RestartPolicy": {"Name": self.policy}},
             "NetworkSettings": {"Networks": {name: {} for name in self.options.networks} | self.extra},
             "Mounts": [{"Type": "volume", "Name": name, "Destination": path} for name, path in self.options.volumes.items()],
         }
+
+    def reload(self) -> None:
+        if self not in self.server.made:
+            reason = f"No such container: {self.name}"
+            raise NotFound(reason)
+
+    def logs(self, tail: int) -> bytes:
+        if isinstance(self.log, Exception):
+            raise self.log
+        return b"".join(self.log.splitlines(keepends=True)[-tail:])
 
     def rename(self, name: str) -> None:
         assert name not in self.server.names()
@@ -139,6 +159,7 @@ def host(server: Server, monkeypatch: pytest.MonkeyPatch) -> ContainerHost:
     host = ContainerHost(cast(DockerClient, Mock(containers=server, api=Mock(base_url="https://server:2396", post=join))), "server")
     monkeypatch.setattr(host, "prepare_helper", Mock())
     monkeypatch.setattr(host, "create", server.create)
+    monkeypatch.setattr(host, "read_secrets", lambda: host.secrets.seen)
     monkeypatch.setattr(proxy_swap, "ANSWER_SECONDS", 0)
     return host
 
@@ -278,19 +299,44 @@ def test_any_different_setting_makes_a_proxy_due(server: Server, different: Help
     assert not runs_as(host, PROXY)
 
 
-def test_a_proxy_that_stops_is_no_success_on_a_server_without_sites(
-    server: Server, host: ContainerHost, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_proxy_that_stops_goes_back_at_once_and_says_why_without_a_secret(
+    server: Server, host: ContainerHost, monkeypatch: pytest.MonkeyPatch, *, readable: bool
 ) -> None:
-    # It goes back at once and doesn't wait for answers that can't come.
+    # It doesn't wait for answers that can't come from a server without sites.
     monkeypatch.setattr(proxy_swap, "ANSWER_SECONDS", 60)
+    known: set[str] = set()
+
+    def read_secrets() -> None:
+        assert server.serving(), "Visitors wait for a log to be read."
+        known.add("hunter2")
+
+    monkeypatch.setattr(host, "read_secrets", read_secrets)
+    monkeypatch.setattr(host, "secrets_seen", lambda: frozenset(known))
 
     def read() -> Answers:
         if (running := server.get(PROXY_NAME)).options.image == PROXY.image:
-            running.status = "exited"
+            running.status, running.exit_code = "exited", 41
+            running.log = b"\n".join(SAID) if readable else NoConnection()
         return Answers({}, frozenset())
 
-    with pytest.raises(SwapFailed, match="stopped by itself"):
+    with pytest.raises(SwapFailed, match="41") as failure:
         replace_proxy(host, Answers({}, frozenset()), read, sleep=Mock(side_effect=AssertionError("It waited.")))
+    assert ("cannot start with" in str(failure.value)) == readable
+    assert not [private for private in ("hunter2", "visitor.example") if private in str(failure.value)]
+    assert server.names() == {PROXY_NAME: "running", WENT_BACK: "exited"}
+    assert server.get(PROXY_NAME).options.image == OLD.image
+
+
+def test_an_update_undone_by_somebody_else_says_the_new_proxy_is_gone(server: Server, host: ContainerHost) -> None:
+    def read() -> Answers:
+        if server.get(PROXY_NAME).options.image == PROXY.image:
+            settle(host)
+        return Answers(SITE, frozenset())
+
+    with pytest.raises(SwapFailed):
+        swap(host, read)
+    assert server.names() == {PROXY_NAME: "running"}
     assert server.get(PROXY_NAME).options.image == OLD.image
 
 

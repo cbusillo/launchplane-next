@@ -110,6 +110,22 @@ class TestDecisions(TransactionCase):
     def _rings(self) -> list[dict[str, Any]]:
         return [json.loads(row["payload"]) for row in self.env["mail.push"].search([], order="id")]
 
+    def test_a_question_is_withdrawn_only_once_the_seat_replied_to_what_the_director_wrote(self) -> None:
+        self._press(self.question, "action_write_back", "Wait, which alias?")
+        self.question.invalidate_recordset()
+        with TestCase.assertRaises(self, UserError) as refused:
+            self.question.withdraw("No longer needed.")
+        self.assertIn("Reply to that", str(refused.exception))
+        self._write(self.question, "The old name.", self.agent)
+        self.question.withdraw("No longer needed.")
+        self.assertEqual(self._waiting_on(self.question), "withdrawn")
+
+    def test_the_newest_question_stands_first_until_another_order_is_asked_for(self) -> None:
+        older, newer = (self.questions.create(self._question_values(subject=subject)) for subject in ("A?", "B?"))
+        mine: Any = [("id", "in", (older | newer).ids)]
+        self.assertEqual(self.questions.search(mine).ids, [*newer.ids, *older.ids])
+        self.assertEqual(self.questions.search(mine, order="subject").ids, [*older.ids, *newer.ids])
+
     def test_a_filed_question_rings_once_on_each_device_and_opens_itself(self) -> None:
         self._device()
         self._device("phone")
@@ -1098,6 +1114,7 @@ class TestDecisions(TransactionCase):
                 question = self.questions.create(self._question_values())
                 if wrote_first:
                     self._write(question, "Settled in chat, thanks.")
+                    self._write(question, "Understood.", self.agent)
                 question.withdraw("  Settled in chat on Thursday.  ")
                 self.assertEqual(self._waiting_on(question), "withdrawn")
                 self.assertEqual((question["withdrawn"], question["answer"]), ("Settled in chat on Thursday.", False))
