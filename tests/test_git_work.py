@@ -157,12 +157,12 @@ def test_finished_changes_use_current_head_evidence_and_keep_the_hold_reason() -
         "body": "Engineering ready; waiting for the Director's merge word",
     }
     pull = git_work.OpenPull.model_validate(base | {"comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [ready, hold]}})
-    assert git_work.ready_to_wait(pull, "main", {}) == (True, "Waiting for the Director's merge word")
+    assert git_work.ready_to_wait(pull, "main", {}) == (True, git_work.MERGING_HELD)
     assert git_work.ready_to_wait(
         pull, "main", {38: git_work.MergeReading(head, ready=True, reason="Another merge is in progress.")}
     ) == (
         True,
-        "Waiting for the Director's merge word",
+        git_work.MERGING_HELD,
     )
     pull.comments.nodes.pop()
     assert git_work.ready_to_wait(pull, "main", {}) == (True, "")
@@ -223,3 +223,55 @@ def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> Non
     pull.comments.nodes.pop()
     pull.commits = ()
     assert git_work.ready_to_wait(pull, "main", {}) == (None, "")
+
+
+def test_finished_age_uses_the_checked_head_not_the_age_of_the_pull_request() -> None:
+    head = "a" * 40
+    passed = CREATED + timedelta(hours=23)
+    comment = {
+        "fullDatabaseId": "81",
+        "createdAt": CREATED,
+        "body": f"Review result: weighed\nHead: {head}\n\nFindings addressed.",
+        "author": {"login": "shiny-code-app"},
+    }
+    pull = git_work.OpenPull.model_validate(
+        {
+            "number": 38,
+            "headRefOid": head,
+            "baseRefName": "main",
+            "isDraft": False,
+            "mergeStateStatus": "BEHIND",
+            "reviewDecision": None,
+            "labels": {"nodes": []},
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "statusCheckRollup": {
+                                "state": "SUCCESS",
+                                "contexts": {
+                                    "totalCount": 2,
+                                    "nodes": [
+                                        {"createdAt": CREATED + timedelta(hours=2)},
+                                        {"completedAt": passed},
+                                    ],
+                                },
+                            }
+                        }
+                    }
+                ]
+            },
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [comment]},
+        }
+    )
+    assert git_work.finished_since(pull, None) == passed
+    pull.head = "b" * 40
+    assert git_work.finished_since(pull, None) is None
+    native = git_work.MergeReading(pull.head, ready=True, recorded=CREATED)
+    assert git_work.finished_since(pull, native) == CREATED
+
+
+def test_only_a_merge_hold_or_an_unanswered_merge_server_has_a_public_reason() -> None:
+    assert git_work.waiting_reason("Merging is on hold.") == git_work.MERGING_HELD
+    assert git_work.waiting_reason("Launchplane's worker did not answer.") == git_work.MERGER_UNAVAILABLE
+    assert not git_work.waiting_reason("Bringing the change up to date.")

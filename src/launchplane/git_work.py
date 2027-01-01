@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from githubkit import GitHub
 from githubkit.exception import GitHubException, GraphQLFailed, RateLimitExceeded, RequestFailed
 from markdown_it import MarkdownIt
-from pydantic import AliasPath, AwareDatetime, BaseModel, Field, ValidationError
+from pydantic import AliasChoices, AliasPath, AwareDatetime, BaseModel, Field, ValidationError
 
 from launchplane.git_host import GitHostError, reader
 
@@ -26,6 +26,8 @@ HANDOFF_HEAD: Final = re.compile(r"(?m)^Head(?: SHA)?:[ \t]*`?([0-9a-f]{40})`?[ 
 READY: Final = "Ready for the merge train"
 HELD: Final = "Engineering ready; waiting for "
 REVIEWED: Final = "Review result: weighed"
+MERGING_HELD: Final = "Merging is on hold"
+MERGER_UNAVAILABLE: Final = "The server that merges doesn't answer"
 type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
 READ_ERRORS: Final = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
 markdown = MarkdownIt()
@@ -51,7 +53,18 @@ query OpenChanges($owner: String!, $repo: String!, $cursor: String, $checks: Boo
             nodes {
                 number headRefOid baseRefName isDraft mergeStateStatus reviewDecision
                 labels(first: 20) { nodes { name } }
-                commits(last: 1) @include(if: $checks) { nodes { commit { statusCheckRollup { state } } } }
+                commits(last: 1) @include(if: $checks) {
+                    nodes { commit { statusCheckRollup {
+                        state
+                        contexts(first: 50) {
+                            totalCount
+                            nodes {
+                                ... on CheckRun { completedAt }
+                                ... on StatusContext { createdAt }
+                            }
+                        }
+                    } } }
+                }
                 comments(last: 30) {
                     pageInfo { hasPreviousPage }
                     nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
@@ -121,6 +134,7 @@ class MergeReading:
     ready: bool
     reason: str = ""
     client_wait: bool = False
+    recorded: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +148,7 @@ class FinishedChanges(BaseModel):
     waiting: int
     reasons: tuple[str, ...] = ()
     incomplete: bool = False
+    oldest: AwareDatetime | None = None
 
 
 class WorkCounts(BaseModel):
@@ -178,8 +193,18 @@ class ChangeLabel(BaseModel):
     name: str
 
 
+class CheckTime(BaseModel):
+    at: AwareDatetime | None = Field(default=None, validation_alias=AliasChoices("completedAt", "createdAt"))
+
+
 class PullCommit(BaseModel):
     state: str | None = Field(default=None, validation_alias=AliasPath("commit", "statusCheckRollup", "state"))
+    times: tuple[CheckTime, ...] = Field(default=(), validation_alias=AliasPath("commit", "statusCheckRollup", "contexts", "nodes"))
+    total: int = Field(default=0, validation_alias=AliasPath("commit", "statusCheckRollup", "contexts", "totalCount"))
+
+    def passed_at(self) -> datetime | None:
+        times = [item.at for item in self.times if item.at is not None]
+        return max(times) if self.state == "SUCCESS" and times and len(times) == self.total else None
 
 
 class OpenPull(BaseModel):
@@ -368,10 +393,38 @@ def ready_to_wait(
         return (None if known or reviewed or pull.comments.earlier else False), ""
     reason = same.reason if same else ""
     if hold and hold.casefold() != "the client's acceptance" and (heads or declared):
-        reason = f"Waiting for {hold}"
+        reason = waiting_reason(hold) or MERGING_HELD
     elif any(label.name == "merge-blocked" for label in pull.labels):
-        reason = "Merging is on hold"
+        reason = MERGING_HELD
     return True, reason
+
+
+def waiting_reason(reason: str) -> str:
+    words = reason.casefold().replace("\u2019", "'")
+    if any(phrase in words for phrase in ("merging is on hold", "merging is paused", "merge hold", "hold on merging")):
+        return MERGING_HELD
+    if any(who in words for who in ("server", "worker", "git host", "github")) and any(
+        silent in words for silent in ("did not answer", "didn't answer", "doesn't answer", "does not answer", "not answering")
+    ):
+        return MERGER_UNAVAILABLE
+    return ""
+
+
+def finished_since(pull: OpenPull, native: MergeReading | None) -> datetime | None:
+    times: list[datetime] = []
+    if native and native.head == pull.head and native.ready and native.recorded:
+        times.append(native.recorded)
+    passed = pull.commits[0].passed_at() if pull.commits else None
+    for comment in pull.comments.nodes:
+        if not is_planning_comment(comment) or not finish_head(comment, pull.head):
+            continue
+        note = finish_note(comment)
+        at = comment.edited or comment.created
+        if note == READY or (note.startswith(HELD) and note.removeprefix(HELD).casefold() != "the client's acceptance"):
+            times.append(at)
+        elif note == REVIEWED and passed:
+            times.append(max(at, passed))
+    return min(times, default=None)
 
 
 def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: Event, sources: MergeSources) -> FinishedChanges:
@@ -379,6 +432,7 @@ def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: 
     seen: set[int] = set()
     waiting, incomplete = 0, False
     reasons: set[str] = set()
+    ages: list[datetime] = []
     for _ in range(PAGE_LIMIT):
         if stopped.is_set():
             break
@@ -398,12 +452,16 @@ def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: 
             ready, reason = ready_to_wait(pull, default["name"], sources.native, director_client=sources.director_client)
             waiting += int(ready is True)
             incomplete |= ready is None
-            if reason:
-                reasons.add(reason)
+            if ready and (at := finished_since(pull, sources.native.get(pull.number))):
+                ages.append(at)
+            if known_reason := waiting_reason(reason):
+                reasons.add(known_reason)
         if not connection["pageInfo"]["hasNextPage"]:
             break
         cursor = connection["pageInfo"]["endCursor"]
-    return FinishedChanges(waiting=waiting, reasons=tuple(sorted(reasons)), incomplete=incomplete or len(seen) != total)
+    return FinishedChanges(
+        waiting=waiting, reasons=tuple(sorted(reasons)), incomplete=incomplete or len(seen) != total, oldest=min(ages, default=None)
+    )
 
 
 def access_refused(error: Exception) -> bool:

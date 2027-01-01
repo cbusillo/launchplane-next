@@ -117,23 +117,21 @@ With the worker's Discord sender configured, two consecutive Down results send o
 
 ## GitHub work counts
 
-Home and the site page show the Director the counts Launchplane last read from
-the site's publisher repository. The site page shows issues waiting for the
-Director, the Client, an agent with an active claim, or nobody. It says how
-many issues it could not place. The links open the repository's full lists
-of open issues and pull requests. The automatic dependency dashboard is
-excluded from the issue counts.
-Finished changes waiting to merge have their own line on the site page.
-Launchplane checks the open pull request against its recorded readiness or
-merge request, or a weighed review with passing GitHub checks. A recorded
-merge hold names its reason. The count links to the open pull requests.
+Home shows the open issue count and any seven-day change. It also shows
+finished changes if merging is on hold or a finished change has waited over
+a day. Launchplane uses the readiness and check times it can verify for the
+current head.
 
-The worker reads GitHub every five minutes and keeps a recent answer for up
-to 20 minutes. A read that fails shows the age of any recent answer it can
-still show. Without one, it says the count is unavailable. Issue history and
-pull request counts can be unavailable independently. GitHub can make issues
-in a private repository unavailable to Launchplane's existing App even when
-the pull request count is readable.
+The site page puts issues waiting for the Director first and in bold, followed
+by the Client, work in progress, and planned work nobody has started. Finished
+changes have their own line. A merge hold or an unanswered merge server appears
+beside that count. Zero counts and empty lines disappear. Each count opens the
+repository’s issue or pull request list. The dependency dashboard is excluded.
+
+The worker reads GitHub every five minutes and holds a recent answer for up
+to 20 minutes. When a read fails and a recent answer is still visible, its age
+appears once. A number that cannot be read remains unavailable. The existing
+App may read pull requests while private issues are unavailable.
 
 ## Known limits
 

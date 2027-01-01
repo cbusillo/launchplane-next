@@ -16,17 +16,15 @@
                                         <a t-attf-href="/odoo/launchplane-home/launchplane-products/{{record.id.raw_value}}" class="h5 m-0 text-truncate" t-out="site ? site.name : record.display_name.value"/>
                                         <span t-if="site" class="small text-muted"><span class="lp_home_about" t-out="site.stage"/><span class="lp_home_about"><t t-out="site.about"/></span><span t-out="site.client"/></span>
                                     </div>
-                                    <div t-if="site?.work" class="lp_home_work small text-muted">
+                                    <div t-if="site?.work &amp;&amp; (site.work.note || site.work.issues || site.work.issue_note || site.work.home_finished)" class="lp_home_work small text-muted">
                                         <t t-if="site.work.note" t-out="site.work.note"/>
                                         <t t-else="">
                                             <a t-if="site.work.issues" t-att-href="site.work.issue_url" target="_blank" rel="noopener noreferrer" t-out="site.work.issues"/>
                                             <span t-else="" t-out="site.work.issue_note"/>
                                             <span t-if="site.work.trend">, <t t-out="site.work.trend"/></span>
-                                            <span t-if="site.work.issues_age"> (<t t-out="site.work.issues_age"/>)</span>
-                                            <span aria-hidden="true"> · </span>
-                                            <a t-if="site.work.changes" t-att-href="site.work.pull_url" target="_blank" rel="noopener noreferrer" t-out="site.work.changes"/>
-                                            <span t-else="" t-out="site.work.change_note"/>
-                                            <span t-if="site.work.changes_age"> (<t t-out="site.work.changes_age"/>)</span>
+                                            <span t-if="site.work.home_finished &amp;&amp; (site.work.issues || site.work.issue_note)" aria-hidden="true"> · </span>
+                                            <a t-if="site.work.home_finished" t-att-href="site.work.pull_url" target="_blank" rel="noopener noreferrer" t-out="site.work.home_finished"/>
+                                            <span t-if="site.work.home_age"> (<t t-out="site.work.home_age"/>)</span>
                                         </t>
                                     </div>
                                     <t t-if="site">

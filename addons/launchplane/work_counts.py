@@ -16,7 +16,16 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.control_adopt import ODOO
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.git_work import MergeReading, WorkCounts, issue_list, pull_request_list, read_work
+from launchplane.git_work import (
+    MERGER_UNAVAILABLE,
+    MERGING_HELD,
+    FinishedChanges,
+    MergeReading,
+    WorkCounts,
+    issue_list,
+    pull_request_list,
+    read_work,
+)
 from launchplane.instance import is_test_copy
 from launchplane.product import ProductError
 
@@ -40,7 +49,7 @@ from .requests import records
 from .store import RequestStore
 
 REFRESH = timedelta(minutes=5)
-READ_AGE = REFRESH + timedelta(minutes=1)
+LONG_MERGE_WAIT = timedelta(days=1)
 KEEP = timedelta(minutes=20)
 CACHE = SOCKET.with_name("work-counts.json")
 _logger = logging.getLogger(__name__)
@@ -114,13 +123,19 @@ def change_still_needs_work(reason: str, actor: str) -> bool:
     )
 
 
+def recorded_at(value: object) -> datetime | None:
+    return value.replace(tzinfo=UTC) if isinstance(value, datetime) else None
+
+
 def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[int, MergeReading]]:
     waiting: dict[int, dict[int, MergeReading]] = {}
     scope = ("product_id", "in", products.ids)
     for press in pressed_merges(env).search([scope, ("ended", "=", False)]):
         reason = str(press.merge_wait or "")
         ready = not change_still_needs_work(reason, str(press.merge_next_actor or ""))
-        waiting.setdefault(press["product_id"].ids[0], {})[int(press.change)] = MergeReading(str(press.head), ready, reason)
+        waiting.setdefault(press["product_id"].ids[0], {})[int(press.change)] = MergeReading(
+            str(press.head), ready, reason, recorded=recorded_at(press["write_date"])
+        )
     reviews = merge_receipts(env).search(
         [scope, ("tree", "=", False), ("client_id", "!=", False), ("preview_build", "!=", False)], order="id"
     )
@@ -131,7 +146,9 @@ def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[in
         reason = str(review.merge_wait or "")
         client_wait = bool(review.finished or check_approval(product, review))
         ready = not client_wait and not change_still_needs_work(reason, str(review.merge_next_actor or ""))
-        waiting.setdefault(product.ids[0], {})[int(review.change)] = MergeReading(str(review.head), ready, reason, client_wait)
+        waiting.setdefault(product.ids[0], {})[int(review.change)] = MergeReading(
+            str(review.head), ready, reason, client_wait, recorded_at(review["write_date"])
+        )
     return waiting
 
 
@@ -184,20 +201,31 @@ def refresh_counts(repositories: dict[str, ProductMerges], stopped: Event) -> fl
     return 0
 
 
-def render_count(_: Callable[..., str], count: int, *, issue: bool) -> str:
-    if issue:
-        return _("%(count)s issue", count=count) if count == 1 else _("%(count)s issues", count=count)
-    return _("%(count)s change open", count=count) if count == 1 else _("%(count)s changes open", count=count)
-
-
 def render_trend(_: Callable[..., str], change: int | None) -> str:
     if change is None:
         return _("Week unavailable")
     if change < 0:
         return _("%(count)s fewer this week", count=abs(change))
-    if change > 0:
-        return _("%(count)s more this week", count=change)
-    return _("No change this week")
+    return _("%(count)s more this week", count=change) if change else ""
+
+
+def stale_age(_: Callable[..., str], *observations: WorkCounts | None) -> str:
+    oldest = min((data.at for data in observations if data), default=None)
+    return _("as of %(age)s", age=human_age(oldest)) if oldest else ""
+
+
+def home_finished(_: Callable[..., str], finished: FinishedChanges | None, now: datetime) -> str:
+    if not finished or not finished.waiting:
+        return ""
+    aged = finished.oldest is not None and now - finished.oldest > LONG_MERGE_WAIT
+    if not aged and MERGING_HELD not in finished.reasons:
+        return ""
+    count = finished.waiting
+    if finished.incomplete:
+        return (
+            _("At least 1 finished change waiting") if count == 1 else _("At least %(count)s finished changes waiting", count=count)
+        )
+    return _("1 finished change waiting") if count == 1 else _("%(count)s finished changes waiting", count=count)
 
 
 def shown_counts(env: api.Environment, repository: str, cached: CachedWork | None) -> dict[str, Any]:
@@ -211,22 +239,28 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     if cached.newest.repository_denied and issues is None and changes is None:
         return {"note": _("Launchplane's App can't read this repository")}
     issue_count = issues.issues if issues else None
-    change_count = changes.changes if changes else None
     finished = changes.finished if changes else None
-    issues_age = human_age(issues.at) if issues and (cached.newest.issues is None or now - issues.at >= READ_AGE) else ""
-    changes_age = human_age(changes.at) if changes and (cached.newest.changes is None or now - changes.at >= READ_AGE) else ""
+    issue_note = ""
+    if issue_count is None:
+        issue_note = _("Launchplane's App can't read issues here") if cached.newest.issues_denied else _("Issues unavailable")
+    issue_label = ""
+    if issue_count:
+        issue_label = _("%(count)s issue", count=issue_count) if issue_count == 1 else _("%(count)s issues", count=issue_count)
+    merge_label = home_finished(_, finished, now)
+    stale_issues = issues if cached.newest.issues is None else None
+    stale_changes = changes if cached.newest.changes is None else None
     return {
-        "issues": render_count(_, issue_count, issue=True) if issue_count is not None else "",
-        "issue_note": _("Launchplane's App can't read issues here") if cached.newest.issues_denied else _("Issues unavailable"),
-        "trend": render_trend(_, issues.change) if issues else "",
-        "issues_age": issues_age,
+        "issues": issue_label,
+        "issue_note": issue_note,
+        "trend": render_trend(_, issues.change) if issues and issue_count else "",
         "issue_url": issue_list(repository),
-        "changes": render_count(_, change_count, issue=False) if change_count is not None else "",
-        "change_note": _("Changes unavailable") if change_count is None else "",
-        "changes_age": changes_age,
+        "changes_unknown": changes is None or bool(changes.changes and finished is None),
         "pull_url": pull_request_list(repository),
         "groups": issues.groups if issues else None,
         "finished": finished.model_dump(mode="json") if finished else None,
+        "home_finished": merge_label,
+        "home_age": stale_age(_, stale_issues if issue_label else None, stale_changes if merge_label else None),
+        "site_age": stale_age(_, stale_issues if issue_label else None, stale_changes if finished and finished.waiting else None),
     }
 
 
@@ -238,60 +272,57 @@ def work_rows(products: Product) -> dict[int, dict[str, Any]]:
     return {number: shown_counts(products.env, repository, cache.get(repository)) for number, repository in repositories.items()}
 
 
-def work_link(url: str, label: str, title: str = "") -> Markup:
-    return Markup('<a href="%s" target="_blank" rel="noopener noreferrer" title="%s">%s</a>') % (url, title, label)
+def work_link(url: str, label: str) -> Markup:
+    return Markup('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>') % (url, label)
 
 
 def wait_links(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
     groups = shown["groups"]
     if groups is None:
-        return Markup("%s") % _("Can't read what the issues are waiting for.") if shown["issues"] else Markup()
-    url, title = shown["issue_url"], _("See all open issues on GitHub")
-    links = [
-        Markup("<strong>%s</strong>") % work_link(url, _("%(count)s unclaimed", count=groups["nobody"]), title),
-        work_link(url, _("%(count)s waiting for you", count=groups["you"]), title),
-        work_link(url, _("%(count)s waiting for the Client", count=groups["client"]), title),
-        work_link(url, _("%(count)s with an agent", count=groups["agent"]), title),
-    ]
-    if unknown := groups.get("unknown"):
-        links.append(work_link(url, _("Could not tell who acts on %(count)s", count=unknown), title))
-    return Markup(" · ").join(links) + Markup(" <small>(%s)</small>") % title
+        note = shown["issue_note"] or (_("Issue breakdown unavailable") if shown["issues"] else "")
+        return Markup("%s") % note
+    url = shown["issue_url"]
+    links: list[Markup] = []
+    if count := groups.get("you"):
+        links.append(Markup("<strong>%s</strong>") % work_link(url, _("%(count)s waiting for you", count=count)))
+    if count := groups.get("client"):
+        links.append(work_link(url, _("%(count)s for the Client", count=count)))
+    if count := groups.get("agent"):
+        links.append(work_link(url, _("%(count)s being worked on", count=count)))
+    if count := groups.get("unknown"):
+        links.append(work_link(url, _("%(count)s with an unreadable wait", count=count)))
+    if count := groups.get("nobody"):
+        links.append(work_link(url, _("%(count)s not started", count=count)))
+    return Markup(" · ").join(links)
 
 
 def finished_line(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
-    if not shown["changes"]:
-        return Markup()
     finished = shown["finished"]
-    if finished is None or (finished["incomplete"] and not finished["waiting"]):
+    if shown["changes_unknown"] or (finished and finished["incomplete"] and not finished["waiting"]):
         return Markup("%s") % _("Finished changes unavailable")
-    count = finished["waiting"]
-    if finished["incomplete"]:
-        label = (
-            _("At least 1 finished change waiting to merge")
-            if count == 1
-            else _("At least %(count)s finished changes waiting to merge", count=count)
-        )
-    elif count == 1:
-        label = _("1 finished change waiting to merge")
-    else:
-        label = _("%(count)s finished changes waiting to merge", count=count)
-    line = work_link(shown["pull_url"], label, _("See all open pull requests on GitHub"))
-    reasons = tuple(Markup("%s") % reason for reason in finished["reasons"])
-    return Markup(" · ").join((line, *reasons))
+    if not finished or not (count := finished["waiting"]):
+        return Markup()
+    label = (
+        _("At least %(count)s finished, waiting to merge", count=count)
+        if finished["incomplete"]
+        else _("%(count)s finished, waiting to merge", count=count)
+    )
+    parts = [work_link(shown["pull_url"], label)]
+    if MERGING_HELD in finished["reasons"]:
+        parts.append(Markup("%s") % _("Merging is on hold"))
+    if MERGER_UNAVAILABLE in finished["reasons"]:
+        parts.append(Markup("%s") % _("The server that merges doesn't answer"))
+    return Markup(" · ").join(parts)
 
 
 def issue_breakdown(env: api.Environment, shown: dict[str, Any]) -> Markup:
     _ = cast(Callable[..., str], env._)  # pyright: ignore[reportUnknownMemberType]
     if shown.get("note"):
         return Markup("%s") % shown["note"]
-    issues = work_link(shown["issue_url"], shown["issues"]) if shown["issues"] else Markup("%s") % shown["issue_note"]
-    changes = work_link(shown["pull_url"], shown["changes"]) if shown["changes"] else Markup("%s") % shown["change_note"]
-    if shown["issues_age"]:
-        issues += Markup(" (%s)") % shown["issues_age"]
-    if shown["changes_age"]:
-        changes += Markup(" (%s)") % shown["changes_age"]
-    totals = Markup(" · ").join((issues, changes))
-    return totals + Markup("<div>%s</div><div>%s</div>") % (wait_links(_, shown), finished_line(_, shown))
+    lines = [line for line in (wait_links(_, shown), finished_line(_, shown)) if line]
+    if lines and shown["site_age"]:
+        lines[-1] += Markup(" (%s)") % shown["site_age"]
+    return Markup().join(Markup("<div>%s</div>") % line for line in lines)
 
 
 class ProductWork(models.Model):

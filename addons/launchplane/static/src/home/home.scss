@@ -263,3 +263,6 @@
         .o_kanban_record:nth-last-child(1 of :not(.o_kanban_ghost)) [data-place="3"] { border-radius: 0 0 $lp-detail-radius $lp-detail-radius !important; }
     }
 }
+
+.o_web_client .lp_product_work a,
+.o_web_client .lp_home_work a { color: var(--lp-link); }

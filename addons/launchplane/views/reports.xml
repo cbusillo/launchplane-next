@@ -113,7 +113,7 @@
                         <button name="action_details" type="object" string="Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
                     </div>
-                    <div name="site_issue_counts" groups="launchplane.group_director" class="mb-2" invisible="not site_issue_waits">
+                    <div name="site_issue_counts" groups="launchplane.group_director" class="lp_product_work mb-2 text-muted" invisible="not site_issue_waits">
                         <field name="site_issue_waits" widget="html" readonly="1"/>
                     </div>
                     <notebook>

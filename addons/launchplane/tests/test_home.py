@@ -114,8 +114,8 @@ class TestHome(TransactionCase):
             row = next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["issues"], "3 issues")
             breakdown = product.with_user(director)["site_issue_waits"]
-            self.assertIn("3 unclaimed", breakdown)
-            self.assertIn("1 finished change waiting to merge", breakdown)
+            self.assertIn("3 not started", breakdown)
+            self.assertIn("1 finished, waiting to merge", breakdown)
             self.assertIn("Merging is on hold", breakdown)
             self.assertIn("/pulls?", breakdown)
             request.httprequest.headers["Authorization"] = "Bearer fixture"
@@ -127,23 +127,44 @@ class TestHome(TransactionCase):
         self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))
         self.assertTrue(work_counts.change_still_needs_work(work_counts.CHECKS_PENDING, "CI"))
 
-    def test_unreadable_github_keeps_recent_counts_with_their_age(self) -> None:
+    def test_unreadable_github_keeps_recent_counts_with_one_age(self) -> None:
         now = datetime.now(UTC)
-        before = WorkCounts(at=now - timedelta(minutes=7), issues=0)
-        current = work_counts.CachedWork(newest=before).refreshed(WorkCounts(at=now, changes=2))
+        before = WorkCounts(
+            at=now - timedelta(minutes=7),
+            issues=18,
+            change=5,
+            changes=4,
+            finished=FinishedChanges(waiting=3, reasons=("Merging is on hold",)),
+        )
+        current = work_counts.CachedWork(newest=before).refreshed(WorkCounts(at=now))
         shown = work_counts.shown_counts(self.env, "example/shop", current)
-        self.assertEqual(shown["issues"], "0 issues")
-        self.assertTrue(shown["issues_age"])
-        self.assertFalse(shown["changes_age"])
-        self.assertEqual(shown["changes"], "2 changes open")
+        self.assertEqual(shown["issues"], "18 issues")
+        self.assertEqual(shown["home_finished"], "3 finished changes waiting")
+        self.assertEqual(shown["home_age"], "as of 7 min ago")
+        expired = before.model_copy(update={"at": now - timedelta(hours=1)})
         self.assertEqual(
-            work_counts.shown_counts(
-                self.env,
-                "example/shop",
-                current.model_copy(update={"last_issues": before.model_copy(update={"at": now - timedelta(hours=1)})}),
-            )["issue_note"],
+            work_counts.shown_counts(self.env, "example/shop", current.model_copy(update={"last_issues": expired}))["issue_note"],
             "Issues unavailable",
         )
+
+    def test_home_omits_healthy_changes_and_flags_a_day_old_merge(self) -> None:
+        now = datetime.now(UTC)
+        recent = FinishedChanges(waiting=3, oldest=now - timedelta(hours=23))
+        answer = WorkCounts(at=now, issues=2, change=0, changes=3, finished=recent)
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
+        self.assertEqual(shown["issues"], "2 issues")
+        self.assertFalse(shown["trend"])
+        self.assertFalse(shown["home_finished"])
+        self.assertFalse(shown["home_age"])
+        answer.finished = recent.model_copy(update={"oldest": now - timedelta(hours=25)})
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
+        self.assertEqual(shown["home_finished"], "3 finished changes waiting")
+
+    def test_a_product_with_no_issues_or_changes_has_no_work_line(self) -> None:
+        answer = WorkCounts(at=datetime.now(UTC), issues=0, change=0, changes=0)
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
+        self.assertFalse(shown["issues"] or shown["issue_note"] or shown["home_finished"])
+        self.assertFalse(work_counts.issue_breakdown(self.env, shown))
 
     def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
         row = self._external_host("release-host")
