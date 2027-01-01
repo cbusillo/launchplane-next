@@ -277,6 +277,7 @@ class ClientQuestion(models.Model):
             raise UserError(REPLACED)
         tell = accepting_means if decision == "accept" else rejecting_means
         asked = {"question": self.ids[0], "kind": self.kind, "decision": decision, "means": tell(release) if release else ""}
+        asked["after_all"] = bool(release) and release.decision == "reject"
         window = self.env["launchplane.client.answer"].create([time_choice(self.sudo()["product_id"]) | asked])
         return {
             "type": "ir.actions.act_window",
@@ -303,7 +304,7 @@ class ClientQuestion(models.Model):
         number = change.ids[0]
         if decision == "undo":
             result = undo_answer(self.env, number)
-        elif self.kind not in TITLES[decision]:
+        elif self.kind not in TITLES.get(decision, {}):
             raise UserError(REPLACED)
         else:
             shown = (str(change.head), str(change.preview_build))

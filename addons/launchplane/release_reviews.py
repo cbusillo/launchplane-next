@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from threading import Event
-from typing import Literal
+from typing import Final, Literal
 
 from docker.errors import DockerException
 from markupsafe import Markup
@@ -112,13 +112,13 @@ from .store import (
     CLEAR_RELEASE_WINDOW,
     KEEPS_HOTFIX,
     RequestStore,
+    has_testing_left,
     is_late,
     is_planned,
     lock_lane,
     lock_requests,
     try_lane_turn,
     waits_for_release_window,
-    was_review_testing_replaced,
 )
 
 REVIEW_LIMIT = 4000
@@ -129,6 +129,8 @@ REVIEW_WINDOW = timedelta(hours=24)
 REVIEW_EXPIRED = "This review expired. Ask us to send it again."
 RELEASE_UNAVAILABLE = "Could not confirm the release."
 DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
+# Changing a no is an answer of its own, so an ordinary yes that arrives late never undoes a newer no.
+AFTER_ALL = "accept_after_all"
 CANNOT_GO_LIVE = "This version can't go live anymore."
 ASKED_AGAIN = "We need to check this version again first. It takes a few minutes, and then we ask you once more."
 REJECTION_OUTAGE_MESSAGE = "We can't reach your site and we've been alerted. Your answer was not saved."
@@ -372,7 +374,7 @@ class ReviewNotReady(Refused):
         self.actor = actor
 
 
-# The version may be good, but no check on fresh data proves it now.
+# The version may be good, but what was checked for this question no longer proves it.
 class NeedsFreshCheck(ReviewNotReady):
     pass
 
@@ -1152,7 +1154,7 @@ def decide(
     actor = env.uid
     if review.temporary_hotfix:
         return decide_hotfix_review(env, review, decision, reason)
-    if (review.decision, decision) == ("reject", "accept"):
+    if decision == AFTER_ALL:
         return accept_after_all(env, review, release_at, replaces)
     if not takes_back_acceptance(review, actor, decision) and is_decided(review, actor, decision, reason, release_at):
         return reply_for(review)
@@ -1206,11 +1208,12 @@ def stop_accepted_release(env: api.Environment, number: int) -> bool:
         review = review_for(client, number)
         if review.temporary_hotfix or not takes_back_acceptance(review, actor, "reject"):
             return False
-        lock_requests(decision_request(review))
-        if decision_refusal(review, actor, "reject"):
+        planned = decision_request(review)
+        lock_requests(planned)
+        if planned.stands != Stands.WAITING or decision_refusal(review, actor, "reject"):
             return False
         take_back_acceptance(store, review, actor)
-        review.write({"decision": False, "reason": False, "decided_by_id": False, "decided_at": False})
+        review.write(UNDECIDED)
         return True
 
 
@@ -1281,7 +1284,7 @@ def can_accept_after_all(review: ReleaseReview, actor: int) -> bool:
         and not review["reopened_review_id"]
         and review["decided_by_id"].id == actor
         and not review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
-        and not was_review_testing_replaced(review)
+        and not has_testing_left(review)
     )
 
 
@@ -1348,7 +1351,7 @@ def accept_after_all(env: api.Environment, review: ReleaseReview, release_at: da
         raise Refused(CANNOT_GO_LIVE)
     try:
         reading = observe(env, review["product_id"], str(review.build), invited_at=fresh_invitation(review))
-        return save_decision(reading.store, actor, number, "accept", "", reading, release_at, replaces)
+        return save_decision(reading.store, actor, number, "accept", "", reading, release_at, replaces, after_all=True)
     except NeedsFreshCheck as error:
         if not check_again(env, number):
             raise Refused(CANNOT_GO_LIVE) from error
@@ -1359,12 +1362,14 @@ def fresh_invitation(review: ReleaseReview) -> datetime:
     return datetime.now(UTC).replace(microsecond=0) if review_expired(review) else invitation_time(review)
 
 
-def reopen_rejected(store: RequestStore, review: ReleaseReview, actor: int) -> ReleaseReview:
+UNDECIDED: Final = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
+
+
+def reopen_rejected(store: RequestStore, review: ReleaseReview, actor: int, invited: datetime) -> ReleaseReview:
     if not can_accept_after_all(review, actor):
         raise Refused(CANNOT_GO_LIVE)
     cancel_earlier_acceptance(store, review, actor)
-    undecided = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
-    reopened = copy_review(review, {**undecided, "invited_at": fresh_invitation(review).replace(tzinfo=None)})
+    reopened = copy_review(review, {**UNDECIDED, "invited_at": invited.replace(tzinfo=None)})
     review["reopened_review_id"] = reopened.id
     return reopened
 
@@ -1384,8 +1389,9 @@ def check_again(env: api.Environment, number: int) -> bool:
         lock_requests(intent)
         if not intent or intent.build != review.build or opening_refusal(intent, review["product_id"]):
             return False
-        reopen_rejected(store, review, actor)
-        intent.retry_at = datetime.now(UTC).replace(tzinfo=None)
+        now = datetime.now(UTC)
+        reopen_rejected(store, review, actor, now)
+        intent.retry_at = now.replace(tzinfo=None)
         return True
 
 
@@ -1398,6 +1404,8 @@ def save_decision(
     reading: ReleaseReading | None = None,
     release_at: datetime | None = None,
     replaces: int | None = None,
+    *,
+    after_all: bool = False,
 ) -> Reply:
     if (decision == "accept") != (reading is not None):
         raise Refused("Acceptance needs a verified release reading.")
@@ -1405,8 +1413,8 @@ def save_decision(
         initial = review_for(env(user=actor, su=False), number)
         review_lock(initial["product_id"])
         review = review_for(env(user=actor, su=False), number)
-        if (review.decision, decision) == ("reject", "accept"):
-            review = reopen_rejected(store, review, actor)
+        if after_all:
+            review = reopen_rejected(store, review, actor, fresh_invitation(review))
         taking_back = takes_back_acceptance(review, actor, decision)
         if taking_back:
             lock_requests(decision_request(review))
@@ -1468,12 +1476,11 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
             or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
             or not reading.store.matches_check(backup, proof)
         ):
-            changed = ReviewNotReady if not same_testing else NeedsFreshCheck
-            raise changed("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
+            raise NeedsFreshCheck("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
     elif backup:
         raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
     elif not same_testing:
-        raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
+        raise NeedsFreshCheck("The build serving testing changed. Request a new release review.", "Testing operator")
     return replace(proof, invited_at=invited)
 
 
@@ -1678,11 +1685,11 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         not isinstance(number, int)
         or not isinstance(decision, str)
         or not isinstance(reason, str)
-        or not ((decision == "accept" and not reason) or (decision == "reject" and valid_text(reason)))
+        or not ((decision in ("accept", AFTER_ALL) and not reason) or (decision == "reject" and valid_text(reason)))
         or not isinstance(picked, str)
         or not isinstance(replaces, str)
         or not (replaces.isascii() and (replaces or "0").isdigit())
-        or ((picked or replaces) and decision != "accept")
+        or ((picked or replaces) and decision == "reject")
         or values.keys() - {"number", "decision", "reason", "release_at", "replaces"}
     ):
         return Reply(status=422, body={"error": RELEASE_INPUT})
