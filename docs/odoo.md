@@ -276,6 +276,26 @@ Launchplane is the product `launchplane`. Its Testing and previews are ordinary 
 
 **What a copy can do.** It has no worker and no key. A button that would change a site, and a page that reads a server, both answer "This is a test copy. It can't look at or change a site." Home shows every site as it was when the copy was taken, in its usual colors, and one line says when that was. Versions, Testing and daily backups come from the servers, so a copy leaves them out. Changing a record works in the copy only. Links still open the real sites. The copy holds real people's details, so never publish a picture of one.
 
+## Billing
+
+The Director bills Clients with Odoo's own Sales and Invoicing. They install with Launchplane, in the `launchplane_billing` addon, and his account gets the roles for both. New lines start without a tax. No payment service is connected, so invoices show no payment button.
+
+**A Client signs in to see a paper.** Odoo's emails lead to the sign-in and then to that agreement or invoice, also on a Client's first visit. Only the Client it is addressed to can open or sign it, and Launchplane refuses to send one nobody could open, such as one addressed to a company ([Chris, December 31, 2026](https://github.com/cbusillo/direction/issues/194#issuecomment-8255061920)). A link that is passed on opens nothing for anyone else. The email itself still shows the amount, and an invoice email carries the PDF. A Client finds the rest at `/my/quotes`, `/my/orders` and `/my/invoices`. A Client needs their sign-in before they can sign a first agreement: they must be recorded on a product and be in the `Launchplane Clients` group.
+
+**Sending.** **Send** on an agreement or invoice emails it to that paper's Client, with the PDF and a button to the paper. **Send statement** on an invoice emails a message with a statement. It opens with the newest PDF on that invoice that has "statement" in its name, or you attach one. Nothing else is emailed: no messages, replies, reminders or signature notices, and nothing at a planned time. What a Client writes on a paper reaches the Director's Odoo inbox.
+
+The worker sends within about a minute. The paper then says **Sent** and when, or **Not sent** and why, or that Resend didn't answer. **Try again** can't send it twice. An invoice wears Odoo's SENT only once Resend has taken the email. If the connection fails, the worker tries three times. One press never sends twice, also after a restart: Resend knows the email by its key for a day. If Launchplane was cut off longer than that, the paper says to ask the Client. On a copy nothing is sent. The paper shows the email that would have gone out, and to whom.
+
+**What an agreement says.** Give weekly work the unit **Week(s)**, with the price for one week. The email, the Client's page and the signing window then say, for example, "$120.00 a week, billed once a month". One-time work beside it is named as paid once. For a free Client, keep the full price and set the discount to 100: they then say "$120.00 a week, free of charge". Part of it reads "25% off: $90.00".
+
+**A month that prepares itself.** Make a product for each weekly service, with the unit **Week(s)** and its price for one week. Use it on the agreement and on the invoice. On the first invoice, enter how many weeks that month has. On its **Other Info** tab, set **Repeat** to **Monthly** before you confirm it. Confirming a month then makes the next one's draft. Its quantity is the number of Mondays in that month, and the paper names each week. Change the quantity for a skipped week, and the paper says "3 weeks in January" instead. A price agreed for one Client carries on. Lines with another unit stay behind, and a note on the new draft names them. An invoice with no **Week(s)** line repeats unchanged.
+
+From the draft's invoice date, Odoo's clock reminds the Director to send that month's invoice and statement, until the invoice is sent or cancelled. A draft can be confirmed from that date, and nothing confirms it by itself. **Cancel** skips the month and makes the next draft. To end the series, set **Repeat** to **No**.
+
+**What a year adds up to.** **Invoicing > Reporting > Weeks billed** shows the weeks, the amount and what discounts gave away, by Client and product. It counts confirmed invoices whose product has the unit **Week(s)**. A credit note takes its weeks back.
+
+**Where to put things.** Send a statement as a PDF with **Send statement** on an invoice. A Client doesn't see a file attached without a message or in an internal note. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them.
+
 ## Known and not fixed
 
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.

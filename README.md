@@ -173,9 +173,13 @@ If GitHub can't be reached, the tool uses the suite results and images already o
 - **Someone who is not signed in could use the site:** the door is closed again. Find out why before you run the command again.
 - **Sign-in could not be checked:** the door is open. Check the site from outside right away.
 
+### Send billing papers
+
+Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from the company's name and address in Odoo's company settings, and replies go there too. That address needs a domain verified in Resend. Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+
 ### Send the release email
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no other mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
+Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
 A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
@@ -701,7 +705,7 @@ Before switching, Launchplane reads the word back from the candidate's container
 
 - **The Director:** everything.
 - **Agents:** everything except [accept for a Client or mark a product Live](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710), start a standalone production rollback, change which build a Live site runs outside an accepted release, delete Live data or grant access.
-- **Clients:** see their own products, approve or decline changes on previews and accept or reject releases. A Client can stop a change and can never merge one.
+- **Clients:** see their own products, approve or decline changes on previews and accept or reject releases. They read and sign [their own billing papers](docs/odoo.md#billing). A Client can stop a change and can never merge one.
 
 Before merging a Client-visible change to a Live product, get the Client's [preview approval](#words). [Launchplane's merge](docs/odoo.md#merge-a-change) already asks during **Going live**. A change whose own notes say there is [nothing for the Client to test](docs/odoo.md#changes-a-client-would-not-see) merges without asking. Ask last, after CI passes and the independent review has been weighed. Other changes can merge while the Client reviews. When the Director is the Client, his standing direction supplies preview approval. Testing shows the combined changes. The product's tests and Launchplane's checks verify the release. If they miss a break, add a test for it.
 
