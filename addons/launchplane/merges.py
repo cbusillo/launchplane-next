@@ -464,16 +464,15 @@ def request_preview(
     if paused:
         queue_wake(env, row, lane)
     start = last_start(env, row.ids[0], lane)
-    if gave_up_on(start, publication):
-        return why_it_ended(start) if pending else restart_preview(env, row, publication, start)
+    if gave_up_on(start, publication) and not paused:
+        if not pending:
+            return restart_preview(env, row, publication, start)
+        if start.stands == Stands.CANCELLED:
+            return waiting(PREVIEW_CANCELLED)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
     return waiting(PREVIEW_STARTING, "Preview worker")
-
-
-def why_it_ended(start: MoveRequest) -> Result:
-    return waiting(PREVIEW_CANCELLED) if start.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
 
 
 def follow_start(
@@ -482,7 +481,7 @@ def follow_start(
     ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
-            return why_it_ended(last)
+            return waiting(PREVIEW_CANCELLED) if last.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
         return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":

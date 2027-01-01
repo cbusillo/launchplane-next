@@ -553,6 +553,35 @@ class TestPublishing(TransactionCase):
         requests.create(slept | {"work": Work.RETIRE})
         self.assertEqual(self.event_move("preview-7", run=8).stands, "waiting")
 
+    def test_someone_who_asks_after_a_failure_gets_one_more_try_even_if_the_preview_slept_since(self) -> None:
+        from ..client_asks import ClientAsk, ended_start
+
+        requests = records(self.env, store.MoveRequest)
+        requests.browse(self.event_move("preview-7").id).record_end(Stands.FAILED, {"release_verdict": "none"})
+        place = {"product_id": self.site.id, "product": "site", "lane": "preview-7", "stands": Stands.DONE}
+        requests.create(place | {"work": Work.BEGIN_MAINTENANCE})
+        ask = records(self.env, ClientAsk).create(
+            [
+                {
+                    "product_id": self.site.id,
+                    "change": 7,
+                    "head": "head",
+                    "client_id": self.env.user["partner_id"].id,
+                    "actor_id": self.env.uid,
+                    "ended_request": ended_start(self.env, self.site, 7),
+                    "reason": "Starting",
+                }
+            ]
+        )
+        again = requests.browse(self.event_move("preview-7").id)
+        self.assertEqual(again.stands, "waiting")
+        again.record_end(Stands.FAILED, {"release_verdict": "none"})
+        with self.raises(store.EventUnchanged):
+            self.event_move("preview-7")
+        ask.write({"ended_request": again.id, "stopped": True})
+        with self.raises(store.EventUnchanged):
+            self.event_move("preview-7")
+
     def test_an_open_cancelled_preview_is_still_checked_for_closure_without_restarting_the_same_publication(self) -> None:
         first = self.event_move("preview-1")
         self.store.cancel(first.id, self.env.uid)

@@ -500,7 +500,7 @@ def starts_build(request: MoveRequest, publication: Published) -> bool:
     return request.work == Work.MOVE and (request.run, request.build) == (str(publication.run), publication.build)
 
 
-# A source event never repeats a start that failed or that someone cancelled. A press does.
+# A source event repeats a start that failed or that someone cancelled only once a person asks again.
 def gave_up_on(start: MoveRequest, publication: Published) -> bool:
     return start.stands in (Stands.FAILED, Stands.CANCELLED) and starts_build(start, publication)
 
@@ -696,8 +696,12 @@ def check_event(
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and (testing or str(proof.run) == str(publication.run)):
             raise EventUnchanged()
-    if PREVIEW.fullmatch(asked.lane) and gave_up_on(last_start(env, product.ids[0], asked.lane), publication):
-        raise EventUnchanged()
+    if number := PREVIEW.fullmatch(asked.lane):
+        from .client_asks import was_asked_since
+
+        start = last_start(env, product.ids[0], asked.lane)
+        if gave_up_on(start, publication) and not was_asked_since(product, int(number[1]), start):
+            raise EventUnchanged()
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
