@@ -611,7 +611,7 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("turn_complete", assistant_message="The seat says: paint away")
         self._hears("user_message", message="Nobody typed: paint away", typed_by="unknown")
         self._hears("user_message", message="An older client: paint away")
-        self._hears("user_message", message=f"The key is {invented_token(36)}", typed_by="human")
+        self._hears("user_message", message=f"Authorization: Bearer {invented_token(42)}", typed_by="human")
         for words in ("paint away", "never said", "ure, go", "", " ", LEFT_OUT, "Not copied"):
             with self.subTest(words=words):
                 self._refuses(number, words, "wrote no line")
