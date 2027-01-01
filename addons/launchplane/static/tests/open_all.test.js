@@ -35,6 +35,8 @@ async function openQuestions(questions, { allWaits } = {}) {
 const ALL = ".btn-group[aria-label='Which questions'] button:text(All)";
 const asked = () => [...document.querySelectorAll(".lp_chat_question h3")].map((title) => title.textContent);
 
+// On a phone the way to the list is a menu of Odoo's.
+test.tags("desktop");
 test("All shows every question newest first, with its answer or that it was withdrawn, and Open only what waits", async () => {
     const questions = [row(1), row(2, ANSWERED), row(3, { withdrawn: "Settled itself.", waiting_on: "withdrawn" }), row(4)];
     await openQuestions(questions);
@@ -54,6 +56,7 @@ test("All shows every question newest first, with its answer or that it was with
     await contains(".lp_chat_question", { count: 3 });
 });
 
+test.tags("desktop");
 test("with nothing open, one press leads to all, twenty at a time", async () => {
     await openQuestions(Array.from({ length: 25 }, (_, index) => row(index + 1, ANSWERED)));
     await click("button:contains(Show all)");
@@ -63,6 +66,7 @@ test("with nothing open, one press leads to all, twenty at a time", async () => 
     await contains("button:contains(Show more)", { count: 0 });
 });
 
+test.tags("desktop");
 test("no press lands on another question while All replaces the open ones, and an update meanwhile isn't lost", async () => {
     const questions = [row(1), row(2, ANSWERED)];
     const allWaits = Promise.withResolvers();
