@@ -23,7 +23,7 @@ NOT_FINISHED: Final = (
     "An earlier attempt of this request put the site in maintenance and did not finish, so whether its update "
     "ran is not known and its copy is not used."
 )
-# How often one release asks for one old copy to be deleted. One still refused then is left to the next release.
+# How often one release asks for one old copy to be deleted. One still refused then is left to the next.
 MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
@@ -386,7 +386,7 @@ def check_testing_update(
 
 
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release
-# has ended. Nothing is known to go while no instance receives visitors on a data set of the lane.
+# has ended, or on a live site has switched. Nothing is known to go while no instance receives visitors on a data set of the lane.
 def why_kept(lane: LaneReading, found: DataSet) -> str | None:
     if lane.keeps_data(found):
         return "Set aside. Its data is kept."
@@ -437,14 +437,7 @@ def unmerged_copy_in_use(move: Move) -> str | None:
     return serving.data_set if serving and serving.overlay_state in ("mounted", "sealed") else None
 
 
-# A live site's old copies go only once its new version serves.
-def may_clear_old_copies(move: Move, step: Done[MoveResult] | Done[steps.PutBack]) -> bool:
-    if move.target.lane != "production":
-        return True
-    went_back = isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED
-    return move.gate.verdict is Verdict.COMMITTED and not went_back
-
-
+# Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
 def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     route = move.lane.route
     protected = move.target.lane == "production" and move.backup_registration is not None
@@ -484,7 +477,8 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
                 bridge=move.product.bridge_sources,
                 public_host=move.public_host if move.placed_data else move.previous_public_host,
             )
-    return step
+        return step
+    return (old_copy_step(move) or step) if isinstance(step, Done) else step
 
 
 def finish_release_rollback(move: Move) -> Decided:
@@ -786,12 +780,6 @@ def winner_refusal(move: Move, inspect: Callable[[DataSet], DataSet]) -> steps.O
 
 
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
-    step = release_step(move, cancel, inspect)
-    # Old copies go last, once a release has nothing else left to do, and never keep it from its answer.
-    return (old_copy_step(move) or step) if isinstance(step, Done) and may_clear_old_copies(move, step) else step
-
-
-def release_step(move: Move, cancel: steps.Cancel | None, inspect: Callable[[DataSet], DataSet]) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         if move.placed_data and (refusal := winner_refusal(move, inspect)):

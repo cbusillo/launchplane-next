@@ -173,13 +173,18 @@ def original_serves_everything_written() -> dict[str, str]:
 
 
 def volumes_on_the_server() -> list[str]:
-    return sorted(on_scratch(f"docker volume ls --quiet --filter label=launchplane.product={PRODUCT}").split())
+    return sorted(
+        on_scratch(
+            f"docker volume ls --quiet --filter label=launchplane.product={PRODUCT} --filter label=launchplane.lane={LANE}"
+        ).split()
+    )
 
 
 def failed_with_no_switch(request: int, outcome: str) -> dict[str, Any]:
     ended = request_ended(request)
     assert (ended["stands"], ended["answer"]["outcome"], ended["release_verdict"]) == ("failed", outcome, "none"), ended
     assert lines_of(ended, "switch ") == []
+    assert len(lines_of(ended, "delete the data set ")) == 1
     [data] = of_this_lane(read_running()["data_sets"])
     assert volumes_on_the_server() == sorted([*data["volumes"], *data["files"]])
     return ended

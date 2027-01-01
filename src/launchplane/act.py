@@ -2088,6 +2088,18 @@ class Lanes:
             by,
         ).logins_not_read
 
+    # Names the data that is left. What the server won't delete now goes with the next update that ends.
+    def clear_old_copies(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY) -> set[str]:
+        of = (LaneBuild(product=product, lane=lane, build=""), Product(), generation, attempt, by)
+        return settle(
+            *self.judging(product, lane, self.description_of(product, generation), Work.MOVE),
+            lambda judged, done, _cancel: (
+                updating.old_copy_step(self.release(judged, done, *of)) or Done({each.data_set for each in judged.lane.data_sets})
+            ),
+            partial(self.take_behind_back_soon, web_address_of(product, lane)),
+            by,
+        )
+
     # Before an ending that is no release is written: the gate confirms none, and no switch of this attempt or an earlier
     # one can rename after it. A host that refuses to run it has given no answer.
     @observing()

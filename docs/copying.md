@@ -74,7 +74,7 @@ Send an empty JSON object with a scoped administrator bearer. The addon returns 
 curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/lanes/$PRODUCT/$LANE/copy"
 ```
 
-A standalone copy belongs to the caller. Name its data set when retiring it. A release never deletes it. Each release on Testing or a preview, good or failed, ends by deleting the copies releases made, once the lane serves from its own data. On a live site only a release that switched does.
+A standalone copy belongs to the caller. Name its data set when retiring it. Launchplane clears the older copies it made for releases once a release has ended and the lane serves. On a live site only a release that switched does that.
 
 An independent copy writes the full data set when storage cannot share the file blocks. An Odoo copy also reads the source and copied files to verify their bytes. Expect a longer pause on a large lane than for a release overlay.
 
