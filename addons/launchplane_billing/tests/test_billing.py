@@ -6,6 +6,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from odoo import fields, models
+from odoo.addons.account.models.chart_template import AccountChartTemplate  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.addons.base_report_wkhtmltox.models.ir_actions_report import IrActionsReport  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -191,6 +192,20 @@ class TestBillingPapers(BillingCase):
         company.write({"account_sale_tax_id": tax.ids[0]})
         chart.try_loading("generic_coa", company, install_demo=False)
         self.assertEqual(company["account_sale_tax_id"], tax, "A tax set later must stay.")
+
+    def test_the_rule_does_not_ask_which_books_they_are(self) -> None:
+        company = self.env["res.company"].create([{"name": "Books of a country"}])
+        chart: Any = self.env["account.chart.template"].with_company(company.ids[0])  # pyright: ignore[reportUnknownMemberType]
+        chart.try_loading("generic_coa", company, install_demo=False)
+        tax = self.env["account.tax"].search([("company_id", "=", company.ids[0]), ("type_tax_use", "=", "sale")], limit=1)
+        company["chart_template"] = False
+
+        def load(_chart: object, _code: str, books_of: models.BaseModel, *_rest: object, **_more: object) -> None:
+            books_of.write({"account_sale_tax_id": tax.ids[0]})
+
+        with patch.object(AccountChartTemplate, "_load", load):
+            chart._load("us", company, install_demo=False)
+        self.assertFalse(company["account_sale_tax_id"])
 
     def test_a_seats_key_opens_no_billing_paper(self) -> None:
         seat = self.env["res.users"].create(

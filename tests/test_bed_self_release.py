@@ -9,6 +9,7 @@ import pytest
 
 from launchplane.steps import Outcome
 from tests.bed import on_control, wait_for
+from tests.bed_old_database import has_file_room, make_old_server, server_id
 from tests.test_bed_emergency import (
     DEPLOY,
     FIXTURE,
@@ -51,9 +52,16 @@ def ends_by_itself() -> None:
     assert left in ([], allowed), f"{left}\n{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
 
 
-@pytest.mark.isolated_bed(shared_as="self_release")
+# The cases after this failed update belong on its server, so a new group of them starts with it too.
+@pytest.mark.parametrize(
+    "group",
+    [pytest.param(group, marks=pytest.mark.isolated_bed(shared_as=group)) for group in ("self_release", "own_proxy")],
+)
+@pytest.mark.usefixtures("group")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
     release("steady")
+    database = on_control(f"docker ps {LANE} --filter label=launchplane.part=database --format '{{{{.Names}}}}'").strip()
+    old_server = make_old_server(on_control, database)
     write_today(WORDS)
     before = last_request()["id"]
 
@@ -67,6 +75,9 @@ def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -
     assert serving() == revision_of("steady")
     # The earlier version goes on with the data as the update left it. Older data never comes back.
     assert read_today() == [f"{WORDS}, changed by the update"] * 2
+    # The update replaced the database server, and the way back runs on the new one.
+    assert server_id(on_control, database) != old_server
+    assert has_file_room(on_control, database)
 
 
 # The driver is killed as a restart of the server would kill it. Its service carries on, and nobody touches anything.
@@ -135,8 +146,8 @@ def proxies() -> dict[str, bool]:
     return {line.split()[0].removeprefix("/"): "--log.level=INFO" in line for line in said.splitlines()}
 
 
-# Each proxy with whether it is the aged one.
-@pytest.mark.isolated_bed(shared_as="self_release")
+# These belong on the server of the failed update above. Each proxy with whether it is the aged one.
+@pytest.mark.isolated_bed(shared_as="own_proxy")
 @pytest.mark.parametrize(
     ("name", "drill", "left"),
     [
@@ -232,7 +243,7 @@ def test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up(
     assert read_today() == [f"{WORDS} {name}"] * 2
 
 
-@pytest.mark.isolated_bed(shared_as="self_release")
+@pytest.mark.isolated_bed(shared_as="own_proxy")
 def test_an_opened_site_whose_door_never_answers_stops_for_a_person_and_is_told_down_from_outside() -> None:
     name = "door-gone"
     write_today(f"{WORDS} {name}")

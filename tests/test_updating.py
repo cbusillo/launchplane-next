@@ -2,7 +2,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from json import loads
@@ -2324,6 +2324,126 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     assert proxy.loaded_to(initial.web_address) == old
     assert proxy.read().route_of(initial.web_address).public_host == original_host
     assert proxy.host.instances.keys() == {old}
+
+
+@dataclass
+class OldServerRelease:
+    lanes: Lanes
+    proxy: PretendProxy
+    earlier: str
+    database: str
+    settings: Product = TK
+
+    def run(self, attempt: int = 1) -> steps.MoveResult:
+        candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
+        return self.lanes.move_with_backup(
+            candidate,
+            GENERATION,
+            attempt,
+            first(attempt),
+            backup=(11, Mock()),
+            original=self.settings,
+            original_instance=self.proxy.host.instances.get(self.earlier) or self.earlier_instance,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+        )
+
+    def __post_init__(self) -> None:
+        self.earlier_instance = self.proxy.host.instances[self.earlier]
+
+    @property
+    def server_actions(self) -> list[str]:
+        name = self.database.removeprefix("database-")
+        told = (f"stop {self.database}", f"retire {self.database}", f"start {self.database}")
+        done = [each.replace(" database database-", " database-") for each in self.proxy.host.actions]
+        return [each.partition(" on ")[0] for each in done if each in told or each.startswith(f"database {name} ")]
+
+
+# The live site's database server was made before servers had room for a large Odoo's open files.
+@pytest.fixture
+def old_server(monkeypatch: pytest.MonkeyPatch) -> OldServerRelease:
+    lanes, proxy, earlier = serving(BUILD_A.model_copy(update={"lane": "production"}))
+    mount_release_overlays(monkeypatch, proxy)
+    [database] = proxy.host.data_sets[str(proxy.host.instances[earlier].data_set)].databases
+    proxy.host.change_database(database.container, has_file_room=False)
+    return OldServerRelease(lanes, proxy, earlier, database.container)
+
+
+def test_a_release_replaces_a_database_server_without_room_for_its_open_files(old_server: OldServerRelease) -> None:
+    assert old_server.run().outcome is Outcome.SWITCHED
+
+    name = old_server.database
+    assert old_server.server_actions == [f"stop {name}", f"retire {name}", name.replace("-", " ", 1)]
+
+
+def test_a_release_cut_off_without_its_database_server_makes_it_at_the_next_try(
+    old_server: OldServerRelease, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, record = old_server.proxy.host, old_server.proxy.host.record
+    data_set = old_server.database.removeprefix("database-")
+
+    def cut_off(action: str) -> None:
+        record(action)
+        if action == f"retire {old_server.database}":
+            raise LaunchplaneKilled
+
+    with monkeypatch.context() as patched:
+        patched.setattr(host, "record", cut_off)
+        with pytest.raises(LaunchplaneKilled):
+            old_server.run()
+    assert host.data_sets[data_set].databases == ()
+
+    answer = old_server.run(2)
+
+    assert answer.outcome is Outcome.SWITCHED
+    assert answer.data_set == data_set
+
+
+def test_a_release_that_fails_before_its_merge_starts_the_untouched_database_server(old_server: OldServerRelease) -> None:
+    def fail_on_the_copy(container: str) -> None:
+        if container != old_server.earlier:
+            old_server.proxy.failing.add(container)
+
+    old_server.proxy.while_checking = fail_on_the_copy
+
+    assert old_server.run().container_receiving_visitors == old_server.earlier
+
+    assert old_server.server_actions == [f"stop {old_server.database}", f"start {old_server.database}"]
+
+
+def test_a_release_that_is_down_in_public_goes_back_on_the_new_database_server(
+    old_server: OldServerRelease, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = old_server.proxy.why_web_address_fails
+
+    def fail_the_new_version(address: str, container: str, port: int, path: str) -> PageFailure | None:
+        down = PageFailure(PageState.DOWN, "The new version failed its public check.")
+        return check(address, container, port, path) if container == old_server.earlier else down
+
+    monkeypatch.setattr(old_server.proxy, "why_web_address_fails", fail_the_new_version)
+
+    answer = old_server.run()
+
+    assert (answer.outcome, answer.container_receiving_visitors) == (Outcome.PUBLIC_CHECK_FAILED, old_server.earlier)
+    assert old_server.server_actions.count(f"retire {old_server.database}") == 1
+
+
+@pytest.mark.parametrize("why", ["has room", "another image", "another size", "another address", "docker refuses"])
+def test_a_release_starts_a_database_server_it_should_not_or_cannot_replace(old_server: OldServerRelease, why: str) -> None:
+    host = old_server.proxy.host
+    if why == "has room":
+        host.change_database(old_server.database, has_file_room=True)
+    if why == "another image":
+        host.change_database(old_server.database, image="postgres:17")
+    if why == "another size":
+        host.change_database(old_server.database, limit=Limit(1000, 2048 * MIB))
+    if why == "another address":
+        old_server.settings = TK.model_copy(update={"database": Database(image="postgres:18-alpine", address="earlier-name")})
+    if why == "docker refuses":
+        host.databases_kept_by_docker.add(old_server.database)
+
+    assert old_server.run().outcome is Outcome.SWITCHED
+
+    assert old_server.server_actions == [f"stop {old_server.database}", f"start {old_server.database}"]
 
 
 @pytest.mark.parametrize("phase", ["sealed", "merged"])

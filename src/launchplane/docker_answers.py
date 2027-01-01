@@ -13,6 +13,7 @@ from docker.errors import APIError, DockerException
 from docker.models.containers import Container
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, TypeAdapter, ValidationError
 
+from launchplane.docker_sizing import ConfiguredLimit
 from launchplane.instance import (
     DataSet,
     DataSetDatabase,
@@ -27,7 +28,7 @@ from launchplane.instance import (
     is_generation,
     odoo_private_mount,
 )
-from launchplane.sizing import SIZE_LABEL
+from launchplane.sizing import POSTGRES, SIZE_LABEL, Limit
 from launchplane.steps import Verb
 from launchplane.telling import Said, Witness
 
@@ -234,6 +235,7 @@ class DockerVolumeList(BaseModel, extra="ignore", frozen=True):
 
 class DockerContainerConfig(BaseModel, extra="ignore", frozen=True):
     environment: list[str] | None = Field(alias="Env")
+    command: list[str] | None = Field(default=None, alias="Cmd")
 
 
 class DockerImageConfig(BaseModel, extra="ignore", frozen=True):
@@ -271,6 +273,7 @@ class DockerContainerDetails(BaseModel, extra="ignore", frozen=True):
     name: str = Field(alias="Name")
     config: DockerContainerConfig = Field(alias="Config")
     state: DockerContainerState = Field(alias="State")
+    limits: ConfiguredLimit = Field(default=ConfiguredLimit(), alias="HostConfig")
     restart_count: int = Field(default=0, alias="RestartCount")
 
 
@@ -413,13 +416,16 @@ def described(summary: DockerContainerSummary, details: Mapping[str, DockerConta
 
 def database_part(summary: DockerContainerSummary, details: Mapping[str, DockerContainerDetails]) -> DataSetDatabase:
     state = state_of(summary)
+    stopped = described(summary, details, "database") if state == InstanceState.STOPPED else None
     return DataSetDatabase(
         container=summary.name,
         state=state,
         networks=attached_networks(summary),
         mounts=mounts_of(summary),
-        exit_code=described(summary, details, "database").state.exit_code if state == InstanceState.STOPPED else None,
+        exit_code=stopped.state.exit_code if stopped else None,
         image=summary.image,
+        has_file_room=stopped is None or POSTGRES[-1] in (stopped.config.command or ()),
+        limit=Limit(stopped.limits.cpu, stopped.limits.memory) if stopped else Limit(0, 0),
     )
 
 

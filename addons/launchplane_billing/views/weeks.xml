@@ -13,6 +13,9 @@
         <xpath expr="//td[@name='account_invoice_line_name']" position="inside">
             <div t-if="line.launchplane_weeks" t-field="line.launchplane_weeks" class="text-muted small"/>
         </xpath>
+        <xpath expr="//td[@name='td_quantity']" position="attributes">
+            <attribute name="class" add="text-nowrap" separator=" "/>
+        </xpath>
     </template>
     <record id="weeks_billed" model="ir.actions.act_window">
         <field name="name">Weeks billed</field>

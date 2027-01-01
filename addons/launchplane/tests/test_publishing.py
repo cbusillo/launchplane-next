@@ -1045,11 +1045,11 @@ class TestPublishing(TransactionCase):
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
             patch.object(event_intake, "follow_main", side_effect=look),
         ):
-            event_intake.keep_testing_newest(self.env.registry, Event())
+            event_intake.keep_testing_newest(self.env.registry, Event(), {})
             self.assertLessEqual({self.site.id, other.id}, set(looked))
             refused = self.products.browse(looked[0])
             self.assertEqual(refused.testing_refused, "GitHub did not answer.")
-            event_intake.keep_testing_newest(self.env.registry, Event())
+            event_intake.keep_testing_newest(self.env.registry, Event(), {})
         self.assertFalse(refused.testing_refused)
 
     def _edited_long_ago(self) -> None:
@@ -1069,15 +1069,17 @@ class TestPublishing(TransactionCase):
             patch.object(git_host, "newest_update", return_value=None),
             patch.object(git_host, "reader"),
             patch.object(git_host, "repository_id", return_value=12),
+            patch.object(git_host, "preview_signs", return_value=frozenset()),
         ):
+            seen = {number: frozenset[tuple[int, str]]() for number in self.products.search([]).ids}
             for active, woken in ((True, False), (False, False), (True, True)):
                 self.site["active"] = active
                 if not woken:
                     self._edited_long_ago()
-                event_intake.keep_testing_newest(self.env.registry, Event())
+                event_intake.keep_testing_newest(self.env.registry, Event(), seen)
                 self.assertEqual(bool(wakes.search_count([("repository", "=", self.source["repository"])])), woken)
 
-    def test_a_preview_event_that_never_arrived_is_made_up_for_after_a_restart_and_again_later(self) -> None:
+    def test_previews_are_looked_at_when_github_shows_something_new_and_hourly_without_any_event(self) -> None:
         from threading import Event
 
         from .. import event_intake
@@ -1085,6 +1087,13 @@ class TestPublishing(TransactionCase):
         wakes = records(self.env, event_intake.SourceWake)
         stopped, woken = Event(), list[bool]()
         self._edited_long_ago()
+        shown = {0: "opened", 4: "built", 7: GitHostError("GitHub did not answer."), 8: "closed"}
+
+        def look(_source: Publisher) -> git_host.PreviewSigns:
+            now = shown[max(number for number in shown if number <= len(woken))]
+            if isinstance(now, GitHostError):
+                raise now
+            return frozenset({(7, now)})
 
         def next_look(_seconds: float) -> None:
             woken.append(bool(wakes.search([("repository", "=", self.source["repository"])])))
@@ -1098,10 +1107,11 @@ class TestPublishing(TransactionCase):
             patch.object(git_host, "newest_update", return_value=None),
             patch.object(git_host, "reader"),
             patch.object(git_host, "repository_id", return_value=12),
+            patch.object(git_host, "preview_signs", side_effect=look),
             patch.object(stopped, "wait", side_effect=next_look),
         ):
             event_intake.run_testing_updates(self.env.registry, stopped)
-        self.assertEqual([look for look, found in enumerate(woken) if found], [1, event_intake.LOOKS_PER_PREVIEW_WAKE + 1])
+        self.assertEqual([look for look, found in enumerate(woken) if found], [0, 4, 8, event_intake.LOOKS_PER_PREVIEW_WAKE])
 
     def test_a_product_deleted_during_the_look_does_not_stop_the_worker(self) -> None:
         from .. import event_intake

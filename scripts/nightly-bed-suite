@@ -6,7 +6,7 @@ nightly=/Volumes/Developer-Artifacts/task-evidence/launchplane-next/nightly-main
 checkout=/Volumes/Developer-Artifacts/worktrees/launchplane-next/nightly-main
 github=$HOME/Developer/codex-skills/skills/github/scripts
 if (( $# < 2 || $# > 3 )) || [[ $2 != https://* ]]; then
-    echo "Usage: $0 MAIN_COMMIT PRODUCTION_ORIGIN [SERVING_COMMIT]" >&2
+    echo "Usage: $0 COMMIT PRODUCTION_ORIGIN [SERVING_COMMIT]" >&2
     exit 64
 fi
 umask 077
@@ -29,9 +29,18 @@ fi
 cd "$checkout"
 git fetch -q origin
 sha=$(git rev-parse --verify --end-of-options "$1^{commit}")
+early=()
 if ! git merge-base --is-ancestor "$sha" origin/main; then
-    echo "$sha is not on main."
-    exit 1
+    branch=$(git for-each-ref --points-at "$sha" --format='%(refname:lstrip=3)' refs/remotes/origin | head -1)
+    if [[ -z $branch ]] || ! git merge-base --is-ancestor origin/main "$sha"; then
+        echo "$sha is not on main, and not the head of a branch that holds all of main."
+        exit 1
+    fi
+    if [[ -f $nightly/early/$sha.json ]]; then
+        echo "$sha already passed. After its merge, request the merge commit."
+        exit 0
+    fi
+    early=(--early)
 fi
 if [[ -n $(git status --porcelain) ]]; then
     echo 'The qualification checkout has local changes.'
@@ -96,41 +105,83 @@ export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/regi
 unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
-(
-    lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
-        uv run pytest -p no:cacheprovider --ignore=tests/test_bed_dns.py -q > "$run/unit-full.txt" 2>&1
-) &
-unit_pid=$!
-echo "Independent inspection: $run/inspect.txt"
-(
-    mkdir "$run/inspection"
-    trap 'result=$?; rm -r -- "$run/inspection"; echo "Inspection exit: $result"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 143' TERM
-    git clone -q --shared --no-checkout . "$run/inspection" || exit $?
-    git -C "$run/inspection" checkout -q --detach "$sha" || exit $?
-    cd "$run/inspection" || exit $?
-    uv sync --locked || exit $?
-    lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect || exit $?
-    exit 0
-) </dev/null > "$run/inspect.txt" 2>&1 &!
-timings="$nightly/bed-durations.txt"
-timing_input="$timings"
-if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
-bed_status=0
-uv run python -m tests.nightly_beds "$HOME/.config/launchplane-next-builder/test-pool.json" "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
-    --qualify "$sha" "${run:t}" --durations "$timing_input" --github-reader "$github/gh-with-env-token" > "$run/receipt.json" || bed_status=$?
-unit_status=0
-wait "$unit_pid" || unit_status=$?
-unit_pid=
-if (( bed_status )); then exit "$bed_status"; fi
-if (( unit_status )); then
-    echo "The unit suite failed. See $run/unit-full.txt."
-    exit "$unit_status"
+start_trial() {
+    trials="repos/cbusillo/launchplane-next/actions/workflows/odoo-bed-trial.yml/runs?event=workflow_dispatch&head_sha=$sha"
+    started=$("$github/gh-with-env-token" --reader api "$trials" --jq '[.workflow_runs[] | select(.display_title == "Trial of hosted")] | max_by(.id) | . != null and .conclusion != "cancelled"')
+    if [[ $started != true ]]; then
+        "$github/gh-with-env-token" workflow run odoo-bed-trial.yml --repo cbusillo/launchplane-next --ref "$branch" -f suite=hosted
+    fi
+}
+run_suite() {
+    (
+        lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
+            uv run pytest -p no:cacheprovider --ignore=tests/test_bed_dns.py -q > "$run/unit-full.txt" 2>&1
+    ) &
+    unit_pid=$!
+    echo "Independent inspection: $run/inspect.txt"
+    (
+        mkdir "$run/inspection"
+        trap 'result=$?; rm -r -- "$run/inspection"; echo "Inspection exit: $result"' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 143' TERM
+        git clone -q --shared --no-checkout . "$run/inspection" || exit $?
+        git -C "$run/inspection" checkout -q --detach "$sha" || exit $?
+        cd "$run/inspection" || exit $?
+        uv sync --locked || exit $?
+        lockf -t 600 "$watch/.inspect.lock" ./scripts/inspect || exit $?
+        exit 0
+    ) </dev/null > "$run/inspect.txt" 2>&1 &!
+    timings="$nightly/bed-durations.txt"
+    timing_input="$timings"
+    if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
+    bed_status=0
+    uv run python -m tests.nightly_beds "$HOME/.config/launchplane-next-builder/test-pool.json" "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
+        --qualify "$sha" "${run:t}" "${early[@]}" --durations "$timing_input" --github-reader "$github/gh-with-env-token" > "$run/receipt.json" || bed_status=$?
+    unit_status=0
+    wait "$unit_pid" || unit_status=$?
+    unit_pid=
+    if (( bed_status )); then exit "$bed_status"; fi
+    if (( unit_status )); then
+        echo "The unit suite failed. See $run/unit-full.txt."
+        exit "$unit_status"
+    fi
+    if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; then
+        echo "The passed run could not refresh the scheduling timings."
+    fi
+}
+# Status 3 means that the early pass doesn't count, and the merge needs a suite of its own.
+carry_pass() {
+    uv run python -m tests.merged_pass "$sha" "$1" "$run/collection.json" "$out" \
+        --github-reader "$github/gh-with-env-token" > "$run/receipt.json"
+}
+# The version that serves decides which passes it takes, so an older one needs a suite on the merge itself.
+takes_early_passes() {
+    [[ -n $serving ]] && git grep -q 'def is_merge_of' "$serving" -- deploy/odoo/production/bed_pass.py
+}
+tested=$(git rev-parse -q --verify "$sha^2" || true)
+carry_status=3
+if (( $#early )); then
+    start_trial
+elif [[ -n $tested && -f $nightly/early/$tested.json ]] && takes_early_passes; then
+    carry_status=0
+    carry_pass "$nightly/early/$tested.json" || carry_status=$?
+fi
+if (( carry_status == 3 )); then
+    run_suite
+elif (( carry_status )); then
+    exit "$carry_status"
 fi
 if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
     echo "The tested checkout changed during qualification."
     exit 1
+fi
+if (( $#early )); then
+    mkdir -p "$nightly/early"
+    cp "$run/receipt.json" "$nightly/early/$sha.new"
+    mv "$nightly/early/$sha.new" "$nightly/early/$sha.json"
+    echo "PASSED EARLY $sha: $out. After its merge, request the merge commit."
+    trap - EXIT
+    exit 0
 fi
 blob=$(git hash-object -w --stdin < "$run/receipt.json")
 image=$(git hash-object -w --stdin < "$out/image.txt")
@@ -144,9 +195,6 @@ receipt=$(git -c user.name='Launchplane nightly' -c user.email='launchplane-nigh
 if ! "$github/git-push-as-bot" --worktree "$checkout" origin "$receipt:$ref"; then
     echo "The passed marker was not published."
     exit 1
-fi
-if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; then
-    echo "The passed run could not refresh the scheduling timings."
 fi
 echo "PASSED $sha: $out"
 trap - EXIT
