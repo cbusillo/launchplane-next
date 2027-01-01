@@ -57,3 +57,11 @@
         border-inline-start: 3px solid rgba(128, 128, 128, 0.4);
     }
 }
+
+// A line of his that he typed in the session's terminal. The word is no part of the line, so it is never copied or quoted.
+.lp_typed::after {
+    display: block;
+    content: "terminal";
+    font-size: 0.75rem;
+    opacity: 0.65;
+}
