@@ -475,22 +475,22 @@ class Question(models.Model):
         messages: dict[int, models.BaseModel] = cast(Any, self.env["mail.message"].sudo().search(said, order="id").grouped("res_id"))
         turns = records(self.env, Turn).sudo().search([("question_id", "in", self.ids)])
         words = {str(turn.entry): str(turn.text) for turn in turns}
+        standing = set(records(self.env, Decision).sudo()._last_word().ids)  # pyright: ignore[reportPrivateUsage]
         for question in self:
-            noted = question._notes_of_decisions()
+            noted = question._notes_of_decisions(standing)
             seat = question.sudo()["create_uid"]["partner_id"]
             question.lines = [
                 _as_data(message, words.get(str(message.ids[0])), noted.get(message.ids[0]), seat)
                 for message in messages.get(question.ids[0] if question.ids else 0, [])
             ]
 
-    def _notes_of_decisions(self) -> dict[int, dict[str, object]]:
+    def _notes_of_decisions(self, standing: set[int]) -> dict[int, dict[str, object]]:
         mine = self.sudo()
-        stands = self["current_id"] if not self["replaced_by_id"] else self["current_id"].browse()
         noted: dict[int, dict[str, object]] = {mine["withdrawn_message_id"].id: {"kind": "withdrawal"}}
         for row in mine["decision_ids"]:
             noted[row["retracted_message_id"].id] = {"kind": "retraction"}
         for row in mine["decision_ids"]:
-            answer: dict[str, object] = {"kind": "answer", "decision_id": row.id, "stands": row.id == stands.id}
+            answer: dict[str, object] = {"kind": "answer", "decision_id": row.id, "stands": row.id in standing}
             reading: dict[str, object] = {"kind": "reading"}
             if row["answer_message_id"]:
                 noted[row["message_id"].id] = reading
@@ -975,10 +975,14 @@ class Decision(models.Model):
 
     @api.model
     def _in_force(self) -> Self:
+        return self.browse([row.ids[0] for row in self._last_word() if not row._keeps_older()])
+
+    # Every answer that nothing replaced, neither on its own question nor on another.
+    def _last_word(self) -> Self:
         decided = self.search([("state", "=", "decided")], order="confirmed_at desc, id desc")
         latest = decided - decided["predecessor_id"]
         standing: Self = latest - latest["overturned_id"]
-        return self.browse([row.ids[0] for row in standing if not row._keeps_older()])
+        return standing
 
     def _answer(self) -> dict[str, object]:
         decided_at: datetime = self["confirmed_at"]

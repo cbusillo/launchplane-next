@@ -457,7 +457,7 @@ A seat takes back its own unanswered question with `withdraw`, sending `ids` and
 
 A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answered` or `withdrawn`), `answer`, and `current_id`, the decision in force. Whose turn it is comes from the order of the messages and decisions, so nothing stores it. Only the Director can answer: in a signed-in browser session, or with what he types in [the seat's own terminal](#a-live-conversation-with-one-seat): a numbered answer, or his own words that the seat names. Confirming a seat's reading takes the signed-in page. Clients do not see questions or decisions.
 
-`lines` is the question's conversation as data, oldest first. Each line has `id`, `from` (`seat`, `director` or `launchplane`), `kind`, `text` and `at`. Launchplane's own lines are a `reading`, an `answer`, a `retraction`, a `withdrawal` or a `note`; the rest are a `message`. An `answer` also has its `decision_id`, and `stands`, which is false once it was replaced or retracted.
+`lines` is the question's conversation as data, oldest first. Each line has `id`, `from` (`seat`, `director` or `launchplane`), `kind`, `text` and `at`. Launchplane's own lines are a `reading`, an `answer`, a `retraction`, a `withdrawal` or a `note`; the rest are a `message`. An `answer` also has its `decision_id`, and `stands`, which is false once that answer was replaced or retracted. An answer that keeps an older decision stands too; `GET /decisions` lists the older one.
 
 ### A live conversation with one seat
 

@@ -164,20 +164,21 @@ class TestDecisions(TransactionCase):
         self._press_seen(newer, "action_choose", 0)
         self.assertEqual([self._data(each)[-1]["stands"] for each in (self.question, newer)], [False, True])
 
-    def test_the_conversations_of_many_questions_cost_no_more_reads_of_messages_than_one(self) -> None:
+    def test_the_conversations_of_many_questions_cost_no_more_queries_than_those_of_two(self) -> None:
         asked = self.questions.create([self._question_values() for _ in range(12)])
         for question in asked:
             self._write(question, "More on this.", self.agent)
+            self._press(question, "action_choose", 0)
 
-        def reads(questions: models.BaseModel) -> int:
+        def queries(questions: models.BaseModel) -> int:
+            self.env.flush_all()
             self.env.invalidate_all()
-            with patch.object(
-                self.env.registry["mail.message"], "search", autospec=True, side_effect=models.BaseModel.search
-            ) as search:
-                questions.with_user(self.agent).read(["lines"])
-            return search.call_count
+            before = self.env.cr.sql_log_count
+            questions.with_user(self.agent).read(["lines"])
+            return self.env.cr.sql_log_count - before
 
-        self.assertEqual(reads(asked), reads(asked[0]))
+        queries(asked)
+        self.assertLessEqual(queries(asked), queries(asked[:2]))
 
     def test_the_newest_question_stands_first_until_another_order_is_asked_for(self) -> None:
         older, newer = (self.questions.create(self._question_values(subject=subject)) for subject in ("A?", "B?"))
