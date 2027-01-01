@@ -669,6 +669,18 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
         yield MergeHost(client, RepositoryIdentity(repository=repository, repository_id=known_id))
 
 
+class Standing(StrEnum):
+    OPEN = "open"
+    CLOSED = "closed"
+    MERGED = "merged"
+    MISSING = "missing"
+
+
+def change_standing(source: Publisher, number: int) -> Standing:
+    with review_host(source.repository) as host:
+        return host.standing(number)
+
+
 def refusal_of(error: GitHubException) -> RequestFailed | None:
     refusal = error if isinstance(error, RequestFailed) else getattr(error, "exc", None)
     return refusal if isinstance(refusal, RequestFailed) else None
@@ -908,6 +920,15 @@ class MergeHost:
         if (value["number"], value["base"]["repo"]["id"]) != (number, self.identity.repository_id):
             raise GitHostError("The git host returned a different change.")
         return value
+
+    def standing(self, number: int) -> Standing:
+        try:
+            value = self._pull_request(number)
+        except GitHubException as error:
+            if refusal_status(error) != HTTPStatus.NOT_FOUND:
+                raise
+            return Standing.MISSING
+        return Standing.MERGED if value["merged"] else Standing(value["state"])
 
     def review_body(self, number: int, head: str) -> str:
         value = self._pull_request(number)

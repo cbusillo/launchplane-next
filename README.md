@@ -542,7 +542,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
 | `GET /lanes` | The products the seat holds. |
 | `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
-| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. |
+| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. Without one, Launchplane asks GitHub whether the pull request is open, merged or closed. A number that is no pull request gets a 404. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
 | `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |

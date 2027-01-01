@@ -21,11 +21,14 @@ from launchplane.git_host import (
     MergeRefused,
     NoMergeKey,
     RepositoryIdentity,
+    Standing,
+    change_standing,
     merge_client,
     merge_host,
     repository_numbers,
     review_host,
 )
+from launchplane.workflow import Publisher
 
 FIXTURE = RepositoryIdentity(repository="fixture/site", repository_id=42)
 REPOSITORY = f"/repos/{FIXTURE.repository}"
@@ -219,6 +222,35 @@ def test_a_review_reads_its_repository_with_the_read_only_app_and_keeps_its_iden
     repository["full_name"] = "fixture/renamed"
     with pytest.raises(MergeRefused, match="fixture/renamed"), review_host(FIXTURE.repository):
         pytest.fail("A renamed repository opened a review.")
+
+
+def test_a_change_is_open_merged_closed_or_missing_and_another_failure_is_none_of_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = Publisher(FIXTURE.repository, ".github/workflows/build.yml", "ghcr.io/fixture/app")
+    answers = {
+        1: {"state": "open", "merged": False},
+        2: {"state": "closed", "merged": True},
+        # Its fork is gone.
+        3: {"state": "closed", "merged": False, "head": {"repo": None}},
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == REPOSITORY:
+            return httpx2.Response(200, json={"full_name": FIXTURE.repository, "id": FIXTURE.repository_id})
+        number = int(request.url.path.rsplit("/", 1)[-1])
+        if number not in answers:
+            return httpx2.Response(404 if number == 4 else 502, json={"message": "No"})
+        here = {"number": number, "base": {"repo": {"id": FIXTURE.repository_id}}}
+        return httpx2.Response(200, json=here | answers[number])
+
+    def read_only(_name: str, *, events: bool = False) -> GitHub[Any]:
+        assert events
+        return GitHub(transport=httpx2.MockTransport(respond), http_cache=False, auto_retry=False)
+
+    monkeypatch.setattr("launchplane.git_host.reader", read_only)
+    told = [change_standing(source, number) for number in (1, 2, 3, 4)]
+    assert told == [Standing.OPEN, Standing.MERGED, Standing.CLOSED, Standing.MISSING]
+    with pytest.raises(GitHostError):
+        change_standing(source, 5)
 
 
 @pytest.mark.parametrize(
