@@ -153,6 +153,8 @@ sudo ./production/control-move MAIN_COMMIT
 
 The command checks the publication, sets that commit's own scripts and settings aside, saves the Odoo request and starts `launchplane-control-move.service`. The new containers are made from those settings. Once the new build serves, its scripts and settings replace the ones in `deploy/odoo`, and the sign-in door and boot services are refreshed. If the release goes back or stops, the server's files were never touched. `private`, `tls`, `executor-tls` and `offline-backups` are never replaced, and `.env` doesn't change. A reboot resumes a saved request, and so does the same command. If the reboot comes while the copy is being updated or just after the switch, the release can end on the earlier build with today's data. Ask for the same commit again. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
 
+Each image adds its commit to Odoo's version, such as `20.0-c89d32220a1b`. So a page that was open during an update shows Odoo's own notice, "The page appears to be out of date", with a **Refresh** button. Odoo sends it when somebody opens the first fresh page on the new build and its page files have changed.
+
 ### Put a good build back by hand
 
 Use this once the control site has moved, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself. The recovery steps for the installed layout above no longer apply after the move.

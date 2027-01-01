@@ -23,6 +23,8 @@ ARG LAUNCHPLANE_REVISION=development
 ARG LAUNCHPLANE_RUN_ID
 ARG LAUNCHPLANE_RUN_ATTEMPT
 RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision \
+    && printf '\nversion += "-%.12s"\n' "$LAUNCHPLANE_REVISION" >> /odoo/odoo/release.py \
+    && /venv/bin/python -m py_compile /odoo/odoo/release.py \
     && install -d -m 0700 -o ubuntu -g ubuntu /run/launchplane-operations /run/launchplane/odoo-private-settings
 LABEL org.opencontainers.image.revision=$LAUNCHPLANE_REVISION
 LABEL launchplane.run-id=$LAUNCHPLANE_RUN_ID
