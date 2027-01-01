@@ -362,6 +362,8 @@ class SessionLine(models.Model):
         # Notices and receipts stand under the seat's name too. Only a finished answer is what it said.
         before: Any = [
             *self._in_the_chat(self["seat_id"]),
+            # In the terminal he saw everything, in the chat only what isn't folded away.
+            *([] if was_typed else [("message_type", "=", "comment")]),
             ("id", "<", line.ids[0]),
             ("date", ">", self["create_date"]),
             ("body", "=like", f"{FINISHED}%"),

@@ -7,20 +7,21 @@
         <section t-elif="this.shows === 'updates'" class="lp_seat_card d-flex flex-column flex-shrink-0 mx-2 mb-2 border rounded-4 overflow-hidden" aria-label="Updates">
             <button type="button" class="lp_seat_card_head btn rounded-0 border-0 d-flex align-items-center gap-2 w-100 px-3 text-start" t-att-aria-expanded="this.state.isOpen ? 'true' : 'false'" t-on-click="() => this.toggle()">
                 <span class="lp_seat_dot flex-shrink-0 rounded-circle" t-att-class="{ lp_works: this.state.works }" t-att-title="this.state.works ? 'Working' : 'Idle'"/>
-                <span class="flex-grow-1 text-truncate" t-att-class="{ 'fw-bold': this.unseen }" t-out="this.news[0].headline"/>
-                <span t-if="this.unseen" class="text-primary small text-nowrap flex-shrink-0"><t t-out="this.unseen"/> new</span>
-                <span class="text-muted small text-nowrap flex-shrink-0" t-out="this.time(this.news[0])"/>
+                <span class="flex-grow-1 text-truncate" t-att-class="{ 'fw-bold': this.state.unseen }" t-out="this.state.news[0].headline"/>
+                <span t-if="this.state.unseen" class="text-primary small text-nowrap flex-shrink-0"><t t-out="this.state.unseen"/> new</span>
+                <span class="text-muted small text-nowrap flex-shrink-0" t-out="this.time(this.state.news[0])"/>
                 <i class="oi flex-shrink-0" t-att-data-icon="this.state.isOpen ? 'keyboard_arrow_down' : 'keyboard_arrow_up'" aria-hidden="true"/>
             </button>
             <div t-if="this.state.isOpen" class="lp_seat_card_list overflow-auto border-top px-3">
-                <div t-foreach="this.news" t-as="update" t-key="update.id" class="lp_seat_update">
-                    <button type="button" class="btn rounded-0 border-0 d-flex gap-3 w-100 px-0 py-2 text-start" t-att-aria-expanded="this.state.whole[update.id] ? 'true' : 'false'" t-on-click="() => this.state.whole[update.id] = !this.state.whole[update.id]">
+                <div t-foreach="this.state.news" t-as="update" t-key="update.id" class="lp_seat_update">
+                    <button type="button" class="btn rounded-0 border-0 d-flex gap-3 w-100 px-0 py-2 text-start" t-att-aria-expanded="this.state.whole[update.id] ? 'true' : 'false'" t-on-click="() => this.show(update)">
                         <span class="lp_seat_update_time text-muted small text-nowrap flex-shrink-0" t-out="this.time(update)"/>
                         <span class="text-break" t-att-class="{ 'fw-bold': update.is_new }" t-out="update.headline"/>
                     </button>
-                    <div t-if="this.state.whole[update.id]" class="pb-2 text-break" t-out="this.whole(update)"/>
+                    <div t-if="this.state.whole[update.id]" class="pb-2 text-break" t-out="this.state.whole[update.id]"/>
                 </div>
-                <p t-if="this.quiet" class="text-muted small py-2 m-0" t-out="this.quietText"/>
+                <button t-if="this.state.more" type="button" class="btn btn-link px-0" t-on-click="() => this.showMore()">Show more</button>
+                <p t-if="this.state.quiet" class="text-muted small py-2 m-0" t-out="this.quietText"/>
             </div>
         </section>
     </t>

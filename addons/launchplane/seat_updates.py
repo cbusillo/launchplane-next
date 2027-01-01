@@ -5,8 +5,9 @@ from odoo import fields, models
 
 from .decisions import is_director_session
 from .headline import headline_of, opens_in_bold
+from .people import production_id
 from .requests import records
-from .session_line import COMMAND, FINISHED, FROM_ANOTHER_SESSION, Event, SessionMessage, without_secrets
+from .session_line import COMMAND, FINISHED, FROM_ANOTHER_SESSION, Event, without_secrets
 from .session_markdown import formatted
 
 DIRECTOR, UNKNOWN, OTHER, TIMER = "director", "unknown", "other", "timer"
@@ -14,7 +15,7 @@ DIRECTOR, UNKNOWN, OTHER, TIMER = "director", "unknown", "other", "timer"
 RANKS: Final = {DIRECTOR: 2, UNKNOWN: 1, OTHER: 0}
 FOLDED = '<div class="lp_formatted lp_update'
 QUIET = f"{FOLDED} lp_quiet"
-SHOWN_AT_ONCE = 30
+SHOWN_AT_ONCE = 50
 
 
 # The Director reads in the chat what answers him. What nobody asked for stands in the card above the box.
@@ -43,11 +44,14 @@ class SeatUpdates(models.Model):
     updates_seen_id = fields.Integer(help="The newest update the Director had in front of him.")
 
     def _begin(self, hello: Event, connection: str) -> bool:
-        before = self["session"]
+        session, epoch = self["session"], self["epoch"]
         parent: Any = super()
         begins = bool(parent._begin(hello, connection))
-        if begins and before != self["session"]:
-            self.turn_started_by = False
+        if begins and session != self["session"]:
+            self.write({"turn_started_by": False, "owes_a_result": False})
+        elif begins and epoch != self["epoch"] and self.turn_started_by:
+            # A new run of the client can't tell whether that turn still runs.
+            self.turn_started_by = UNKNOWN
         return begins
 
     def _copy(self, event: Event) -> None:
@@ -59,14 +63,25 @@ class SeatUpdates(models.Model):
             self.turn_started_by = False
             self._tell_the_card()
 
+    # The session has the message, whichever connection says so.
     def _settle(self, event: Event, connection: str) -> None:
         parent: Any = super()
-        waiting = cast(SessionMessage, parent._first_waiting())
         parent._settle(event, connection)
         if event.type == "command_ack":
-            mine = (event.command_id or "").startswith(COMMAND)
-            if not mine or (waiting and not waiting.exists()):
-                self._start_a_turn(DIRECTOR if mine else OTHER)
+            self._start_a_turn(DIRECTOR if (event.command_id or "").startswith(COMMAND) else OTHER)
+
+    def _say_it_was_not_copied(self, event: Event) -> bool:
+        parent: Any = super()
+        if event.type == "user_message" and self._is_from_its_session(event):  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            self._start_a_turn(who_typed(event))
+        return bool(parent._say_it_was_not_copied(event))
+
+    # The client announces every turn but one that the seat's own timer starts. While a message of the Director's is on its
+    # way, such a turn may as well be the one that answers it.
+    def _who_started_it(self) -> str:
+        if self.turn_started_by:
+            return str(self.turn_started_by)
+        return UNKNOWN if self._first_waiting() else TIMER  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
     def _start_a_turn(self, by: str) -> None:
         running = str(self.turn_started_by or "")
@@ -81,17 +96,25 @@ class SeatUpdates(models.Model):
             parent._show_a_prompt(event, text)
 
     def _show_finished(self, answer: str) -> None:
-        # The client announces every turn but one that the seat's own timer starts.
-        started_by = str(self.turn_started_by or TIMER)
+        started_by = self._who_started_it()
         shown = formatted(without_secrets(answer))
         is_quiet = started_by == TIMER and not opens_in_bold(shown)
         if folds(started_by, owes_a_result=bool(self.owes_a_result) and not is_quiet):
             folded = Markup(str(shown).replace(FINISHED, QUIET if is_quiet else FOLDED, 1))  # noqa: S704
             # Odoo never counts this kind of message as unread.
-            self._show_body(folded, kind="notification")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            self._show_body(folded, is_new=False, kind="notification")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
             return
         self.owes_a_result = started_by == DIRECTOR
         self._show_body(shown)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    # In the terminal the folded question is the last one asked, in the chat it isn't. So a plain choice settles neither.
+    def _note_what_it_asks(self, text: str) -> None:
+        before = self["just_asked_id"]
+        parent: Any = super()
+        parent._note_what_it_asks(text)
+        newest = self["chat_id"]["message_ids"][:1]
+        if self["just_asked_id"] != before and str(newest["body"]).startswith(FOLDED):
+            self["just_asked_id"] = False
 
     def _tell_the_card(self) -> None:
         # noinspection PyProtectedMember
@@ -103,33 +126,49 @@ class ChatWithACard(models.Model):
     _inherit = "discuss.channel"
 
     def _seat_for_the_director(self) -> SeatUpdates:
+        nobody = records(self.env, SeatUpdates).sudo().browse()
+        if self.env.uid != production_id(self.env, "admin") or not is_director_session(self.env):
+            return nobody
         # noinspection PyProtectedMember
-        line = self._line() if is_director_session(self.env) else False  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-        return cast(SeatUpdates, line or records(self.env, SeatUpdates).sudo().browse())
+        return cast(SeatUpdates, self._line())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
-    def seat_updates(self) -> dict[str, object]:
+    def _folded(self, line: SeatUpdates, *also: tuple[str, str, object]) -> list[tuple[str, str, object]]:
+        # noinspection PyProtectedMember
+        return [*line._in_the_chat(line["seat_id"]), ("body", "=like", f"{FOLDED}%"), *also]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+    def seat_updates(self, limit: int = SHOWN_AT_ONCE) -> dict[str, object]:
         self.ensure_one()
         if not (line := self._seat_for_the_director()):
-            return {"works": False, "updates": []}
-        # noinspection PyProtectedMember
-        folded: Any = [*line._in_the_chat(line["seat_id"]), ("body", "=like", f"{FOLDED}%")]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType]
-        found: Any = self.env["mail.message"].sudo().search(folded, order="id desc", limit=SHOWN_AT_ONCE)
+            return {"works": False, "news": [], "unseen": 0, "more": False, "quiet": 0}
+        messages: Any = self.env["mail.message"].sudo()
+        is_news, is_quiet = ("body", "not =like", f"{QUIET}%"), ("body", "=like", f"{QUIET}%")
+        found = messages.search(self._folded(line, is_news), order="id desc", limit=limit + 1)
+        shown = found[:limit]
+        since = ("id", ">", shown[-1:].id or 0)
         # noinspection PyProtectedMember
         is_here = bool(line._session_here())  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         return {
             "works": bool(line.turn_started_by) and is_here,
-            "updates": [
+            "news": [
                 {
                     "id": message.id,
                     "at": f"{message['date'].isoformat()}Z",
                     "headline": headline_of(message["body"]),
-                    "body": str(message["body"]),
                     "is_new": message.id > line.updates_seen_id,
-                    "is_quiet": str(message["body"]).startswith(QUIET),
                 }
-                for message in found
+                for message in shown
             ],
+            "unseen": messages.search_count(self._folded(line, is_news, ("id", ">", line.updates_seen_id))),
+            "more": len(found) > limit,
+            "quiet": messages.search_count(self._folded(line, is_quiet, since)),
         }
+
+    def read_seat_update(self, message: int) -> str:
+        self.ensure_one()
+        line = self._seat_for_the_director()
+        messages: Any = self.env["mail.message"].sudo()
+        found = messages.search(self._folded(line, ("id", "=", message))) if line else messages.browse()
+        return str(found["body"]) if found else ""
 
     def see_seat_updates(self, newest: int) -> bool:
         self.ensure_one()
