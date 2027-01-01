@@ -398,8 +398,9 @@ def wake_previews(registry: Registry, number: int, seen: dict[int, PreviewSigns]
     with git_host.explain_failed_reads(), git_host.reader(source.repository) as client:
         repository = git_host.repository_id(client, source.repository)
     with registry.cursor() as cr:
-        keep_wake(api.Environment(cr, SUPERUSER_ID, {}), WakeHint(source.repository, repository, None))
-    seen[number] = signs
+        woken = keep_wake(api.Environment(cr, SUPERUSER_ID, {}), WakeHint(source.repository, repository, None))
+    if woken:
+        seen[number] = signs
 
 
 def check_newest(registry: Registry, number: int) -> None:

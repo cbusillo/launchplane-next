@@ -504,7 +504,7 @@ class PreviewChanges:
     unconfirmed: set[int]
 
 
-type PreviewSigns = frozenset[tuple[int, str | int | None]]
+type PreviewSigns = frozenset[tuple[int, str]]
 
 
 # What an event would tell: which changes are open at which commit, and which of their builds finished lately. Builds
@@ -516,7 +516,7 @@ def preview_signs(source: Publisher) -> PreviewSigns:
         runs = client.rest.actions.list_workflow_runs(
             owner, name, source.workflow.rsplit("/", 1)[-1], event="pull_request", status="success", per_page=100
         ).parsed_data.workflow_runs
-    return frozenset([(change.number, change.head.sha) for change in changes] + [(run.id, run.run_attempt) for run in runs])
+    return frozenset([(change.number, change.head.sha) for change in changes] + [(run.id, str(run.run_attempt)) for run in runs])
 
 
 class EventSource:

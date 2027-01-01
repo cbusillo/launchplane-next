@@ -1071,7 +1071,7 @@ class TestPublishing(TransactionCase):
             patch.object(git_host, "repository_id", return_value=12),
             patch.object(git_host, "preview_signs", return_value=frozenset()),
         ):
-            seen = {number: frozenset[tuple[int, str | int | None]]() for number in self.products.search([]).ids}
+            seen = {number: frozenset[tuple[int, str]]() for number in self.products.search([]).ids}
             for active, woken in ((True, False), (False, False), (True, True)):
                 self.site["active"] = active
                 if not woken:

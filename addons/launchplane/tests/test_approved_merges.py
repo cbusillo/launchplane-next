@@ -13,7 +13,17 @@ from odoo import fields, models
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.container_host import PreviewRoom
-from launchplane.git_host import Change, Commit, GitHostError, MergeReadiness, MergeRefused, MovedBase, NoMergeKey, OpenChange
+from launchplane.git_host import (
+    Change,
+    Commit,
+    GitHostError,
+    MergeReadiness,
+    MergeRefused,
+    MovedBase,
+    NoMergeKey,
+    OpenChange,
+    PreviewSigns,
+)
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import ProxySeen
 from launchplane.judge import Work
@@ -272,10 +282,13 @@ class TestApprovedMerges(MergeFixture):
             patch.object(event_intake.git_host, "reader", return_value=nullcontext(None)),
             patch.object(event_intake.git_host, "repository_id", return_value=FIXTURE.repository_id),
             patch.object(event_intake.git_host, "preview_signs", return_value=frozenset()),
-            patch.object(event_intake, "keep_wake") as wake,
+            patch.object(event_intake, "keep_wake", side_effect=[False, True]) as wake,
         ):
-            event_intake.wake_previews(self.env.registry, self.product.ids[0], {})
-            wake.assert_called_once()
+            seen: dict[int, PreviewSigns] = {}
+            for _ in range(3):
+                event_intake.wake_previews(self.env.registry, self.product.ids[0], seen)
+            # A refused wake is asked for again, and a kept one isn't.
+            self.assertEqual(wake.call_count, 2)
 
     def test_a_press_never_stands_in_for_a_client(self) -> None:
         self.now[CHANGE.number] = BEHIND
