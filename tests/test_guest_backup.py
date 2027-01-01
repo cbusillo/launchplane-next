@@ -17,6 +17,7 @@ from launchplane.guest_backup import (
     GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
+    GuestTask,
     ReleaseWindow,
     tar_chunks,
 )
@@ -458,5 +459,8 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
 def test_a_release_waits_for_its_own_storage_work_and_for_any_backup_but_not_for_another_guests_copy(
     guest: GuestBackup, task: dict[str, str], *, waits: bool
 ) -> None:
-    with patch.object(guest, "ask", side_effect=lambda _method, path, **_fields: [task] if path.endswith("/tasks") else {}):
+    with (
+        patch.object(guest, "active_tasks", return_value=[GuestTask.model_validate(task)]),
+        patch.object(guest, "ask", return_value={}),
+    ):
         assert guest.storage_busy() is waits
