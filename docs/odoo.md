@@ -288,6 +288,12 @@ The worker sends within about a minute. The paper then says **Sent** and when, o
 
 **What an agreement says.** Give weekly work the unit **Week(s)**, with the price for one week. The email, the Client's page and the signing window then say, for example, "$120.00 a week, billed once a month". One-time work beside it is named as paid once. For a free Client, keep the full price and set the discount to 100: they then say "$120.00 a week, free of charge". Part of it reads "25% off: $90.00".
 
+**A month that prepares itself.** Make a product for each weekly service, with the unit **Week(s)** and its price for one week. Use it on the agreement and on the invoice. On the first invoice, enter how many weeks that month has. On its **Other Info** tab, set **Repeat** to **Monthly** before you confirm it. Confirming a month then makes the next one's draft. Its quantity is the number of Mondays in that month, and the paper names each week. Change the quantity for a skipped week, and the paper says "3 weeks in January" instead. A price agreed for one Client carries on. Lines with another unit stay behind, and a note on the new draft names them. An invoice with no **Week(s)** line repeats unchanged.
+
+From the draft's invoice date, Odoo's clock reminds the Director to send that month's invoice and statement, until the invoice is sent or cancelled. A draft can be confirmed from that date, and nothing confirms it by itself. **Cancel** skips the month and makes the next draft. To end the series, set **Repeat** to **No**.
+
+**What a year adds up to.** **Invoicing > Reporting > Weeks billed** shows the weeks, the amount and what discounts gave away, by Client and product. It counts confirmed invoices whose product has the unit **Week(s)**. A credit note takes its weeks back.
+
 **Where to put things.** Send a statement as a PDF with **Send statement** on an invoice. A Client doesn't see a file attached without a message or in an internal note. Every Client can look up the names and notes of all payment plans, so keep names and amounts out of them.
 
 ## Known and not fixed
