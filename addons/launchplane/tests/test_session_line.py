@@ -18,12 +18,14 @@ from launchplane.secret_scan import SecretScanUnavailable
 
 from .. import session_line, session_socket
 from ..decisions import Decision, Question, Turn
+from ..reports import Product
 from ..requests import records
 from ..seat_answers import answers_in
 from ..seats_tab import SeatsTab
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
+from .test_release_reviews import ODOO_DESCRIPTION
 
 YES_NO: list[dict[str, str | bool]] = [
     {"label": "Yes", "outcome": "It happens.", "recommended": True, "reason": "It is ready."},
@@ -689,6 +691,36 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("user_message", message="New name then", typed_by="human")
         answer = self._puts(newer, "New name then", "The new name.")
         self.assertIn(answer.sudo(), records(self.env, Decision).sudo()._in_force())  # pyright: ignore[reportPrivateUsage]
+
+    def _someone_waits(self) -> None:
+        owner = self.env.ref("base.user_admin")
+        values = {"name": "bikes", "client_id": owner["partner_id"].id, "responsible_id": owner.id, "description": ODOO_DESCRIPTION}
+        product = records(self.env, Product).create([values])
+        self.seat.write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
+        lane = self.env["launchplane.lane.registration"].create([{"product_id": product.id, "name": "testing"}])
+        ring = self.env["launchplane.assistant.ring"].create([{"lane_id": lane.id, "rung_at": session_line.now()}])
+        wait = {"ring_id": ring.id, "chat": 4, "message": 40, "who": "Pat Example", "since": session_line.now()}
+        self.env["launchplane.assistant.wait"].create([wait])
+
+    def test_a_line_about_a_waiting_person_and_the_turn_it_starts_never_count_as_the_directors_words(self) -> None:
+        number = self._asked_a_while_ago("Paint it?")
+        self._someone_waits()
+        handed = self.line._next_message("now")
+        text = handed["text"]
+        self._answers(command=handed["command_id"])
+        # Claude Code never records such a line as a person's. The client leaves out its echo, or reports it in one of these ways.
+        echo = f'<channel source="plugin:dui:dui" command_id="{handed["command_id"]}">\n{text}\n</channel>'
+        for message in (text, echo):
+            for typed_by in ("unknown", None):
+                self._hears("user_message", message=message, typed_by=typed_by)
+        self._hears("turn_complete", assistant_message="I answered someone on Testing.")
+        for words in ("waits for an answer", text.splitlines()[0], "I answered someone"):
+            with self.subTest(words=words):
+                self._refuses(number, words, "wrote no line")
+        self.assertEqual({who for who, _text in self._shown()}, {"seat"})
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        self._puts(number, "Sure, go", "Paint it.")
+        self.assertEqual(self._answers_to(number), ["Paint it."])
 
     def test_nothing_from_a_session_an_agent_started_settles_a_question(self) -> None:
         number = self._asked_a_while_ago("Paint it?")
