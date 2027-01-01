@@ -19,7 +19,9 @@ async function openQuestions(questions, { allWaits } = {}) {
             await allWaits?.promise;
         }
         const upTo = domain.find(([field, operator]) => field === "id" && operator === "<=")?.[2] ?? Infinity;
-        const all = order === "id desc" ? questions.filter(({ id }) => id <= upTo).toReversed() : questions.filter((each) => each.waiting_on === "you");
+        const seat = domain.find(([field]) => field === "create_uid")[2];
+        const asked = questions.filter((each) => (each.create_uid || seat) === seat);
+        const all = order === "id desc" ? asked.filter(({ id }) => id <= upTo).toReversed() : asked.filter((each) => each.waiting_on === "you");
         return { length: all.length, records: all.slice(0, limit) };
     });
     onRpc("launchplane.question", "read", () => [{ message_ids: [] }]);
@@ -81,4 +83,26 @@ test("no press lands on another question while All replaces the open ones, and a
     await contains(".lp_chat_question", { count: 2 });
     await contains(".lp_chat_question:contains(Not at all.)");
     await contains(".lp_chat_question.pe-none", { count: 0 });
+});
+
+test.tags("desktop");
+test("the list goes along to another seat's chat, starts there at Open, and its buttons answer that seat's question", async () => {
+    const questions = [row(1, { create_uid: 5 }), row(2, { ...ANSWERED, create_uid: 5 }), row(3, { create_uid: 6 })];
+    await openQuestions(questions);
+    await click(ALL);
+    await contains(".lp_chat_question", { count: 2 });
+    const store = getService("mail.store");
+    const [other] = await getService("orm").create("discuss.channel", [{ name: "Another seat", channel_type: "channel" }]);
+    store["discuss.channel"].insert(other).session_seat = 6;
+    // Inside the open page, as a press in the list of chats does it.
+    store["discuss.channel"].get(other).thread.setAsDiscussThread();
+    await contains(".lp_chat_question", { count: 1 });
+    expect(asked()).toEqual(["Q3Question 3"]);
+    await contains("button:contains(Open 1)[aria-pressed='true']");
+    onRpc("launchplane.question", "action_choose", ({ args }) => {
+        expect.step(args[0]);
+        return true;
+    });
+    await click(".lp_chat_question button:text(Yes)");
+    await expect.waitForSteps([3]);
 });
