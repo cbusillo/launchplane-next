@@ -504,6 +504,21 @@ class PreviewChanges:
     unconfirmed: set[int]
 
 
+type PreviewSigns = frozenset[tuple[int, str]]
+
+
+# What an event would tell: which changes are open at which commit, and which of their builds finished lately. Builds
+# overlap, so the newest one alone would hide an older one that finished after it.
+def preview_signs(source: Publisher) -> PreviewSigns:
+    owner, name = source.repository.split("/")
+    with explain_failed_reads(), reader(source.repository, events=True) as client:
+        changes = client.rest.pulls.list(owner, name, state="open", per_page=100).parsed_data
+        runs = client.rest.actions.list_workflow_runs(
+            owner, name, source.workflow.rsplit("/", 1)[-1], event="pull_request", status="success", per_page=100
+        ).parsed_data.workflow_runs
+    return frozenset([(change.number, change.head.sha) for change in changes] + [(run.id, str(run.run_attempt)) for run in runs])
+
+
 class EventSource:
     def __init__(self, client: GitHub[Any], source: Publisher, repository_id: int) -> None:
         self.client = client
