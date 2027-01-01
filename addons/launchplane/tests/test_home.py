@@ -162,6 +162,23 @@ class TestHome(TransactionCase):
         self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))
         self.assertTrue(work_counts.change_still_needs_work(work_counts.CHECKS_PENDING, "CI"))
 
+    def test_home_has_no_work_line_without_a_source_repository(self) -> None:
+        product = self._product("without-a-source-repository")
+        self.assertIsNone(self._work_on_home(product, {}))
+
+    def test_home_shows_a_work_read_failure_for_a_known_repository(self) -> None:
+        product = self._product("github-read-failed")
+        product.description = {
+            "publisher": {
+                "repository": "example/shop",
+                "workflow": ".github/workflows/build.yml",
+                "image": "ghcr.io/example/shop",
+            }
+        }
+        failed_read = work_counts.CachedWork(newest=WorkCounts(at=datetime.now(UTC), changes=0))
+        shown = self._work_on_home(product, {"example/shop": failed_read})
+        self.assertTrue(shown and shown.get("issue_note"))
+
     def test_unreadable_github_keeps_recent_counts_with_one_age(self) -> None:
         now = datetime.now(UTC)
         before = WorkCounts(
@@ -292,6 +309,15 @@ class TestHome(TransactionCase):
     def _dashboard(self) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
+
+    def _work_on_home(self, product: Product, cache: dict[str, work_counts.CachedWork]) -> dict[str, Any] | None:
+        director = self._director()
+        request = SimpleNamespace(session=SimpleNamespace(uid=director.id), httprequest=SimpleNamespace(headers=Headers()))
+        with (
+            patch.object(decisions, "http", SimpleNamespace(request=request)),
+            patch.object(work_counts, "load_counts", return_value=cache),
+        ):
+            return next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
 
     def _host(self, host: models.BaseModel) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
