@@ -282,8 +282,9 @@ def test_an_update_leaves_the_version_that_serves_and_the_one_before_it() -> Non
     on_control(f"docker image rm {' '.join(name for name in names if not name.endswith(('<none>', ':installed')))}")
     steady, repaired, failed, last = (image_of(name) for name in ("steady", "repaired", "down-in-public", "cut-before"))
 
-    release("steady")
-    release("repaired")
+    for name in ("steady", "repaired"):
+        release(name)
+        ends_by_itself()
     assert {steady, repaired} <= images_left()
 
     control_move("down-in-public")
@@ -292,6 +293,8 @@ def test_an_update_leaves_the_version_that_serves_and_the_one_before_it() -> Non
     assert {steady, repaired, failed} <= images_left(), "An update that failed removes nothing."
 
     release("cut-before")
+    ends_by_itself()
     left = images_left()
+    print(on_control(f"journalctl -u {SERVICE} -o short-iso --no-pager | grep -E 'request|images'"))  # noqa: T201 how long it took
     assert {repaired, last} <= left
     assert not {steady, failed} & left
