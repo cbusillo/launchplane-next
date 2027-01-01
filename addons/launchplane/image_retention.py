@@ -21,7 +21,7 @@ from .hosts import Host, discover_hosts
 from .reports import Product
 from .requests import PREVIEW, MoveRequest, records
 from .reviews import ReleaseReview
-from .store import NoEarlierAcceptance, RequestStore
+from .store import NoEarlierAcceptance, RequestStore, is_host_control_request
 
 _logger = logging.getLogger(__name__)
 # A server with hundreds of images takes several seconds to list them.
@@ -42,6 +42,8 @@ def image_repository(product: Product) -> str | None:
 
 
 def way_back(release: MoveRequest, released: MoveRequest) -> MoveRequest:
+    if is_host_control_request(release):
+        return released.filtered(lambda row: row.ids[0] < release.ids[0] and row.stands == Stands.DONE)[:1]
     try:
         origin = RequestStore.build_origin(release)
         if origin["rollback_to_id"] or not origin["release_review_id"]:

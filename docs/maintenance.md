@@ -118,7 +118,7 @@ An image stays while any of these is true:
 - A container uses it, running or stopped. A sleeping preview counts.
 - A request that hasn't ended names it, or its lane last moved to it.
 - Testing or production last moved to it, or the newest release review offers it.
-- It is the build a rollback would return to. After a release that failed, that is the way back of the build that serves again. Where the records can't say which build it is, every build production has run stays.
+- It is the build a rollback would return to. After a release that failed, that is the way back of the build that serves again. Where the records can't say which build it is, every build production has run stays. Launchplane's own releases have no review, so there it is the last one that worked before the one that serves.
 - A refresh, a check or a preview of its product is being made. That work first starts the build that wrote the data it copies.
 - It was fetched in the last hour. Launchplane's own release fetches its image before a request names it.
 
