@@ -2,12 +2,15 @@ import hashlib
 import json
 import subprocess
 import tarfile
+from fnmatch import fnmatchcase
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Final, NamedTuple
 
-REVISION_FILE: Final = "opt/project/revision"
+# These say which commit the image was built from. Odoo's version names it by its first characters.
+NAMES_THE_COMMIT: Final = ("opt/project/revision", "odoo/odoo/release.py", "odoo/odoo/__pycache__/release.cpython-*.pyc")
+SHORT_COMMIT: Final = 12
 REVISION_LABEL: Final = "org.opencontainers.image.revision"
 RUN_LABELS: Final = {"launchplane.run-id", "launchplane.run-attempt"}
 DATES: Final = {"mtime", "atime", "ctime"}
@@ -29,14 +32,23 @@ def read_json(archive: tarfile.TarFile, name: str) -> Any:  # noqa: ANN401 each 
     return json.load(stream)
 
 
-def read_layer(archive: tarfile.TarFile, name: str) -> dict[str, Entry]:
+def without_commit(name: str, content: bytes, commit: str) -> bytes:
+    if not any(fnmatchcase(name, pattern) for pattern in NAMES_THE_COMMIT):
+        return content
+    if name.endswith(".pyc") and content[4:8] == bytes(4):
+        # Python keeps its source's date here.
+        content = content[:8] + bytes(4) + content[12:]
+    return content.replace(commit.encode(), b"<commit>").replace(commit[:SHORT_COMMIT].encode(), b"<short commit>")
+
+
+def read_layer(archive: tarfile.TarFile, name: str, commit: str) -> dict[str, Entry]:
     entries: dict[str, Entry] = {}
     packed = archive.extractfile(name)
     assert packed is not None
     with tarfile.open(fileobj=packed, mode="r|*") as layer:
         for item in layer:
             stream = layer.extractfile(item) if item.isfile() else None
-            content = hashlib.sha256(stream.read()).hexdigest() if stream else ""
+            content = hashlib.sha256(without_commit(item.name, stream.read(), commit)).hexdigest() if stream else ""
             attributes = tuple(sorted((key, value) for key, value in item.pax_headers.items() if key not in DATES))
             entries[item.name] = Entry(
                 item.type, item.mode, (item.uid, item.gid), (item.devmajor, item.devminor), item.linkname, attributes, content
@@ -54,14 +66,6 @@ def read_settings(archive: tarfile.TarFile, commit: str) -> tuple[dict[str, Any]
     return settings, list(zip(image["rootfs"]["diff_ids"], manifest["Layers"], strict=True))
 
 
-def read_entries(archive: tarfile.TarFile, name: str, commit: str) -> dict[str, Entry]:
-    entries = read_layer(archive, name)
-    own = entries.get(REVISION_FILE)
-    if own and own.content == hashlib.sha256(f"{commit}\n".encode()).hexdigest():
-        entries[REVISION_FILE] = own._replace(content="its own")
-    return entries
-
-
 def differences(tested: tuple[Path, str], published: tuple[Path, str]) -> list[str]:
     """Name all that differs between two saved images but dates, runs, and the commit each of them was built from."""
     (first_path, first_commit), (second_path, second_commit) = tested, published
@@ -69,11 +73,10 @@ def differences(tested: tuple[Path, str], published: tuple[Path, str]) -> list[s
         settings, layers = read_settings(first, first_commit)
         other, others = read_settings(second, second_commit)
         found = {f"setting {name}" for name in settings.keys() | other.keys() if settings.get(name) != other.get(name)}
-        for number, (one, two) in enumerate(zip_longest(layers, others)):
-            if one is None or two is None:
-                found.add(f"layer {number}")
-            elif one[0] != two[0]:
-                before, after = read_entries(first, one[1], first_commit), read_entries(second, two[1], second_commit)
+        for one, two in zip_longest(layers, others, fillvalue=("", "")):
+            if one[0] != two[0]:
+                before = read_layer(first, one[1], first_commit) if one[1] else {}
+                after = read_layer(second, two[1], second_commit) if two[1] else {}
                 found |= {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
     return sorted(found)
 

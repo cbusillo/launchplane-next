@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import tarfile
+from contextlib import suppress
 from pathlib import Path
 from threading import Event
 from typing import Any, Final
@@ -12,7 +13,17 @@ from githubkit import GitHub
 from deploy.odoo.production.bed_pass import BedPass, bed_modules, check_pass, is_merge_of, unique_fields
 from launchplane.git_host import GitHostError, ProductionBuild, main_build, verified_manifest
 from tests.image_files import image_differences
-from tests.release_evidence import CI_WORKFLOW, DNS_MODULE, HOSTED_WORKFLOW, OWNER, PUBLISHER, REPO, GitHubHalf
+from tests.release_evidence import (
+    CI_WORKFLOW,
+    DNS_MODULE,
+    HOSTED_WORKFLOW,
+    OWNER,
+    PUBLISHER,
+    REPO,
+    GitHubHalf,
+    Unfinished,
+    check_progress,
+)
 
 # The launcher runs the full suite on the merge itself when it reads this status.
 DOES_NOT_COUNT: Final = 3
@@ -59,10 +70,12 @@ def carry_over(merge: str, early: BedPass, collection: dict[str, list[str]], rea
     if not is_merge_of(Path.cwd(), merge, tested):
         raise DoesNotCount(f"{merge} is not the merge of {tested} alone, or it holds other files.")
     github = GitHubHalf(merge, collection, {}, reader)
-    # Main runs the hosted groups again on the same files. Their results are in the early pass already.
+    # The early pass holds the hosted results, so main's own needn't finish. A failure there still stops the release.
     del github.jobs[HOSTED_WORKFLOW]
 
     def read(client: GitHub[Any]) -> tuple[dict[str, str | None], ProductionBuild, str]:
+        with suppress(Unfinished):
+            check_progress(client, merge, HOSTED_WORKFLOW, {}, collection)
         return github.reports(client), main_build(client, PUBLISHER, merge), head_image(client, tested)
 
     dns, build, image = github.keep_asking(read, Event())

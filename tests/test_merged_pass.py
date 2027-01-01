@@ -10,7 +10,7 @@ import pytest
 from deploy.odoo.production.bed_pass import BedPass
 from tests import merged_pass
 from tests.merged_pass import DoesNotCount, carry_over
-from tests.release_evidence import CI_WORKFLOW, PUBLISHER
+from tests.release_evidence import CI_WORKFLOW, HOSTED_WORKFLOW, PUBLISHER
 from tests.test_release_evidence import DNS, HOSTED, SERVER, Actions
 from tests.test_release_evidence import SHA as MERGE
 from tests.test_release_evidence import actions as actions
@@ -66,6 +66,22 @@ def test_a_merged_heads_pass_needs_only_mains_dns_cases_and_its_image(merged: di
     assert build.image == f"{PUBLISHER.image}@sha256:{'5' * 64}"
     tested, published = merged["image_differences"].call_args.args
     assert (tested, published) == ((f"{PUBLISHER.image}@sha256:{'4' * 64}", TESTED), (build.image, MERGE))
+
+
+@pytest.mark.usefixtures("merged")
+@pytest.mark.parametrize("conclusion", [None, "failure"])
+def test_a_hosted_case_that_failed_on_main_stops_the_release_but_a_running_one_does_not(
+    actions: Actions, conclusion: str | None
+) -> None:
+    actions.runs[HOSTED_WORKFLOW].update(status="in_progress", conclusion=None)
+    actions.jobs[1][0]["conclusion"] = conclusion
+    if conclusion:
+        with pytest.raises(ValueError, match="ended with failure") as refused:
+            carry_over(MERGE, early(), COLLECTION, Path("reader"))
+        assert not isinstance(refused.value, DoesNotCount)
+    else:
+        receipt, _ = carry_over(MERGE, early(), COLLECTION, Path("reader"))
+        assert receipt["passed"] == sorted(COLLECTION)
 
 
 @pytest.mark.usefixtures("merged")

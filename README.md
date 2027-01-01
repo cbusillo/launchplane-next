@@ -94,7 +94,7 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 ## Release production Launchplane
 
-A build that passed the full suite is Launchplane's only ordinary self-release. The Studio runs the suite and publishes the pass. Then [release the control site through its own gate](#release-the-control-site-through-its-own-gate).
+A build that passed the full suite is Launchplane's only ordinary self-release. A pass of the pull request's head counts for its merge when the files are exactly the same ([Chris's decision](https://github.com/cbusillo/launchplane-next/issues/1142#issuecomment-8288010416), and [how it is checked](#run-the-suite-before-the-merge)). The Studio runs the suite and publishes the pass. Then [release the control site through its own gate](#release-the-control-site-through-its-own-gate).
 
 The Launchplane seat installs the Studio launcher from the clean landed checkout under its existing lock. The launcher starts the Studio cases at once, while GitHub is still checking, building and testing the same commit. It looks at GitHub every minute. A failed GitHub job stops the running groups, returns their pairs and names the failed case. A failed Studio case ends the request without waiting for GitHub, whose own jobs run on so that a repeat request can use them. Each Studio run takes one booking on the Studio before allocation and holds it through the last verified retirement. The runner builds a clean image template once from the tested commit. The runner balances the remaining ordinary cases by module into five batches using the available case timings. Cases marked `independent` can go to different batches. Untimed cases still join the run. Each scenario marked `isolated_bed` keeps its own group. Eight workers take the longest remaining batch or isolated group and give each a fresh pair. The template carries images and packages. Each pair sets up its own database, credentials and fixtures. Before setup, the runner waits up to 30 seconds for both guests to answer SSH from the runner and prove their allocation. A test group that fails before its first test starts gets one fresh pair after verified retirement. A final group failure stops new groups while active groups finish.
 
@@ -123,11 +123,11 @@ To save the wait after a merge, name the head of a pull request's branch instead
 
 The launcher starts the full hosted trial on that branch, runs the Studio cases and keeps the result on the Studio. It publishes nothing. After the merge, request the merge commit as above. The pass counts without another run when all of this holds:
 
-- The commit merges exactly that head, its files are the same, and nothing else landed on main in between. The live server checks this again itself.
-- CI on main passed, with the DNS cases, and published the image.
-- The published image holds the same files and settings as the image CI published from the head. Only dates, the run and attempt labels, and the commit each image names as its own may differ.
+- The commit merges exactly that head, its files are the same, and nothing landed on main in between that the head didn't hold. The live server checks this again itself.
+- CI on main passed, with the DNS cases, and published the image. The hosted groups run on main again. The launcher doesn't wait for them, but one that has failed by then stops the release.
+- The published image holds the same files and settings as the image CI published from the head. Only dates, the run and attempt labels, and the commit each image names as its own may differ. The files that name it are compared with the commit taken out.
 
-Otherwise the launcher says why and runs the full suite on the merge commit. A failed case on main stops the release, as always. A pass is never carried further than that one merge. The serving version decides what it accepts, so while an older one serves, or production doesn't answer, the merge commit gets its own suite.
+Otherwise the launcher says why and runs the full suite on the merge commit. A pass is never carried further than that one merge. The serving version decides what it accepts, so while an older one serves, or production doesn't answer, the merge commit gets its own suite.
 
 #### What the launcher checks
 
