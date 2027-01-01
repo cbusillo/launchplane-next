@@ -457,6 +457,36 @@ class TestPreviewIdle(TransactionCase):
         rebuild.assert_called_once()
         proxy.await_route.assert_called_once_with(address, None)
 
+    def test_the_comment_says_a_version_failed_and_how_to_ask_again_until_another_one_starts(self) -> None:
+        source = Publisher("fixture/idle", ".github/workflows/build.yml", "example.com/idle")
+        product = str(self.product.name)
+        place = {"product": product, "product_id": self.product.id, "lane": self.lane, "work": Work.MOVE}
+        requests = records(self.env, MoveRequest)
+        served = requests.create(place | {"run": "1", "build": f"{source.image}@sha256:{'a' * 64}", "stands": Stands.DONE})
+        part = RunningInstance(
+            product=product,
+            lane=self.lane,
+            build=str(served.build),
+            container="fixture-web",
+            state=InstanceState.RUNNING,
+            networks=(),
+            generation=str(served.generation),
+        )
+        route = LaneRoute(LoadedRoute(part.container, RouteStatus.ENABLED), None)
+        reading = LaneReading(product, self.lane, route, (part,))
+
+        def comment() -> str:
+            return preview_idle.preview_comment(self.env, self.product.ids[0], source, "https://launchplane.example", reading).body()
+
+        said = "won't be tried again by itself"
+        self.assertNotIn(said, comment())
+        newer = {"run": "2", "build": f"{source.image}@sha256:{'b' * 64}"}
+        requests.create(place | newer | {"stands": Stands.FAILED})
+        self.assertIn(said, comment())
+        self.assertIn(f'`{{"run": 2}}` to `POST /lanes/{product}/{self.lane}/move`', comment())
+        requests.create(place | newer | {"stands": Stands.WORKING})
+        self.assertNotIn(said, comment())
+
     def test_a_pause_preserves_the_observed_build_and_only_defers_a_new_publication(self) -> None:
         source = Publisher("fixture/idle", ".github/workflows/build.yml", "example.com/idle")
         build = f"{source.image}@sha256:{'a' * 64}"

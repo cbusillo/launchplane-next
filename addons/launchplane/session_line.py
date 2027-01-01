@@ -1,6 +1,6 @@
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Self, cast
@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from launchplane.instance import is_test_copy
 from launchplane.secret_scan import SecretScanUnavailable, transcript_matches
 
+from .assistant_waits import AssistantWait
 from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
@@ -31,6 +32,7 @@ LONGEST_REPLY = 16_000
 NOTHING = Markup("")
 # More stands under the Director's name than he wrote, such as Launchplane's wording of a press. Only these are his words.
 TYPED = Markup('<span class="lp_typed" style="white-space: pre-wrap">%s</span>')
+FINISHED = '<div class="lp_formatted'
 WRITTEN = Markup('<div class="lp_written">%s</div>')
 LEFT_OUT = "[Not copied: this looked like it had a secret in it.]"
 UNCHECKED = "[Not copied: this couldn't be checked for secrets. It is in the terminal.]"
@@ -94,6 +96,10 @@ def needs_a_persons_label(hello: Event) -> bool:
     return was_started_by_an_agent(hello) and not is_test_copy()
 
 
+def _quoted_start(text: str) -> str:
+    return f"“{text if len(text) <= QUOTED else f'{text[:QUOTED]}…'}”"
+
+
 def without_secrets(text: str) -> str:
     try:
         return LEFT_OUT if transcript_matches(text, "") else text
@@ -145,16 +151,19 @@ class SessionLine(models.Model):
         cursor: Any = self.env.cr
         cursor.execute("SELECT id FROM launchplane_session_line WHERE id = %s FOR UPDATE", (self.ids[0],))
 
-    def _is_held_by_another(self, session: str) -> bool:
+    def _session_here(self) -> str | bool:
         heard = self.heard_at
-        lately = isinstance(heard, datetime) and heard > now() - AWAY_AFTER
-        return bool(self.session) and self.session != session and lately
+        return isinstance(heard, datetime) and heard > now() - AWAY_AFTER and self.session
+
+    def _is_held_by_another(self, session: str) -> bool:
+        return bool(here := self._session_here()) and here != session
 
     def _begin(self, hello: Event, connection: str) -> bool:
         self._wait_for_a_turn()
         if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
+        self._keep_back_what_was_meant_for_another(hello.session_id)
         self.write(
             {
                 "session": hello.session_id,
@@ -168,6 +177,16 @@ class SessionLine(models.Model):
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
+
+    # What he wrote while nobody was there belongs to the first session that comes.
+    def _keep_back_what_was_meant_for_another(self, session: str) -> None:
+        waiting = records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id")
+        waiting.filtered(lambda message: not message.session).session = session
+        for message in waiting.filtered(lambda message: message.session != session):
+            self._show(
+                f"{_quoted_start(str(message.text))} may not have reached the session it was for. Send it again if it still counts."
+            )
+            message.unlink()
 
     # What an earlier connection of the same session still sends is taken too. Only the connection that holds the line now
     # can confirm a message, keep the line or end it. Says whether the client may forget the event.
@@ -201,7 +220,7 @@ class SessionLine(models.Model):
         if event.type == "user_message":
             self._copy_what_was_typed(event)
         elif event.type == "turn_complete" and event.assistant_message:
-            self._show_body(formatted(without_secrets(event.assistant_message)))
+            self._show_finished(event.assistant_message)
         elif event.type != "turn_complete" and event.message:
             self._show(without_secrets(event.message))
         if event.type == "notice":
@@ -209,28 +228,31 @@ class SessionLine(models.Model):
         elif event.type == "turn_complete":
             self._note_what_it_asks(event.assistant_message or "")
 
+    def _show_a_prompt(self, event: Event, text: str) -> None:
+        # noinspection PyProtectedMember
+        body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
+        self._show(text, before=body, is_new=False)
+
+    def _show_finished(self, answer: str) -> None:
+        self._show_body(formatted(without_secrets(answer)))
+
     # The client reports a message from another session as typed too.
     def _copy_what_was_typed(self, event: Event) -> None:
         text = event.message or ""
         if not text.strip() or text.lstrip().startswith(FROM_ANOTHER_SESSION):
             return
-        # A client that says who wrote a line can also say that nobody typed it. Then it answers nothing.
-        is_a_persons = event.typed_by in (None, "human")
-        told = self._settle_what_was_typed(text) if is_a_persons else NOTHING
         if self._is_the_directors_own(event):
+            told = self._settle_what_was_typed(text)
             # noinspection PyProtectedMember
             self["chat_id"]._post_what_was_typed(self, without_secrets(text))
             if told:
                 self._show_body(told, is_new=False)
-        else:
-            # noinspection PyProtectedMember
-            body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
-            self._show(without_secrets(text), before=body, after=told, is_new=False)
-        if is_a_persons:
             self["just_asked_id"] = False
+        else:
+            self._show_a_prompt(event, without_secrets(text))
 
     # Notices, scheduled prompts and messages from other sessions start a turn like a typed line does. Only what the harness
-    # recorded as a person's gets his name. Everything else, a kind nobody knows yet included, stays the seat's.
+    # recorded as a person's gets his name and can answer. Everything else, a kind nobody knows yet included, stays the seat's.
     def _is_the_directors_own(self, event: Event) -> bool:
         return event.typed_by == "human" and not self["is_an_agents_trial"]
 
@@ -260,8 +282,6 @@ class SessionLine(models.Model):
         return [choice.label for choice in choices_of(question["choices"])]
 
     def _settle_what_was_typed(self, text: str) -> Markup:
-        if self["is_an_agents_trial"]:
-            return NOTHING
         source = {"harness": "claude_code", "session": str(self.session), "entry": uuid4().hex}
         return self._settle_answers(self._answers_typed_in(text), source | {"text": text}, "terminal")
 
@@ -327,7 +347,7 @@ class SessionLine(models.Model):
         return self.env["mail.message"]
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
-        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id), ("message_type", "=", "comment")]
+        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id)]
         return [*chat, ("author_id", "=", author["partner_id"].id)]
 
     def _keep_line_as_a_turn(self, line: models.BaseModel) -> Turn:
@@ -343,9 +363,11 @@ class SessionLine(models.Model):
         # Notices and receipts stand under the seat's name too. Only a finished answer is what it said.
         before: Any = [
             *self._in_the_chat(self["seat_id"]),
+            # In the terminal he saw everything, in the chat only what isn't folded away.
+            *([] if was_typed else [("message_type", "=", "comment")]),
             ("id", "<", line.ids[0]),
             ("date", ">", self["create_date"]),
-            ("body", "=like", '<div class="lp_formatted"%'),
+            ("body", "=like", f"{FINISHED}%"),
         ]
         answered = self.env["mail.message"].sudo().search(before, order="id desc", limit=1)
         said = {
@@ -398,9 +420,9 @@ class SessionLine(models.Model):
     def _show(self, text: str, *, before: Markup = NOTHING, after: Markup = NOTHING, is_new: bool = True) -> None:
         self._show_body(before + Markup('<span style="white-space: pre-wrap">%s</span>') % text + after, is_new=is_new)
 
-    def _show_body(self, body: Markup, *, is_new: bool = True) -> None:
+    def _show_body(self, body: Markup, *, is_new: bool = True, kind: str = "comment") -> None:
         # noinspection PyProtectedMember
-        self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new)
+        self["chat_id"]._post_from_session(self["seat_id"], body, is_new=is_new, kind=kind)
 
     # What was lost may be the Director's, so their next plain choice may answer something else.
     def _say_it_was_not_copied(self, event: Event) -> bool:
@@ -411,21 +433,25 @@ class SessionLine(models.Model):
             self._show(UNCHECKED)
         return True
 
-    def _next_message(self, connection: str) -> dict[str, object] | None:
+    def _next_message(self, connection: str, told: Collection[str] = ()) -> dict[str, object] | None:
         if self.connection != connection or not self.session or not self.takes_messages:
             return None
-        waiting = self._first_waiting()
-        if not waiting:
+        if waiting := self._first_waiting():
+            command, text = f"{COMMAND}{waiting.id}", waiting.text
+        elif person := records(self.env, AssistantWait).with_user(self["seat_id"])._first_untold(told):  # pyright: ignore[reportPrivateUsage]
+            command, text = person
+        else:
             return None
-        return {
+        message: dict[str, object] = {
             "type": "command",
             "kind": "reply",
-            "command_id": f"{COMMAND}{waiting.id}",
+            "command_id": command,
             "session_id": self.session,
             "session_epoch": self.epoch,
-            "text": waiting.text,
+            "text": text,
             "issued_by": "Launchplane",
         }
+        return message
 
     def _first_waiting(self) -> SessionMessage:
         return records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id", limit=1)
@@ -443,10 +469,10 @@ class SessionLine(models.Model):
         waiting.unlink()
 
     def _say_it_did_not_arrive(self, text: str, event: Event) -> None:
-        start = text if len(text) <= QUOTED else f"{text[:QUOTED]}…"
-        note = f"“{start}” didn't reach the session: {event.reason}"
+        start = _quoted_start(text)
+        note = f"{start} didn't reach the session: {event.reason}"
         if event.delivery_unconfirmed:
-            note = f"“{start}” may not have reached the session. Look there before you send it again."
+            note = f"{start} may not have reached the session. Look there before you send it again."
         self._show(note)
 
     def _tell(self) -> None:
@@ -462,6 +488,7 @@ class SessionMessage(models.Model):
     line_id = fields.Many2one("launchplane.session.line", required=True, ondelete="cascade", index=True)
     message_id = fields.Many2one("mail.message", required=True, ondelete="cascade")
     text = fields.Text(required=True)
+    session = fields.Char(help="The session that had the chat when it was written.")
 
     @api.private
     def show_as_reached(self) -> None:
@@ -506,7 +533,9 @@ class SessionChat(models.Model):
         line._wait_for_a_turn()  # pyright: ignore[reportPrivateUsage]
         message = cast(models.BaseModel, parent.message_post(**post))
         line["just_asked_id"] = False
-        records(self.env, SessionMessage).sudo().create([{"line_id": line.id, "message_id": message.id, "text": text}])
+        records(self.env, SessionMessage).sudo().create(
+            [{"line_id": line.id, "message_id": message.id, "text": text, "session": line._session_here()}]  # pyright: ignore[reportPrivateUsage]
+        )
         # noinspection PyProtectedMember
         line._tell()  # pyright: ignore[reportPrivateUsage]
         return message
@@ -531,15 +560,13 @@ class SessionChat(models.Model):
             parent._notify_thread_by_web_push(message, recipients_data, **kwargs)
 
     # Odoo marks a chat as read for whoever posts, so neither of the two posts these lines.
-    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool) -> None:
+    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool, kind: str = "comment") -> None:
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
         # noinspection PyProtectedMember
         director = [("channel_id", "=", self.id), ("partner_id", "=", self._line()._director()["partner_id"].id)]  # pyright: ignore[reportPrivateUsage]
         reader: Any = self.env["discuss.channel.member"].sudo().search(cast(Any, director))
         has_read_all = reader["seen_message_id"].id == self.sudo()["message_ids"][:1].id
-        message = parent.message_post(
-            body=body, author_id=seat["partner_id"].id, message_type="comment", subtype_xmlid="mail.mt_comment"
-        )
+        message = parent.message_post(body=body, author_id=seat["partner_id"].id, message_type=kind, subtype_xmlid="mail.mt_comment")
         if has_read_all and not is_new:
             reader._mark_as_read(message.id)
 
