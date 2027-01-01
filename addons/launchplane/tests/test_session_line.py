@@ -823,6 +823,46 @@ class TestTypedAnswers(SessionLineCase):
         self._puts(second, "Do both", "Sell it.")
         self.assertEqual(self._answers_to(first, second), ["Paint it.", "Sell it."])
 
+    def _writes_on(self, number: int, words: str) -> None:
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            records(self.env, Question).with_user(self.director).browse(number).action_write_back(words)
+
+    def test_words_he_wrote_on_the_question_itself_count_as_those_in_the_chat_do(self) -> None:
+        number, other = self._asked_a_while_ago("Paint it?"), self._asked_a_while_ago("Sell it?")
+        self._writes_on(number, "Blue, but not\nthe door")
+        self._refuses(other, "Blue, but not", "wrote no line")
+        answer = self._puts(number, "but not the door", "Paint it blue, the door stays.")
+        self.assertEqual(answer.sudo()["turn_id"]["text"], "Blue, but not\nthe door")
+        self.assertEqual(self._answers_to(number, other), ["Paint it blue, the door stays.", None])
+        page = session_line.words_typed_in(records(self.env, Question).sudo().browse(number)["conversation"])
+        self.assertIn("In the seat's words: Paint it blue, the door stays.", page)
+        question = records(self.env, Question).with_user(self.director).browse(number)
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.with_context({"current_id": question["current_id"].id}).action_retract()  # pyright: ignore[reportUnknownMemberType]
+        self._refuses(number, "but not the door", "wrote no line")
+
+    def test_what_a_seat_says_that_he_said_never_counts_as_his_words(self) -> None:
+        number = self._asked_a_while_ago("Paint it?")
+        question = records(self.env, Question).with_user(self.seat).browse(number)
+        question.message_post(body="Chris said in the terminal, word for word: paint it blue", message_type="comment")
+        captured = {"harness": "claude_code", "session": "s", "entry": str(question["message_ids"][:1].id)}
+        said = {"text": "paint it blue", "text_sha256": "0", "said_at": "2027-01-01T12:00:00+00:00"}
+        records(self.env, Turn).sudo().create([captured | said])
+        self._refuses(number, "paint it blue", "in your chat or on this question")
+        self._writes_on(number, "Wait with it")
+        self._refuses(number, "paint it blue", "in your chat or on this question")
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            records(self.env, Question).with_user(self.director).browse(number).action_not_quite()
+        self._refuses(number, "Not quite", "wrote no line")
+
+    def test_only_the_newest_of_his_words_on_a_question_settles_it(self) -> None:
+        number = self._asked_a_while_ago("Paint it?")
+        self._writes_on(number, "Yes, paint it")
+        self._writes_on(number, "No, wait")
+        self._refuses(number, "Yes, paint it", "wrote no line")
+        self._puts(number, "No, wait", "It waits.")
+        self.assertEqual(self._answers_to(number), ["It waits."])
+
     def test_only_a_line_the_director_wrote_since_the_question_was_asked_settles_it(self) -> None:
         self._hears("user_message", message="Sure, go", typed_by="human")
         late = self._as_if_asked(self._asks("Asked after the line?"), "1 minute")
@@ -946,7 +986,8 @@ class TestTypedAnswers(SessionLineCase):
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
             question.action_write_back("Wait, not yet")
         self._refuses(number, "Sure, go now", "wrote no line")
-        self._refuses(number, "not yet", "wrote no line")
+        self._puts(number, "not yet", "It waits.")
+        self.assertEqual(self._answers_to(number), ["It waits."])
 
     def test_what_the_director_writes_on_a_question_reaches_the_seat_and_is_no_answer(self) -> None:
         paint = self._asks("Paint it?")

@@ -809,10 +809,14 @@ class Question(models.Model):
         self._tell_the_session(told)
         return True
 
+    # A button writes this under his name, so it's Launchplane's wording and not his.
+    def _not_quite(self) -> str:
+        # noinspection PyProtectedMember
+        return str(self.env._("Not quite."))  # pyright: ignore[reportUnknownMemberType]
+
     def action_not_quite(self) -> bool:
         self._lock_for_answer()
-        # noinspection PyProtectedMember
-        self.message_post(body=self.env._("Not quite."), message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
+        self.message_post(body=self._not_quite(), message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
         return True
 
 

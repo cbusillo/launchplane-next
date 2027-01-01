@@ -88,6 +88,11 @@ class Event(BaseModel):
         return RECEIPTS in self.client_features and self.event_stream is not None
 
 
+def _has_whole(text: str, words: str) -> bool:
+    said = " ".join(words.split())
+    return bool(said) and bool(re.search(rf"(?<!\w){re.escape(said)}(?!\w)", " ".join(text.split())))
+
+
 def words_typed_in(body: object) -> str:
     if not isinstance(body, Markup):
         return body if isinstance(body, str) else ""
@@ -357,8 +362,6 @@ class SessionLine(models.Model):
 
     # A retracted answer, or anything he wrote on the question since, makes an earlier line too old to settle it.
     def _line_with(self, words: str, question: Question) -> models.BaseModel:
-        said = " ".join(words.split())
-        whole = re.compile(rf"(?<!\w){re.escape(said)}(?!\w)")
         # noinspection PyProtectedMember
         since = question._turns(question.ids)[question.ids[0]].floor  # pyright: ignore[reportPrivateUsage]
         his = [
@@ -369,11 +372,21 @@ class SessionLine(models.Model):
             ("body", "=like", '<span class="lp_typed"%'),
             ("body", "=like", '<div class="lp_written"%'),
         ]
-        for line in self.env["mail.message"].sudo().search(cast(Any, his), order="id desc") if said else ():
+        for line in self.env["mail.message"].sudo().search(cast(Any, his), order="id desc"):
             text = words_typed_in(line["body"]).strip()
-            if text not in (LEFT_OUT, UNCHECKED) and whole.search(" ".join(text.split())):
+            if text not in (LEFT_OUT, UNCHECKED) and _has_whole(text, words):
                 return line
         return self.env["mail.message"]
+
+    # What he wrote on the question, signed in, is kept as a turn of his. What a seat says that he said never is.
+    def _turn_on(self, question: Question, words: str) -> Turn:
+        # noinspection PyProtectedMember
+        newest = question._turns(question.ids)[question.ids[0]].floor  # pyright: ignore[reportPrivateUsage]
+        source = [("harness", "=", "launchplane"), ("question_id", "=", question.ids[0]), ("entry", "=", str(newest))]
+        turn = records(self.env, Turn).sudo().search([*source, ("author_id", "=", self._director().ids[0])])
+        # noinspection PyProtectedMember
+        is_his = bool(turn) and turn.text != question._not_quite()  # pyright: ignore[reportPrivateUsage]
+        return turn if is_his and _has_whole(str(turn.text), words) else turn.browse()
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
         chat = [("model", "=", "discuss.channel"), ("res_id", "in", self["chat_id"].ids)]
@@ -414,14 +427,14 @@ class SessionLine(models.Model):
         if why := self._why_closed(question.sudo()):
             # noinspection PyProtectedMember
             raise UserError(self.env._("Nothing counted: %s", why))  # pyright: ignore[reportUnknownMemberType]
-        if not (line := self._line_with(words, question.sudo())):
+        line = self._line_with(words, question.sudo())
+        if not (turn := self._keep_line_as_a_turn(line) if line else self._turn_on(question.sudo(), words)):
             # noinspection PyProtectedMember
             refusal = self.env._(  # pyright: ignore[reportUnknownMemberType]
-                "Nothing counted: the Director wrote no line with these words in your chat since the question last changed. "
-                "Copy the words exactly."
+                "Nothing counted: the Director wrote no line with these words in your chat or on this question "
+                "since it last changed. Copy the words exactly."
             )
             raise UserError(refusal)
-        turn = self._keep_line_as_a_turn(line)
         # noinspection PyProtectedMember
         decision = records(question.env, Decision)._decide(  # pyright: ignore[reportPrivateUsage]
             question, reading, replaces=replaces, typed=turn, in_the_seats_words=True
