@@ -21,10 +21,12 @@ async function openQuestions(questions) {
     });
     onRpc("launchplane.question", "read", () => [{ message_ids: [] }]);
     onRpc("launchplane.question", "formatted_read_group", () => []);
-    onRpc("discuss.channel", "seat_updates", () => ({ works: false, updates: [] }));
+    onRpc("discuss.channel", "seat_updates", () => ({ works: false, news: [], unseen: 0, quiet: 0, more: false }));
     await start();
     getService("mail.store")["discuss.channel"].insert(channelId).session_seat = 5;
     await openDiscuss(channelId);
+    await contains(".o-mail-Composer-input");
+    await click("button[name='launchplane-questions']");
 }
 
 const asked = () => [...document.querySelectorAll(".lp_chat_question h3")].map((title) => title.textContent);
@@ -35,7 +37,7 @@ test("All shows every question newest first, with its answer or that it was with
     await contains(".lp_chat_question", { count: 2 });
     expect(asked()).toEqual(["Q1Question 1", "Q4Question 4"]);
     await contains("button:contains(Open 2)");
-    await click("button:text(All)");
+    await click(".btn-group[aria-label='Which questions'] button:text(All)");
     await contains(".lp_chat_question", { count: 4 });
     expect(asked()).toEqual(["Q4Question 4", "Q3Question 3", "Q2Question 2", "Q1Question 1"]);
     await contains(".lp_chat_question:contains(Paint it blue.) button:contains(Retract answer)");
