@@ -51,7 +51,7 @@ def ends_by_itself() -> None:
     assert left in ([], allowed), f"{left}\n{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
 
 
-# An update that is cut off must follow one that failed on the same server, so both groups start with this case.
+# The cases after this failed update belong on its server, so a new group of them starts with it too.
 @pytest.mark.parametrize(
     "group",
     [pytest.param(group, marks=pytest.mark.isolated_bed(shared_as=group)) for group in ("self_release", "own_proxy")],
@@ -140,7 +140,7 @@ def proxies() -> dict[str, bool]:
     return {line.split()[0].removeprefix("/"): "--log.level=INFO" in line for line in said.splitlines()}
 
 
-# Each proxy with whether it is the aged one.
+# These belong on the server of the failed update above. Each proxy with whether it is the aged one.
 @pytest.mark.isolated_bed(shared_as="own_proxy")
 @pytest.mark.parametrize(
     ("name", "drill", "left"),
