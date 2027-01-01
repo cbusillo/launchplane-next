@@ -177,7 +177,10 @@ class TestSeatReads(AssistantCase):
                 self.assertEqual(closed["next"], "An agent")
                 self.assertEqual(len({unasked["why"], merged["why"], closed["why"]}), 3)
         self.github.return_value = Standing.MERGED
-        self.assertEqual(self._change(PreviewReading("image@sha256:1"))["preview"], "Running", "It runs until it is removed.")
+        self.assertEqual(self._change(PreviewReading(None))["preview"], UNKNOWN, "Its server didn't answer.")
+        removal = self._request(work=Work.RETIRE, stands=Stands.WORKING, saved_error="Help.", waiting_for="Control administrator")
+        self.assertEqual(self._change(PreviewReading(""))["next"], "An agent", "Its removal still waits for someone.")
+        removal.stands = Stands.DONE
         self.github.return_value = Standing.MISSING
         self.reading.return_value = PreviewReading("")
         self.assertEqual(self._get("/bikes/changes/12")[0], HTTPStatus.NOT_FOUND)

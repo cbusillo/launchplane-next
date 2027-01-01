@@ -234,7 +234,9 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     asked = describe_request(last) if last else None
     found: dict[str, JsonValue] = {"request": asked}
     reading = read_preview(product.env, product, number)
-    standing = None if reading.build or reading.paused else read_standing(product, number)
+    # A request that isn't over already says what happens next.
+    under_way = last.stands in (Stands.WAITING, Stands.WORKING)
+    standing = None if reading.build or reading.paused or under_way else read_standing(product, number)
     if standing and (over := OVER.get(standing)):
         return explain(UNKNOWN if reading.build is None and reading.has_server else NOT_SEEN, *over) | found
     if standing == Standing.MISSING:
@@ -243,13 +245,13 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
         return explain(NOT_SEEN, NEEDS_SERVER, "Director", "The Director chooses a server on the product's page.") | found
     if reading.build is None:
         return explain(UNKNOWN, "Its server didn't answer.", "Launchplane", "Ask again in a minute.") | found
-    if reading.paused and last.stands not in (Stands.WAITING, Stands.WORKING):
+    if reading.paused and not under_way:
         return explain("Asleep", "Nobody used it for a while.", "Anyone", "Open it. That wakes it.") | found
     solve = (
         "Check that the pull request is open, comes from this repository, and that its build passed. A preview starts after that."
     )
-    unsaid = "" if standing else " GitHub didn't say whether the pull request is open."
-    never = f"Launchplane has not been asked for one yet.{unsaid}", UNKNOWN, solve
+    unsure = "" if standing else " It can't tell whether the pull request is open."
+    never = f"Launchplane has not been asked for one yet.{unsure}", UNKNOWN, solve
     told = explain_last_request(last, asked) if asked else never
     if not reading.build:
         return explain(NOT_SEEN, *told) | found
