@@ -149,10 +149,12 @@ class SessionLine(models.Model):
         cursor: Any = self.env.cr
         cursor.execute("SELECT id FROM launchplane_session_line WHERE id = %s FOR UPDATE", (self.ids[0],))
 
-    def _is_held_by_another(self, session: str) -> bool:
+    def _session_here(self) -> str | bool:
         heard = self.heard_at
-        lately = isinstance(heard, datetime) and heard > now() - AWAY_AFTER
-        return bool(self.session) and self.session != session and lately
+        return isinstance(heard, datetime) and heard > now() - AWAY_AFTER and self.session
+
+    def _is_held_by_another(self, session: str) -> bool:
+        return bool(here := self._session_here()) and here != session
 
     def _begin(self, hello: Event, connection: str) -> bool:
         self._wait_for_a_turn()
@@ -174,10 +176,11 @@ class SessionLine(models.Model):
         )
         return True
 
-    # What he wrote while nobody was there goes to whoever comes next.
+    # What he wrote while nobody was there belongs to the first session that comes.
     def _keep_back_what_was_meant_for_another(self, session: str) -> None:
-        meant = [("line_id", "=", self.id), ("session", "!=", False), ("session", "!=", session)]
-        for message in records(self.env, SessionMessage).sudo().search(cast(Any, meant), order="id"):
+        waiting = records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id")
+        waiting.filtered(lambda message: not message.session).session = session
+        for message in waiting.filtered(lambda message: message.session != session):
             self._show(
                 f"{_quoted_start(str(message.text))} may not have reached the session it was for. Send it again if it still counts."
             )
@@ -517,7 +520,7 @@ class SessionChat(models.Model):
         message = cast(models.BaseModel, parent.message_post(**post))
         line["just_asked_id"] = False
         records(self.env, SessionMessage).sudo().create(
-            [{"line_id": line.id, "message_id": message.id, "text": text, "session": line.session}]
+            [{"line_id": line.id, "message_id": message.id, "text": text, "session": line._session_here()}]  # pyright: ignore[reportPrivateUsage]
         )
         # noinspection PyProtectedMember
         line._tell()  # pyright: ignore[reportPrivateUsage]

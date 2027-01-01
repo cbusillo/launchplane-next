@@ -196,6 +196,11 @@ class TestSessionLine(SessionLineCase):
         self._writes("Good morning")
         self.assertTrue(self._begins("second"))
         self.assertEqual(self._next(), "Good morning")
+        self.line.heard_at = session_line.now() - timedelta(minutes=3)
+        self._writes("Is anybody there?")
+        self.assertTrue(self._begins("third"))
+        self.assertEqual(self._next(), "Is anybody there?")
+        self.assertIn("“Good morning” may not have reached", self._shown()[-1][1])
 
     def test_a_session_an_agent_started_gets_in_only_on_a_copy_and_a_missing_label_counts_as_an_agent(self) -> None:
         self._hears("session_end")

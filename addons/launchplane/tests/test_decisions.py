@@ -1114,6 +1114,7 @@ class TestDecisions(TransactionCase):
                 question = self.questions.create(self._question_values())
                 if wrote_first:
                     self._write(question, "Settled in chat, thanks.")
+                    self._write(question, "Understood.", self.agent)
                 question.withdraw("  Settled in chat on Thursday.  ")
                 self.assertEqual(self._waiting_on(question), "withdrawn")
                 self.assertEqual((question["withdrawn"], question["answer"]), ("Settled in chat on Thursday.", False))
