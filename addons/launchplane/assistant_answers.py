@@ -11,7 +11,7 @@ from odoo.tools import html2plaintext
 from odoo.tools.translate import LazyTranslate
 from psycopg2 import OperationalError
 
-from launchplane.assistant import Answered, ChatMessage, answer_chat, read_chat, read_chat_file
+from launchplane.assistant import Answered, ChatMessage, Person, answer_chat, read_chat, read_chat_file, read_person
 from launchplane.record import Refused
 from launchplane.secret_boundary import JsonValue
 
@@ -99,9 +99,15 @@ def describe_message(message: ChatMessage, wait: int) -> dict[str, JsonValue]:
     }
 
 
-def describe_chat(wait: AssistantWait, messages: list[ChatMessage]) -> dict[str, JsonValue]:
+def describe_chat(wait: AssistantWait, messages: list[ChatMessage], person: Person | None) -> dict[str, JsonValue]:
     said: list[JsonValue] = [describe_message(message, wait.ids[0]) for message in messages]
-    return {**describe_wait(wait), "note": A_QUESTION, "read": messages[-1].id, "messages": said}
+    return {
+        **describe_wait(wait),
+        "note": A_QUESTION,
+        "person": person and person.model_dump(),
+        "read": messages[-1].id,
+        "messages": said,
+    }
 
 
 def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
@@ -114,6 +120,7 @@ def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Re
     lane = cast(LaneRegistration, wait.sudo()["lane_id"])
     chat = cast(int, wait["chat"])
     try:
+        odoo = RequestStore.description(lane["product_id"]).odoo
         with open_site(lane) as site:
             if not isinstance(text, str) or type(read) is not int:
                 messages = read_chat(site.host, site.database, chat)
@@ -125,8 +132,8 @@ def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Re
                     return Reply(status=HTTPStatus.OK, body={"content": b64encode(content).decode(), "is_too_large": is_too_large})
                 if not waits:
                     return Reply(status=HTTPStatus.CONFLICT, body={"error": ALREADY_ANSWERED})
-                return Reply(status=HTTPStatus.OK, body=describe_chat(wait, messages))
-            odoo = RequestStore.description(lane["product_id"]).odoo
+                person = read_person(site.host, site.web, odoo.shell, messages[-1].id) if odoo else None
+                return Reply(status=HTTPStatus.OK, body=describe_chat(wait, messages, person))
             if not odoo:
                 raise ValueError("The product no longer describes an Odoo site.")
             result = answer_chat(site.host, site.web, odoo.shell, chat, read, text)
