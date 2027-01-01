@@ -19,14 +19,20 @@ const CHAT_AND_QUESTIONS_WIDTH = 780;
 const ALL_AT_ONCE = 20;
 const REST_AFTER_A_SWITCH = 600;
 const LINK = { fields: {} };
+const NAMED = { fields: { display_name: {} } };
+const EVERY_SEAT = 0;
 const SHOWN = {
     subject: {}, reason: {}, to_do: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
-    older_note: {}, current_id: { fields: { confirmed_at: {} } }, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
+    older_note: {}, current_id: { fields: { confirmed_at: {} } }, reading_id: NAMED, older_id: LINK, replaced_by_id: LINK, create_uid: NAMED,
 };
 
 class SeatQuestions {
     constructor(orm, seat) {
         Object.assign(this, { orm, seat, loads: 0, histories: new Set(), state: proxy({ rows: [] }) });
+    }
+
+    get asked() {
+        return this.seat === EVERY_SEAT ? [] : [["create_uid", "=", this.seat]];
     }
 
     get waiting() {
@@ -36,9 +42,10 @@ class SeatQuestions {
     // An answered question keeps its place until the panel opens again, so no button moves under a finger.
     async load({ fresh = false } = {}) {
         const kept = fresh ? [] : this.state.rows.map((row) => row.id);
-        const domain = [["create_uid", "=", this.seat], "|", ["waiting_on", "=", "you"], ["id", "in", kept]];
+        const domain = [...this.asked, "|", ["waiting_on", "=", "you"], ["id", "in", kept]];
+        const order = this.seat === EVERY_SEAT ? "id desc" : "id";
         const load = ++this.loads;
-        const found = await this.orm.webSearchRead("launchplane.question", domain, { specification: SHOWN, order: "id" });
+        const found = await this.orm.webSearchRead("launchplane.question", domain, { specification: SHOWN, order });
         if (load === this.loads) {
             this.state.rows = found.records;
         }
@@ -50,8 +57,8 @@ class SeatQuestions {
     }
 }
 
-// Every question of a seat, for one open list. A question asked meanwhile would push the buttons down under a finger, so it
-// shows only when All opens again.
+// Every question of a seat, or of all seats, for one open list. A question asked meanwhile would push the buttons down
+// under a finger, so it shows only when All opens again.
 class History {
     constructor(list) {
         Object.assign(this, { list, loads: 0, limit: ALL_AT_ONCE, state: proxy({ rows: null, hasMore: false }) });
@@ -59,7 +66,7 @@ class History {
 
     async load() {
         const load = ++this.loads;
-        const domain = [["create_uid", "=", this.list.seat], ...(this.upTo ? [["id", "<=", this.upTo]] : [])];
+        const domain = [...this.list.asked, ...(this.upTo ? [["id", "<=", this.upTo]] : [])];
         const options = { specification: SHOWN, order: "id desc", limit: this.limit };
         const found = await this.list.orm.webSearchRead("launchplane.question", domain, options);
         if (load === this.loads) {
@@ -110,7 +117,7 @@ registry.category("services").add("launchplane.seat_questions", {
             [...seats.values()].filter(isMeant).forEach((list) => list.load());
             counts.loads && counts.load();
         };
-        bus.subscribe("launchplane.questions", ({ seat }) => load((list) => list.seat === seat || list.histories.size));
+        bus.subscribe("launchplane.questions", ({ seat }) => load((list) => [seat, EVERY_SEAT].includes(list.seat) || list.histories.size));
         bus.addEventListener("BUS:RECONNECT", () => load(() => true));
         return {
             waitingFrom: (seats) => counts.from(seats),
@@ -145,19 +152,57 @@ class QuestionsOfChat extends Component {
 
     setup() {
         this.props = useProps({ channel: t.object(), close: t.function().optional() });
-        this.list = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
+        this.questions = useService("launchplane.seat_questions");
         this.orm = useService("orm");
         this.ui = useService("ui");
         this.notification = useService("notification");
         this.store = useService("mail.store");
         this.markup = markup;
-        this.state = proxy({ history: null, settling: false });
+        this.everySeat = EVERY_SEAT;
+        this.state = proxy({ seat: this.props.channel.session_seat, history: null, settling: false, opened: {} });
         this.list.load({ fresh: true });
-        useOnChange(() => [this.showsAll], () => this.settle(), { initialRun: false });
+        // What shrinks moves the buttons below it, so they rest for a moment then too.
+        useOnChange(() => [this.showsAll, this.list, this.shortOnes], () => this.settle(), { initialRun: false });
         onWillDestroy(() => {
             clearTimeout(this.timer);
             this.list.histories.delete(this.state.history);
         });
+    }
+
+    get list() {
+        return this.questions.of(this.state.seat);
+    }
+
+    get showsEverySeat() {
+        return this.state.seat === EVERY_SEAT;
+    }
+
+    // An answered question is done. One line says so, and a press opens it until the answer changes.
+    isShort(row) {
+        return Boolean(row.answer) && !row.reading_id && this.state.opened[row.id] !== (row.current_id?.id || 0);
+    }
+
+    open(row) {
+        this.state.opened[row.id] = row.current_id?.id || 0;
+    }
+
+    get shortOnes() {
+        return this.rows.filter((row) => this.isShort(row)).length;
+    }
+
+    isAnothers(row) {
+        return row.create_uid.id !== this.props.channel.session_seat;
+    }
+
+    get wordsGoTo() {
+        return _t("Answer with the buttons. Words in this chat go to %s.", this.props.channel.displayName);
+    }
+
+    async showSeats(seat) {
+        const showsAll = Boolean(this.state.history);
+        this.list.histories.delete(this.state.history);
+        Object.assign(this.state, { seat, history: null });
+        await Promise.all([this.list.load({ fresh: true }), showsAll && this.showAll()]);
     }
 
     // Until its rows are here, All still shows the open ones.
@@ -213,6 +258,12 @@ class QuestionsOfChat extends Component {
         const found = await this.orm.call("launchplane.question", "find_in_chat", [[row.id]]);
         if (!found?.message) {
             this.notification.add(_t("The chat has nothing from that time."), { type: "info" });
+            return;
+        }
+        if (found.chat !== this.props.channel.id) {
+            const channel = await this.store["discuss.channel"].getOrFetch(found.chat);
+            channel.thread.highlightMessage = found.message;
+            channel.open({ focus: true });
             return;
         }
         if (this.ui.isSmall || !this.store.discuss.fitsQuestions) {
