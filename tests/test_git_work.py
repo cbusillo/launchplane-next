@@ -8,12 +8,16 @@ from githubkit import GitHub
 from launchplane import git_work
 from launchplane.git_host import GitHostError
 
+CREATED = datetime(2026, 12, 20, tzinfo=UTC)
+
 
 def issue(status: str = "", comments: list[dict[str, Any]] | None = None) -> git_work.OpenIssue:
     return git_work.OpenIssue.model_validate(
         {
             "title": "Open work",
             "number": 1,
+            "createdAt": CREATED,
+            "lastEditedAt": None,
             "author": None,
             "body": status,
             "comments": {"nodes": comments or [], "pageInfo": {"hasPreviousPage": False}},
@@ -24,6 +28,7 @@ def issue(status: str = "", comments: list[dict[str, Any]] | None = None) -> git
 def test_a_finished_claim_goes_back_into_the_unclaimed_work() -> None:
     claim = {
         "fullDatabaseId": "8271344879",
+        "createdAt": CREATED + timedelta(hours=1),
         "body": 'Claimed by worker\n\n<!-- github-plan:claim {"worker":"worker"} -->',
         "author": {"login": "shiny-code-app"},
     }
@@ -35,7 +40,40 @@ def test_a_finished_claim_goes_back_into_the_unclaimed_work() -> None:
         issue("## Current Status\nNext actor: agent:builder", [claim, release]),
         issue(),
     ]
-    assert git_work.waiting_counts(issues) == {"you": 1, "client": 1, "agent": 1, "nobody": 2}
+    assert git_work.waiting_counts(issues) == {"you": 1, "client": 1, "agent": 1, "nobody": 2, "unknown": 0}
+
+
+def test_a_completed_replacement_claim_does_not_reactivate_its_predecessor() -> None:
+    old = {
+        "fullDatabaseId": "40",
+        "body": 'Claimed by old\n\n<!-- github-plan:claim {"worker":"old"} -->',
+        "author": {"login": "shiny-code-app"},
+        "createdAt": CREATED,
+    }
+    replacement = old | {"fullDatabaseId": "41", "createdAt": CREATED + timedelta(hours=1)}
+    release = old | {"fullDatabaseId": "42", "body": "Released claim 41", "createdAt": CREATED + timedelta(hours=2)}
+    assert git_work.open_actor(issue("Next actor: agent:builder", [old, replacement, release])) == "nobody"
+
+
+def test_body_status_supersedes_an_older_comment_and_ignores_quoted_examples() -> None:
+    comment = {
+        "fullDatabaseId": "42",
+        "body": "## Current Status\nNext actor: agent:builder",
+        "author": {"login": "shiny-code-app"},
+        "createdAt": CREATED + timedelta(hours=1),
+    }
+    updated = issue(
+        "Test notes\n\n> Next actor: agent:supervisor\n\n## Current Status\r\nNext actor: person:owner (merge word)", [comment]
+    )
+    updated.edited = CREATED + timedelta(hours=2)
+    assert git_work.open_actor(updated) == "you"
+    assert git_work.open_actor(issue("Next actor: person:someone-else")) == "unknown"
+
+
+def test_an_unread_discussion_does_not_hide_other_issues() -> None:
+    unread = issue()
+    unread.comments.earlier = True
+    assert git_work.waiting_counts([unread, issue()]) == {"you": 0, "client": 0, "agent": 0, "nobody": 1, "unknown": 1}
 
 
 def test_weekly_change_uses_whether_the_issue_was_open_at_the_start() -> None:

@@ -5,18 +5,17 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
 from typing import Any, Self, cast
-from urllib.parse import urlencode
 
 from markupsafe import Markup
 from odoo import api, fields, models
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
-from psycopg2 import OperationalError
+from psycopg2 import Error as DatabaseError
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.control_adopt import ODOO
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.git_work import WorkCounts, read_work
+from launchplane.git_work import WorkCounts, issue_list, pull_request_list, read_work
 from launchplane.instance import is_test_copy
 from launchplane.product import ProductError
 
@@ -96,26 +95,30 @@ def run_work_counts(registry: Registry, stopped: Event) -> None:
     if is_test_copy():
         return
     while not stopped.is_set():
+        delay = REFRESH.total_seconds()
         try:
-            refresh_counts(monitored_repositories(registry), stopped)
-        except (OSError, OperationalError) as error:
+            delay = max(delay, refresh_counts(monitored_repositories(registry), stopped))
+        except (OSError, DatabaseError, ValueError) as error:
             _logger.warning("Could not refresh GitHub work counts (%s).", type(error).__name__)
-        stopped.wait(REFRESH.total_seconds())
+        stopped.wait(delay)
 
 
-def refresh_counts(repositories: set[str], stopped: Event) -> None:
+def refresh_counts(repositories: set[str], stopped: Event) -> float:
     cache = {repo: saved for repo, saved in load_counts().items() if repo in repositories}
     for repository in sorted(repositories):
         if stopped.is_set():
             break
         answer = read_work(repository, stopped)
         if stopped.is_set():
-            return
+            return 0
         previous = cache.get(repository)
         cache[repository] = previous.refreshed(answer) if previous else CachedWork(newest=answer)
         save_counts(cache)
+        if answer.retry_after is not None:
+            return answer.retry_after
     if not repositories and CACHE.is_file():
         CACHE.unlink()
+    return 0
 
 
 def render_count(_: Callable[..., str], count: int, *, issue: bool) -> str:
@@ -144,19 +147,18 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     issues, changes = cached.issue_counts(now), cached.pull_counts(now)
     issue_count = issues.issues if issues else None
     change_count = changes.changes if changes else None
-    href = f"https://github.com/{repository}"
     issues_age = human_age(issues.at) if issues and (cached.newest.issues is None or now - issues.at >= REFRESH) else ""
     changes_age = human_age(changes.at) if changes and (cached.newest.changes is None or now - changes.at >= REFRESH) else ""
     return {
         "issues": render_count(_, issue_count, issue=True) if issue_count is not None else "",
-        "issue_note": _("Issues unavailable") if issue_count is None else "",
+        "issue_note": _("Launchplane's App can't read issues here") if cached.newest.issues_denied else _("Issues unavailable"),
         "trend": render_trend(_, issues.change) if issues else "",
         "issues_age": issues_age,
-        "issue_url": href + "/issues?" + urlencode({"q": "is:issue is:open"}),
+        "issue_url": issue_list(repository),
         "changes": render_count(_, change_count, issue=False) if change_count is not None else "",
         "change_note": _("Changes unavailable") if change_count is None else "",
         "changes_age": changes_age,
-        "pull_url": href + "/pulls?" + urlencode({"q": "is:pr is:open"}),
+        "pull_url": pull_request_list(repository),
         "groups": issues.groups if issues else None,
     }
 
@@ -169,33 +171,38 @@ def work_rows(products: Product) -> dict[int, dict[str, Any]]:
     return {number: shown_counts(products.env, repository, cache.get(repository)) for number, repository in repositories.items()}
 
 
-def work_link(url: str, label: str) -> Markup:
-    return Markup('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>') % (url, label)
+def work_link(url: str, label: str, title: str = "") -> Markup:
+    return Markup('<a href="%s" target="_blank" rel="noopener noreferrer" title="%s">%s</a>') % (url, title, label)
+
+
+def wait_links(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
+    groups = shown["groups"]
+    if groups is None:
+        return Markup("%s") % _("Can't read what the issues are waiting for.") if shown["issues"] else Markup()
+    url, title = shown["issue_url"], _("See all open issues on GitHub")
+    links = [
+        Markup("<strong>%s</strong>") % work_link(url, _("%(count)s unclaimed", count=groups["nobody"]), title),
+        work_link(url, _("%(count)s waiting for you", count=groups["you"]), title),
+        work_link(url, _("%(count)s waiting for the Client", count=groups["client"]), title),
+        work_link(url, _("%(count)s with an agent", count=groups["agent"]), title),
+    ]
+    if unknown := groups.get("unknown"):
+        links.append(work_link(url, _("Could not tell who acts on %(count)s", count=unknown), title))
+    return Markup(" · ").join(links) + Markup(" <small>(%s)</small>") % title
 
 
 def issue_breakdown(env: api.Environment, shown: dict[str, Any]) -> Markup:
     _ = cast(Callable[..., str], env._)  # pyright: ignore[reportUnknownMemberType]
     if shown.get("note"):
         return Markup("%s") % shown["note"]
-    groups = shown["groups"]
-    if groups is None:
-        return (
-            Markup("%s") % _("Can't read what the issues are waiting for.")
-            if shown["issues"]
-            else Markup("%s") % shown["issue_note"]
-        )
-    links = [
-        work_link(shown["issue_url"], label)
-        for label in (
-            _("%(count)s unclaimed", count=groups["nobody"]),
-            _("%(count)s waiting for you", count=groups["you"]),
-            _("%(count)s waiting for the Client", count=groups["client"]),
-            _("%(count)s with an agent", count=groups["agent"]),
-        )
-    ]
+    issues = work_link(shown["issue_url"], shown["issues"]) if shown["issues"] else Markup("%s") % shown["issue_note"]
+    changes = work_link(shown["pull_url"], shown["changes"]) if shown["changes"] else Markup("%s") % shown["change_note"]
     if shown["issues_age"]:
-        links.append(Markup("%s") % _("Read %(age)s", age=shown["issues_age"]))
-    return Markup(" · ").join(links)
+        issues += Markup(" (%s)") % shown["issues_age"]
+    if shown["changes_age"]:
+        changes += Markup(" (%s)") % shown["changes_age"]
+    totals = Markup(" · ").join((issues, changes))
+    return totals + Markup("<div>%s</div>") % wait_links(_, shown)
 
 
 class ProductWork(models.Model):

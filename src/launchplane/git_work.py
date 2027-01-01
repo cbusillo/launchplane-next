@@ -1,21 +1,28 @@
+import logging
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from threading import Event
 from typing import Any, Final, Literal, cast
+from urllib.parse import urlencode
 
 from githubkit import GitHub
-from githubkit.exception import GitHubException
+from githubkit.exception import GitHubException, GraphQLFailed, RateLimitExceeded, RequestFailed
+from markdown_it import MarkdownIt
 from pydantic import AliasPath, AwareDatetime, BaseModel, Field, ValidationError
 
 from launchplane.git_host import GitHostError, reader
 
 PAGE_LIMIT: Final = 6
 HISTORY: Final = timedelta(days=7)
-ACTOR: Final = re.compile(r"(?im)^Next actor:[ \t]*(?P<actor>[^\r\n]+)")
+ACTOR: Final = re.compile(r"(?im)^(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
 CLAIM: Final = re.compile(r"(?m)^<!-- github-plan:claim \{.+\} -->$")
 RELEASE: Final = re.compile(r"^Released claim (\d+)\b")
-type WaitingOn = Literal["you", "client", "agent", "nobody"]
+type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
+READ_ERRORS = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
+markdown = MarkdownIt()
+_logger = logging.getLogger(__name__)
 
 COUNTS = """
 query WorkCounts($owner: String!, $repo: String!) {
@@ -30,14 +37,14 @@ OPEN_ISSUES = """
 query OpenIssues($owner: String!, $repo: String!, $cursor: String) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
-        issues(first: 50, after: $cursor, states: OPEN) {
+        issues(first: 100, after: $cursor, states: OPEN) {
             totalCount
             pageInfo { hasNextPage endCursor }
             nodes {
-                number title body author { login }
+                number title body createdAt lastEditedAt author { login }
                 comments(last: 30) {
                     pageInfo { hasPreviousPage startCursor }
-                    nodes { fullDatabaseId body author { login } }
+                    nodes { fullDatabaseId body createdAt author { login } }
                 }
             }
         }
@@ -52,7 +59,7 @@ query OlderIssueComments($owner: String!, $repo: String!, $issue: Int!, $before:
         issue(number: $issue) {
             comments(last: 100, before: $before) {
                 pageInfo { hasPreviousPage startCursor }
-                nodes { fullDatabaseId body author { login } }
+                nodes { fullDatabaseId body createdAt author { login } }
             }
         }
     }
@@ -63,7 +70,7 @@ ISSUE_HISTORY = """
 query IssueHistory($owner: String!, $repo: String!, $cursor: String, $since: DateTime!) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
-        issues(first: 50, after: $cursor, filterBy: {since: $since}, orderBy: {field: UPDATED_AT, direction: DESC}) {
+        issues(first: 100, after: $cursor, filterBy: {since: $since}, orderBy: {field: UPDATED_AT, direction: DESC}) {
             totalCount
             pageInfo { hasNextPage endCursor }
             nodes {
@@ -85,6 +92,8 @@ class WorkCounts(BaseModel):
     change: int | None = None
     changes: int | None = None
     groups: dict[WaitingOn, int] | None = None
+    issues_denied: bool = False
+    retry_after: float | None = Field(default=None, exclude=True)
 
 
 class Author(BaseModel):
@@ -101,6 +110,7 @@ class Issue(BaseModel):
 
 class Comment(BaseModel):
     number: int = Field(alias="fullDatabaseId")
+    created: AwareDatetime = Field(alias="createdAt")
     body: str
     author: Author | None
 
@@ -113,6 +123,8 @@ class Comments(BaseModel):
 
 class OpenIssue(Issue):
     number: int
+    created: AwareDatetime = Field(alias="createdAt")
+    edited: AwareDatetime | None = Field(alias="lastEditedAt")
     body: str
     comments: Comments
 
@@ -135,23 +147,49 @@ class HistoryIssue(Issue):
         return int(self.state == "OPEN") - int(self.transitions[0]["__typename"] == "ClosedEvent")
 
 
+def actor_line(body: str, *, needs_status: bool = False) -> str:
+    tokens = markdown.parse(body)
+    in_status = False
+    before_status = ""
+    for index, token in enumerate(tokens):
+        if token.level != 0:
+            continue
+        if token.type == "heading_open":
+            if in_status:
+                return ""
+            in_status = tokens[index + 1].content.casefold() == "current status"
+        if token.type == "paragraph_open" and (match := ACTOR.search(tokens[index + 1].content)):
+            if in_status:
+                return match["actor"]
+            if not before_status:
+                before_status = match["actor"]
+    return "" if in_status or needs_status else before_status
+
+
+def current_actor(issue: OpenIssue) -> str | None:
+    body_at = issue.edited or issue.created
+    for comment in reversed(issue.comments.nodes):
+        if comment.created < body_at:
+            break
+        if is_planning_comment(comment) and (actor := actor_line(comment.body, needs_status=True)):
+            return actor
+    if issue.comments.earlier and (not issue.comments.nodes or issue.comments.nodes[0].created > body_at):
+        return None
+    return actor_line(issue.body)
+
+
 def open_actor(issue: OpenIssue) -> WaitingOn | None:
-    for body in (comment.body for comment in reversed(issue.comments.nodes) if is_planning_comment(comment)):
-        if (status := body.partition("## Current Status\n")[2]) and (match := ACTOR.search(status)):
-            return waiting_on_person(match["actor"]) or working_agent(issue)
-    match = ACTOR.search(issue.body.partition("## Current Status\n")[2] or issue.body)
-    if match and (person := waiting_on_person(match["actor"])):
-        return person
-    return working_agent(issue)
-
-
-def waiting_on_person(actor: str) -> Literal["you", "client"] | None:
-    role = actor.strip().lower()
-    if role in {"person:owner", "person:director", "person:cbusillo", "director", "you"}:
+    actor = current_actor(issue)
+    if actor is None:
+        return None
+    role = actor.strip().casefold().removeprefix("the ").partition(" ")[0]
+    if role in {"person:owner", "person:director", "person:cbusillo", "director", "chris", "you"}:
         return "you"
     if role in {"person:client", "client"} or role.startswith("client:"):
         return "client"
-    return None
+    if role and role != "agent" and not role.startswith("agent:"):
+        return "unknown"
+    return working_agent(issue)
 
 
 def is_planning_comment(comment: Comment) -> bool:
@@ -163,20 +201,43 @@ def working_agent(issue: OpenIssue) -> WaitingOn | None:
     for comment in reversed(issue.comments.nodes):
         if not is_planning_comment(comment):
             continue
-        if match := RELEASE.match(comment.body):
+        body = comment.body.replace("\r\n", "\n")
+        if match := RELEASE.match(body):
             released.add(int(match[1]))
-        if comment.number not in released and CLAIM.search(comment.body):
-            return "agent"
+        if body.startswith("Claimed by ") and CLAIM.search(body):
+            return "nobody" if comment.number in released else "agent"
     return None if issue.comments.earlier else "nobody"
 
 
-def waiting_counts(issues: list[OpenIssue]) -> dict[WaitingOn, int] | None:
-    counts: dict[WaitingOn, int] = {"you": 0, "client": 0, "agent": 0, "nobody": 0}
+def waiting_counts(issues: list[OpenIssue]) -> dict[WaitingOn, int]:
+    counts: dict[WaitingOn, int] = {"you": 0, "client": 0, "agent": 0, "nobody": 0, "unknown": 0}
     for issue in issues:
-        if (person := open_actor(issue)) is None:
-            return None
-        counts[person] += 1
+        actor: WaitingOn = open_actor(issue) or "unknown"
+        counts[actor] += 1
     return counts
+
+
+def issue_list(repository: str) -> str:
+    return f"https://github.com/{repository}/issues?" + urlencode({"q": "is:issue is:open"})
+
+
+def pull_request_list(repository: str) -> str:
+    return f"https://github.com/{repository}/pulls?" + urlencode({"q": "is:pr is:open"})
+
+
+def read_problem(repository: str, section: str, error: Exception, answer: WorkCounts) -> None:
+    _logger.info("Could not read work counts for %s (%s, %s).", repository, section, type(error).__name__)
+    if isinstance(error, RateLimitExceeded):
+        answer.retry_after = error.retry_after.total_seconds()
+        return
+    if isinstance(error, GraphQLFailed):
+        codes = {entry.type for entry in error.response.errors or ()}
+        if "RATE_LIMITED" in codes:
+            answer.retry_after = 0
+        elif section == "issues":
+            answer.issues_denied = bool(codes & {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND"})
+    elif section == "issues" and isinstance(error, RequestFailed):
+        answer.issues_denied = error.response.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND}
 
 
 def repository_data(client: GitHub[Any], repository: str, query: str, **values: str | int | None) -> dict[str, Any]:
@@ -211,18 +272,19 @@ def issue_pages(client: GitHub[Any], repository: str, query: str, stopped: Event
     raise GitHostError("GitHub didn't return the whole issue list in one refresh.")
 
 
-def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], stopped: Event) -> dict[WaitingOn, int] | None:
+def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], stopped: Event) -> None:
     reads = 0
     for issue in issues:
         while open_actor(issue) is None:
-            if stopped.is_set() or reads >= PAGE_LIMIT or not issue.comments.cursor:
-                return None
+            if stopped.is_set() or reads >= PAGE_LIMIT:
+                return
+            if not issue.comments.cursor:
+                break
             older = repository_data(client, repository, OLDER_COMMENTS, issue=issue.number, before=issue.comments.cursor)
             page = Comments.model_validate(older["issue"]["comments"])
             page.nodes.extend(issue.comments.nodes)
             issue.comments = page
             reads += 1
-    return waiting_counts(issues)
 
 
 def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopped: Event) -> WorkCounts:
@@ -232,21 +294,25 @@ def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopp
             for row in issue_pages(client, repository, OPEN_ISSUES, stopped)
             if not (issue := OpenIssue.model_validate(row)).is_dashboard()
         ]
-    except GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError:
+    except READ_ERRORS as error:
+        read_problem(repository, "issues", error, answer)
         return answer
     answer.issues = len(issues)
     try:
-        answer.groups = read_waits(client, repository, issues, stopped)
-    except GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError:
-        answer.groups = None
+        read_waits(client, repository, issues, stopped)
+    except READ_ERRORS as error:
+        read_problem(repository, "discussion", error, answer)
+    answer.groups = waiting_counts(issues)
+    if stopped.is_set() or answer.retry_after is not None:
+        return answer
     cutoff = answer.at - HISTORY
     try:
         answer.change = sum(
             HistoryIssue.model_validate(row).change_since(cutoff)
             for row in issue_pages(client, repository, ISSUE_HISTORY, stopped, since=cutoff.isoformat())
         )
-    except GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError:
-        return answer
+    except READ_ERRORS as error:
+        read_problem(repository, "history", error, answer)
     return answer
 
 
@@ -259,5 +325,6 @@ def read_work(repository: str, stopped: Event) -> WorkCounts:
                 raise GitHostError("GitHub didn't return a pull request count.")
             answer.changes = pulls
             return issue_counts(client, repository, answer, stopped)
-    except GitHostError, GitHubException, KeyError, TypeError, AttributeError:
+    except READ_ERRORS as error:
+        read_problem(repository, "changes", error, answer)
         return answer

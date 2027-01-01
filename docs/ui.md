@@ -119,9 +119,10 @@ With the worker's Discord sender configured, two consecutive Down results send o
 
 Home and the site page show the Director the counts Launchplane last read from
 the site's publisher repository. The site page shows issues waiting for the
-Director, the Client, an agent with an active claim, or nobody. The links open
-the repository's issue and pull request lists. The automatic dependency
-dashboard is excluded from the issue counts.
+Director, the Client, an agent with an active claim, or nobody. It says how
+many issues it could not place. The links open the repository's full lists
+of open issues and pull requests. The automatic dependency dashboard is
+excluded from the issue counts.
 
 The worker reads GitHub every five minutes and keeps a recent answer for up
 to 20 minutes. A read that fails shows the age of any recent answer it can
