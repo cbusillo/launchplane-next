@@ -1,6 +1,7 @@
 import { expect, test } from "@odoo/hoot";
+import { queryFirst } from "@odoo/hoot-dom";
 import { advanceTime } from "@odoo/hoot-mock";
-import { click, contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
+import { contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
 import { onRpc } from "@web/../tests/web_test_helpers";
 import "@launchplane/seat_chat/session_prompt";
 
@@ -11,6 +12,9 @@ const ALLOW = ".lp_prompt_answer button:text(Allow once)";
 const WAITING = { state: "waiting", note: "", by: "", at: "" };
 
 let stands;
+
+// A press alone. The helper for a click would first scroll to the button, and a card that moves takes no press.
+const press = (button) => queryFirst(button).click();
 
 async function openWith(...prompts) {
     const pyEnv = await startServer();
@@ -38,12 +42,12 @@ test("a press counts once the card has stood still, and sends the words that sta
     await contains(`${ALLOW}:disabled`, { count: 2 });
     await advanceTime(1200);
     await contains(`${ALLOW}:enabled`, { count: 2 });
-    await click(`${ALLOW}:eq(0)`);
+    press(ALLOW);
     await expect.waitForSteps([[0, true, COMMAND]]);
     await contains(".lp_prompt_answer:eq(0):text(Sending…)");
     await contains(ALLOW, { count: 1 });
     await advanceTime(1200);
-    await click(".lp_prompt_answer .btn-secondary:enabled");
+    press(".lp_prompt_answer .btn-secondary");
     await expect.waitForSteps([[1, false, "rm -r build"]]);
 });
 
@@ -58,7 +62,18 @@ test("a card that has just moved takes no press, also between two looks", async 
     await contains(`${ALLOW}:disabled`);
     expect.verifySteps([]);
     await advanceTime(1200);
-    await click(`${ALLOW}:enabled`);
+    await contains(`${ALLOW}:enabled`);
+    press(ALLOW);
+    await expect.waitForSteps([[0, true, "ls"]]);
+});
+
+test("a message that grows around its buttons doesn't swallow a press", async () => {
+    await openWith({ words: "ls" });
+    await advanceTime(1200);
+    await contains(`${ALLOW}:enabled`);
+    const button = document.querySelector(".lp_prompt_answer .btn-primary");
+    button.parentElement.style.width = "calc(100% + 30px)";
+    button.click();
     await expect.waitForSteps([[0, true, "ls"]]);
 });
 

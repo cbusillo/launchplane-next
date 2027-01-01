@@ -52,10 +52,10 @@ export class SessionPrompt extends Component {
         return OVER.includes(this.prompt?.state);
     }
 
-    // The buttons themselves, wherever this copy of the message stands, and also at the very moment of a press.
+    // The buttons themselves: the message around them grows when the mouse is over it. Asked also at the moment of a press.
     standsStill() {
-        const box = this.buttons()?.getBoundingClientRect();
-        const place = box ? [box.top, box.left, box.width, box.height].join() : "";
+        const boxes = [...(this.buttons()?.children || [])].map((button) => button.getBoundingClientRect());
+        const place = boxes.map(({ top, left, width, height }) => [top, left, width, height].join()).join();
         if (place !== this.place || !place) {
             [this.place, this.movedAt] = [place, Date.now()];
         }
