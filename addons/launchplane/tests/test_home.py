@@ -188,9 +188,9 @@ class TestHome(TransactionCase):
 
         denied.changes = 3
         denied.finished = FinishedChanges(waiting=3, reasons=(MERGING_HELD,))
-        home = work_counts.shown_counts(self.env, "example/shop", cached)
-        self.assertFalse(home["issue_note"])
-        self.assertTrue(home["home_finished"])
+        waiting = work_counts.shown_counts(self.env, "example/shop", cached)
+        self.assertFalse(waiting["issue_note"])
+        self.assertTrue(waiting["home_finished"])
 
         product = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=denied), product_page=True)
         self.assertTrue(product["issue_note"])
