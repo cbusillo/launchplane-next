@@ -99,6 +99,7 @@ class PretendHost:
         self.background_services_that_stop: set[str] = set()
         self.killed_after: int | None = None
         self.databases_that_must_be_killed: set[str] = set()
+        self.databases_kept_by_docker: set[str] = set()
         self.parts_that_will_not_start: set[str] = set()
         self.logins_left_in: dict[str, tuple[str, ...]] = {}
         self.commands_refused: set[str] = set()
@@ -395,6 +396,8 @@ class PretendHost:
             networks=(network,),
             accepts_connections=False,
             mounts=(Mount(source=volume, path="/var/lib/postgresql"),),
+            image=image,
+            limit=limit or Limit(0, 0),
         )
         self.change_data_set(product, lane, data_set, databases=(database,))
         self.record(f"database {data_set} on {network} and {volume} from {image}")
@@ -448,6 +451,14 @@ class PretendHost:
         self.record(f"delete {found.data_set}")
 
     def retire_instance(self, container: str, by: Witness = NOBODY) -> None:
+        if container in self.databases_kept_by_docker:
+            raise ContainerHostRefused(f"Docker would not remove {container}.")
+        for name, found in self.data_sets.items():
+            if container in {each.container for each in found.databases}:
+                assert found.writers_stopped
+                self.data_sets[name] = found.model_copy(update={"databases": ()})
+                self.record(f"retire {container}")
+                return
         with self.command(by, "stop", container, already=self.is_in(container, InstanceState.STOPPED)):
             self.change_part(container, InstanceState.STOPPED)
         with self.command(by, "remove", container):

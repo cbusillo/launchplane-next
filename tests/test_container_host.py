@@ -59,6 +59,7 @@ from launchplane.judge import Kind, judge
 from launchplane.product import Product
 from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
+from launchplane.sizing import MIB, Limit
 from launchplane.steps import Update
 from launchplane.test_settings import TestEndpoint as Endpoint
 from tests import odoo_probe
@@ -504,6 +505,14 @@ def test_a_stopped_database_is_read_with_how_it_exited_so_a_killed_one_is_told_f
     ]
     [found] = read(listed, described=described).data_sets
     assert {database.container: database.exit_code for database in found.databases} == {"database-clean": 0, "database-killed": 137}
+
+
+@pytest.mark.parametrize(("command", "has_room"), [(None, False), (["postgres"], False), (Limit(1000, 2048 * MIB).postgres(), True)])
+def test_a_stopped_database_is_read_with_its_size_and_its_room_for_open_files(command: list[str] | None, has_room: bool) -> None:
+    details = background_service_details(DATABASE, running=False)
+    details |= {"Config": {"Env": [], "Cmd": command}, "HostConfig": {"NanoCpus": 10**9, "Memory": 2048 * MIB}}
+    [found] = read([stopped(container(DATABASE, "database", []))], described=[details]).data_sets
+    assert [(server.has_file_room, server.limit) for server in found.databases] == [(has_room, Limit(1000, 2048 * MIB))]
 
 
 def test_a_stopped_database_docker_lists_but_does_not_describe_is_an_error_not_one_that_stopped_cleanly() -> None:
