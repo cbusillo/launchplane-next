@@ -25,10 +25,6 @@ HEAVY_TASKS: Final = frozenset(
         "vzrestore",
         "vzclone",
         "move_volume",
-        "qmrestore",
-        "qmclone",
-        "qmmove",
-        "qmigrate",
         "vzmigrate",
         "imgcopy",
     }
@@ -280,8 +276,11 @@ class GuestBackup:
             raise GuestBackupError("Proxmox did not return its active storage jobs.")
         return TypeAdapter(list[GuestTask]).validate_python(data)
 
+    # Proxmox backs up one guest at a time, and a backup of every guest reaches this one too. Other work on another guest
+    # is not in the way, and a job that names no guest may be this one's.
     def heavy_tasks(self) -> list[GuestTask]:
-        return [task for task in self.active_tasks() if task.type in HEAVY_TASKS]
+        own = (None, "", str(self.vmid))
+        return [task for task in self.active_tasks() if task.type == "vzdump" or (task.type in HEAVY_TASKS and task.id in own)]
 
     def storage_busy(self) -> bool:
         if self.heavy_tasks():

@@ -42,6 +42,7 @@ from launchplane.steps import (
     EditRoute,
     Event,
     FreshNames,
+    LoginsUnread,
     MoveResult,
     Outcome,
     PutBack,
@@ -634,13 +635,14 @@ def test_a_retire_is_finished_and_neither_waits_nor_fails_over_a_running_server_
     assert isinstance(retire_step_with(found), Done)
 
 
-def test_a_move_that_has_done_everything_else_waits_and_does_not_stop_over_unread_logins_of_the_data_set_it_serves_from() -> None:
+def test_a_move_that_has_done_everything_else_ends_though_its_server_could_not_tell_its_logins() -> None:
     case = DataCase((NEW_ON_D1,), "new", (UNKNOWN_LOGINS["could not tell its logins"],), (), None, (NEW_BACKGROUND_SERVICE,))
-    step = next_data_move_step(case)
-    [unread] = given_data(case).judged(None).findings
-    assert isinstance(step, Wait)
-    assert unread.sentence == "The logins of the database database-d1 could not be read: psql: no such database"
-    assert unread.sentence in step.reason
+    assert isinstance(next_data_move_step(case), Done)
+
+
+def test_a_move_whose_lookup_of_login_holders_failed_ends_without_removing_a_login() -> None:
+    unread = LoginsUnread("database-d1", "Who holds the logins is not known.")
+    assert isinstance(next_data_move_step(replace(AT_REST_WITH_A_LOGIN_LEFT, done=(unread,))), Done)
 
 
 @pytest.mark.parametrize("found", UNKNOWN_LOGINS.values(), ids=UNKNOWN_LOGINS.keys())

@@ -65,6 +65,7 @@ from launchplane.judge import (
     Work,
     is_loaded_as_written,
     judge,
+    subjects_of,
     web_addresses_judged,
 )
 from launchplane.product import DestinationChecks, Product, ProductError
@@ -539,8 +540,15 @@ def stopped_at(step: Stop, unread: list[str]) -> Stopped:
     return (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
 
 
-# No step of a release is decided from a storage of its own that did not answer. What an earlier release left is asked a few
-# times, and never keeps a site closed.
+def unread_logins(judged: Judgement, step: updating.Decided) -> str:
+    if not isinstance(step, Done) or not isinstance(step.answer, MoveResult):
+        return ""
+    serving = subjects_of(judged.lane.data_set(step.answer.data_set))
+    return "; ".join(finding.sentence for finding in judged.about(serving) if finding.kind in plan.LOGINS_UNKNOWN)
+
+
+# No step of a release is decided from a storage of its own that did not answer. What an earlier release left, and who can
+# log in once everything is done, is asked a few times, and never keeps a site closed or a lane held.
 def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[MoveResult]:
     asked_of_others = 0
 
@@ -551,7 +559,13 @@ def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[
         if own is None and asked_of_others < MOST_READS_OF_LEFTOVERS:
             own = next(iter(unread), None)
             asked_of_others += own is not None
-        return steps.Reread(updating.storage_problem(own)) if own else decide(judged, done, cancel)
+        if own:
+            return steps.Reread(updating.storage_problem(own))
+        step = decide(judged, done, cancel)
+        if asked_of_others < MOST_READS_OF_LEFTOVERS and (logins := unread_logins(judged, step)):
+            asked_of_others += 1
+            return steps.Reread(logins)
+        return step
 
     return decided
 

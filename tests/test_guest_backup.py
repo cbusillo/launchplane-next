@@ -441,3 +441,22 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
         assert guest.snapshot(facts.snapshot_name, facts) is None
     assert all(call.args[0] == "GET" for call in exchange.call_args_list)
     busy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("task", "waits"),
+    [
+        ({"type": "vzclone", "id": "999"}, False),
+        ({"type": "vzsnapshot", "id": "999"}, False),
+        ({"type": "vzrestore", "id": "999"}, False),
+        ({"type": "vzsnapshot", "id": "220"}, True),
+        ({"type": "imgcopy", "id": ""}, True),
+        ({"type": "vzdump", "id": "999"}, True),
+        ({"type": "vzdump", "id": ""}, True),
+    ],
+)
+def test_a_release_waits_for_its_own_storage_work_and_for_any_backup_but_not_for_another_guests_copy(
+    guest: GuestBackup, task: dict[str, str], *, waits: bool
+) -> None:
+    with patch.object(guest, "ask", side_effect=lambda _method, path, **_fields: [task] if path.endswith("/tasks") else {}):
+        assert guest.storage_busy() is waits

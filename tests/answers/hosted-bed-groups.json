@@ -163,7 +163,7 @@
     "tests/test_bed_retire.py::test_retire_requests_for_different_data_sets_keep_their_own_inputs_and_replay_keys"
   ],
   "ordinary-8": [
-    "tests/test_bed_host_answers.py::test_a_repair_whose_login_read_is_refused_keeps_its_background_service_writing_and_ends_done_once_the_read_answers",
+    "tests/test_bed_host_answers.py::test_a_repair_whose_login_read_is_refused_ends_done_and_names_it_and_the_lane_is_good_once_the_read_answers",
     "tests/test_bed_host_answers.py::test_a_start_on_a_database_with_another_volume_ends_failed_with_its_data_kept_and_says_so_and_the_retire_after_it_ends",
     "tests/test_bed_host_answers.py::test_beginning_maintenance_whose_first_read_behind_back_soon_fails_stays_working_and_ends_with_every_part_stopped",
     "tests/test_bed_host_answers.py::test_two_routers_on_one_web_address_show_as_one_conflict_naming_both_and_a_move_changes_nothing_until_there_is_one[listed first, to the instance that serves]",
