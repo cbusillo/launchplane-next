@@ -249,12 +249,17 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     issues, changes = cached.issue_counts(now), cached.pull_counts(now)
     if cached.newest.repository_denied and issues is None and changes is None:
         return {"note": _("Launchplane's App can't read this repository")}
+    if cached.newest.issues_denied and not product_page:
+        issues = None
     issue_count = issues.issues if issues else None
     finished_answer = cached.finished_counts(now)
     finished = finished_answer.finished if finished_answer else None
     issue_note = ""
     if issue_count is None:
-        issue_note = _("Launchplane's App can't read issues here") if cached.newest.issues_denied else _("Issues unavailable")
+        if not cached.newest.issues_denied:
+            issue_note = _("Issues unavailable")
+        elif product_page:
+            issue_note = _("Launchplane's App can't read issues here")
     issue_label = ""
     if issue_count:
         issue_label = _("%(count)s issue", count=issue_count) if issue_count == 1 else _("%(count)s issues", count=issue_count)

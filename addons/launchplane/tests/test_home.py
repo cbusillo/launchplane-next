@@ -177,6 +177,23 @@ class TestHome(TransactionCase):
             "Issues unavailable",
         )
 
+    def test_home_omits_denied_issues_but_keeps_waiting_changes(self) -> None:
+        now = datetime.now(UTC)
+        older = WorkCounts(at=now - timedelta(minutes=7), issues=18, change=5)
+        denied = WorkCounts(at=now, issues_denied=True, changes=0)
+        cached = work_counts.CachedWork(newest=denied, last_issues=older)
+        quiet = work_counts.shown_counts(self.env, "example/shop", cached)
+        self.assertFalse(quiet["issues"] or quiet["trend"] or quiet["issue_note"] or quiet["home_age"] or quiet["home_finished"])
+
+        denied.changes = 3
+        denied.finished = FinishedChanges(waiting=3, reasons=("Merging is on hold",))
+        home = work_counts.shown_counts(self.env, "example/shop", cached)
+        self.assertFalse(home["issue_note"])
+        self.assertEqual(home["home_finished"], "3 finished changes waiting")
+
+        product = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=denied), product_page=True)
+        self.assertIn("Launchplane's App can't read issues here", work_counts.issue_breakdown(self.env, product))
+
     def test_a_failed_finished_read_can_keep_the_previous_merge_hold(self) -> None:
         now = datetime.now(UTC)
         before = WorkCounts(
