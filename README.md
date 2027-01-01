@@ -501,8 +501,9 @@ When a seat's session or one of the Director's own asks for permission, its chat
 - One press answers that one prompt, for exactly the words on the page. There is no "always allow". Several prompts each have their own buttons.
 - Only the Director can press, signed in on the live site. No key can, and words written in the chat or typed in the terminal never count. Testing and previews don't offer prompts.
 - The buttons take a press once the card has stood still for a second.
-- A prompt is left to the terminal when it is too long to show whole, may have a secret or characters in it that can't be seen, or would change how the session goes on, such as leaving plan mode. The chat then says so and why.
-- Nothing is allowed by waiting. A press goes to the session once. If the connection breaks before the session confirms it, it is void, and the buttons come back when the session offers the prompt again.
+- A prompt is left to the terminal when it is too long to show whole, may have a secret in it, or would change how the session goes on, such as leaving plan mode. So is one with characters that could mislead: only plain ones and accented letters can be allowed here. The chat then says so and why.
+- Nothing is allowed by waiting. A press goes to the session once, within 30 seconds or not at all. If the connection breaks, the session offers again what it got no answer to, and the buttons come back. If it got the answer and only its confirmation was lost, the chat says that it doesn't know, and the terminal does.
+- A prompt that comes back with other words under the same number is closed.
 - The card stays, with who answered and when.
 - A prompt that has waited 20 seconds rings once on the Director's devices, without saying what it is about, also when the chat is muted. An alert stays on the device after the prompt was answered elsewhere.
 

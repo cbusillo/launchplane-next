@@ -240,7 +240,11 @@ class TestSessionLine(SessionLineCase):
 
         self.assertEqual([says(3), says(3), says(7), says(5, epoch="after-clear"), says(8, epoch="after-clear")], [True] * 5)
         self.assertTrue(says(1, epoch="new", stream="run-2"))
-        self.assertEqual([text for _, text in self._shown()], ["run-1 says 3", "run-1 says 7", "run-1 says 8", "run-2 says 1"])
+        took_over = "Another run took over this conversation."
+        self.assertEqual(
+            [text for _, text in self._shown()],
+            [took_over, "run-1 says 3", "run-1 says 7", "run-1 says 8", took_over, "run-2 says 1"],
+        )
         stale = Event(type="turn_complete", session_id="first", session_epoch="one", assistant_message="Late", event_seq=9)
         self.assertFalse(self.line._hear(stale, "now"))
         self.assertFalse(self.line._say_it_was_not_copied(stale))
@@ -1021,8 +1025,11 @@ class TestSessionSocket(TransactionCase):
         socket.name, socket.on_its_way, socket.one_at_a_time = "now", None, Lock()
         message = {"command_id": "message-1"}
         beat = Event(type="heartbeat", session_id="first", session_epoch="one").model_dump_json()
+        # Each time it first asks for an answer to a prompt.
+        prompt, heard = None, None
+        answers = [PoolError("busy"), heard, prompt, message, prompt, message, heard, prompt, message]
         with (
-            patch.object(SessionSocket, "with_line", side_effect=[PoolError("busy"), None, message, message, None, message]),
+            patch.object(SessionSocket, "with_line", side_effect=answers),
             patch.object(SessionSocket, "say") as say,
         ):
             with TestCase.assertRaises(self, PoolError):

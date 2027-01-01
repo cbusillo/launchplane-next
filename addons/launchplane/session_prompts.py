@@ -1,6 +1,9 @@
+import json
 from datetime import timedelta
+from hashlib import sha256
+from string import ascii_letters
 from typing import Any, Final
-from unicodedata import category
+from unicodedata import normalize
 
 from markupsafe import Markup
 from odoo import api, fields, models
@@ -17,8 +20,12 @@ from .session_line import LEFT_OUT, UNCHECKED, Event, now, was_started_by_an_age
 # What the Director answers in the terminal within this time never rings.
 RINGS_AFTER: Final = timedelta(seconds=20)
 LONGEST: Final = 4_000
+# A press goes out at once or not at all.
+GOES_OUT_WITHIN: Final = timedelta(seconds=30)
+PLAIN_TOO: Final = "\n\t“”—…•→✓°€£§"
 # Allowing one of these would change how the session goes on working, and not only run one thing.
 CHANGES_THE_SESSION: Final = {"ExitPlanMode", "EnterPlanMode"}
+PROMPTS: Final = {"approval_request", "request_user_input"}
 ANSWERS_TO_A_PRESS: Final = {"approval_decision_ack", "approval_decision_reject"}
 CLOSED_ELSEWHERE: Final = {"approval_resolved", "request_user_input_resolved"}
 CARD = Markup(
@@ -27,7 +34,8 @@ CARD = Markup(
 )
 WORDS = Markup('<pre class="lp_prompt_words mb-1">%s</pre>')
 
-ALLOWED, DENIED, TERMINAL, GONE = "allowed", "denied", "terminal", "gone"
+ALLOWED, DENIED, TERMINAL, GONE, UNSURE = "allowed", "denied", "terminal", "gone", "unsure"
+UNPRESSED: Final = {"answer": False, "is_sent": False, "pressed_by_id": False, "pressed_at": False}
 
 
 # A client offers a prompt only to a server that says it can show one.
@@ -36,9 +44,9 @@ def prompts_shown_to(hello: Event) -> list[str]:
     return ["command_text", "tool_content"] if answers and not is_test_copy() and not was_started_by_an_agent(hello) else []
 
 
-# What is read must be what runs, so nothing that is invisible or changes the order of the others.
-def has_hidden_characters(words: str) -> bool:
-    return any(category(each)[0] == "C" or category(each) in {"Zl", "Zp", "Zs"} for each in words if each not in "\n\t ")
+# What is read must be what runs. So only characters that look like nothing else, and accented letters.
+def could_mislead(words: str) -> bool:
+    return not all(" " <= each <= "~" or each in PLAIN_TOO or normalize("NFD", each)[0] in ascii_letters for each in words)
 
 
 class ToolCall(BaseModel):
@@ -54,15 +62,19 @@ def _tool_in(event: Event) -> str:
         return ""
 
 
+def _words_of(event: Event) -> str:
+    return (event.content_text if event.command_text is None else event.command_text) or ""
+
+
 def _why_not_here(event: Event, words: str) -> str:
     if event.type == "request_user_input":
         return "It asks in its own question window."
-    if without_secrets(f"{words}\n{event.reason or ''}") in (LEFT_OUT, UNCHECKED):
+    if without_secrets(f"{words}\n{event.cwd}\n{event.reason or ''}") in (LEFT_OUT, UNCHECKED):
         return "It may have a secret in it, so it isn't shown here."
     if len(words) > LONGEST:
         return "It's too long to show whole."
-    if has_hidden_characters(words):
-        return "It has characters in it that can't be seen."
+    if could_mislead(words) or could_mislead(event.cwd):
+        return "It has characters in it that could mislead."
     # A page drops a line break at the very start, so it would show something else.
     if not words or words[0] == "\n" or not (tool := _tool_in(event)) or tool in CHANGES_THE_SESSION:
         return "It can't be answered here."
@@ -76,6 +88,7 @@ class SessionPrompt(models.Model):
     line_id = fields.Many2one("launchplane.session.line", required=True, ondelete="cascade", index=True)
     message_id = fields.Many2one("mail.message", ondelete="cascade", index=True)
     number = fields.Char(required=True, help="The client's own number for it.")
+    fingerprint = fields.Char(required=True, help="Of what was offered, also when it isn't kept.")
     words = fields.Text(help="Exactly what the session wants to run. Empty when it can't be answered here.")
     why_not_here = fields.Char(help="Why the terminal has to answer it.")
     offered_on = fields.Char(help="The connection that offered it last. It can be answered on no other.")
@@ -84,7 +97,13 @@ class SessionPrompt(models.Model):
     pressed_by_id = fields.Many2one("res.users", ondelete="restrict")
     pressed_at = fields.Datetime()
     outcome = fields.Selection(
-        [(ALLOWED, "Allowed"), (DENIED, "Not allowed"), (TERMINAL, "Answered in the terminal"), (GONE, "The session moved on")],  # pyright: ignore[reportArgumentType]
+        [  # pyright: ignore[reportArgumentType]
+            (ALLOWED, "Allowed"),
+            (DENIED, "Not allowed"),
+            (TERMINAL, "Answered in the terminal"),
+            (GONE, "The session moved on"),
+            (UNSURE, "Answered here, but never confirmed"),
+        ],
         index=True,
     )
     note = fields.Char()
@@ -100,16 +119,34 @@ class SessionPrompt(models.Model):
         is_offered = self._is_offered()
         return bool(is_offered and not (self.outcome or self.answer or self.why_not_here or is_test_copy()))
 
+    def _state(self) -> str:
+        if self.outcome:
+            return str(self.outcome)
+        if self.why_not_here:
+            return "elsewhere"
+        if not self.answer:
+            return "waiting" if self._can_be_answered() else "away"
+        # Once it has gone out, only the session knows what it did with it.
+        return "sending" if self._is_offered() else UNSURE if self.is_sent else "away"
+
     def _shown(self) -> dict[str, object]:
-        is_offered = self._is_offered()
-        state = self.outcome or (self.why_not_here and "elsewhere") or ("sending" if self.answer and is_offered else "")
         return {
             "id": self.ids[0],
-            "state": state or ("waiting" if self._can_be_answered() else "away"),
+            "state": self._state(),
+            "answer": self.answer or "",
             "note": self.why_not_here or self.note or "",
             "by": self["pressed_by_id"]["name"] or "",
             "at": f"{self.pressed_at.isoformat()}Z" if self.pressed_at else "",
         }
+
+    # The page asks again while something is open, so it never goes on showing buttons for what no longer waits.
+    @api.model
+    @api.readonly
+    def how_it_stands(self, message: int) -> dict[str, object] | bool:
+        if self.env.uid != production_id(self.env, "admin") or not is_director_session(self.env):
+            return False
+        prompt: Any = self.sudo().search([("message_id", "=", message)]) if type(message) is int else self.browse()
+        return prompt._shown() if prompt else False
 
     # A press is the Director's, in a signed-in page on the live site. It answers the words that stood on that page.
     @api.model
@@ -140,9 +177,17 @@ class SessionPrompt(models.Model):
 
     def _close(self, outcome: str, note: str = "") -> None:
         for prompt in self:
-            if not prompt.outcome:
-                prompt.write({"outcome": outcome, "note": note})
-                prompt._tell_the_page()
+            if prompt.outcome:
+                continue
+            is_answered = outcome in {ALLOWED, DENIED}
+            if outcome == GONE and prompt.is_sent:
+                outcome, is_answered = UNSURE, True
+            prompt.write(({} if is_answered else UNPRESSED) | {"outcome": outcome, "note": note})
+            prompt._tell_the_page()
+
+    def _void(self, note: str) -> None:
+        self.write(UNPRESSED | {"note": note})
+        self._tell_the_page()
 
     def _tell_the_page(self) -> None:
         here: Any = self
@@ -161,50 +206,50 @@ class SessionPrompts(models.Model):
         return records(self.env, SessionPrompt).sudo().search(still_open, order="id")
 
     def _begin(self, hello: Event, connection: str) -> bool:
-        here: Any = self
-        was_here, run = bool(here._session_here()), (here.session, here.stream, here.epoch)
+        run = (self["session"], self["stream"], self["epoch"])
         parent: Any = super()
         begins = bool(parent._begin(hello, connection))
         if begins:
             self["runs_in"] = hello.cwd
-            is_the_same_run = run[:2] == (self["session"], self["stream"])
-            if run[0] and not is_the_same_run:
-                self._say_who_goes_on(was_here=was_here)
-            if not is_the_same_run or run[2] != self["epoch"]:
+            if run != (self["session"], self["stream"], self["epoch"]):
                 self._open_prompts()._close(GONE)
-            for prompt in self._open_prompts():
-                prompt._tell_the_page()
+            self._tell_the_pages()
         return begins
 
-    # A prompt must never change its sender unseen.
-    def _say_who_goes_on(self, *, was_here: bool) -> None:
-        here: Any = self
-        said = "Another run took over this conversation." if was_here else "A new run goes on with this conversation."
-        here._show(said, is_new=False)
+    def _tell_the_pages(self) -> None:
+        for prompt in self._open_prompts():
+            prompt._tell_the_page()
+
+    # Nothing can be answered on a connection that is over, and the page shows it at once.
+    def _hung_up(self, connection: str) -> None:
+        self._wait_for_a_turn()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if self["connection"] == connection:
+            self["connection"] = False
+            self._tell_the_pages()
 
     def _copy(self, event: Event) -> None:
         parent: Any = super()
         parent._copy(event)
-        if event.type in {"approval_request", "request_user_input"}:
+        if event.type in PROMPTS:
             self._take_prompt(event)
 
     # After a broken connection the client offers what still waits once more. What was pressed before that never arrived.
     def _take_prompt(self, event: Event) -> None:
-        number = event.approval_id or event.call_id
+        number, words = event.approval_id or event.call_id, _words_of(event)
         if not number:
             return
+        fingerprint = sha256(json.dumps([event.type, event.approval_kind, words, event.cwd]).encode()).hexdigest()
         prompts: Any = records(self.env, SessionPrompt).sudo()
         if known := prompts.search([("line_id", "=", self.ids[0]), ("number", "=", number)]):
-            if not known.outcome:
-                note = "Your answer didn't reach the session. Nothing was allowed." if known.answer else known.note
-                again = {"answer": False, "is_sent": False, "pressed_by_id": False, "pressed_at": False, "note": note}
-                known.write(again | {"offered_on": self["connection"]})
-                known._tell_the_page()
+            if known.fingerprint != fingerprint:
+                known._close(GONE, "The session asks for something else under the same number. Look at it in the terminal.")
+            elif not known.outcome and known.offered_on != self["connection"]:
+                known.offered_on = self["connection"]
+                known._void("Your answer didn't reach the session. Nothing was allowed." if known.answer else known.note)
             return
-        words = event.command_text or event.content_text or ""
         why_not = _why_not_here(event, words)
-        new = {"line_id": self.ids[0], "number": number, "why_not_here": why_not, "offered_on": self["connection"]}
-        prompt = prompts.create([new | {"words": False if why_not else words}])
+        new = {"line_id": self.ids[0], "number": number, "fingerprint": fingerprint, "offered_on": self["connection"]}
+        prompt = prompts.create([new | {"why_not_here": why_not, "words": False if why_not else words}])
         self["just_asked_id"] = False
         card = self._card(event, "" if why_not else words, is_plain=bool(why_not))
         # noinspection PyProtectedMember
@@ -214,49 +259,57 @@ class SessionPrompts(models.Model):
     def _card(self, event: Event, words: str, *, is_plain: bool) -> Markup:
         who = self["chat_id"]["name"] if self["own_session"] else self["seat_id"]["name"]
         asks = f"{who} asks something" if event.type == "request_user_input" else f"{who} asks for your permission"
-        place = f"In {event.cwd or self.runs_in or 'an unknown folder'}"
-        said = f"It says: {event.reason}" if event.reason and not is_plain else ""
+        where = event.cwd or self.runs_in or ""
+        place = f"In {where}" if where and not could_mislead(where) else "In a folder it doesn't name plainly"
+        said = f"It says: {event.reason}" if event.reason and not is_plain and not could_mislead(event.reason) else ""
         return CARD % (asks, place, WORDS % words if words else Markup(""), said)
 
     def _hear(self, event: Event, connection: str) -> bool:
+        # An earlier connection may still add its last lines, but what it offered is offered again on this one.
+        if event.type in PROMPTS and self["connection"] != connection:
+            return bool(self._is_from_its_session(event))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         parent: Any = super()
         heard = bool(parent._hear(event, connection))
-        if heard and event.type in ANSWERS_TO_A_PRESS and self["connection"] == connection:
-            self._settle_a_press(event)
+        if heard and event.type in ANSWERS_TO_A_PRESS:
+            self._settle_a_press(event, connection)
         elif heard and event.type in CLOSED_ELSEWHERE:
-            number = event.approval_id or event.call_id
-            self._open_prompts(("number", "=", number))._close(TERMINAL)
+            self._open_prompts(("number", "=", event.approval_id or event.call_id))._close(TERMINAL)
         elif event.type == "session_end" and not self["session"]:
             self._open_prompts()._close(GONE)
         return heard
 
-    def _settle_a_press(self, event: Event) -> None:
-        for prompt in self._open_prompts(("is_sent", "=", True), ("number", "=", event.approval_id)):
+    # Only the connection that carried the press can say what became of it, also after a newer one has begun.
+    def _settle_a_press(self, event: Event, connection: str) -> None:
+        pressed = [("is_sent", "=", True), ("number", "=", event.approval_id), ("offered_on", "=", connection)]
+        for prompt in self._open_prompts(*pressed):
             if event.type == "approval_decision_ack":
                 prompt._close(str(prompt.answer))
             else:
-                prompt.write({"pressed_by_id": False, "pressed_at": False})
+                prompt.is_sent = False
                 prompt._close(GONE, f"Nothing was answered from here: {event.reason or 'the session refused it.'}")
 
     # It is marked as sent before it goes out, so it can go out only once.
     def _next_decision(self, connection: str) -> dict[str, object] | None:
+        self._wait_for_a_turn()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         if self["connection"] != connection or not self["session"]:
             return None
-        self._wait_for_a_turn()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        pressed = self._open_prompts(("answer", "!=", False), ("is_sent", "=", False), ("offered_on", "=", connection))[:1]
-        if not pressed:
-            return None
-        pressed.is_sent = True
-        return {
-            "type": "approval_decision",
-            "approval_id": pressed.number,
-            "session_id": self["session"],
-            "session_epoch": self["epoch"],
-            "decision": "approved" if pressed.answer == ALLOWED else "denied",
-        }
+        for pressed in self._open_prompts(("answer", "!=", False), ("is_sent", "=", False), ("offered_on", "=", connection)):
+            if pressed.pressed_at < now() - GOES_OUT_WITHIN:
+                pressed._void("Your answer didn't go out in time. Nothing was allowed.")
+                continue
+            pressed.is_sent = True
+            return {
+                "type": "approval_decision",
+                "approval_id": pressed.number,
+                "session_id": self["session"],
+                "session_epoch": self["epoch"],
+                "decision": "approved" if pressed.answer == ALLOWED else "denied",
+            }
+        return None
 
     def _ring_for_prompt(self, number: str) -> None:
-        if prompt := self._open_prompts(("number", "=", number), ("has_rung", "=", False), ("answer", "=", False)):
+        prompt = self._open_prompts(("number", "=", number), ("has_rung", "=", False), ("answer", "=", False))
+        if prompt and prompt._is_offered():
             prompt.has_rung = True
             who = self["chat_id"]["name"] if self["own_session"] else self["seat_id"]["name"]
             devices: Any = self.env["mail.push.device"]

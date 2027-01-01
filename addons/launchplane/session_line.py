@@ -190,6 +190,7 @@ class SessionLine(models.Model):
         if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
+        self._say_who_goes_on(hello)
         self._keep_back_what_was_meant_for_another(hello.session_id)
         self._keep(
             {
@@ -204,6 +205,12 @@ class SessionLine(models.Model):
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
+
+    # Nobody takes over a conversation unseen. A run that ended said goodbye, so there is nothing to say then.
+    def _say_who_goes_on(self, hello: Event) -> None:
+        if self.session and (self.session, self.stream or None) != (hello.session_id, hello.event_stream):
+            took_over, goes_on = "Another run took over this conversation.", "A new run goes on with this conversation."
+            self._show(took_over if self._session_here() else goes_on, is_new=False)
 
     # What he wrote while nobody was there belongs to the first session that comes.
     def _keep_back_what_was_meant_for_another(self, session: str) -> None:

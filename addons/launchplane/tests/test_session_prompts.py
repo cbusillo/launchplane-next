@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import timedelta
 from threading import Lock
 from typing import Any
 from unittest import TestCase
@@ -22,14 +23,18 @@ from .test_session_line import person
 COMMAND = "git push origin work/door && echo '<b>done</b>'"
 
 
+# Reordering, invisible, blank, joining, another alphabet's a, a wide space, and a dash and a semicolon that aren't.
+MISLEADING = (0x202E, 0x200B, 0x3164, 0x2800, 0x034F, 0xFE0F, 0x05D0, 0x0430, 0xA0, 0x2013, 0xFF1B, 0x0D, 0x1B)
+
+
 class PromptCase(OwnSessionCase):
     def setUp(self) -> None:
         super().setUp()
         self.chat: Any = self.line.chat_id
 
-    def _asks(self, number: str = "p1", command: str = COMMAND, **more: Any) -> Any:  # noqa: ANN401
+    def _asks(self, number: str = "p1", command: str = COMMAND, connection: str = "now", **more: Any) -> Any:  # noqa: ANN401
         said = {"command_text": command, "cwd": "/Users/someone/Developer/workshop", "reason": "Push the branch"} | more
-        self._hears(str(said.pop("type", "approval_request")), approval_id=number, **said)
+        self._hears(str(said.pop("type", "approval_request")), connection, approval_id=number, **said)
         prompts: Any = records(self.env, SessionPrompt).sudo()
         return prompts.search([("line_id", "=", self.line.id), ("number", "=", number)])
 
@@ -102,23 +107,78 @@ class TestSessionPrompts(PromptCase):
         self.assertEqual(self._sent(), [])
 
     def test_a_press_that_a_broken_connection_swallowed_allows_nothing_and_the_buttons_come_back(self) -> None:
-        for is_sent in (False, True):
-            number = f"sent-{is_sent}"
+        for number, is_sent, before in (("p1", False, "away"), ("p2", True, "unsure")):
+            with self.subTest(is_sent=is_sent):
+                prompt = self._asks(number, connection="now")
+                self._presses(prompt)
+                if is_sent:
+                    self.assertEqual(self._sent(), [(number, "approved")])
+                self._comes_back("newer")
+                self.assertEqual((prompt._shown()["state"], self._sent(), self._sent("newer")), (before, [], []))
+                with TestCase.assertRaises(self, UserError):
+                    self._presses(prompt)
+                self._asks(number, connection="newer")
+                shown = prompt._shown()
+                self.assertEqual((shown["state"], shown["by"], self._sent("newer")), ("waiting", "", []))
+                self.assertIn("Nothing was allowed", str(shown["note"]))
+                self._comes_back("now")
+
+    def test_a_press_whose_confirmation_was_lost_stays_named_as_unsure(self) -> None:
+        for number, kind, state in (("p1", "", "unsure"), ("p2", "approval_decision_ack", "allowed")):
             prompt = self._asks(number)
             self._presses(prompt)
-            if is_sent:
-                self.assertEqual(self._sent(), [(number, "approved")])
+            self._sent()
             self._comes_back("newer")
-            self.assertEqual((prompt._shown()["state"], self._sent(), self._sent("newer")), ("away", [], []))
-            with TestCase.assertRaises(self, UserError):
-                self._presses(prompt)
-            self._asks(number)
+            if kind:
+                self._hears(kind, "now", approval_id=number)
+            self._hears("session_end", "newer")
             shown = prompt._shown()
-            self.assertEqual((shown["state"], shown["by"], self._sent("newer")), ("waiting", "", []))
-            self.assertIn("Nothing was allowed", str(shown["note"]))
+            self.assertEqual((shown["state"], shown["by"], shown["answer"]), (state, "director", "allowed"))
             self._comes_back("now")
-            self._asks(number)
-            prompt._close("gone")
+
+    def test_a_press_that_got_stuck_is_void_and_never_goes_out_late(self) -> None:
+        prompt = self._asks()
+        self._presses(prompt)
+        prompt.pressed_at -= session_prompts.GOES_OUT_WITHIN + timedelta(seconds=1)
+        self.assertEqual(self._sent(), [])
+        self.assertEqual((prompt._shown()["state"], prompt._shown()["by"]), ("waiting", ""))
+
+    def test_the_same_number_never_stands_for_something_else(self) -> None:
+        for number, pressed in (("p1", False), ("p2", True)):
+            prompt = self._asks(number)
+            if pressed:
+                self._presses(prompt)
+            self._asks(number, "rm -r /")
+            self.assertEqual((prompt._shown()["state"], self._sent(), prompt.words), ("gone", [], COMMAND))
+
+    def test_offering_it_again_on_the_same_connection_leaves_a_press_alone(self) -> None:
+        prompt = self._asks()
+        self._presses(prompt)
+        self._asks()
+        self.assertEqual(self._sent(), [("p1", "approved")])
+
+    def test_an_earlier_connection_offers_nothing_on_the_newer_one(self) -> None:
+        self._comes_back("newer")
+        self.assertFalse(self._asks(connection="now"))
+        self.assertEqual(self._asks(connection="newer")._shown()["state"], "waiting")
+
+    def test_the_buttons_go_when_the_connection_ends(self) -> None:
+        prompt = self._asks()
+        self.line._hung_up("an earlier one")
+        self.assertEqual(prompt._shown()["state"], "waiting")
+        self.line._hung_up("now")
+        self.assertEqual(prompt._shown()["state"], "away")
+        with TestCase.assertRaises(self, UserError):
+            self._presses(prompt)
+        self.line._ring_for_prompt("p1")
+        self.assertFalse(prompt.has_rung)
+
+    def test_only_the_director_can_ask_how_a_prompt_stands(self) -> None:
+        prompt = self._asks()
+        for user, sees in ((self.director, True), (self.seat, False), (self.own, False)):
+            prompts: Any = records(self.env(user=user.ids[0], su=False), SessionPrompt)
+            with TestDecisions._session(user.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(bool(prompts.how_it_stands(prompt.message_id.id)), sees)
 
     def test_a_prompt_closes_when_it_is_answered_elsewhere_or_its_session_goes(self) -> None:
         prompt = self._asks("p1")
@@ -156,9 +216,8 @@ class TestSessionPrompts(PromptCase):
         refused: dict[str, dict[str, Any]] = {
             "secret": {"command": secret},
             "long": {"command": "x" * (session_prompts.LONGEST + 1)},
-            "reordered": {"command": "echo \u202etxt.exe"},
-            "invisible": {"command": "echo a\u200bb"},
-            "wide space": {"command": "rm\u00a0-r build"},
+            **{f"character {each:x}": {"command": f"rm -r a{chr(each)}b"} for each in MISLEADING},
+            "a folder": {"cwd": "/work/\u202etxt"},
             "first line": {"command": "\nls"},
             "plan": {"command_text": None, "content_text": plan, "approval_kind": "tool"},
             "unknown kind": {"command_text": None, "content_text": write, "approval_kind": "permissions"},
@@ -172,6 +231,8 @@ class TestSessionPrompts(PromptCase):
                 with TestCase.assertRaises(self, UserError):
                     self._presses(prompt, words="")
         self.assertNotIn("Bearer", str([message.body for message in self.chat.message_ids]))
+        plain = self._asks("plain", "git commit -m 'Zoë says: done → next'")
+        self.assertEqual(plain._shown()["state"], "waiting")
         shown = self._asks("write", command_text=None, content_text=write, approval_kind="tool", cwd="")
         self.assertEqual((shown._shown()["state"], shown.words), ("waiting", write))
         self.assertIn("In /Users/someone/Developer/workshop", words_typed_in(shown.message_id.body))

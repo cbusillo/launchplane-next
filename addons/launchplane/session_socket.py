@@ -86,6 +86,14 @@ class SessionSocket(Websocket):
                 self.on_its_way = message["command_id"]
                 self.say(message)
 
+    def hung_up(self) -> None:
+        if self.identity:
+            # noinspection PyBroadException
+            try:
+                self.with_line(lambda line: line._hung_up(self.name))
+            except Exception:
+                _logger.exception("The end of a session's connection could not be kept")
+
     def ring_later(self, prompt: str | None) -> None:
         act: Callable[[Any], Any] = lambda line: line._ring_for_prompt(prompt)  # noqa: E731
         ring = Timer(RINGS_AFTER.total_seconds(), self.with_line, [act])
@@ -186,6 +194,7 @@ class SessionHandler(WebsocketConnectionHandler):
             except Exception:
                 _logger.exception("A session's message could not be handled")
                 line.hang_up(CloseCode.SERVER_ERROR, "That message could not be handled.")
+        line.hung_up()
 
 
 class SessionController(http.Controller):
