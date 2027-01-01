@@ -2333,6 +2333,8 @@ class Lanes:
                 raise
             if isinstance(action, steps.CloneDataSet):
                 return steps.CopyRefused(action.destination, str(error))
+            if isinstance(action, steps.Retire) and action.may_stay:
+                return steps.RemovalRefused(action.container, str(error))
             if isinstance(action, steps.ReadOdooUpdate) and self.proxy.read().route_of(web_address).in_maintenance:
                 return steps.GiveUp(str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:

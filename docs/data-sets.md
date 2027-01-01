@@ -232,6 +232,8 @@ See [the inventory response](what-is-running.md#the-answer) for how the API pres
 
 A web part, a background service and a database server are each made with the restart policy `unless-stopped`: see [what stays stopped](maintenance.md#what-stays-stopped).
 
+Each process of a database server has room for 8,192 open files, and PostgreSQL uses up to 4,096 of them. A server made before this rule gets it at the site's next release that copies the data: once the update is merged, Launchplane makes the server again on the same data, before it would have started the old one. A server stays as it is if its image, size or address differs from the product's settings, because a release must not change those unnoticed. It also stays if Docker refuses to remove it. No site is restarted for it.
+
 ## Known and not fixed
 
 - **With a lane's route removed by hand**, no instance is the one the lane serves from. A background service is then shown as belonging to an instance that receives no visitors, and the judgement does not say whether it is of the right build or has stayed up.

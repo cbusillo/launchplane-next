@@ -32,17 +32,27 @@ from tests.release_evidence import GitHubHalf
 
 def test_marked_scenario_has_its_own_group_and_other_cases_keep_their_order() -> None:
     module = "tests/test_example.py"
-    before, isolated, first, second, after = (
-        f"{module}::test_{name}" for name in ("before", "isolated", "first", "second", "after")
+    before, isolated, first, second, free, after = (
+        f"{module}::test_{name}" for name in ("before", "isolated", "first", "second", "free", "after")
     )
     alone, shared = pytest.mark.isolated_bed.mark, pytest.mark.isolated_bed(shared_as="a_story").mark
-    items = [
-        Mock(spec=pytest.Item, nodeid=case, iter_markers=Mock(return_value=[]), get_closest_marker=Mock(return_value=marker))
-        for case, marker in ((before, None), (isolated, alone), (first, shared), (second, shared), (after, None))
-    ]
+    independent = pytest.mark.independent.mark
+    marked = ((before, None), (isolated, alone), (first, shared), (second, shared), (free, independent), (after, None))
+
+    def collected(case: str, mark: pytest.Mark | None) -> Mock:
+        item = Mock(spec=pytest.Item, nodeid=case, iter_markers=Mock(return_value=[]))
+
+        def closest(name: str) -> pytest.Mark | None:
+            return mark if mark and mark.name == name else None
+
+        item.get_closest_marker.side_effect = closest
+        return item
+
+    items = [collected(case, mark) for case, mark in marked]
     collection = FullCollection()
     collection.pytest_collection_finish(Mock(spec=pytest.Session, items=items))
-    assert collection.groups == {module: [before, after], isolated: [isolated], f"{module}::a_story": [first, second]}
+    assert list(collection.groups.values()) == [[before, after], [isolated], [first, second], [free]]
+    assert [name for name in collection.groups if "::" in name] == [isolated, f"{module}::a_story"]
 
 
 def test_group_plan_rejects_replacing_a_collected_case_with_a_duplicate(tmp_path: Path) -> None:
@@ -572,7 +582,8 @@ def test_waiting_for_headroom_does_not_consume_a_group_or_an_allocation(monkeypa
     pause.assert_called_once()
 
 
-def test_qualifying_batches_balance_whole_modules_and_preserve_collection_order() -> None:
+def test_qualifying_batches_balance_whole_modules_and_preserve_collection_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(nightly_beds, "SHARED_PAIRS", 3)
     light = Group("tests/test_light.py", ["light-first", "light-second"])
     heavy = Group("tests/test_heavy.py", ["heavy"])
     medium = Group("tests/test_medium.py", ["medium"])

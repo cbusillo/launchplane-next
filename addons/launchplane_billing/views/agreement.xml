@@ -28,4 +28,13 @@
             <span>By signing, you agree to this on behalf of <b t-field="sale_order.partner_id.commercial_partner_id"/>: <b t-out="sale_order.launchplane_price"/>.</span>
         </xpath>
     </template>
+    <template id="agreement_paper" inherit_id="sale.report_saleorder_document">
+        <!-- The total is one week, so the price a Client signs stands below it. -->
+        <xpath expr="//div[@name='so_total_summary']" position="after">
+            <p t-if="doc.order_line.product_uom_id &amp; doc.env.ref('launchplane_billing.uom_weeks')" t-out="doc.launchplane_price" class="text-end fw-bold"/>
+        </xpath>
+        <xpath expr="//td[@name='td_product_quantity']" position="attributes">
+            <attribute name="class" add="text-nowrap" separator=" "/>
+        </xpath>
+    </template>
 </odoo>

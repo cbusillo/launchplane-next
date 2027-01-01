@@ -108,7 +108,7 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
-          LAUNCHPLANE_BUILD_TARGET: production
+          LAUNCHPLANE_BUILD_TARGET: published
         run: |
           repository="ghcr.io/$GITHUB_REPOSITORY"
           export LAUNCHPLANE_ODOO_IMAGE="$repository:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

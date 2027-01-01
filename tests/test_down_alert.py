@@ -11,20 +11,25 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from launchplane.down_alert import (
+    BACK_SOON_TITLE,
     CHECKS_GRACE,
     CHECKS_HEADER,
     CHECKS_STOPPED,
     CONTROL_PRODUCT_PAGE,
+    HISTORY_KEPT,
+    MOST_CHANGES,
     RELEASE_GRACE,
     STOPPED_NOTICE,
     Door,
     Outcome,
     Watch,
+    keep_history,
     post_notice,
     production_notice,
     read_door,
     watch_once,
 )
+from launchplane.outside_watch import LARGEST, OutsideWatch, utc
 
 ADDRESS = "https://example.com"
 WEBHOOK = "https://discord.com/api/webhooks/123/test-token"
@@ -57,6 +62,126 @@ def test_release_grace_requires_a_closed_door_and_a_known_release() -> None:
         assert read_door(ADDRESS) is Door.RELEASE
         root.status = 502
         assert read_door(ADDRESS) is Door.FAILED
+
+
+@pytest.mark.parametrize(
+    ("status", "page", "door"),
+    [
+        (503, BACK_SOON_TITLE, Door.RELEASE),
+        (503, "<title>503 Service Temporarily Unavailable</title>", Door.FAILED),
+        (502, BACK_SOON_TITLE, Door.FAILED),
+        (500, "<title>500 Internal Server Error</title>", Door.FAILED),
+    ],
+)
+def test_back_soon_is_a_release_before_its_status_says_so_and_no_other_error_is(status: int, page: str, door: Door) -> None:
+    with patch("launchplane.down_alert.HTTPSConnection") as connection:
+        said = Mock(spec=HTTPResponse, status=200)
+        said.read.return_value = b"No release needs attention."
+        root = Mock(spec=HTTPResponse, status=status)
+        root.read.return_value = f"<!doctype html>{page}".encode()
+        connection.return_value.getresponse.side_effect = [said, root]
+        assert read_door(ADDRESS) is door
+
+
+def looks(state: Path, doors: list[Door]) -> list[Outcome]:
+    """Look every 30 seconds, as the timer does, and return what Discord hears."""
+    with (
+        patch("launchplane.down_alert.read_door", side_effect=doors),
+        patch("launchplane.down_alert.post_notice", return_value=True) as post,
+        patch("launchplane.down_alert.time", side_effect=[1000 + 30 * number for number in range(len(doors))]),
+    ):
+        for _ in doors:
+            assert watch_once(ADDRESS, state, WEBHOOK)
+    return [notice.args[-1] for notice in post.call_args_list]
+
+
+def test_an_update_says_nothing_and_an_outage_after_it_is_told_at_the_second_look(tmp_path: Path) -> None:
+    update = [Door.ANSWERING, *[Door.RELEASE] * 6, Door.ANSWERING, Door.FAILED, Door.CHECKS_STOPPED, Door.ANSWERING]
+    assert looks(tmp_path / "state.json", update) == []
+    assert looks(tmp_path / "state.json", [Door.FAILED]) == []
+    assert looks(tmp_path / "state.json", [Door.FAILED, Door.ANSWERING]) == [Outcome.DOWN, Outcome.HEALTHY]
+
+
+def test_a_stuck_update_is_told_after_ten_minutes_even_if_looks_were_missed(tmp_path: Path) -> None:
+    ten_minutes = RELEASE_GRACE // 30
+    stuck = [Door.FAILED if number in (3, 9) else Door.RELEASE for number in range(ten_minutes)]
+    assert looks(tmp_path / "state.json", stuck) == []
+    assert looks(tmp_path / "other.json", [*stuck, Door.RELEASE]) == [Outcome.DOWN]
+
+
+def test_the_history_says_what_visitors_got_and_launchplane_reads_it(tmp_path: Path) -> None:
+    file = tmp_path / "history.json"
+    looks(tmp_path / "state.json", [Door.ANSWERING, Door.CHECKS_STOPPED, Door.RELEASE, Door.FAILED, Door.NEEDS_PERSON, Door.FAILED])
+    words = [(0, "up"), (60, "updating"), (90, "down"), (120, "unknown"), (150, "down")]
+    assert json.loads(file.read_text()) == {"looked": 1150, "seen": [[1000 + after, word] for after, word in words]}
+    # The watcher stopped right after that change, and came back much later.
+    keep_history(file, "down", 9000)
+    watch = OutsideWatch.model_validate_json(file.read_bytes())
+    assert watch.seen[-3:] == ((1150, "down"), (1150, "unknown"), (9000, "down"))
+    spans = [(up, (end - start).seconds) for up, start, end in watch.spans(utc(1010)) if end > start]
+    assert spans == [(True, 50), (False, 30)]
+
+
+def test_an_update_that_takes_too_long_alerts_and_is_still_no_outage_in_the_history(tmp_path: Path) -> None:
+    assert looks(tmp_path / "state.json", [Door.RELEASE] * (RELEASE_GRACE // 30 + 5)) == [Outcome.DOWN]
+    assert [word for _, word in json.loads((tmp_path / "history.json").read_text())["seen"]] == ["updating"]
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_a_history_that_fails_in_any_way_comes_after_the_notice(tmp_path: Path, delivered: bool) -> None:
+    state = tmp_path / "state.json"
+    with (
+        patch("launchplane.down_alert.read_door", return_value=Door.NEEDS_PERSON),
+        patch("launchplane.down_alert.post_notice", return_value=delivered) as post,
+        patch("launchplane.down_alert.keep_history", side_effect=MemoryError) as keep,
+    ):
+        for _ in range(2):
+            with pytest.raises(MemoryError):
+                watch_once(ADDRESS, state, WEBHOOK)
+    assert post.call_count == (1 if delivered else 2), "A delivered notice is remembered, and another one is sent again."
+    assert keep.call_count == 2
+
+
+def test_the_history_keeps_eight_days_and_stays_small_when_everything_flaps(tmp_path: Path) -> None:
+    file = tmp_path / "history.json"
+    start, looked = 1_800_000_000, 1_800_000_000 + HISTORY_KEPT + 60
+    file.write_text(json.dumps({"looked": looked, "seen": [[start, "down"], [start + 30, "up"], [start + 120, "updating"]]}))
+    keep_history(file, "up", looked + 30)
+    assert [word for _, word in json.loads(file.read_text())["seen"]] == ["up", "updating", "up"]
+    flapping = [(looked + number, ("updating", "unknown")[number % 2]) for number in range(3 * MOST_CHANGES)]
+    file.write_text(json.dumps({"looked": flapping[-1][0], "seen": flapping}))
+    keep_history(file, "down", flapping[-1][0] + 30)
+    assert file.stat().st_size <= LARGEST
+    assert len(OutsideWatch.model_validate_json(file.read_bytes()).seen) == MOST_CHANGES
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        '{"looked": "x", "seen": []}',
+        '{"looked": 1, "seen": {"a": 1}}',
+        '{"looked": 1, "seen": [1]}',
+        '{"looked": 1, "seen": [[1e999, "up"]]}',
+        "[" * 100_000,
+        None,
+    ],
+)
+def test_a_broken_history_never_stops_the_alert(tmp_path: Path, content: str | None) -> None:
+    file = tmp_path / "history.json"
+    # A folder in its place can be neither read nor replaced, as on a disk that refuses.
+    file.mkdir() if content is None else file.write_text(content)
+    assert looks(tmp_path / "state.json", [Door.FAILED, Door.FAILED, Door.ANSWERING]) == [Outcome.DOWN, Outcome.HEALTHY]
+    assert content is None or [word for _, word in json.loads(file.read_text())["seen"]] == ["down", "up"]
+
+
+def test_a_full_disk_for_the_history_never_stops_the_alert(tmp_path: Path) -> None:
+    (tmp_path / "history.tmp").symlink_to("/dev/full" if Path("/dev/full").exists() else tmp_path / "gone" / "history.tmp")
+    assert looks(tmp_path / "state.json", [Door.FAILED, Door.FAILED]) == [Outcome.DOWN]
 
 
 def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) -> None:

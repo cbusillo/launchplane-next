@@ -5,6 +5,7 @@ from tempfile import NamedTemporaryFile
 from typing import Final
 
 PRODUCT: Final = "launchplane"
+REPOSITORY: Final = "cbusillo/launchplane-next"
 CONTROL_ACTOR: Final = "Launchplane control host"
 RELEASES_ITSELF: Final = "Launchplane updates itself."
 TESTING_COPIES: Final = "Testing is copying the live data. Ask again in a minute."

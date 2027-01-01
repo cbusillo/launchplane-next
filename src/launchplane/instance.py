@@ -24,6 +24,8 @@ DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
 PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
 SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
+# The shared base image puts it in the version Odoo shows, and counts anything but a full commit as an error.
+RELEASE_COMMIT_VARIABLE: Final = "ODOO_RELEASE_COMMIT"
 LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 
@@ -154,6 +156,9 @@ class DataSetDatabase(BaseModel, frozen=True):
     mounts: tuple[Mount, ...] = ()
     exit_code: int | None = None
     image: str | None = None
+    # Read only of a stopped server, which a release may replace.
+    has_file_room: bool = Field(default=True, exclude=True)
+    limit: Limit = Field(default=Limit(0, 0), exclude=True)
     # Asked only of a server that accepts connections. A list that was read and is empty is ().
     unheld_logins: Answered[tuple[str, ...]] | None = None
 

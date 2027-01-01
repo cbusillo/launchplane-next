@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 from launchplane.secret_boundary import SECRET_REMOVED
+from launchplane.sizing import DATABASE_OPEN_FILES, POSTGRES
 from tests.backup_fixture import BED_SCRATCH_IP
 from tests.bed import (
     SCRATCH_DOCKER_PORT,
@@ -269,6 +270,10 @@ def test_a_lane_brought_up_with_a_fresh_data_set_shows_it_and_keeps_rows() -> No
     write_row("first")
     write_row("second")
     assert rows_read() == ["first", "second"]
+    allowed = on_scratch(f"docker exec {database_of(data_set)} grep 'Max open files' /proc/1/limits").split()
+    assert allowed[3:5] == [str(DATABASE_OPEN_FILES)] * 2
+    used = on_scratch(f"docker exec {database_of(data_set)} psql -XAt -U postgres -c 'SHOW max_files_per_process'").strip()
+    assert POSTGRES[-1] == f"max_files_per_process={used}"
 
 
 def test_a_release_on_the_same_data_set_fails_no_request_and_keeps_the_rows(lane_on_a: LaneView) -> None:

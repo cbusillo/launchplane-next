@@ -9,12 +9,12 @@ The home screen is a dashboard, not a to-do list.
 - Home opens on the last recorded checks with their age, and asks no server first. Each server is then read on its own and its facts replace the recorded ones, so a slow or dead server holds up only its own sites. Its last answer stays on screen for a minute, then reads Unknown. A green dot also ends a minute after its check, whatever else happens, and time a computer sleeps counts. A failed update shows its reason once its server has answered.
 - The boxes on top say how much needs you, whether the live sites are up, and which were updated today. **Needs you** is the sum of the numbers in the rows, and the open questions about no site. Pressing it shows only the sites that need you and opens them, with a line that leads to the other questions. When only those wait, it opens them at once. Pressing it again brings back the rest.
 - Below them, one row per site. A site that is down comes first, then what needs you, then other trouble, then the rest. Columns: Preview, Testing, Live site (the widest), and Needs you on the right edge, which counts open questions, work that waits for you and people waiting. The column headings stay in view. Each row shows the site's kind and Client under its name, and a thin line for the last seven days, half a day at a time: it drops where the site was down for five minutes or more, or is down now. Shorter times, such as an ordinary update, count in the percentage only.
-- **Last 7 days** is the share of checked time that the live sites were up. It is rounded down, so a short outage never reads 100%. Time nobody checked, a planned pause and an update are left out. The numbers come from the same record as **Uptime** on the site's page.
+- **Last 7 days** is the share of checked time that the live sites were up. It is rounded down, so a short outage never reads 100%. Time nobody checked, a planned pause and an update are left out. The numbers come from the same record as **Uptime** on the site's page. The line beside each live site shows the same seven days, half a day at a time. It drops for an outage of five minutes or more. Where nobody checked it is gray and dotted, and the tooltip says since when a new site is watched. A live site nobody checked all week is dotted all along. Launchplane can't see itself being down, so its own line comes from the [address check outside](../README.md#send-down-and-recovery-alerts), and its time counts in the share too. That line is green only while the last look from outside found it up. When that look is more than three minutes old, the tooltip says when it was.
 - Home is Odoo's own kanban view with styling. Only what keeps it live is ours: it fills the rows, reads each server by itself every 20 seconds, and orders them.
 - Under the product name, Prelaunch and Going live identify sites still preparing for real use. The production check shows whether the site answers independently.
-- A row opens in place and closes again, and several can be open. A closed row is only the row, never a third line. An open one leads with one box in its color: what is wrong, what it waits for, its main button and at most one other. Anything else that waits stands under it. Then come the last versions, the backup and check, and links. It is the site's own form, laid out for a row, so its buttons ask the same questions and make the same checks. A closed row asks no server and not the git host. A site that is down when Home opens starts open. An open row keeps its place in the form when its site moves, and is still open after going to another page and back. The name opens the site's page. A site on hold says so in its lane, and its hold ends from the open row. When a site is down and an earlier version is ready, the box has **Go back**.
+- A row opens in place and closes again, and several can be open. A closed row keeps the site's summary. The Director also sees open issues with their seven-day change and finished changes that have stalled. An open one leads with one box in its color: what is wrong, what it waits for, its main button and at most one other. Anything else that waits stands under it. Then come the last versions, the backup and check, and links. It is the site's own form, laid out for a row, so its buttons ask the same questions and make the same checks. A closed row asks no server and not the git host. A site that is down when Home opens starts open. An open row keeps its place in the form when its site moves, and is still open after going to another page and back. The name opens the site's page. A site on hold says so in its lane, and its hold ends from the open row. When a site is down and an earlier version is ready, the box has **Go back**.
 - A person who waits for an answer from a test site's House Assistant shows in the site's open row, with who, where and since when, and counts under **Needs you**. It appears and goes as soon as Launchplane knows, on every open Home. It adds **No seat is listening** while that is so. That goes as soon as a seat starts, and comes back within three minutes after one stops. Only the Director sees it.
-- On a phone the same rows stand under **Needs a look** and **Calm**. A calm site is one line.
+- On a phone the same rows stand under **Needs a look** and **Calm**. A calm site is one line, with the Director's GitHub counts below it.
 - Odoo’s app menu opens Sites, Helpdesk and Administration. A Client’s has Sites and Helpdesk. Administration holds registration, people, placement, lanes, instances, data sets and hosts.
 
 ## Sites
@@ -114,6 +114,32 @@ For a Live site, set **Website** in Administration under Registration. Use the f
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering. For a DNS or certificate failure, Launchplane checks an independent HTTPS site before and after the probe. If it cannot verify that connection, Home shows Unknown. An unrelated HTTP 503 counts as Down. Launchplane recognizes its own Back soon page.
 
 With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. After the production lane is registered, Home combines the public result with the host check. Either route can show Down. Both must pass for recovery. A failure on the second route during the same outage sends no second Down notice. Bots keep their private heartbeat and sites without a public address keep their host check. Routine releases and intentional maintenance or pauses stay quiet. When a Live release waits for a person, the existing “Can’t check” notice names the next action. If the reason changes before a healthy check, open the site for the current action. A confirmed outage gets its own notice. A waiting release can still be serving. Stale observations cannot count as Down. Launchplane sends one “Can’t check” notice after two minutes of consecutive checks that could not verify production from its host. Notices use the product's display name and Eastern time. An outage notice includes the saved release title when the host identifies that release. A recovery notice includes the outage duration when the checks establish it. Managed notices link to the site row on Home. When no check reaches a verdict for a Live product for five minutes, housekeeping sends one “Can’t check” notice. It sends another when a fresh verdict returns, even if that verdict is Down. The worker allows five minutes on startup and after the product record changes, including when it becomes Live. Prelaunch stays quiet. If the last check saw production intentionally paused, housekeeping verifies the pause is still in effect before suppressing a gap notice. The outside timer checks Launchplane's own address. It cannot detect a stopped worker or sweep while that address still answers.
+
+## GitHub work counts
+
+Home shows the open issue count and any seven-day change. It also shows
+finished changes if merging is on hold or a finished change has waited over
+a day. Launchplane uses the readiness and check times it can verify for the
+current head.
+
+The site page lists issues that name the Director next, then issues that name
+the Client. Each title opens its specific GitHub issue. The oldest known wait
+comes first. When more than five issues name the same person, **and … more**
+opens the rest on the page. An issue with an unreadable start has no age. The
+worker uses dated status lines and, where available, GitHub's versions of
+edited status lines to find when the issue last began naming the same person.
+Work in progress and work nobody has started have plain counts followed by
+one link to all open GitHub issues. The dependency dashboard is excluded.
+Finished changes keep their own line and link. A merge hold or an unanswered
+merge server appears beside that count. Zero counts and empty lines disappear.
+
+The worker reads GitHub every five minutes and holds a recent answer for up
+to 20 minutes. When a read fails and a recent answer is still visible, its age
+appears once. A number that cannot be read remains unavailable. The worker
+asks the existing App for a separate token limited to the repository’s Issues
+read permission. Pull request counts use their own read token. Home omits
+the issue count when the App lacks issue access, and the site page explains
+why. Other issue read failures remain visible on Home.
 
 ## Known limits
 

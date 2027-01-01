@@ -7,6 +7,8 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +25,7 @@ from githubkit import GitHub
 from githubkit.exception import RequestError, RequestFailed
 from httpx import Request
 
-from launchplane import git_host
+from launchplane import git_host, git_work
 from launchplane.down_alert import eastern_time
 from launchplane.git_host import (
     PREVIEW_COMMENT,
@@ -32,10 +34,13 @@ from launchplane.git_host import (
     GitHostError,
     NotABuild,
     ProductionBuild,
+    PublishedCommits,
+    VerifiedBuild,
     main_build,
     newest_update,
     publish_preview_comment,
     published_build,
+    published_commits,
     reader,
     verified_manifest,
     verify_run,
@@ -98,13 +103,14 @@ def test_bed_run_verification_uses_the_recorded_publisher_on_both_reader_paths(
         monkeypatch.setenv("LAUNCHPLANE_GIT_HOST", "http://127.0.0.1:1")
         monkeypatch.setattr(git_host, "reader", odoo_probe.use_recorded_publisher(git_host.reader))
         monkeypatch.setattr(git_host, "public_reader", odoo_probe.use_recorded_publisher(git_host.public_reader))
-        assert published_build(Publisher(REPOSITORY, WORKFLOW, image), run) == build
+        assert published_build(Publisher(REPOSITORY, WORKFLOW, image), run).image == build
 
 
 def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
     builds = builds_from(answers())
-    assert verify_run(builds, PUBLISHER, RUN) == build_of(RUN)
-    assert verify_run(builds, PUBLISHER, LATER_RUN) == build_of(LATER_RUN) != build_of(RUN)
+    assert verify_run(builds, PUBLISHER, RUN).image == build_of(RUN)
+    assert verify_run(builds, PUBLISHER, LATER_RUN).image == build_of(LATER_RUN) != build_of(RUN)
+    assert verify_run(builds, PUBLISHER, RUN).commit == TIP
 
 
 @pytest.mark.parametrize(
@@ -136,7 +142,7 @@ def test_a_preview_requires_the_run_to_prove_its_pull_request(
     ]
     with builds_from(runs) as client:
         if allowed:
-            assert verify_run(client, PUBLISHER, RUN, preview=7) == build_of(RUN)
+            assert verify_run(client, PUBLISHER, RUN, preview=7).image == build_of(RUN)
         else:
             with pytest.raises(NotABuild, match="does not verify the head"):
                 verify_run(client, PUBLISHER, RUN, preview=7)
@@ -213,7 +219,7 @@ def no_app(public_actions: PublicActions, tmp_path: Path, monkeypatch: pytest.Mo
 
 @pytest.mark.usefixtures("no_app")
 def test_a_public_run_without_an_app_uses_its_own_successful_attempt() -> None:
-    assert published_build(PUBLISHER, RUN) == build_of(RUN)
+    assert published_build(PUBLISHER, RUN).image == build_of(RUN)
 
 
 @pytest.mark.parametrize("setup", ["partial", "missing mount", "preview"])
@@ -394,13 +400,19 @@ def test_a_product_that_does_not_say_where_its_builds_come_from_names_an_image_a
         assert isinstance(refused, Stop) and "names its build as" in refused.reason
 
 
-def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def publisher_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[rsa.RSAPrivateKey, str]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     app_id = str(uuid4().int >> 96)
     (tmp_path / "private-key.pem").write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
     (tmp_path / "app-id").write_text(app_id)
     (tmp_path / "installation-id").write_text("12")
     monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    return key, app_id
+
+
+def test_reader_signs_in_and_uses_repository_scoped_read_access(publisher_app: tuple[rsa.RSAPrivateKey, str]) -> None:
+    key, app_id = publisher_app
     token = secrets.token_urlsafe()
     installations: list[str] = []
     run = answers()[RUN]
@@ -428,8 +440,89 @@ def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, 
     client = reader(REPOSITORY)
     client.config = replace(client.config, transport=httpx2.MockTransport(respond))
     with client:
-        assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
+        assert verify_run(client, PUBLISHER, RUN).image == build_of(RUN)
     assert len(installations) == 1
+
+
+@pytest.mark.usefixtures("publisher_app")
+@pytest.mark.parametrize(
+    ("issue_token_status", "denied", "retry_after"),
+    [
+        (HTTPStatus.CREATED, False, None),
+        (HTTPStatus.UNPROCESSABLE_ENTITY, True, None),
+        (HTTPStatus.FORBIDDEN, True, None),
+        (HTTPStatus.TOO_MANY_REQUESTS, False, 90),
+        (HTTPStatus.BAD_GATEWAY, False, None),
+    ],
+)
+def test_work_counts_keep_pull_requests_when_the_issue_token_fails(
+    monkeypatch: pytest.MonkeyPatch, *, issue_token_status: HTTPStatus, denied: bool, retry_after: int | None
+) -> None:
+    head, number = "a" * 40, 7
+    issues_scope = {"issues": "read"}
+    scopes: list[dict[str, str]] = []
+    tokens = {name: secrets.token_urlsafe() for name in ("issues", "changes")}
+    open_change: dict[str, Any] = {
+        "number": number,
+        "headRefOid": head,
+        "baseRefName": "main",
+        "isDraft": False,
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
+        "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+    }
+    open_issue: dict[str, Any] = {
+        "number": 8,
+        "title": "Review the draft",
+        "author": {"login": "cbusillo"},
+        "createdAt": "2026-12-31T00:00:00Z",
+        "lastEditedAt": None,
+        "body": "## Current Status\nNext actor: person:director",
+        "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+    }
+    complete = {"pageInfo": {"hasNextPage": False}}
+    records: dict[str, tuple[str, dict[str, Any]]] = {
+        git_work.COUNTS.strip(): ("changes", {"isPrivate": True, "pullRequests": {"totalCount": 1}}),
+        git_work.OPEN_CHANGES.strip(): (
+            "changes",
+            {"defaultBranchRef": {"name": "main"}, "pullRequests": complete | {"totalCount": 1, "nodes": [open_change]}},
+        ),
+        git_work.OPEN_ISSUES.strip(): ("issues", {"issues": complete | {"totalCount": 1, "nodes": [open_issue]}}),
+        git_work.ISSUE_HISTORY.strip(): ("issues", {"issues": complete | {"totalCount": 0, "nodes": []}}),
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        data = json.loads(request.content)
+        if request.url.path.endswith("/access_tokens"):
+            assert data["repositories"] == [REPOSITORY.partition("/")[2]]
+            scope = data["permissions"]
+            scopes.append(scope)
+            if scope == issues_scope:
+                if issue_token_status != HTTPStatus.CREATED:
+                    headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+                    return httpx2.Response(issue_token_status, headers=headers, json={"message": "Issue token could not be issued"})
+                token = tokens["issues"]
+            else:
+                token = tokens["changes"]
+            return httpx2.Response(201, json={"token": token, "expires_at": "2099-01-01T00:00:00Z"})
+        assert request.url.path == "/graphql"
+        expected, fields = records[data["query"].strip()]
+        assert request.headers["Authorization"] == f"token {tokens[expected]}"
+        return httpx2.Response(200, json={"data": {"repository": {"nameWithOwner": REPOSITORY, **fields}}})
+
+    monkeypatch.setattr(git_host, "GitHub", partial(GitHub, transport=httpx2.MockTransport(respond)))
+    answer = git_work.read_work(REPOSITORY, threading.Event(), {number: git_work.MergeReading(head, ready=True)})
+    changes_scope, counts_scope = scopes
+    assert "issues" not in changes_scope
+    assert set(changes_scope.values()) == {"read"}
+    assert counts_scope == issues_scope
+    assert answer.changes == 1
+    assert answer.finished is not None
+    assert answer.finished.waiting == 1
+    assert answer.issues == (1 if issue_token_status == HTTPStatus.CREATED else None)
+    assert answer.issues_denied is denied
+    assert answer.retry_after == retry_after
+    assert not answer.repository_denied
 
 
 def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -506,6 +599,24 @@ def test_publication_rechecks_the_exact_repository_head_attempt_and_change(
                 verified_manifest(client, PUBLISHER, RUN, expected=mismatch)
 
 
+def test_every_push_close_and_finished_build_changes_what_a_look_at_previews_sees(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = MagicMock()
+    monkeypatch.setattr(git_host, "reader", MagicMock(return_value=nullcontext(client)))
+
+    def seen(opened: dict[int, str], finished: list[tuple[int, int]]) -> git_host.PreviewSigns:
+        changes = [SimpleNamespace(number=number, head=SimpleNamespace(sha=sha)) for number, sha in opened.items()]
+        client.rest.pulls.list.return_value.parsed_data = changes
+        runs = [SimpleNamespace(id=run, run_attempt=attempt) for run, attempt in finished]
+        client.rest.actions.list_workflow_runs.return_value.parsed_data.workflow_runs = runs
+        return git_host.preview_signs(PUBLISHER)
+
+    before = seen({7: "a", 8: "b"}, [(92, 1)])
+    assert before == seen({8: "b", 7: "a"}, [(92, 1)])
+    older_build_finished_later = seen({7: "a", 8: "b"}, [(92, 1), (91, 1)])
+    pushed, closed, built_again = seen({7: "c", 8: "b"}, [(92, 1)]), seen({7: "a"}, [(92, 1)]), seen({7: "a", 8: "b"}, [(92, 2)])
+    assert before not in (older_build_finished_later, pushed, closed, built_again)
+
+
 def test_one_unconfirmed_preview_does_not_hide_other_closed_changes() -> None:
     from unittest.mock import MagicMock
 
@@ -570,12 +681,17 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     if signed_in:
         (tmp_path / "installation-id").write_text("42")
     monkeypatch.setattr(git_host, "reader" if signed_in else "public_reader", MagicMock(return_value=nullcontext(client)))
-    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, build_of(RUN)] * 3))
+    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, VerifiedBuild(build_of(RUN), ready.head_sha)] * 3))
     image = ProductionBuild(ready.id, 1, build_of(RUN))
     monkeypatch.setattr(git_host, "production_build", MagicMock(side_effect=[failure, image] * 3))
     monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
     found = newest_update(PUBLISHER, live.id)
-    assert found is not None and (found.run, found.build, found.newer) == (ready.id, build_of(RUN), True)
+    assert found is not None and (found.run, found.build, found.newer, found.commit) == (
+        ready.id,
+        build_of(RUN),
+        True,
+        ready.head_sha,
+    )
     assert [change.title for change in found.changes] == ["Newer change", "Older change"]
     gone = RequestFailed(MagicMock(status_code=404))
     client.rest.actions.get_workflow_run.side_effect = gone
@@ -585,6 +701,28 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     commits.clear()
     current = newest_update(PUBLISHER, live.id)
     assert current is not None and not current.newer
+
+
+def test_a_run_that_is_gone_leaves_its_commit_and_the_count_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    client = MagicMock()
+    monkeypatch.setattr(git_host, "public_reader", MagicMock(return_value=nullcontext(client)))
+    heads = {3: "live", 8: "tested"}
+
+    def run_of(_owner: str, _name: str, run: int) -> SimpleNamespace:
+        if run not in heads:
+            raise RequestFailed(MagicMock(status_code=404))
+        return SimpleNamespace(parsed_data=SimpleNamespace(head_sha=heads[run]))
+
+    client.rest.actions.get_workflow_run.side_effect = run_of
+    client.rest.repos.compare_commits.return_value.parsed_data.ahead_by = 4
+    assert published_commits(PUBLISHER, 3, 8) == PublishedCommits("live", "tested", 4)
+    assert client.rest.repos.compare_commits.call_args.args[2] == "live...tested"
+    assert published_commits(PUBLISHER, 2, 8) == PublishedCommits("", "tested")
+    assert published_commits(PUBLISHER, None, None) == PublishedCommits()
+    client.rest.repos.compare_commits.side_effect = RequestFailed(MagicMock(status_code=502))
+    with pytest.raises(GitHostError):
+        published_commits(PUBLISHER, 3, 8)
 
 
 def test_a_refused_read_names_what_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

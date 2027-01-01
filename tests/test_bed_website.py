@@ -9,7 +9,7 @@ from tests.bed_website import TAKEOVER_BASE, TAKEOVER_DATABASE
 from tests.odoo_product import TK
 from tests.recorded_git_host import RUN, build_of
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.independent]
 PROBE = Path(__file__).with_name("bed_website.py").read_text()
 SWAP = Path(__file__).parents[1] / "scripts/swap-swarm-pair.py"
 DATABASE_PROBE = Path(__file__).with_name("bed_site_database.py").read_text()

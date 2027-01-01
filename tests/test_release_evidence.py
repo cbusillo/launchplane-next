@@ -191,6 +191,45 @@ def test_a_different_or_incomplete_run_cannot_supply_any_cases(actions: Actions,
         qualifying(actions, lambda _: pytest.fail("No archive should be accepted for this run."))
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"display_title": "Trial of stuck-site-1"},
+        {"event": "pull_request"},
+        {"event": "push"},
+        {"head_sha": "9" * 40},
+        {"fork": True},
+    ],
+)
+def test_only_the_full_trial_of_the_head_itself_counts_before_the_merge(
+    actions: Actions, tmp_path: Path, change: dict[str, Any]
+) -> None:
+    run = actions.runs[HOSTED_WORKFLOW]
+    run.update({"event": "workflow_dispatch", "display_title": "Trial of hosted", "head_branch": "work/a-change"} | change)
+    if "fork" in change:
+        run["head_repository"] = run["repository"] | {"id": 7}
+    for job in actions.jobs[1]:
+        job["head_branch"] = "work/a-change"
+    actions.artifacts[1]["workflow_run"]["head_branch"] = "work/a-change"
+    actions.runs[CI_WORKFLOW]["head_sha"] = ""
+    half = GitHubHalf(SHA, actions.half.collection, {"ordinary": [HOSTED]}, tmp_path / "reader", early=True)
+    assert half.cases == {HOSTED, DNS}
+
+    def found(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/runs"):
+            assert request.url.params["event"] == "workflow_dispatch"
+            return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [run]})
+        return actions.answer(request)
+
+    with GitHub(transport=httpx2.MockTransport(found), http_cache=False, auto_retry=False) as client:
+        if change:
+            with pytest.raises(release_evidence.Unfinished, match="no full trial"):
+                half.reports(client)
+        else:
+            assert half.reports(client) == {HOSTED: None}
+
+
 @pytest.mark.parametrize("problem", ["missing", "skip", "duplicate", "unexpected", "failed"])
 def test_a_successful_job_cannot_fill_in_a_bad_case_report(actions: Actions, problem: str) -> None:
     events = passed(HOSTED)

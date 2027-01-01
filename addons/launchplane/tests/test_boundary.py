@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import sys
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -20,7 +21,7 @@ from zipfile import ZipFile
 from odoo import api, models
 from odoo.exceptions import AccessError
 from odoo.orm.models import get_public_method  # pyright: ignore[reportUnknownVariableType]
-from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
+from odoo.tests import BaseCase, HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.container_host import ContainerHost
@@ -54,6 +55,11 @@ def reader_key(env: api.Environment, actor: int, scope: str = "launchplane") -> 
 
 class DetailedReply(Reply):
     detail: str
+
+
+class TestReleaseDriver(BaseCase):
+    def test_a_broken_release_driver_cannot_keep_the_site_from_loading(self) -> None:
+        self.assertNotIn("launchplane.control_entry", sys.modules)
 
 
 class TestSavedOutcome(TransactionCase):

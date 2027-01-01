@@ -71,6 +71,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "isolated_bed: run this scenario on its own throwaway bed pair, or on one that cases with the same shared_as name share",
+    "independent: this case needs nothing from the others in its file, so the Studio may run them on different bed pairs",
     "studio_only: GitHub's machines can't run this case, so the Studio does",
 ]
 

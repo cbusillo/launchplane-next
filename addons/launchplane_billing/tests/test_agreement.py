@@ -67,6 +67,16 @@ class TestAgreementWords(BillingCase):
             self._email_button(agreement)
             self.assertEqual("sign it" in str(agreement.launchplane_email_id.body), needed)
 
+    def test_the_paper_names_the_price_of_weekly_work_and_only_that(self) -> None:
+        page = {"name": "New page", "price_unit": 300, "product_uom_id": self.env.ref("uom.product_uom_unit").id}
+        reports: Any = self.env["ir.actions.report"]
+        cases: list[tuple[list[dict[str, Any]], str, int]] = [([{}], WEEKLY, 1), ([page], "week", 0)]
+        for lines, words, shown in cases:
+            agreement = self._agreement(*lines)
+            paper, _kind = reports._render_qweb_html("sale.action_report_saleorder", agreement.ids)
+            with self.subTest(words=words):
+                self.assertEqual(unescape(paper.decode()).count(words), shown)
+
     def test_the_email_the_page_and_the_signing_window_name_the_same_price(self) -> None:
         agreement = self._agreement({})
         self._email_button(agreement)

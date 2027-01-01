@@ -15,6 +15,7 @@ import requests
 from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, sync_playwright
 
 from launchplane.host_backup import BackupStatus
+from launchplane.outside_watch import HISTORY
 
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
@@ -66,9 +67,10 @@ for slug, label, outcome in (
     })
     now = datetime.now().replace(microsecond=0)
     check = {"product_id": product.id, "address": address, "health_path": "/"}
-    # Parts was away for a while three days ago, and Repairs went down half an hour ago.
+    # Shop has been watched for three days. Parts was away for a while three days ago, and Repairs went down half an hour ago.
+    watched = now - timedelta(days=3 if slug == "example-shop" else 9)
     began = {"example-parts": now - timedelta(days=3), "example-repairs": now - timedelta(minutes=30)}.get(slug, now)
-    history = [(now - timedelta(days=9), Outcome.HEALTHY), (began, Outcome.DOWN), (began + timedelta(minutes=40), Outcome.HEALTHY)]
+    history = [(watched, Outcome.HEALTHY), (began, Outcome.DOWN), (began + timedelta(minutes=40), Outcome.HEALTHY)]
     env["launchplane.public.check"].create([
         check | {"observed": at, "outcome": said, "latest": False} for at, said in history if at < now
     ] + [check | {"observed": now, "checked": now if outcome == Outcome.HEALTHY else began, "outcome": outcome, "latest": True}])
@@ -319,6 +321,10 @@ def compose_files(directory: Path, lane: str, project: str) -> Path:
         max_age_seconds=172800,
     )
     (directory / "private" / "host-backups" / "control.json").write_text(backup.model_dump_json())
+    # Launchplane has been watched from outside for five days, and was away for a while two days ago.
+    looked, away = int(now.timestamp()) + 120, int((now - timedelta(days=2)).timestamp())
+    seen = ((int((now - timedelta(days=5)).timestamp()), "up"), (away, "down"), (away + 1200, "up"))
+    (directory / "private" / "host-backups" / HISTORY).write_text(json.dumps({"looked": looked, "seen": seen}))
     override = directory / "compose.json"
     override.write_text(
         json.dumps(

@@ -15,7 +15,7 @@ from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 from githubkit import AppInstallationAuthStrategy, GitHub
-from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestFailed
+from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestError, RequestFailed, RequestTimeout
 from githubkit.utils import UNSET
 
 # noinspection PyPackageRequirements
@@ -23,15 +23,29 @@ from githubkit_schemas.latest.types import AppPermissionsType  # pyright: ignore
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
+from httpx2 import TransportError
 from jwt.exceptions import InvalidKeyError
 from pydantic import AliasPath, BaseModel, Field, ValidationError
 
 from launchplane.down_alert import eastern_time
 from launchplane.workflow import Publisher
 
+MERGER_UNAVAILABLE: Final = "The server that merges doesn't answer"
+
 
 class GitHostError(Exception):
     pass
+
+
+class GitHostUnresponsiveError(GitHostError):
+    pass
+
+
+def failed_host_read(error: Exception, message: str) -> GitHostError:
+    cause = getattr(error, "exc", None)
+    if isinstance(error, RequestTimeout) or (isinstance(error, RequestError) and isinstance(cause, TransportError)):
+        return GitHostUnresponsiveError(message)
+    return GitHostError(message)
 
 
 # The git host answered, and what was asked for is not a build of the product.
@@ -54,7 +68,7 @@ def reader_directory() -> Path:
 
 
 MERGE_CREDENTIAL: Final = Path("/run/launchplane/merge")
-type Access = Literal["identity", "build", "events", "comment", "inspect", "merge"]
+type Access = Literal["identity", "build", "events", "issues", "comment", "inspect", "merge"]
 
 
 def app_client(repository: str | None, access: Access) -> GitHub[AppInstallationAuthStrategy]:
@@ -63,6 +77,7 @@ def app_client(repository: str | None, access: Access) -> GitHub[AppInstallation
         "identity": {"metadata": "read"},
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
+        "issues": {"issues": "read"},
         "comment": {"pull_requests": "write"},
         "inspect": {
             "contents": "read",
@@ -214,8 +229,15 @@ def verified_manifest(
     return manifest
 
 
-def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> str:
-    return f"{source.image}@{verified_manifest(client, source, run, preview=preview).digest}"
+@dataclass(frozen=True)
+class VerifiedBuild:
+    image: str
+    commit: str
+
+
+def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> VerifiedBuild:
+    manifest = verified_manifest(client, source, run, preview=preview)
+    return VerifiedBuild(f"{source.image}@{manifest.digest}", manifest.source_commit)
 
 
 def has_reader() -> bool:
@@ -225,7 +247,7 @@ def has_reader() -> bool:
         raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
 
 
-def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
+def published_build(source: Publisher, run: int, *, preview: int | None = None) -> VerifiedBuild:
     if preview is None and not has_reader():
         return public_build(source, run)
     with reader(source.repository) as client:
@@ -281,20 +303,19 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
     return production_build(client, source, commit, runs[0])
 
 
-def public_build(source: Publisher, number: int) -> str:
+def public_build(source: Publisher, number: int) -> VerifiedBuild:
     owner, name = source.repository.split("/")
     try:
         with public_reader() as client:
             run = client.rest.actions.get_workflow_run(owner, name, number).parsed_data
             if run.id != number:
                 raise NotABuild(f"The git host returned a different run for {number}.")
-            build = production_build(client, source, run.head_sha, run)
+            return VerifiedBuild(production_build(client, source, run.head_sha, run).image, run.head_sha)
     except (GitHubException, ValidationError) as error:
         reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
         raise GitHostError(
             f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
         ) from None
-    return build.image
 
 
 def is_main_push(run: WorkflowRun, repository: str, workflow: str, commit: str) -> bool:
@@ -319,6 +340,33 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}")
 
 
+# The commits that two runs published, and how many commits the newer one has that the other doesn't.
+@dataclass(frozen=True)
+class PublishedCommits:
+    live: str = ""
+    testing: str = ""
+    ahead: int | None = None
+
+
+def published_commits(source: Publisher, live_run: int | None, testing_run: int | None) -> PublishedCommits:
+    owner, name = source.repository.split("/")
+    with explain_failed_reads(), reader(source.repository, events=True) if has_reader() else public_reader() as client:
+
+        def commit_of(run: int | None) -> str:
+            try:
+                return client.rest.actions.get_workflow_run(owner, name, run).parsed_data.head_sha if run else ""
+            except RequestFailed as error:
+                if error.response.status_code != HTTPStatus.NOT_FOUND:
+                    raise
+                return ""
+
+        live, testing = commit_of(live_run), commit_of(testing_run)
+        if not live or not testing:
+            return PublishedCommits(live, testing)
+        compared = client.rest.repos.compare_commits(owner, name, f"{live}...{testing}", per_page=1).parsed_data
+        return PublishedCommits(live, testing, compared.ahead_by)
+
+
 TRAIN_BRANCHES: Final = "launchplane/train/"
 
 
@@ -334,6 +382,7 @@ class Update:
     build: str
     newer: bool = True
     changes: tuple[MergedChange, ...] = ()
+    commit: str | None = None
 
 
 def newest_update(source: Publisher, live_run: int | None) -> Update | None:
@@ -348,13 +397,11 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
             for run in runs:
                 try:
                     build = (
-                        verify_run(client, source, run.id)
-                        if signed_in
-                        else production_build(client, source, run.head_sha, run).image
-                    )
+                        verify_run(client, source, run.id) if signed_in else production_build(client, source, run.head_sha, run)
+                    ).image
                 except NotABuild:
                     continue
-                update = Update(run.id, build)
+                update = Update(run.id, build, commit=run.head_sha)
                 if live_run is None:
                     return update
                 try:
@@ -455,6 +502,7 @@ class Publication:
     run: int
     attempt: int
     build: str
+    commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -469,6 +517,21 @@ class PreviewChanges:
     opened: list[PreviewChange]
     closed: set[int]
     unconfirmed: set[int]
+
+
+type PreviewSigns = frozenset[tuple[int, str]]
+
+
+# What an event would tell: which changes are open at which commit, and which of their builds finished lately. Builds
+# overlap, so the newest one alone would hide an older one that finished after it.
+def preview_signs(source: Publisher) -> PreviewSigns:
+    owner, name = source.repository.split("/")
+    with explain_failed_reads(), reader(source.repository, events=True) as client:
+        changes = client.rest.pulls.list(owner, name, state="open", per_page=100).parsed_data
+        runs = client.rest.actions.list_workflow_runs(
+            owner, name, source.workflow.rsplit("/", 1)[-1], event="pull_request", status="success", per_page=100
+        ).parsed_data.workflow_runs
+    return frozenset([(change.number, change.head.sha) for change in changes] + [(run.id, str(run.run_attempt)) for run in runs])
 
 
 class EventSource:
@@ -529,7 +592,7 @@ class EventSource:
                 manifest = verified_manifest(self.client, self.source, run.id, expected=expected)
             except NotABuild:
                 continue
-            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
+            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}", manifest.source_commit)
         return None
 
 
@@ -637,8 +700,8 @@ def merge_client(repository: str, access: Access) -> GitHub[Any]:
 def explain_failed_reads() -> Generator[None]:
     try:
         yield
-    except GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError:
-        raise GitHostError("Could not verify the change with the git host.") from None
+    except (GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError) as error:
+        raise failed_host_read(error, "Could not verify the change with the git host.") from None
 
 
 def repository_id(client: GitHub[Any], repository: str) -> int:
@@ -667,6 +730,18 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
         if known_id is None:
             known_id = repository_id(client, repository)
         yield MergeHost(client, RepositoryIdentity(repository=repository, repository_id=known_id))
+
+
+class Standing(StrEnum):
+    OPEN = "open"
+    CLOSED = "closed"
+    MERGED = "merged"
+    MISSING = "missing"
+
+
+def change_standing(source: Publisher, number: int) -> Standing:
+    with review_host(source.repository) as host:
+        return host.standing(number)
 
 
 def refusal_of(error: GitHubException) -> RequestFailed | None:
@@ -909,6 +984,15 @@ class MergeHost:
             raise GitHostError("The git host returned a different change.")
         return value
 
+    def standing(self, number: int) -> Standing:
+        try:
+            value = self._pull_request(number)
+        except GitHubException as error:
+            if refusal_status(error) != HTTPStatus.NOT_FOUND:
+                raise
+            return Standing.MISSING
+        return Standing.MERGED if value["merged"] else Standing(value["state"])
+
     def review_body(self, number: int, head: str) -> str:
         value = self._pull_request(number)
         if value["head"]["sha"] != head:
@@ -1078,9 +1162,11 @@ class MergeHost:
             original = self.contribution(base, head)
             updated = self.contribution(current_base, current_head)
             return original.keys() == updated.keys() and all(self.same_edit(edit, updated[name]) for name, edit in original.items())
-        except GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError:
+        except (GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError) as error:
             if strict:
-                raise GitHostError("Could not compare the two versions of this change.") from None
+                if isinstance(error, GitHostUnresponsiveError):
+                    raise
+                raise failed_host_read(error, "Could not compare the two versions of this change.") from None
             return False
 
     def is_on(self, branch: str, revision: str) -> bool:
@@ -1093,8 +1179,8 @@ class MergeHost:
         try:
             landed = self.commit(change.candidate)
             return landed if self.is_on(change.target, landed.revision) else None
-        except GitHubException, AttributeError, KeyError, TypeError, ValueError:
-            raise GitHostError("Could not verify the merge with the git host.") from None
+        except (GitHubException, AttributeError, KeyError, TypeError, ValueError) as error:
+            raise failed_host_read(error, "Could not verify the merge with the git host.") from None
 
     def confirm_change(self, change: Change) -> Change:
         latest = self.change(change.number, target=change.target)

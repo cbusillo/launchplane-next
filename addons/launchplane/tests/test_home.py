@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientSession
 from cryptography import x509
+from markupsafe import escape
 from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
@@ -31,6 +32,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
+from launchplane.git_work import MERGING_HELD, FinishedChanges, WaitingIssue, WaitingOn, WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -60,6 +62,7 @@ from .. import (
     requests,
     snapshot_retention,
     store,
+    work_counts,
 )
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
@@ -84,6 +87,155 @@ QUESTION = {
 
 
 class TestHome(TransactionCase):
+    def test_github_counts_require_the_directors_browser_session(self) -> None:
+        product = self._product("with-github-work")
+        product.description = {
+            "publisher": {
+                "repository": "example/shop",
+                "workflow": ".github/workflows/build.yml",
+                "image": "ghcr.io/example/shop",
+            }
+        }
+        now = datetime.now(UTC)
+        title = "Ticket visible only to the Director on this product page"
+        groups: dict[WaitingOn, int] = {"nobody": 2, "you": 1, "client": 0, "agent": 0, "unknown": 0}
+        saved = work_counts.CachedWork(
+            newest=WorkCounts(
+                at=now,
+                issues=3,
+                change=-1,
+                changes=2,
+                groups=groups,
+                waiting_issues=(WaitingIssue(number=17, title=title, person="you"),),
+                finished=FinishedChanges(waiting=1, reasons=("Merging is on hold",)),
+            )
+        )
+        admin = self.env.ref("base.user_admin")
+        request = SimpleNamespace(session=SimpleNamespace(uid=admin.id), httprequest=SimpleNamespace(headers=Headers()))
+        with (
+            patch.object(decisions, "http", SimpleNamespace(request=request)),
+            patch.object(work_counts, "load_counts", return_value={"example/shop": saved}),
+        ):
+            self.assertIsNone(next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id))
+            director = self._director()
+            row = next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(row["issues"], "3 issues")
+            self.assertNotIn(title, str(row))
+            breakdown = product.with_user(director)["site_issue_waits"]
+            self.assertIn(title, breakdown)
+            self.assertIn("2 not started", breakdown)
+            self.assertIn("1 finished, waiting to merge", breakdown)
+            self.assertIn("Merging is on hold", breakdown)
+            self.assertIn("/pulls?", breakdown)
+            request.httprequest.headers["Authorization"] = "Bearer fixture"
+            self.assertIsNone(next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id))
+            product.invalidate_recordset(["site_issue_waits"])
+            self.assertFalse(product.with_user(director)["site_issue_waits"])
+
+    def test_issue_titles_are_escaped_and_only_exact_issues_link(self) -> None:
+        now = datetime.now(UTC)
+        waiting = tuple(
+            WaitingIssue(
+                number=number,
+                title="<img src=x onerror=alert(1)>" if number == 1 else f"Issue {number}",
+                person="you",
+                since=now - timedelta(days=9) if number == 1 else None,
+            )
+            for number in range(1, 8)
+        )
+        groups: dict[WaitingOn, int] = {"you": 7, "agent": 1, "nobody": 1}
+        reading = WorkCounts(at=now, issues=9, changes=0, groups=groups, waiting_issues=waiting)
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=reading), product_page=True)
+        breakdown = work_counts.issue_breakdown(self.env, shown)
+        self.assertIn('href="https://github.com/example/shop/issues/1"', breakdown)
+        self.assertIn("&lt;img", breakdown)
+        self.assertNotIn("<img", breakdown)
+        self.assertEqual(breakdown.count('class="lp_issue_age"'), 1)
+        visible, expanded = breakdown.split("<details", 1)
+        self.assertEqual(visible.count("/issues/"), 4)
+        hidden, footer = expanded.split("</details>")
+        self.assertEqual(hidden.count("/issues/"), 3)
+        self.assertEqual(footer.count("/issues?"), 1)
+        self.assertEqual(breakdown.count("<a "), 8)
+
+    def test_a_said_ready_change_stays_finished_when_the_worker_will_update_it(self) -> None:
+        self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))
+        self.assertTrue(work_counts.change_still_needs_work(work_counts.CHECKS_PENDING, "CI"))
+
+    def test_unreadable_github_keeps_recent_counts_with_one_age(self) -> None:
+        now = datetime.now(UTC)
+        before = WorkCounts(
+            at=now - timedelta(minutes=7),
+            issues=18,
+            change=5,
+            changes=4,
+            finished=FinishedChanges(waiting=3, reasons=("Merging is on hold",)),
+        )
+        current = work_counts.CachedWork(newest=before).refreshed(WorkCounts(at=now))
+        shown = work_counts.shown_counts(self.env, "example/shop", current)
+        self.assertEqual(shown["issues"], "18 issues")
+        self.assertEqual(shown["home_finished"], "3 finished changes waiting")
+        self.assertEqual(shown["home_age"], "as of 7 min ago")
+        expired = before.model_copy(update={"at": now - timedelta(hours=1)})
+        self.assertEqual(
+            work_counts.shown_counts(self.env, "example/shop", current.model_copy(update={"last_issues": expired}))["issue_note"],
+            "Issues unavailable",
+        )
+
+    def test_home_omits_denied_issues_but_keeps_waiting_changes(self) -> None:
+        now = datetime.now(UTC)
+        older = WorkCounts(at=now - timedelta(minutes=7), issues=18, change=5)
+        denied = WorkCounts(at=now, issues_denied=True, changes=0)
+        cached = work_counts.CachedWork(newest=denied, last_issues=older)
+        quiet = work_counts.shown_counts(self.env, "example/shop", cached)
+        self.assertFalse(quiet["issues"] or quiet["trend"] or quiet["issue_note"] or quiet["home_age"] or quiet["home_finished"])
+
+        denied.changes = 3
+        denied.finished = FinishedChanges(waiting=3, reasons=(MERGING_HELD,))
+        waiting = work_counts.shown_counts(self.env, "example/shop", cached)
+        self.assertFalse(waiting["issue_note"])
+        self.assertTrue(waiting["home_finished"])
+
+        product = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=denied), product_page=True)
+        self.assertTrue(product["issue_note"])
+        self.assertIn(escape(product["issue_note"]), work_counts.issue_breakdown(self.env, product))
+
+    def test_a_failed_finished_read_can_keep_the_previous_merge_hold(self) -> None:
+        now = datetime.now(UTC)
+        before = WorkCounts(
+            at=now - timedelta(minutes=7),
+            issues=18,
+            changes=4,
+            finished=FinishedChanges(waiting=3, reasons=("Merging is on hold",)),
+        )
+        current = work_counts.CachedWork(newest=before).refreshed(WorkCounts(at=now, issues=19, changes=4))
+        shown = work_counts.shown_counts(self.env, "example/shop", current)
+        self.assertEqual(shown["issues"], "19 issues")
+        self.assertEqual(shown["home_finished"], "3 finished changes waiting")
+        self.assertEqual(shown["home_age"], "as of 7 min ago")
+        cleared = current.refreshed(WorkCounts(at=now, issues=19, changes=0))
+        self.assertFalse(work_counts.shown_counts(self.env, "example/shop", cleared)["home_finished"])
+
+    def test_home_omits_healthy_changes_and_flags_a_day_old_merge(self) -> None:
+        now = datetime.now(UTC)
+        recent = FinishedChanges(waiting=3, oldest=now - timedelta(hours=23))
+        answer = WorkCounts(at=now, issues=2, change=0, changes=3, finished=recent)
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
+        self.assertEqual(shown["issues"], "2 issues")
+        self.assertFalse(shown["trend"])
+        self.assertFalse(shown["home_finished"])
+        self.assertFalse(shown["home_age"])
+        answer.finished = recent.model_copy(update={"oldest": now - timedelta(hours=25)})
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
+        self.assertEqual(shown["home_finished"], "3 finished changes waiting")
+
+    def test_a_product_with_no_issues_or_changes_has_no_work_line(self) -> None:
+        answer = WorkCounts(at=datetime.now(UTC), issues=0, change=0, changes=0)
+        shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer))
+        self.assertFalse(shown["issues"] or shown["issue_note"] or shown["home_finished"])
+        product = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=answer), product_page=True)
+        self.assertFalse(work_counts.issue_breakdown(self.env, product))
+
     def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
         row = self._external_host("release-host")
         now = datetime.now(UTC)

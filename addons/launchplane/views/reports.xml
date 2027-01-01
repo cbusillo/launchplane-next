@@ -13,6 +13,7 @@
                     <field name="site_decide" invisible="1"/>
                     <field name="site_release" groups="base.group_system" invisible="1"/>
                     <field name="site_release_busy" invisible="1"/>
+                    <field name="site_release_first" invisible="1"/>
                     <field name="site_release_kept" groups="base.group_system" invisible="1"/>
                     <field name="site_release_cancel" groups="base.group_system" invisible="1"/>
                     <field name="site_release_time" groups="base.group_system" invisible="1"/>
@@ -86,7 +87,7 @@
                                     <button name="action_cancel_release" type="object" string="Cancel" class="btn-secondary ms-3"
                                             context="{'release': site_release_request}" invisible="not site_release_cancel"/></div>
                             </div>
-                            <div invisible="not site_update_seen or (site_release_busy and site_release not in ('scheduled', 'late'))">
+                            <div invisible="not site_update_seen or site_release_first">
                                 <strong invisible="site_update_left">New version ready</strong>
                                 <strong invisible="not site_update_left">You went back from this version</strong>
                                 <field name="site_update" class="mb-2"/>
@@ -112,6 +113,9 @@
                         <button name="action_details" type="object" string="Details" class="btn-link" invisible="not site_details or site_details == site_release_request"/>
                         <button name="action_details" type="object" string="Requests" invisible="not site_requests"/>
                         <field name="site_details" invisible="1"/>
+                    </div>
+                    <div name="site_issue_counts" groups="launchplane.group_director" class="lp_product_work mb-2 text-muted" invisible="not site_issue_waits">
+                        <field name="site_issue_waits" widget="launchplane_issue_waits" readonly="1"/>
                     </div>
                     <notebook>
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">
@@ -194,6 +198,7 @@
         <field name="priority">50</field>
         <field name="arch" type="xml">
             <xpath expr="//sheet/div[button[@name='action_hotfix']]" position="replace"/>
+            <xpath expr="//div[@name='site_issue_counts']" position="replace"/>
             <xpath expr="//p[field[@name='site_progress']]" position="replace"/>
             <xpath expr="//h1/.." position="replace">
                 <field name="site_unread" groups="base.group_system" invisible="not site_unread" class="text-muted" role="status"/>

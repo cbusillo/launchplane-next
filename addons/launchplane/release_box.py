@@ -155,6 +155,11 @@ def follow_release(product: Product) -> ReleaseBox | None:
     return ReleaseBox(state.stage, line, kept_old, can_cancel, can_change_time(row), bullets(without_form_words(changes)), details)
 
 
+# A release that is going keeps the next one back. One that only has a time can give way.
+def keeps_next_back(box: ReleaseBox | None) -> bool:
+    return bool(box and box.stage in UNDER_WAY - {Stage.SCHEDULED, Stage.LATE})
+
+
 def failed_build(product: Product) -> str:
     box = follow_release(product)
     return str(box.request.build or "") if box and box.stage == Stage.FAILED else ""
@@ -197,6 +202,7 @@ class ReleasedProduct(models.Model):
     site_release_time = fields.Boolean(compute="_compute_release", groups="base.group_system")
     site_release_state = fields.Char(compute="_compute_release", groups="base.group_system")
     site_release_busy = fields.Boolean(compute="_compute_release")
+    site_release_first = fields.Boolean(compute="_compute_release")
     site_step = fields.Selection(STEPS, compute="_compute_release", groups="base.group_system")  # pyright: ignore[reportArgumentType]
     site_step_times = fields.Char(compute="_compute_release", groups="base.group_system")
     site_step_now = fields.Char(compute="_compute_release", groups="base.group_system")
@@ -216,6 +222,7 @@ class ReleasedProduct(models.Model):
             site.site_release_time = bool(box and box.can_change_time)
             site.site_release_state = box.request["site_state"] if box else False
             site.site_release_busy = bool(box and box.stage in UNDER_WAY)
+            site.site_release_first = keeps_next_back(box)
             job = (
                 newest_started(records(self.env, Product).browse(site.ids))
                 if director and site.ids

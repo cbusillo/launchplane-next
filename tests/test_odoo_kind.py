@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import SITE_LANE_VARIABLE, Mount, Run
+from launchplane.instance import RELEASE_COMMIT_VARIABLE, SITE_LANE_VARIABLE, Mount, Run
 from launchplane.job_egress import egress_name, egress_revision, routes_for
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
@@ -292,7 +292,7 @@ def test_private_settings_stay_away_from_bots_odoo_and_the_process() -> None:
     checked = Product.model_validate(website.model_dump() | {"production_destinations": {"mail": {"command": ["check-mail"]}}})
     assert checked.settings_revision_for("testing") == plain.settings_revision_for("testing")
     refusals = [{"single_instance": True}, TK.model_dump(mode="json"), {"production_destinations": {"undeclared": None}}]
-    for name in ("PATH", "PGPASSWORD", SITE_LANE_VARIABLE):
+    for name in ("PATH", "PGPASSWORD", SITE_LANE_VARIABLE, RELEASE_COMMIT_VARIABLE):
         settings: dict[str, Any] = {"production_settings": {name: "mail"}}
         refusals += [settings, {"background_service": {"command": ["work"], **settings}}]
     for refused in refusals:

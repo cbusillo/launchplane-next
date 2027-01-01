@@ -66,6 +66,8 @@
     }
 
     summary .lp_home_grid { min-height: 68px; }
+    .lp_home_grid:has(.lp_home_work) { row-gap: 4px; }
+    .lp_home_work { grid-column: 1 / -1; grid-row: 2; }
 
     .lp_home_name {
         position: relative;
@@ -102,6 +104,7 @@
     .lp_home_age { flex: none; white-space: nowrap; }
 
     .lp_home_week { color: var(--lp-idle) !important; }
+    .lp_home_unwatched { stroke: var(--lp-idle); }
     // Below this there is no room beside the words, so the line goes under them.
     @media (min-width: 1100px) {
         .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; }
@@ -187,6 +190,8 @@
     }
 
     @include media-breakpoint-down(md) {
+        .lp_home_work { font-size: 12px; letter-spacing: -.02em; }
+
         --lp-side: 12px;
         --lp-line: 12px;
 
@@ -250,12 +255,42 @@
 
             .lp_home_grid { display: flex !important; gap: 8px; padding-block: 0 !important; }
             .lp_home_name { flex: 1; a { font-size: 14px; } }
-            summary .small, .lp_home_label, .lp_home_age, .lp_home_updated, .lp_home_cell { display: none; }
+            .lp_home_grid:has(.lp_home_work) { flex-wrap: wrap; padding-block: 6px !important; }
+            .lp_home_work { flex-basis: 100%; order: 1; }
+            summary .small:not(.lp_home_work), .lp_home_label, .lp_home_age, .lp_home_updated, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }
         }
 
         h2 + [data-place="3"] { border-block-start-width: 1px; border-radius: $lp-detail-radius $lp-detail-radius 0 0 !important; }
         .o_kanban_record:nth-last-child(1 of :not(.o_kanban_ghost)) [data-place="3"] { border-radius: 0 0 $lp-detail-radius $lp-detail-radius !important; }
+    }
+}
+
+.o_web_client .lp_home_work a { color: var(--lp-link); }
+
+.o_web_client .lp_product_work {
+    a, summary { color: var(--lp-link); }
+    summary { cursor: pointer; }
+
+    .lp_issue_group {
+        max-inline-size: 32.5rem;
+        margin-block-end: .5rem;
+    }
+
+    .lp_issue_wait {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: .75rem;
+
+        a { overflow-wrap: anywhere; }
+        .lp_issue_age { white-space: nowrap; }
+    }
+
+    @media (any-pointer: coarse) {
+        a, summary { min-block-size: 44px; }
+        a { display: inline-flex; align-items: center; }
+        summary { padding-block: 10px; }
     }
 }

@@ -1,4 +1,6 @@
 name: Hosted bed trial
+# The release suite finds a branch's full trial by this title. Other events keep GitHub's own.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Trial of {0}', inputs.group || inputs.suite) || '' }}
 
 on:
   push:
@@ -46,7 +48,7 @@ jobs:
         run: |
           plan=$RUNNER_TEMP/collection.hosted.json
           case "$BED_SUITE" in
-            hosted) groups=$(jq -c 'keys' "$plan") ;;
+            hosted) groups=$(jq -c 'keys_unsorted' "$plan") ;;
             production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' "$plan") ;;
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac
