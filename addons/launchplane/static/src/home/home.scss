@@ -102,6 +102,7 @@
     .lp_home_age { flex: none; white-space: nowrap; }
 
     .lp_home_week { color: var(--lp-idle) !important; }
+    .lp_home_unwatched { stroke: var(--lp-idle); }
     // Below this there is no room beside the words, so the line goes under them.
     @media (min-width: 1100px) {
         .lp_home_cell:has(.lp_home_week) { position: relative; padding-inline-end: 86px; }
