@@ -4,7 +4,7 @@ from typing import Any
 from odoo.fields import Command
 
 from ..billing import WEEKS
-from .cases import BillingCase
+from .cases import SIGNATURE, BillingCase
 
 WEEKLY = "$\N{NO-BREAK SPACE}120.00 a week, billed once a month"
 
@@ -76,6 +76,15 @@ class TestAgreementWords(BillingCase):
             paper, _kind = reports._render_qweb_html("sale.action_report_saleorder", agreement.ids)
             with self.subTest(words=words):
                 self.assertEqual(unescape(paper.decode()).count(words), shown)
+
+    def test_every_paper_of_a_signed_agreement_shows_the_signature(self) -> None:
+        agreement = self._agreement({})
+        reports: Any = self.env["ir.actions.report"]
+        for signature, shown in ((False, False), (SIGNATURE, True)):
+            agreement["signature"] = signature
+            paper, _kind = reports._render_qweb_html("sale.action_report_saleorder", agreement.ids)
+            with self.subTest(signed=shown):
+                self.assertEqual(b'name="signature"' in paper, shown)
 
     def test_the_email_the_page_and_the_signing_window_name_the_same_price(self) -> None:
         agreement = self._agreement({})
