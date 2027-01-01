@@ -8,7 +8,7 @@ import pytest
 
 from tests.image_files import differences
 
-FILES = {"opt/project/revision": "tested", "opt/project/addons/page.py": "same", "opt/project/door.conf": "same"}
+FILES = {"opt/project/revision": "tested\n", "opt/project/addons/page.py": "same", "opt/project/door.conf": "same"}
 CONFIG = {"Env": ["PATH=/bin"], "User": "ubuntu", "Labels": {"org.opencontainers.image.revision": "tested", "kept": "yes"}}
 
 
@@ -41,23 +41,27 @@ def saved(path: Path, layers: list[bytes], config: dict[str, Any]) -> Path:
     return path
 
 
+OWN = {"Labels": {"org.opencontainers.image.revision": "merged", "kept": "yes"}}
+MERGED = FILES | {"opt/project/revision": "merged\n"}
+
+
 @pytest.mark.parametrize(
     ("layers", "config", "named"),
     [
-        pytest.param([packed(FILES | {"opt/project/revision": "merged"}, when=9)], {}, [], id="only dates and its own name"),
-        pytest.param([packed(FILES | {"opt/project/door.conf": "other"})], {}, ["opt/project/door.conf"], id="a file"),
-        pytest.param([packed(FILES | {"opt/extra": ""})], {}, ["opt/extra"], id="one more file"),
-        pytest.param([packed(FILES, uid=7)], {}, sorted(FILES.keys() - {"opt/project/revision"}), id="an owner"),
-        pytest.param([packed(FILES), packed({"opt/late": ""})], {}, ["layer 1"], id="one more layer"),
-        pytest.param([packed(FILES)], {"User": "root"}, ["setting User"], id="a setting"),
-        pytest.param([packed(FILES)], {"Labels": {"kept": "no"}}, ["setting Labels"], id="a label"),
-        pytest.param(
-            [packed(FILES)], {"Labels": {"org.opencontainers.image.revision": "merged", "kept": "yes"}}, [], id="its label"
-        ),
+        pytest.param([packed(MERGED, when=9)], OWN, [], id="only dates and its own commit"),
+        pytest.param([packed(MERGED | {"opt/project/door.conf": "other"})], OWN, ["opt/project/door.conf"], id="a file"),
+        pytest.param([packed(MERGED | {"opt/extra": ""})], OWN, ["opt/extra"], id="one more file"),
+        pytest.param([packed(MERGED, uid=7)], OWN, sorted(FILES), id="an owner"),
+        pytest.param([packed(MERGED), packed({"opt/late": ""})], OWN, ["layer 1"], id="one more layer"),
+        pytest.param([packed(MERGED)], OWN | {"User": "root"}, ["setting User"], id="a setting"),
+        pytest.param([packed(MERGED)], {"Labels": OWN["Labels"] | {"kept": "no"}}, ["setting Labels"], id="a label"),
+        pytest.param([packed(FILES | {"opt/project/revision": "x"})], OWN, ["opt/project/revision"], id="a wrong commit file"),
+        pytest.param([packed(MERGED)], {}, ["setting Labels"], id="another commit's label"),
     ],
 )
 def test_two_images_are_the_same_only_if_nothing_but_the_builds_name_differs(
     tmp_path: Path, layers: list[bytes], config: dict[str, Any], named: list[str]
 ) -> None:
     tested = saved(tmp_path / "tested.tar", [packed(FILES)], CONFIG)
-    assert differences(tested, saved(tmp_path / "published.tar", layers, CONFIG | config)) == named
+    published = saved(tmp_path / "published.tar", layers, CONFIG | config)
+    assert differences((tested, "tested"), (published, "merged")) == named

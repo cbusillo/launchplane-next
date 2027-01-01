@@ -125,9 +125,9 @@ The launcher starts the full hosted trial on that branch, runs the Studio cases 
 
 - The commit merges exactly that head, its files are the same, and nothing else landed on main in between. The live server checks this again itself.
 - CI on main passed, with the DNS cases, and published the image.
-- The published image holds the same files and settings as the image CI published from the head. Only dates, `/opt/project/revision` and the labels for the commit, run and attempt may differ.
+- The published image holds the same files and settings as the image CI published from the head. Only dates, the run and attempt labels, and the commit each image names as its own may differ.
 
-Otherwise the launcher says what differs and runs the full suite on the merge commit. A pass is never carried further than that one merge. The installed version decides what it accepts, so the first release that contains this rule still needs a suite on its merge commit.
+Otherwise the launcher says why and runs the full suite on the merge commit. A failed case on main stops the release, as always. A pass is never carried further than that one merge. The serving version decides what it accepts, so while an older one serves, or production doesn't answer, the merge commit gets its own suite.
 
 #### What the launcher checks
 

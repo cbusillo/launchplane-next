@@ -107,7 +107,7 @@ unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
 start_trial() {
     trials="repos/cbusillo/launchplane-next/actions/workflows/odoo-bed-trial.yml/runs?event=workflow_dispatch&head_sha=$sha"
-    started=$("$github/gh-with-env-token" --reader api "$trials" --jq '[.workflow_runs[] | select(.display_title == "Trial of hosted")] | length')
+    started=$("$github/gh-with-env-token" --reader api "$trials" --jq '[.workflow_runs[] | select(.display_title == "Trial of hosted" and .conclusion != "cancelled")] | length')
     if (( ! started )); then
         "$github/gh-with-env-token" workflow run odoo-bed-trial.yml --repo cbusillo/launchplane-next --ref "$branch" -f suite=hosted
     fi
@@ -145,17 +145,24 @@ run_suite() {
         echo "The unit suite failed. See $run/unit-full.txt."
         exit "$unit_status"
     fi
+    if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; then
+        echo "The passed run could not refresh the scheduling timings."
+    fi
 }
 # Status 3 means that the early pass doesn't count, and the merge needs a suite of its own.
 carry_pass() {
     uv run python -m tests.merged_pass "$sha" "$1" "$run/collection.json" "$out" \
         --github-reader "$github/gh-with-env-token" > "$run/receipt.json"
 }
+# The version that serves decides which passes it takes, so an older one needs a suite on the merge itself.
+takes_early_passes() {
+    [[ -n $serving ]] && git grep -q 'def is_merge_of' "$serving" -- deploy/odoo/production/bed_pass.py
+}
 tested=$(git rev-parse -q --verify "$sha^2" || true)
 carry_status=3
 if (( $#early )); then
     start_trial
-elif [[ -n $tested && -f $nightly/early/$tested.json ]]; then
+elif [[ -n $tested && -f $nightly/early/$tested.json ]] && takes_early_passes; then
     carry_status=0
     carry_pass "$nightly/early/$tested.json" || carry_status=$?
 fi
@@ -170,7 +177,8 @@ if [[ $(git rev-parse HEAD) != "$sha" || -n $(git status --porcelain) ]]; then
 fi
 if (( $#early )); then
     mkdir -p "$nightly/early"
-    cp "$run/receipt.json" "$nightly/early/$sha.json"
+    cp "$run/receipt.json" "$nightly/early/$sha.new"
+    mv "$nightly/early/$sha.new" "$nightly/early/$sha.json"
     echo "PASSED EARLY $sha: $out. After its merge, request the merge commit."
     trap - EXIT
     exit 0
@@ -187,9 +195,6 @@ receipt=$(git -c user.name='Launchplane nightly' -c user.email='launchplane-nigh
 if ! "$github/git-push-as-bot" --worktree "$checkout" origin "$receipt:$ref"; then
     echo "The passed marker was not published."
     exit 1
-fi
-if (( carry_status == 3 )) && { ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; }; then
-    echo "The passed run could not refresh the scheduling timings."
 fi
 echo "PASSED $sha: $out"
 trap - EXIT

@@ -402,10 +402,16 @@ def save_durations(output: Path) -> None:
 
 
 def write_receipt(
-    output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int, github: dict[str, str | None]
+    output: Path,
+    collection: dict[str, list[str]],
+    revision: str,
+    run: str,
+    group_count: int,
+    github: dict[str, str | None],
+    *,
+    early: bool,
 ) -> None:
-    covered = {node.partition("::")[0] for node in collection}
-    modules = [module for module in bed_modules(Path.cwd(), revision) if module in covered or module != DNS_MODULE]
+    modules = [module for module in bed_modules(Path.cwd(), revision) if not (early and module == DNS_MODULE)]
     receipt = nightly_receipt(output, collection, revision, run, modules, group_count, github=github)
     backups = {node for node in collection if node.partition("::")[0] == BACKUP_MODULE}
     if not backups or not backups <= set(receipt["passed"]):
@@ -465,7 +471,7 @@ def qualify(args: argparse.Namespace, groups: list[Group], collection: dict[str,
     elif github:
         results, build = github.keep_asking(github.verify, Event())
         (args.output / "image.txt").write_text(f"{build.run} {build.attempt} {build.image}\n")
-    write_receipt(args.output, collection, revision, run, len(planned), results)
+    write_receipt(args.output, collection, revision, run, len(planned), results, early=args.early)
     return True
 
 
@@ -487,6 +493,8 @@ def main() -> int:
     parser.add_argument("--durations", type=Path)
     parser.add_argument("--github-reader", type=Path, help="Count the cases GitHub runs for this commit, read with this client.")
     args = parser.parse_args()
+    if args.early and not (args.qualify and args.github_reader):
+        parser.error("--early needs --qualify and --github-reader.")
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)

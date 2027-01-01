@@ -245,6 +245,7 @@ git() {
             if [[ "$3" == merge-base ]]; then shift 2; command git -C "$ZDOTDIR" "$@"
             else command git "$@"; fi ;;
         ls-remote) if [[ -n "$QUALIFIED" ]]; then print "$QUALIFIED"; fi ;;
+        grep) [[ "$FAILURE" != old-server ]] ;;
         for-each-ref) [[ "$FAILURE" == outside-main ]] || print work/a-change ;;
         rev-parse)
             if [[ "${@: -1}" == *'^2' ]]; then command git -C "$ZDOTDIR" "$@"; return; fi
@@ -426,9 +427,9 @@ def test_launcher_publishes_only_passed_main_commits(tmp_path: Path, monkeypatch
         assert f"FAILED {candidate}" in result.stdout and f"FAILED {candidate}" in second.stdout
 
 
-@pytest.mark.parametrize("carry_status", [None, 3, 1])
+@pytest.mark.parametrize("carry_status", [None, 3, 1, "old server"])
 def test_a_head_that_passed_is_not_run_again_after_its_merge_unless_something_differs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carry_status: int | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carry_status: int | str | None
 ) -> None:
     from tests.test_production_release_branch import git
 
@@ -448,13 +449,15 @@ def test_a_head_that_passed_is_not_run_again_after_its_merge_unless_something_di
     merge = git(tmp_path, "commit-tree", f"{head}^{{tree}}", "-p", f"{head}^", "-p", head, "-m", "Merged")
     git(tmp_path, "update-ref", "origin/main", merge)
     monkeypatch.setenv("CANDIDATE", merge)
-    if carry_status:
+    if carry_status == "old server":
+        monkeypatch.setenv("FAILURE", "old-server")
+    elif carry_status:
         monkeypatch.setenv("CARRY_STATUS", str(carry_status))
     command[2] = merge
     second = launch()
 
-    assert (tmp_path / "carried").read_text().split()[0] == merge
-    assert (tmp_path / "tested").exists() == (carry_status == 3)
+    assert (tmp_path / "carried").exists() == (carry_status != "old server")
+    assert (tmp_path / "tested").exists() == (carry_status in {3, "old server"})
     assert (second.returncode == 0) == (tmp_path / "published").exists() == (carry_status != 1), second.stdout
 
 

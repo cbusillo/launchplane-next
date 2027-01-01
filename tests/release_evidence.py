@@ -166,7 +166,7 @@ def full_trial(client: GitHub[Any], revision: str) -> WorkflowRun:
     listed = client.rest.actions.list_workflow_runs(
         OWNER, REPO, Path(HOSTED_WORKFLOW).name, event="workflow_dispatch", head_sha=revision, per_page=100
     ).parsed_data
-    trials = [run for run in listed.workflow_runs if is_full_trial(run, revision)]
+    trials = [run for run in listed.workflow_runs if is_full_trial(run, revision) and run.conclusion != "cancelled"]
     if not trials:
         raise Unfinished(f"{HOSTED_WORKFLOW} has no full trial of {revision} yet.")
     return max(trials, key=lambda run: run.id)
