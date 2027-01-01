@@ -128,10 +128,9 @@ def describe_version(product: Product, lane: str, build: str, generation: str) -
         put_here = moved = requests.browse()
     if put_here and not put_here.run:
         # A refresh of Testing's data starts the same version again, and only the move that switched to it knows the run.
-        same_build = here & fields.Domain(
-            [("build", "=", build), ("release_verdict", "=", Verdict.COMMITTED), ("id", "<", put_here.ids[0])]
-        )
-        moved = requests.search(same_build, order="id desc", limit=1)
+        switched = fields.Domain([("build", "=", build), ("release_verdict", "=", Verdict.COMMITTED)])
+        switched &= fields.Domain("ended_at", "<=", put_here.ended_at)
+        moved = requests.search(here & switched, order="ended_at desc, id desc", limit=1)
     source, run = RequestStore.description(product).publishing_source, str(moved.run or "")
     version: dict[str, JsonValue] = {
         "build": build.partition("@")[2] or build,

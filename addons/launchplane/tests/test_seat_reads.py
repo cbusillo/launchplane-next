@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any, cast
 from unittest import TestCase
@@ -163,7 +163,8 @@ class TestSeatReads(AssistantCase):
                 self.assertEqual(states, (UNKNOWN, NOT_SEEN, "Running"))
 
     def test_a_running_preview_names_the_request_that_started_it_and_says_when_a_newer_one_failed(self) -> None:
-        first = self._request(stands=Stands.DONE, release_verdict=Verdict.COMMITTED)
+        start = datetime(2026, 12, 31, 20, 0, tzinfo=UTC).replace(tzinfo=None)
+        first = self._request(stands=Stands.DONE, release_verdict=Verdict.COMMITTED, ended_at=start)
         self._request(run="8", stands=Stands.DONE)
         running = PreviewReading("image@sha256:1", address="pr-12.bikes.example", generation=str(first.generation))
         told = self._change(running)
@@ -173,9 +174,14 @@ class TestSeatReads(AssistantCase):
         behind = self._change(running)
         self.assertEqual((behind["version"]["run"], behind["request"]["run"]), ("7", "9"))
         self.assertTrue(behind["why"])
-        refreshed = self._request(work=Work.REFRESH, run=False, stands=Stands.DONE)
+        refreshed = self._request(work=Work.REFRESH, run=False, stands=Stands.DONE, ended_at=start + timedelta(hours=2))
         again = self._change(PreviewReading("image@sha256:1", generation=str(refreshed.generation)))["version"]
         self.assertEqual((again["run"], again["started_by_request"]), ("7", refreshed.id), "Run 8 changed nothing.")
+        asked_later = {"run": "10", "stands": Stands.DONE, "release_verdict": Verdict.COMMITTED}
+        self._request(**asked_later, ended_at=start + timedelta(hours=1))
+        self._request(**asked_later | {"run": "11"}, ended_at=start + timedelta(hours=3))
+        again = self._change(PreviewReading("image@sha256:1", generation=str(refreshed.generation)))["version"]
+        self.assertEqual(again["run"], "10", "It switched before the refresh ended, though it was asked for later.")
         relabelled = self._change(PreviewReading("image@sha256:other", generation=str(first.generation)))["version"]
         self.assertEqual(relabelled["run"], UNKNOWN)
 
