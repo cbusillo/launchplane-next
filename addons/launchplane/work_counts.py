@@ -27,6 +27,7 @@ from .requests import records
 from .store import RequestStore
 
 REFRESH = timedelta(minutes=5)
+READ_AGE = REFRESH + timedelta(minutes=1)
 KEEP = timedelta(minutes=20)
 CACHE = SOCKET.with_name("work-counts.json")
 _logger = logging.getLogger(__name__)
@@ -145,10 +146,12 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
         return {"note": _("GitHub counts unavailable")}
     now = datetime.now(UTC)
     issues, changes = cached.issue_counts(now), cached.pull_counts(now)
+    if cached.newest.repository_denied and issues is None and changes is None:
+        return {"note": _("Launchplane's App can't read this repository")}
     issue_count = issues.issues if issues else None
     change_count = changes.changes if changes else None
-    issues_age = human_age(issues.at) if issues and (cached.newest.issues is None or now - issues.at >= REFRESH) else ""
-    changes_age = human_age(changes.at) if changes and (cached.newest.changes is None or now - changes.at >= REFRESH) else ""
+    issues_age = human_age(issues.at) if issues and (cached.newest.issues is None or now - issues.at >= READ_AGE) else ""
+    changes_age = human_age(changes.at) if changes and (cached.newest.changes is None or now - changes.at >= READ_AGE) else ""
     return {
         "issues": render_count(_, issue_count, issue=True) if issue_count is not None else "",
         "issue_note": _("Launchplane's App can't read issues here") if cached.newest.issues_denied else _("Issues unavailable"),

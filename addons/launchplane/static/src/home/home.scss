@@ -252,8 +252,8 @@
 
             .lp_home_grid { display: flex !important; gap: 8px; padding-block: 0 !important; }
             .lp_home_name { flex: 1; a { font-size: 14px; } }
-            .lp_home_grid:has(.lp_home_work) { flex-wrap: wrap; }
-            .lp_home_work { flex-basis: 100%; order: 1; padding-bottom: 6px; }
+            .lp_home_grid:has(.lp_home_work) { flex-wrap: wrap; padding-block: 6px !important; }
+            .lp_home_work { flex-basis: 100%; order: 1; }
             summary .small:not(.lp_home_work), .lp_home_label, .lp_home_age, .lp_home_updated, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }

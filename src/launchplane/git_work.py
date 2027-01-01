@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from collections.abc import Iterator
@@ -16,8 +17,8 @@ from launchplane.git_host import GitHostError, reader
 
 PAGE_LIMIT: Final = 6
 HISTORY: Final = timedelta(days=7)
-ACTOR: Final = re.compile(r"(?im)^(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
-CLAIM: Final = re.compile(r"(?m)^<!-- github-plan:claim \{.+\} -->$")
+ACTOR: Final = re.compile(r"(?im)^(?:[-*][ \t]+)?(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
+CLAIM: Final = re.compile(r"^<!-- github-plan:claim (\{.+\}) -->$")
 RELEASE: Final = re.compile(r"^Released claim (\d+)\b")
 type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
 READ_ERRORS = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
@@ -44,7 +45,7 @@ query OpenIssues($owner: String!, $repo: String!, $cursor: String) {
                 number title body createdAt lastEditedAt author { login }
                 comments(last: 30) {
                     pageInfo { hasPreviousPage startCursor }
-                    nodes { fullDatabaseId body createdAt author { login } }
+                    nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
                 }
             }
         }
@@ -59,7 +60,7 @@ query OlderIssueComments($owner: String!, $repo: String!, $issue: Int!, $before:
         issue(number: $issue) {
             comments(last: 100, before: $before) {
                 pageInfo { hasPreviousPage startCursor }
-                nodes { fullDatabaseId body createdAt author { login } }
+                nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
             }
         }
     }
@@ -93,6 +94,7 @@ class WorkCounts(BaseModel):
     changes: int | None = None
     groups: dict[WaitingOn, int] | None = None
     issues_denied: bool = False
+    repository_denied: bool = False
     retry_after: float | None = Field(default=None, exclude=True)
 
 
@@ -111,6 +113,7 @@ class Issue(BaseModel):
 class Comment(BaseModel):
     number: int = Field(alias="fullDatabaseId")
     created: AwareDatetime = Field(alias="createdAt")
+    edited: AwareDatetime | None = Field(default=None, alias="lastEditedAt")
     body: str
     author: Author | None
 
@@ -152,13 +155,15 @@ def actor_line(body: str, *, needs_status: bool = False) -> str:
     in_status = False
     before_status = ""
     for index, token in enumerate(tokens):
-        if token.level != 0:
-            continue
-        if token.type == "heading_open":
+        if token.level == 0 and token.type == "heading_open":
             if in_status:
                 return ""
             in_status = tokens[index + 1].content.casefold() == "current status"
-        if token.type == "paragraph_open" and (match := ACTOR.search(tokens[index + 1].content)):
+        top_level = token.level == 0
+        top_level_item = token.level == 2 and tokens[index - 1].type == "list_item_open"
+        if token.type != "paragraph_open" or not (top_level or top_level_item):
+            continue
+        if match := ACTOR.search(tokens[index + 1].content):
             if in_status:
                 return match["actor"]
             if not before_status:
@@ -167,15 +172,17 @@ def actor_line(body: str, *, needs_status: bool = False) -> str:
 
 
 def current_actor(issue: OpenIssue) -> str | None:
-    body_at = issue.edited or issue.created
-    for comment in reversed(issue.comments.nodes):
-        if comment.created < body_at:
-            break
-        if is_planning_comment(comment) and (actor := actor_line(comment.body, needs_status=True)):
-            return actor
-    if issue.comments.earlier and (not issue.comments.nodes or issue.comments.nodes[0].created > body_at):
+    if issue.comments.earlier:
         return None
-    return actor_line(issue.body)
+    actor = actor_line(issue.body)
+    latest = (issue.edited or issue.created) if actor else None
+    for comment in issue.comments.nodes:
+        at = comment.edited or comment.created
+        if latest is not None and at < latest:
+            continue
+        if is_planning_comment(comment) and (found := actor_line(comment.body, needs_status=True)):
+            actor, latest = found, at
+    return actor
 
 
 def open_actor(issue: OpenIssue) -> WaitingOn | None:
@@ -183,30 +190,51 @@ def open_actor(issue: OpenIssue) -> WaitingOn | None:
     if actor is None:
         return None
     role = actor.strip().casefold().removeprefix("the ").partition(" ")[0]
-    if role in {"person:owner", "person:director", "person:cbusillo", "director", "chris", "you"}:
+    if role in {"person:owner", "person:director", "person:cbusillo", "director", "owner", "chris", "you"}:
         return "you"
     if role in {"person:client", "client"} or role.startswith("client:"):
         return "client"
-    if role and role != "agent" and not role.startswith("agent:"):
+    if role in {"nobody", "none"}:
+        return "nobody"
+    if role.startswith(("person:", "event:")):
         return "unknown"
-    return working_agent(issue)
+    claim = working_agent(issue)
+    return "unknown" if claim == "nobody" and role and role != "agent" and not role.startswith("agent:") else claim
 
 
 def is_planning_comment(comment: Comment) -> bool:
     return bool(comment.author and (comment.author.login in {"shiny-code-app", "shiny-code-app[bot]", "cbusillo"}))
 
 
-def working_agent(issue: OpenIssue) -> WaitingOn | None:
-    released: set[int] = set()
+def earlier_claim(body: str) -> int | None:
+    for token in markdown.parse(body):
+        if token.level == 0 and token.type == "html_block" and (match := CLAIM.fullmatch(token.content.strip())):
+            try:
+                claim = json.loads(match[1])
+            except ValueError:
+                continue
+            if not isinstance(claim, dict):
+                continue
+            record = cast(dict[str, Any], claim)
+            if isinstance(record.get("worker"), str) and record["worker"]:
+                previous = record.get("resume_from")
+                return int(previous) if isinstance(previous, str) and previous.isdecimal() else 0
+    return None
+
+
+def working_agent(issue: OpenIssue) -> WaitingOn:
+    finished: set[int] = set()
     for comment in reversed(issue.comments.nodes):
         if not is_planning_comment(comment):
             continue
-        body = comment.body.replace("\r\n", "\n")
-        if match := RELEASE.match(body):
-            released.add(int(match[1]))
-        if body.startswith("Claimed by ") and CLAIM.search(body):
-            return "nobody" if comment.number in released else "agent"
-    return None if issue.comments.earlier else "nobody"
+        if match := RELEASE.match(comment.body):
+            finished.add(int(match[1]))
+        if (resumed := earlier_claim(comment.body)) is not None:
+            if resumed:
+                finished.add(resumed)
+            if comment.number not in finished:
+                return "agent"
+    return "nobody"
 
 
 def waiting_counts(issues: list[OpenIssue]) -> dict[WaitingOn, int]:
@@ -225,19 +253,25 @@ def pull_request_list(repository: str) -> str:
     return f"https://github.com/{repository}/pulls?" + urlencode({"q": "is:pr is:open"})
 
 
+def access_refused(error: Exception) -> bool:
+    if isinstance(error, GraphQLFailed):
+        return any(entry.type in {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND"} for entry in error.response.errors or ())
+    if not isinstance(error, RequestFailed):
+        return False
+    status = error.response.status_code
+    if status == HTTPStatus.UNPROCESSABLE_ENTITY and error.request.url.path.endswith("/access_tokens"):
+        return True
+    return status in {HTTPStatus.FORBIDDEN, HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND}
+
+
 def read_problem(repository: str, section: str, error: Exception, answer: WorkCounts) -> None:
     _logger.info("Could not read work counts for %s (%s, %s).", repository, section, type(error).__name__)
     if isinstance(error, RateLimitExceeded):
         answer.retry_after = error.retry_after.total_seconds()
-        return
-    if isinstance(error, GraphQLFailed):
-        codes = {entry.type for entry in error.response.errors or ()}
-        if "RATE_LIMITED" in codes:
-            answer.retry_after = 0
-        elif section == "issues":
-            answer.issues_denied = bool(codes & {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND"})
-    elif section == "issues" and isinstance(error, RequestFailed):
-        answer.issues_denied = error.response.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND}
+    elif section == "issues":
+        answer.issues_denied = access_refused(error)
+    elif section == "changes":
+        answer.repository_denied = access_refused(error)
 
 
 def repository_data(client: GitHub[Any], repository: str, query: str, **values: str | int | None) -> dict[str, Any]:
@@ -320,11 +354,15 @@ def read_work(repository: str, stopped: Event) -> WorkCounts:
     answer = WorkCounts(at=datetime.now(UTC))
     try:
         with reader(repository, events=True) as client:
-            pulls = repository_data(client, repository, COUNTS)["pullRequests"]["totalCount"]
-            if not isinstance(pulls, int):
-                raise GitHostError("GitHub didn't return a pull request count.")
-            answer.changes = pulls
-            return issue_counts(client, repository, answer, stopped)
+            try:
+                pulls = repository_data(client, repository, COUNTS)["pullRequests"]["totalCount"]
+                if not isinstance(pulls, int):
+                    raise GitHostError("GitHub didn't return a pull request count.")
+                answer.changes = pulls
+            except READ_ERRORS as error:
+                read_problem(repository, "changes", error, answer)
+            if not (stopped.is_set() or answer.repository_denied or answer.retry_after is not None):
+                return issue_counts(client, repository, answer, stopped)
     except READ_ERRORS as error:
         read_problem(repository, "changes", error, answer)
-        return answer
+    return answer

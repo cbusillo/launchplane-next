@@ -50,9 +50,15 @@ def test_a_completed_replacement_claim_does_not_reactivate_its_predecessor() -> 
         "author": {"login": "shiny-code-app"},
         "createdAt": CREATED,
     }
-    replacement = old | {"fullDatabaseId": "41", "createdAt": CREATED + timedelta(hours=1)}
+    replacement = old | {
+        "fullDatabaseId": "41",
+        "createdAt": CREATED + timedelta(hours=1),
+        "body": '## Current Status\n\n<!-- github-plan:claim {"worker":"new","resume_from":"40"} -->',
+    }
     release = old | {"fullDatabaseId": "42", "body": "Released claim 41", "createdAt": CREATED + timedelta(hours=2)}
     assert git_work.open_actor(issue("Next actor: agent:builder", [old, replacement, release])) == "nobody"
+    rival = replacement | {"body": 'Claimed by rival\n\n<!-- github-plan:claim {"worker":"rival"} -->'}
+    assert git_work.open_actor(issue("Next actor: agent:builder", [old, rival, release])) == "agent"
 
 
 def test_body_status_supersedes_an_older_comment_and_ignores_quoted_examples() -> None:
@@ -63,11 +69,27 @@ def test_body_status_supersedes_an_older_comment_and_ignores_quoted_examples() -
         "createdAt": CREATED + timedelta(hours=1),
     }
     updated = issue(
-        "Test notes\n\n> Next actor: agent:supervisor\n\n## Current Status\r\nNext actor: person:owner (merge word)", [comment]
+        "Test notes\n\n> - Next actor: agent:supervisor\n\n## Current Status\r\nNext actor: person:owner (merge word)", [comment]
     )
     updated.edited = CREATED + timedelta(hours=2)
     assert git_work.open_actor(updated) == "you"
     assert git_work.open_actor(issue("Next actor: person:someone-else")) == "unknown"
+
+
+def test_work_waits_for_the_latest_actual_status() -> None:
+    reply = {
+        "fullDatabaseId": "42",
+        "body": "## Current Status\n- Next actor: person:owner",
+        "author": {"login": "shiny-code-app"},
+        "createdAt": CREATED + timedelta(hours=1),
+    }
+    without_status = issue("A corrected typo.", [reply])
+    without_status.edited = CREATED + timedelta(hours=2)
+    assert git_work.open_actor(without_status) == "you"
+    updated_reply = reply | {"lastEditedAt": CREATED + timedelta(hours=3)}
+    edited_body = issue("## Current Status\nNext actor: agent:builder", [updated_reply])
+    edited_body.edited = CREATED + timedelta(hours=2)
+    assert git_work.open_actor(edited_body) == "you"
 
 
 def test_an_unread_discussion_does_not_hide_other_issues() -> None:
