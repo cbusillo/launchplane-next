@@ -80,6 +80,7 @@ from launchplane.docker_answers import (
     DockerVolumeSummary,
     InventoryDeadline,
     Listed,
+    NoAnswer,
     Part,
     RollbackAddonsMissing,
     TornRead,
@@ -99,6 +100,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
+from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS, answer_within, docker_client
 from launchplane.docker_sizing import HostCapacity, charged_while_running, configured_limit, observed_limit
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
 from launchplane.host_images import HostImages, ImageUnreachable
@@ -175,7 +177,6 @@ DATABASE_CHECKS_AT_ONCE: Final = 6
 # Docker's client keeps ten connections, and the proxy is read beside these.
 DESCRIPTIONS_AT_ONCE: Final = 8
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
-ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
 BOT_GRACE_SECONDS: Final = 120
 TESTING_STATE: Final = "launchplane.testing-state"
@@ -208,8 +209,6 @@ DATABASE_DEADLINE_SECONDS: Final = 60
 BACKGROUND_SERVICE_DEADLINE_MARGIN_SECONDS: Final = 15
 EGRESS_READY_SECONDS: Final = 10
 POLL_SECONDS: Final = 0.5
-# How long the host waits for what is run once. A command that must end sooner ends itself.
-RUN_ONCE_DEADLINE_SECONDS: Final = 900
 EMPTY_DATABASE: Final = """\
 dump() { pg_dump -U postgres --schema-only --restrict-key=LaunchplaneFirstStart "$@"; }
 query() { psql -XAt -v ON_ERROR_STOP=1 -U postgres -d "$1" -c "$2"; }
@@ -374,7 +373,7 @@ def helper_options(helper: HelperContainer) -> RunOptions:
 
 async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
     # Nothing can stop the thread a check runs in, so Docker's client gives up on an answer that is not in by the deadline.
-    host.client.api.timeout = max(1, ceil(deadline - time.monotonic()))
+    answer_within(host.client, max(1, ceil(deadline - time.monotonic())))
     checker = ThreadPoolExecutor(max_workers=1)
     try:
         answer = await asyncio.get_running_loop().run_in_executor(checker, host.run_in, container, command)
@@ -498,7 +497,7 @@ class ContainerHost:
             ca_cert=str(credentials / "ca.pem"),
             verify=True,
         )
-        client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
+        client = docker_client(address, DOCKER_API_VERSION, tls)
         # A closed client leaves its connections to the garbage collector, and a streamed answer over TLS keeps them from it.
         adapter = HTTPAdapter()
         adapter.poolmanager.pools.dispose_func = lambda pool: pool.close()
@@ -1936,7 +1935,7 @@ class ContainerHost:
                     found or DataSet(product=product, lane=lane, data_set=name, networks=(), volumes=(), databases=()),
                     automatic=True,
                 )
-            except ContainerHostRefused as error:
+            except (ContainerHostRefused, NoAnswer) as error:
                 if on_result is None:
                     raise
                 on_result(name, str(error))
@@ -1949,10 +1948,11 @@ class ContainerHost:
     def fence_file_scrub(self, directory: str) -> None:
         filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
         with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
-            for helper in self.client.containers.list(all=True, filters=filters):
-                if str(helper.attrs.get("Config", {}).get("Image")).startswith(STORAGE_HELPERS):
-                    with suppress(NotFound):
-                        helper.remove(force=True)
+            helpers = container_summaries(self.client.api.containers(all=True, filters=filters))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        for helper in helpers:
+            if helper.image.startswith(STORAGE_HELPERS):
+                with attempting(f"Removing the earlier helper {helper.name}", self.address), suppress(NotFound):
+                    self.client.api.remove_container(helper.name, force=True)
 
     def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
         from launchplane.odoo import SCRUB_FILES

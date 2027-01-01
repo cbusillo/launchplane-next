@@ -1964,6 +1964,13 @@ class BedLanes(Lanes):
         return super().fence(product, lane, generation, attempt, by)
 
     @override
+    def is_closed(self, product: str, lane: str, generation: str) -> bool:
+        if lane == "production":
+            with self.production_lane(product, generation) as production:
+                return production is None or production.is_closed(product, lane, generation)
+        return super().is_closed(product, lane, generation)
+
+    @override
     def clean_up(
         self,
         product: str,

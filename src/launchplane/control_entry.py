@@ -13,11 +13,10 @@ from socket import gethostname
 from time import sleep
 from typing import Final
 
-import docker
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from launchplane.act import Cancelled, CouldNotPutBack, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting
-from launchplane.container_host import ANSWER_TIMEOUT_SECONDS, DOCKER_API_VERSION, ContainerHost
+from launchplane.container_host import DOCKER_API_VERSION, ContainerHost
 from launchplane.control_barrier import BarrierBusy, BarrierUnproven, ControlDoor, loopback_port, loopback_proxy, nginx_door
 from launchplane.control_handoff import ControlHandoff, FinishedControlMove, PendingControlMove
 from launchplane.control_move import ControlBackupState, ControlResult
@@ -25,6 +24,7 @@ from launchplane.control_release import PRODUCT, TESTING_COPIES, save_control_fi
 from launchplane.control_roles import ControlRoles
 from launchplane.control_source import SERVING_FILE, ControlSource, control_backup
 from launchplane.docker_answers import NO_REPLY, ContainerHostError, ContainerHostRefused, attempting
+from launchplane.docker_limits import docker_client
 from launchplane.down_alert import Door
 from launchplane.guest_backup import GuestBackup
 from launchplane.instance import InstanceState, LaneReading, RunningInstance, Verdict, new_generation, web_address_of
@@ -386,8 +386,7 @@ def journal_reason(error: Exception, action: str) -> str:
 
 
 def control_guest() -> ContainerHost:
-    client = docker.DockerClient(base_url=DOCKER_SOCKET, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-    return ContainerHost(client, DOCKER_SOCKET, storage_root=str(DATA))
+    return ContainerHost(docker_client(DOCKER_SOCKET, DOCKER_API_VERSION), DOCKER_SOCKET, storage_root=str(DATA))
 
 
 def read_own_answers(proxy: TraefikProxy) -> Answers:

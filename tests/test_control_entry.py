@@ -133,7 +133,7 @@ def test_control_unit_retries_without_logging_host_error_details(
         patch.object(control_entry.sys, "argv", ["control-entry", "resume"]),
         patch.object(control_entry.sys, "stdin", StringIO("{}\n{}\n")),
         patch.object(control_entry, "ControlRoles"),
-        patch.object(control_entry.docker, "DockerClient"),
+        patch.object(control_entry, "docker_client"),
         patch.object(control_entry, "ContainerHost"),
         patch.object(control_entry, "installed_control"),
         patch.object(control_entry, "resume", side_effect=error),

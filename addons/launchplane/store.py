@@ -23,7 +23,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, position_at_switch
 from launchplane.control_release import CONTROL_ACTOR, is_own_production
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.docker_answers import inventory_time_left
+from launchplane.docker_answers import inventory_time_left, step_of
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
@@ -2331,7 +2331,8 @@ class RequestStore:
             request = row["request_id"]
             error = self.gate.clean(why)
             now = datetime.now(UTC).replace(tzinfo=None)
-            since = request.waiting_since if request.error == error and request.waiting_since else now
+            is_same_step = step_of(str(request.error or "")) == step_of(str(error))
+            since = request.waiting_since if is_same_step and request.waiting_since else now
             if waiting_for and works_on_a_copy(str(request.work)):
                 self.wait_for_copy(request, now)
             retry: datetime | Literal[False] = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)

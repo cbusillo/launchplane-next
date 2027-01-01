@@ -29,10 +29,10 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBinding
 from launchplane.instance import Verdict
 from launchplane.odoo import LOG_LAYOUT
-from launchplane.record import CarriesASecret, Gate, Reply, Stands
+from launchplane.record import CarriesASecret, Gate, Reply, Request, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 from launchplane.slowness import Traffic
-from launchplane.worker import Worker
+from launchplane.worker import Worker, went_unanswered
 
 from .. import backups, boundary, executor, hosts, inventory, moves, operations, self_move
 from .. import requests as request_model
@@ -41,7 +41,7 @@ from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
 from ..cli import lane_worker
 from ..operations import Call, Operation, perform_for_actor
-from ..requests import EXPECTED_WORK_SETTING
+from ..requests import EXPECTED_WORK_SETTING, as_request
 from ..store import RequestStore
 
 WITNESS = "invented-docker-credential-for-redaction-41"
@@ -429,6 +429,24 @@ class TestAnswerBoundary(HttpCase):
         self.assertEqual(reply.status_code, 200)
         self.assertNotIn(WITNESS, reply.text)
         self.assertEqual(reply.json()["error"], SECRET_REMOVED)
+
+    def test_a_step_without_an_answer_is_timed_from_its_first_try_whatever_the_error_adds(self) -> None:
+        row = self.env["launchplane.request"].create({"product": "silent", "lane": "testing", "work": "moving", "stands": "working"})
+        attempt = self.env["launchplane.attempt"].create({"request_id": row.id})
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+
+        def left_open(error: str) -> Request:
+            with patch.object(store, "open_attempt", return_value=nullcontext(attempt)):
+                store.leave_open(attempt.ids[0], error)
+            return as_request(row)
+
+        left_open("Reading one on server failed: <connection at 0x1>")
+        row.waiting_since -= timedelta(minutes=11)
+        again = "Reading one on server failed: <connection at 0x2>"
+        with patch.object(request_model, "executor_running", return_value=True):
+            self.assertTrue(went_unanswered(left_open(again), again))
+            other = "Starting one on server failed: <connection at 0x2>"
+            self.assertFalse(went_unanswered(left_open(other), other))
 
     def test_the_native_request_form_shows_a_saved_wait_while_scratch_is_unreachable(self) -> None:
         witness = WITNESS + "-form"

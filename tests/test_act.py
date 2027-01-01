@@ -1,6 +1,8 @@
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from itertools import chain, repeat
 from threading import Event as Signal
+from typing import Final
 from unittest.mock import Mock, patch
 
 import pytest
@@ -9,7 +11,7 @@ from requests import Request, Response
 
 from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, Stopped, Waiting
 from launchplane.container_host import ContainerHost, Lane
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, NoAnswer
 from launchplane.gate import Answer as GateAnswer
 from launchplane.gate import GateError, Verdict
 from launchplane.instance import (
@@ -439,6 +441,68 @@ def test_a_lost_docker_result_after_the_switch_is_reconciled_without_a_second_sw
     assert record.end.call_args.args[1] is Stands.DONE
     assert record.end.call_args.kwargs["decided"] is Verdict.COMMITTED
     assert event.action is not None and proxy.loaded_to(WEB_ADDRESS) == event.action.to
+
+
+STEP: Final = "Removing the earlier helper busy_name on tcp://server"
+SILENT: Final = NoAnswer(f"{STEP} failed: Read timed out. <connection at 0x2>")
+LONG_AGO: Final = timedelta(minutes=11)
+
+
+def unanswered(*, lane: str = "testing", step: str = STEP, since: timedelta = LONG_AGO) -> Kept:
+    waiting = {"error": f"{step} failed: Read timed out. <connection at 0x1>", "wait_since": datetime.now(UTC) - since}
+    return WORKING.model_copy(update={"lane": lane} | waiting)
+
+
+def silent_lanes(*, verdict: Verdict = Verdict.NONE, closed: bool = False, left: Exception | None = None) -> Mock:
+    gate = Mock(return_value=Mock(verdict=verdict))
+    clean_up = Mock(side_effect=left, return_value=[])
+    return Mock(move=Mock(side_effect=SILENT), fence=gate, is_closed=Mock(return_value=closed), clean_up=clean_up)
+
+
+def worked(lanes: Mock, request: Kept) -> Mock:
+    worker, record = switch_worker(lanes)
+    record.read.return_value = request
+    worker.ended_or_left_open(request, 2, worker.witness_of(request, 2, lambda: True, again=True), again=True)
+    return record
+
+
+@pytest.mark.parametrize("left", [None, SILENT])
+def test_a_request_whose_step_got_no_answer_for_ten_minutes_ends_and_names_what_is_left(left: Exception | None) -> None:
+    lanes = silent_lanes(left=left)
+    record = worked(lanes, unanswered())
+    record.leave_open.assert_not_called()
+    _, stands, _, error = record.end.call_args.args
+    assert stands is Stands.FAILED
+    assert f"{STEP} got no answer for 10 minutes. It can be asked for again." in error
+    assert error.endswith(f"What it made is left: {left}") is (left is not None)
+    lanes.clean_up.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("lanes", "request_"),
+    [
+        pytest.param(silent_lanes(), unanswered(since=timedelta(minutes=9)), id="not yet ten minutes"),
+        pytest.param(silent_lanes(), unanswered(step="Starting web on tcp://server"), id="another step"),
+        pytest.param(silent_lanes(closed=True), unanswered(), id="the site is on back soon"),
+        pytest.param(silent_lanes(verdict=Verdict.COMMITTED), unanswered(), id="the switch happened"),
+        pytest.param(silent_lanes(left=SILENT), unanswered(lane="production"), id="a live site's clean-up is not done"),
+    ],
+)
+def test_an_unanswered_request_stays_open_where_ending_it_could_leave_a_site_wrong(lanes: Mock, request_: Kept) -> None:
+    record = worked(lanes, request_)
+    record.end.assert_not_called()
+    record.leave_open.assert_called_once()
+
+
+def test_an_unanswered_request_stays_open_while_the_gate_gives_no_answer() -> None:
+    lanes = silent_lanes()
+    lanes.fence.side_effect = SILENT
+    worked(lanes, unanswered()).end.assert_not_called()
+
+
+def test_a_lane_is_closed_only_behind_the_back_soon_page() -> None:
+    assert lanes_on(lane_in_maintenance()).is_closed("site", "testing", GENERATION)
+    assert not lanes_serving(BUILD_A, "a")[0].is_closed("site", "testing", GENERATION)
 
 
 @pytest.mark.parametrize("persistent", [False, True])
