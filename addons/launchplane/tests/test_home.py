@@ -123,6 +123,10 @@ class TestHome(TransactionCase):
             product.invalidate_recordset(["site_issue_waits"])
             self.assertFalse(product.with_user(director)["site_issue_waits"])
 
+    def test_a_said_ready_change_stays_finished_when_the_worker_will_update_it(self) -> None:
+        self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))
+        self.assertTrue(work_counts.change_still_needs_work(work_counts.CHECKS_PENDING, "CI"))
+
     def test_unreadable_github_keeps_recent_counts_with_their_age(self) -> None:
         now = datetime.now(UTC)
         before = WorkCounts(at=now - timedelta(minutes=7), issues=0)

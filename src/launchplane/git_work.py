@@ -120,6 +120,7 @@ class MergeReading:
     head: str
     ready: bool
     reason: str = ""
+    client_wait: bool = False
 
 
 class FinishedChanges(BaseModel):
@@ -331,7 +332,7 @@ def finish_head(comment: Comment, head: str) -> bool:
 def ready_to_wait(
     pull: OpenPull, target: str, native: Mapping[int, MergeReading], *, director_client: bool = True
 ) -> tuple[bool | None, str]:
-    if pull.draft or pull.base != target or pull.state == "DIRTY" or pull.review == "CHANGES_REQUESTED":
+    if pull.draft or pull.base != target or pull.state in ("DIRTY", "UNSTABLE") or pull.review == "CHANGES_REQUESTED":
         return False, ""
     comments = sorted(
         (comment for comment in pull.comments.nodes if is_planning_comment(comment)),
@@ -344,6 +345,8 @@ def ready_to_wait(
     held_here = not heads or heads == [pull.head]
     hold = note.removeprefix(HELD).strip() if note.startswith(HELD) and held_here else ""
     known = native.get(pull.number)
+    if known and known.client_wait:
+        return False, ""
     same = known if known and known.head == pull.head else None
     checks = pull.checks()
     if checks not in (None, "SUCCESS") or (same is not None and not same.ready):
@@ -353,13 +356,9 @@ def ready_to_wait(
     declared = bool(handoff and finish_head(handoff, pull.head))
     if hold and not heads and not declared:
         declared = any(finish_note(comment) == READY and finish_head(comment, pull.head) for comment in comments)
-    reviewed = (
-        director_client
-        and checks == "SUCCESS"
-        and any(finish_note(comment) == REVIEWED and finish_head(comment, pull.head) for comment in comments)
-    )
-    if same is None and not (declared or reviewed):
-        return (None if known or pull.comments.earlier else False), ""
+    reviewed = director_client and any(finish_note(comment) == REVIEWED and finish_head(comment, pull.head) for comment in comments)
+    if same is None and not (declared or (reviewed and checks == "SUCCESS")):
+        return (None if known or reviewed or pull.comments.earlier else False), ""
     if hold and hold.casefold() != "the client's acceptance" and (heads or declared):
         return True, f"Waiting for {hold}"
     if any(label.name == "merge-blocked" for label in pull.labels):

@@ -198,7 +198,7 @@ def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> Non
     pull.commits[0].state = "SUCCESS"
     assert git_work.ready_to_wait(pull, "main", {}) == (True, "")
     assert git_work.ready_to_wait(pull, "main", {}, director_client=False) == (False, "")
-    declined = {38: git_work.MergeReading(head, False)}
+    declined = {38: git_work.MergeReading("b" * 40, False, client_wait=True)}
     assert git_work.ready_to_wait(pull, "main", declined) == (False, "")
     pull.comments.nodes.append(
         pull.comments.nodes[0].model_copy(
@@ -214,3 +214,7 @@ def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> Non
     assert git_work.ready_to_wait(pull, "main", approved, director_client=False) == (True, "Another merge is in progress.")
     pull.commits[0].state = "FAILURE"
     assert git_work.ready_to_wait(pull, "main", approved, director_client=False) == (False, "")
+
+    pull.comments.nodes.pop()
+    pull.commits = ()
+    assert git_work.ready_to_wait(pull, "main", {}) == (None, "")

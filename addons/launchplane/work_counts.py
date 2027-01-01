@@ -22,6 +22,7 @@ from launchplane.product import ProductError
 
 from .decisions import is_director_session
 from .merges import (
+    BEHIND,
     CHECKS_PENDING,
     CHECKS_WAIT,
     CONFLICTS,
@@ -102,7 +103,9 @@ type ProductMerges = tuple[dict[int, MergeReading], bool]
 
 
 def change_still_needs_work(reason: str, actor: str) -> bool:
-    return actor in ("CI", "CI or change author", "Change author", "Reviewer") or reason in (
+    if reason == BEHIND:
+        return False
+    return actor in ("CI", "CI or change author", "Change author", "Change author or administrator", "Reviewer") or reason in (
         CHECKS_PENDING,
         CHECKS_WAIT,
         CONFLICTS,
@@ -126,12 +129,9 @@ def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[in
         if merges_without_client(product) or review["client_id"] != product["client_id"]:
             continue
         reason = str(review.merge_wait or "")
-        ready = (
-            not review.finished
-            and check_approval(product, review) is None
-            and not change_still_needs_work(reason, str(review.merge_next_actor or ""))
-        )
-        waiting.setdefault(product.ids[0], {})[int(review.change)] = MergeReading(str(review.head), ready, reason)
+        client_wait = bool(review.finished or check_approval(product, review))
+        ready = not client_wait and not change_still_needs_work(reason, str(review.merge_next_actor or ""))
+        waiting.setdefault(product.ids[0], {})[int(review.change)] = MergeReading(str(review.head), ready, reason, client_wait)
     return waiting
 
 
