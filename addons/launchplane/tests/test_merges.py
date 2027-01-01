@@ -1240,6 +1240,18 @@ class TestPreviewReview(HttpCase):
             host.change.side_effect = GitHostError("Host unavailable")
             self.assertEqual(self._opens(), f"https://{address}/")
 
+    def test_a_preview_that_failed_says_it_waits_for_someone(self) -> None:
+        login = "preview-failed"
+        product = self._review_fixture(login)["product_id"]
+        lane = f"preview-{CHANGE.number}"
+        records(self.env, LaneRegistration).create([{"product_id": product.id, "name": lane}])
+        start = {"product": PRODUCT, "product_id": product.id, "lane": lane, "work": Work.MOVE, "run": "1", "build": BUILD}
+        records(self.env, MoveRequest).create(start | {"stands": Stands.FAILED})
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        with patch.object(merges, "read_preview", return_value=PreviewReading("")):
+            page = self.url_open(preview_link(PRODUCT, CHANGE.number))  # pyright: ignore[reportUnknownMemberType]
+        self.assertIn("won't be tried again by itself", page.text)
+
     def _opens(self) -> str:
         link = preview_link(PRODUCT, CHANGE.number)
         return self.url_open(link, allow_redirects=False).headers["Location"]  # pyright: ignore[reportUnknownMemberType]

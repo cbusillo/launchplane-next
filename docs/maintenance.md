@@ -107,7 +107,7 @@ If a production or Testing site grows into its room, an unused preview goes to s
 
 Open a paused preview from Home or the review while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake** button also works without JavaScript.
 
-Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
+Launchplane keeps one comment on the product's pull request with the preview link and its observed image digest. When the newest version failed there, the comment says so instead, and how to ask for another try. The link uses the control site's configured web address and takes visitors through sign-in. The GitHub App uses its existing pull-request permission to post and edit the comment.
 
 ## Old images
 
