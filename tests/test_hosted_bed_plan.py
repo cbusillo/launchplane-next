@@ -24,11 +24,14 @@ def test_an_isolated_scenario_keeps_a_machine_of_its_own_with_its_modules_fixtur
     assert len(hosted) == 4
 
 
-def test_a_new_case_of_a_scenario_that_sets_up_its_own_server_joins_its_job() -> None:
+def test_cases_that_set_up_their_own_server_all_run_on_github_and_each_scenario_gets_a_fresh_one() -> None:
     for job, module in SCENARIOS.items():
         name = module.removesuffix("::")
-        groups = {name: [f"{module}test_new"], f"{module}shared": [f"{module}test_old"]}
-        assert hosted_groups(groups, set()) == {job: [f"{module}test_new", f"{module}test_old"]}
+        new, first, second, own = (f"{module}test_{case}" for case in ("new", "a", "b", "c"))
+        groups = {name: [new], f"{module}one": [first, second], f"{module}two": [own]}
+        hosted = hosted_groups(groups, {own})
+        assert list(hosted.values()) == list(groups.values())
+        assert all(each.startswith(f"{job}-") for each in hosted)
 
 
 def test_a_case_marked_for_the_studio_and_a_module_github_cannot_run_stay_there() -> None:

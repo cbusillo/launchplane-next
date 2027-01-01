@@ -32,7 +32,7 @@ SHARDS: Final = {
     ),
     "public-odoo": (3, ("tests/test_bed_odoo.py::test_first_start",)),
 }
-# Each of these sets up a server of its own, which the Studio can't, so all its cases run in one job.
+# These set up a server of their own, which the Studio can't, so every one of their cases runs on GitHub.
 SCENARIOS: Final = {
     "production-release-emergency": "tests/test_bed_emergency.py::",
     "production-release-self": "tests/test_bed_self_release.py::",
@@ -50,8 +50,10 @@ def read_hosted_plan(collection: Path) -> dict[str, list[str]]:
 
 
 def hosted_groups(groups: dict[str, list[str]], on_studio: set[str]) -> dict[str, list[str]]:
-    everything = [case for cases in groups.values() for case in cases]
-    hosted = {job: [case for case in everything if case.startswith(module)] for job, module in SCENARIOS.items()}
+    hosted: dict[str, list[str]] = {}
+    for job, module in SCENARIOS.items():
+        own_servers = [cases for cases in groups.values() if cases[0].startswith(module)]
+        hosted |= {f"{job}-{number}": cases for number, cases in enumerate(own_servers, start=1)}
     for shard, (count, prefixes) in SHARDS.items():
         shared: list[str] = []
         alone: list[list[str]] = []
