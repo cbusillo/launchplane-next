@@ -26,6 +26,7 @@ from .people import can_operate, can_work_on, who_acts
 from .preview_idle import own_generation
 from .release_box import follow_release, followed_request, keeps_next_back
 from .release_start import UNSURE, LiveVersion, Why, read_release, see_lanes
+from .release_state import waits_for_resume
 from .release_time import planned_release
 from .reports import Product, product_named
 from .requests import BACKING_UP, KEEPS_CRASHING, OTHER_BACKUP, MoveRequest, records
@@ -295,12 +296,13 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     return explain("Running", *(("", "", "") if is_newest else told)) | found
 
 
-def read_commits(product: Product, live: int | None, testing: int | None) -> PublishedCommits:
+# Nothing when GitHub doesn't answer.
+def read_commits(product: Product, live: int | None, testing: int | None) -> PublishedCommits | None:
     source = RequestStore.description(product).publishing_source
     try:
         return published_commits(source, live, testing) if source else PublishedCommits()
     except GitHostError:
-        return PublishedCommits()
+        return None
 
 
 # Whether a release is offered is the product page's own judgment. Its text stays there, because it may quote the Client.
@@ -324,6 +326,11 @@ def describe_release(product: Product) -> dict[str, JsonValue]:
     version = describe_version(site, "testing", str(testing.build), own_generation(testing)) if testing else UNKNOWN
     run = UNKNOWN if isinstance(version, str) else str(version["run"])
     commits = read_commits(site, live.run, int(run) if run.isdecimal() else None)
+    if commits is None:
+        why, commits = why or Why.UNSURE, PublishedCommits()
+    # Only the Director ends a hold on releases, before the request itself says so, too.
+    if row and waits_for_resume(row):
+        waits_for = "Director"
     return {
         "can_release": None if why and why.startswith(UNSURE) else not why,
         "why": str(why or ""),

@@ -427,6 +427,8 @@ class TestReleaseStart(HttpCase):
             self.assertIsNone(unknown["can_release"])
             self.assertNotIn("secret", str(unknown))
             newest.side_effect, newest.return_value = None, UPDATE
+            with patch.object(seat_reads, "published_commits", side_effect=GitHostError("No.")):
+                self.assertIsNone(self._seat_reads(self.bot)["can_release"], "GitHub stopped answering halfway.")
             with patch.object(release_start, "read_from_host", side_effect=InventoryUnavailable("secret.example did not answer.")):
                 unread = self._seat_agrees_with_the_page(self.bot)
             self.assertIsNone(unread["can_release"])
@@ -440,6 +442,9 @@ class TestReleaseStart(HttpCase):
             release = self._releases(self.bot)
             going = self._seat_agrees_with_the_page(self.bot)
             self.assertEqual((going["can_release"], going["next"], going["request"]), (False, "Launchplane", release.id))
+            self.bot.releases_held = True
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "Director", "Only they can resume.")
+            self.bot.releases_held = False
             release.write({"stands": Stands.WORKING, "saved_error": "Help.", "waiting_for": "Control administrator"})
             self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "An agent")
 
