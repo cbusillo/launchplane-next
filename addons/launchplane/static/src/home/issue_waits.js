@@ -13,7 +13,7 @@ class IssueWaitViewer extends HtmlViewer {
         onWillPatch(() => {
             const viewer = this.readonlyElementRef();
             expanded = product === this.props.config.product
-                ? GROUPS.filter((group) => viewer?.querySelector(`${group}[open]`))
+                ? GROUPS.filter((group) => viewer?.querySelector(group)?.open)
                 : [];
             product = this.props.config.product;
         });
