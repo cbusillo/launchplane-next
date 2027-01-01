@@ -844,9 +844,28 @@ class TestTypedAnswers(SessionLineCase):
         wait = {"ring_id": ring.id, "chat": 4, "message": 40, "who": "Pat Example", "since": session_line.now()}
         self.env["launchplane.assistant.wait"].create([wait])
 
+    def _work_is_slow(self) -> None:
+        owner = self.env.ref("base.user_admin")
+        product = records(self.env, Product).create(
+            [{"name": "bikes", "client_id": owner["partner_id"].id, "responsible_id": owner.id}]
+        )
+        self.seat.write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
+        values = {"product": "bikes", "product_id": product.id, "lane": "testing", "work": "checking", "build": "b"}
+        request = self.env["launchplane.request"].create([values | {"stands": "working"}])
+        attempt = self.env["launchplane.attempt"].create([{"request_id": request.id}])
+        began = [session_line.now() - timedelta(minutes=31), attempt.id]
+        self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE id = %s", began)  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+
     def test_a_line_about_a_waiting_person_and_the_turn_it_starts_never_count_as_the_directors_words(self) -> None:
+        self._check_a_line_of_our_own(self._someone_waits, "waits for an answer")
+
+    def test_a_line_about_slow_work_and_the_turn_it_starts_never_count_as_the_directors_words(self) -> None:
+        self._check_a_line_of_our_own(self._work_is_slow, "has been at work since")
+
+    def _check_a_line_of_our_own(self, happen: Callable[[], None], said: str) -> None:
         number = self._asked_a_while_ago("Paint it?")
-        self._someone_waits()
+        happen()
         handed = self.line._next_message("now")
         text = handed["text"]
         self._answers(command=handed["command_id"])
@@ -857,7 +876,7 @@ class TestTypedAnswers(SessionLineCase):
                 self._hears("user_message", message=message, typed_by=typed_by)
         self._hears("turn_complete", assistant_message="I answered someone on Testing.")
         self.assertIn("lp_update", str(self.line.chat_id.message_ids[0].body))
-        for words in ("waits for an answer", text.splitlines()[0], "I answered someone"):
+        for words in (said, text.splitlines()[0], "I answered someone"):
             with self.subTest(words=words):
                 self._refuses(number, words, "wrote no line")
         self.assertEqual({who for who, _text in self._shown()}, {"seat"})
