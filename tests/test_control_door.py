@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from launchplane.down_alert import BACK_SOON_TITLE
+
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy/odoo"
 SITE = "control.example"
 # One nginx is the door, and beside it stands the site it asks: first who is signed in, then the page.
@@ -103,6 +105,8 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
     assert code == expected
     assert words in body
     assert words == "Back soon" or "Back soon" not in body
+    # The outside check reads only the beginning, and takes this page for a release.
+    assert (BACK_SOON_TITLE in body[:1024]) == (words == "Back soon")
 
 
 SEAT_ROUTE = """

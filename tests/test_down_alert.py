@@ -11,6 +11,7 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from launchplane.down_alert import (
+    BACK_SOON_TITLE,
     CHECKS_GRACE,
     CHECKS_HEADER,
     CHECKS_STOPPED,
@@ -57,6 +58,51 @@ def test_release_grace_requires_a_closed_door_and_a_known_release() -> None:
         assert read_door(ADDRESS) is Door.RELEASE
         root.status = 502
         assert read_door(ADDRESS) is Door.FAILED
+
+
+@pytest.mark.parametrize(
+    ("status", "page", "door"),
+    [
+        (503, BACK_SOON_TITLE, Door.RELEASE),
+        (503, "<title>503 Service Temporarily Unavailable</title>", Door.FAILED),
+        (502, BACK_SOON_TITLE, Door.FAILED),
+        (500, "<title>500 Internal Server Error</title>", Door.FAILED),
+    ],
+)
+def test_back_soon_is_a_release_before_its_status_says_so_and_no_other_error_is(status: int, page: str, door: Door) -> None:
+    with patch("launchplane.down_alert.HTTPSConnection") as connection:
+        said = Mock(spec=HTTPResponse, status=200)
+        said.read.return_value = b"No release needs attention."
+        root = Mock(spec=HTTPResponse, status=status)
+        root.read.return_value = f"<!doctype html>{page}".encode()
+        connection.return_value.getresponse.side_effect = [said, root]
+        assert read_door(ADDRESS) is door
+
+
+def looks(state: Path, doors: list[Door]) -> list[Outcome]:
+    """Look every 30 seconds, as the timer does, and return what Discord hears."""
+    with (
+        patch("launchplane.down_alert.read_door", side_effect=doors),
+        patch("launchplane.down_alert.post_notice", return_value=True) as post,
+        patch("launchplane.down_alert.time", side_effect=[1000 + 30 * number for number in range(len(doors))]),
+    ):
+        for _ in doors:
+            assert watch_once(ADDRESS, state, WEBHOOK)
+    return [notice.args[-1] for notice in post.call_args_list]
+
+
+def test_an_update_says_nothing_and_an_outage_after_it_is_told_at_the_second_look(tmp_path: Path) -> None:
+    update = [Door.ANSWERING, *[Door.RELEASE] * 6, Door.ANSWERING, Door.FAILED, Door.CHECKS_STOPPED, Door.ANSWERING]
+    assert looks(tmp_path / "state.json", update) == []
+    assert looks(tmp_path / "state.json", [Door.FAILED]) == []
+    assert looks(tmp_path / "state.json", [Door.FAILED, Door.ANSWERING]) == [Outcome.DOWN, Outcome.HEALTHY]
+
+
+def test_a_stuck_update_is_told_after_ten_minutes_even_if_looks_were_missed(tmp_path: Path) -> None:
+    ten_minutes = RELEASE_GRACE // 30
+    stuck = [Door.FAILED if number in (3, 9) else Door.RELEASE for number in range(ten_minutes)]
+    assert looks(tmp_path / "state.json", stuck) == []
+    assert looks(tmp_path / "other.json", [*stuck, Door.RELEASE]) == [Outcome.DOWN]
 
 
 def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) -> None:
