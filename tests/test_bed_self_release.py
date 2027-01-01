@@ -28,6 +28,7 @@ from tests.test_bed_emergency import (
 
 __all__ = ["pytestmark"]
 WORDS = "written just before the update"
+REPOSITORY = "127.0.0.1:5000/launchplane"
 
 
 def last_request() -> dict[str, Any]:
@@ -264,3 +265,33 @@ print("WAITS", row.stands, row.waiting_for, row.error, sep="|")
     ends_by_itself()
     assert (serving(), last_request()["stands"]) == (revision_of(name), "done")
     assert read_today() == [f"{WORDS} {name}"] * 2
+
+
+def images_left() -> set[str]:
+    return set(on_control(f"docker image ls --digests --format '{{{{.Repository}}}}@{{{{.Digest}}}}' {REPOSITORY}").split())
+
+
+def image_of(name: str) -> str:
+    return on_control(f"git -C {FIXTURE}/source.git show $(cut -d' ' -f2 {FIXTURE}/{name}):bed-suite-image").split()[2]
+
+
+@pytest.mark.isolated_bed(shared_as="own_images")
+def test_an_update_leaves_the_version_that_serves_and_the_one_before_it() -> None:
+    # A real server fetches each version by its digest and gives it no other name.
+    names = on_control(f"docker image ls --format '{{{{.Repository}}}}:{{{{.Tag}}}}' {REPOSITORY}").split()
+    on_control(f"docker image rm {' '.join(name for name in names if not name.endswith(('<none>', ':installed')))}")
+    steady, repaired, failed, last = (image_of(name) for name in ("steady", "repaired", "down-in-public", "cut-before"))
+
+    release("steady")
+    release("repaired")
+    assert {steady, repaired} <= images_left()
+
+    control_move("down-in-public")
+    ends_by_itself()
+    assert serving() == revision_of("repaired")
+    assert {steady, repaired, failed} <= images_left(), "An update that failed removes nothing."
+
+    release("cut-before")
+    left = images_left()
+    assert {repaired, last} <= left
+    assert not {steady, failed} & left
