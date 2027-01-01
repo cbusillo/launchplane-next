@@ -32,13 +32,13 @@ SHARDS: Final = {
     ),
     "public-odoo": (3, ("tests/test_bed_odoo.py::test_first_start",)),
 }
-PRODUCTION_RELEASE: Final = ("tests/test_bed_emergency.py::", "tests/test_bed_self_release.py::")
-HOSTED: Final = (
-    *PRODUCTION_RELEASE,
-    "tests/test_bed_home.py::",
-    "tests/test_bed_stuck_site.py::",
-    *(prefix for _, prefixes in SHARDS.values() for prefix in prefixes),
-)
+# Each of these sets up a server of its own, so all its cases run in one job.
+SCENARIOS: Final = {
+    "production-release-emergency": "tests/test_bed_emergency.py::",
+    "production-release-self": "tests/test_bed_self_release.py::",
+    "home": "tests/test_bed_home.py::",
+    "stuck-site": "tests/test_bed_stuck_site.py::",
+}
 
 
 def hosted_plan_file(collection: Path) -> Path:
@@ -50,21 +50,22 @@ def read_hosted_plan(collection: Path) -> dict[str, list[str]]:
 
 
 def hosted_groups(groups: dict[str, list[str]], on_studio: set[str]) -> dict[str, list[str]]:
-    hosted: dict[str, list[str]] = {}
-    shared: list[str] = []
-    for name, cases in groups.items():
-        scenario = name.partition("::")[2]
-        runs = [case for case in cases if case.startswith(HOSTED) and case not in on_studio]
-        if not scenario:
-            shared += runs
-        elif runs == cases:
-            hosted[f"production-release-{scenario}" if cases[0].startswith(PRODUCTION_RELEASE) else scenario] = cases
+    placed = {name: [case for case in cases if case not in on_studio] for name, cases in groups.items()}
+    everything = [case for cases in placed.values() for case in cases]
+    hosted = {job: [case for case in everything if case.startswith(module)] for job, module in SCENARIOS.items()}
     for shard, (count, prefixes) in SHARDS.items():
-        cases = [case for case in shared if case.startswith(prefixes)]
+        shared: list[str] = []
+        for name, cases in placed.items():
+            own = [case for case in cases if case.startswith(prefixes)]
+            module, _, isolated = name.removeprefix("tests/test_bed_").partition(".py::")
+            if isolated:
+                hosted[f"{shard}-{module}-{isolated}"] = own
+            else:
+                shared += own
         for number in range(count):
-            if part := cases[len(cases) * number // count : len(cases) * (number + 1) // count]:
-                hosted[f"{shard}-{number + 1}"] = part
-    return hosted
+            hosted[f"{shard}-{number + 1}"] = shared[len(shared) * number // count : len(shared) * (number + 1) // count]
+    # A job without a case of its own would run every case.
+    return {job: cases for job, cases in hosted.items() if cases}
 
 
 def main() -> None:

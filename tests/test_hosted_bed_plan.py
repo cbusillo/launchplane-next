@@ -1,29 +1,37 @@
 from itertools import chain
 
-from tests.hosted_bed_plan import hosted_groups
+from tests.hosted_bed_plan import SCENARIOS, SHARDS, hosted_groups
 
-COPY, MOVE, HOME = (f"tests/test_bed_{module}.py" for module in ("copy", "move", "home"))
+COPY, MOVE, ODOO = (f"tests/test_bed_{module}.py" for module in ("copy", "move", "odoo"))
 
 
 def test_every_shared_case_runs_in_one_shard_and_a_new_one_needs_no_list() -> None:
     cases = [f"{COPY}::test_{number}" for number in range(23)]
-    shards = hosted_groups({COPY: cases}, set())
-    assert list(chain(*shards.values())) == cases
-    assert len(shards) == 10 and {len(shard) for shard in shards.values()} == {2, 3}
-    assert hosted_groups({COPY: cases[:1]}, set()) == {"ordinary-10": cases[:1]}, "An empty job would run every case."
+    for some in (cases, cases[:1]):
+        shards = hosted_groups({COPY: some}, set())
+        assert list(chain(*shards.values())) == some
+        assert all(shards.values()), "A job without a case would run every case."
+        assert len(shards) == min(SHARDS["ordinary"][0], len(some))
 
 
-def test_an_isolated_scenario_keeps_a_machine_of_its_own() -> None:
-    groups = {MOVE: [f"{MOVE}::test_one"], f"{MOVE}::test_two": [f"{MOVE}::test_two[a]", f"{MOVE}::test_two[b]"]}
-    assert hosted_groups(groups, set())["test_two"] == groups[f"{MOVE}::test_two"]
+def test_an_isolated_scenario_keeps_a_machine_of_its_own_with_its_modules_fixture() -> None:
+    groups = {f"{module}::test_two": [f"{module}::test_two[a]", f"{module}::test_two[b]"] for module in (COPY, MOVE)}
+    first = f"{ODOO}::test_first_start_alone"
+    hosted = hosted_groups({MOVE: [f"{MOVE}::test_one"], first: [first]} | groups, set())
+    for cases in (*groups.values(), [first], [f"{MOVE}::test_one"]):
+        assert cases in hosted.values()
+    assert [job.startswith("public-odoo-") for job, cases in hosted.items() if cases == [first]] == [True]
+    assert len(hosted) == 4
+
+
+def test_a_new_case_of_a_scenario_that_sets_up_its_own_server_joins_its_job() -> None:
+    for job, module in SCENARIOS.items():
+        name = module.removesuffix("::")
+        groups = {name: [f"{module}test_new"], f"{module}shared": [f"{module}test_old"]}
+        assert hosted_groups(groups, set()) == {job: [f"{module}test_new", f"{module}test_old"]}
 
 
 def test_a_case_marked_for_the_studio_and_a_module_github_cannot_run_stay_there() -> None:
     other = "tests/test_bed_providers.py"
-    groups = {
-        MOVE: [f"{MOVE}::test_one", f"{MOVE}::test_two"],
-        f"{HOME}::pages": [f"{HOME}::test_page"],
-        other: [f"{other}::test_a"],
-    }
-    hosted = hosted_groups(groups, {f"{MOVE}::test_two", f"{HOME}::test_page"})
-    assert list(chain(*hosted.values())) == [f"{MOVE}::test_one"]
+    groups = {MOVE: [f"{MOVE}::test_one", f"{MOVE}::test_two"], other: [f"{other}::test_a"]}
+    assert list(chain(*hosted_groups(groups, {f"{MOVE}::test_two"}).values())) == [f"{MOVE}::test_one"]
