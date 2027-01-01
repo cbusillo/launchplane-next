@@ -23,6 +23,11 @@
             <p t-if="object.signature">The signed copy is attached.</p>
         </field>
     </record>
+    <!-- A signature counts for the paper as it was then. Odoo saves that PDF and hands out the same one from then on. -->
+    <record id="sale.action_report_saleorder" model="ir.actions.report">
+        <field name="attachment">object.signature and object.signed_on and 'Signed %s %s.pdf' % (object.name, object.signed_on.strftime('%Y-%m-%d %H%M%S'))</field>
+        <field name="attachment_use" eval="True"/>
+    </record>
     <template id="agreement_page" inherit_id="sale.sale_order_portal_template">
         <!-- Odoo shows a down payment of zero. -->
         <xpath expr="//div[contains(@t-if, 'prepayment_percent != 1.0')]" position="attributes">

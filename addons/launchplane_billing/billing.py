@@ -106,6 +106,11 @@ class Agreement(models.Model):
             return cast(models.BaseModel, super()._find_mail_template())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         return self.env.ref("launchplane_billing.agreement_email_text")
 
+    # Odoo writes today's prices into every PDF as a hidden file. A signed one stays as it was signed.
+    def _get_edi_builders(self) -> list[models.BaseModel]:
+        odoo: Any = super()
+        return [] if self.filtered("signature") else odoo._get_edi_builders()
+
     # Odoo's own text shows a logo that only opens after a sign-in.
     def _get_confirmation_template(self) -> models.BaseModel:
         return self.env.ref("launchplane_billing.signed_email_text")
