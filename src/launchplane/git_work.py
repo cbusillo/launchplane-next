@@ -14,7 +14,7 @@ from githubkit.exception import GitHubException, GraphQLFailed, RateLimitExceede
 from markdown_it import MarkdownIt
 from pydantic import AliasChoices, AliasPath, AwareDatetime, BaseModel, Field, ValidationError
 
-from launchplane.git_host import GitHostError, reader
+from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, reader
 
 PAGE_LIMIT: Final = 6
 HISTORY: Final = timedelta(days=7)
@@ -27,7 +27,6 @@ READY: Final = "Ready for the merge train"
 HELD: Final = "Engineering ready; waiting for "
 REVIEWED: Final = "Review result: weighed"
 MERGING_HELD: Final = "Merging is on hold"
-MERGER_UNAVAILABLE: Final = "The server that merges doesn't answer"
 type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
 READ_ERRORS: Final = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
 markdown = MarkdownIt()
@@ -52,7 +51,6 @@ query OpenChanges($owner: String!, $repo: String!, $cursor: String, $checks: Boo
             pageInfo { hasNextPage endCursor }
             nodes {
                 number headRefOid baseRefName isDraft mergeStateStatus reviewDecision
-                labels(first: 20) { nodes { name } }
                 commits(last: 1) @include(if: $checks) {
                     nodes { commit { statusCheckRollup {
                         state
@@ -189,10 +187,6 @@ class Comments(BaseModel):
     cursor: str | None = Field(default=None, validation_alias=AliasPath("pageInfo", "startCursor"))
 
 
-class ChangeLabel(BaseModel):
-    name: str
-
-
 class CheckTime(BaseModel):
     at: AwareDatetime | None = Field(default=None, validation_alias=AliasChoices("completedAt", "createdAt"))
 
@@ -214,7 +208,6 @@ class OpenPull(BaseModel):
     draft: bool = Field(alias="isDraft")
     state: str = Field(alias="mergeStateStatus")
     review: str | None = Field(alias="reviewDecision")
-    labels: list[ChangeLabel] = Field(validation_alias=AliasPath("labels", "nodes"))
     commits: tuple[PullCommit, ...] = Field(default=(), validation_alias=AliasPath("commits", "nodes"))
     comments: Comments
 
@@ -393,9 +386,7 @@ def ready_to_wait(
         return (None if known or reviewed or pull.comments.earlier else False), ""
     reason = same.reason if same else ""
     if hold and hold.casefold() != "the client's acceptance" and (heads or declared):
-        reason = waiting_reason(hold) or MERGING_HELD
-    elif any(label.name == "merge-blocked" for label in pull.labels):
-        reason = MERGING_HELD
+        reason = waiting_reason(hold) or reason
     return True, reason
 
 
@@ -410,11 +401,13 @@ def waiting_reason(reason: str) -> str:
     return ""
 
 
-def finished_since(pull: OpenPull, native: MergeReading | None) -> datetime | None:
+def finished_since(pull: OpenPull, native: MergeReading | None, *, director_client: bool = True) -> datetime | None:
     times: list[datetime] = []
-    if native and native.head == pull.head and native.ready and native.recorded:
-        times.append(native.recorded)
     passed = pull.commits[0].passed_at() if pull.commits else None
+    if native and native.head == pull.head and native.ready and native.recorded:
+        if not director_client:
+            return max(native.recorded, passed or native.recorded)
+        times.append(native.recorded)
     for comment in pull.comments.nodes:
         if not is_planning_comment(comment) or not finish_head(comment, pull.head):
             continue
@@ -422,9 +415,12 @@ def finished_since(pull: OpenPull, native: MergeReading | None) -> datetime | No
         at = comment.edited or comment.created
         if note == READY or (note.startswith(HELD) and note.removeprefix(HELD).casefold() != "the client's acceptance"):
             times.append(at)
-        elif note == REVIEWED and passed:
+        elif note == REVIEWED and director_client and passed:
             times.append(max(at, passed))
-    return min(times, default=None)
+    if not times:
+        return None
+    earliest = min(times)
+    return max(earliest, passed or earliest)
 
 
 def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: Event, sources: MergeSources) -> FinishedChanges:
@@ -452,7 +448,7 @@ def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: 
             ready, reason = ready_to_wait(pull, default["name"], sources.native, director_client=sources.director_client)
             waiting += int(ready is True)
             incomplete |= ready is None
-            if ready and (at := finished_since(pull, sources.native.get(pull.number))):
+            if ready and (at := finished_since(pull, sources.native.get(pull.number), director_client=sources.director_client)):
                 ages.append(at)
             if known_reason := waiting_reason(reason):
                 reasons.add(known_reason)

@@ -15,7 +15,7 @@ from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 from githubkit import AppInstallationAuthStrategy, GitHub
-from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestFailed
+from githubkit.exception import GitHubException, GraphQLMissingPageInfo, RequestFailed, RequestTimeout
 from githubkit.utils import UNSET
 
 # noinspection PyPackageRequirements
@@ -28,6 +28,8 @@ from pydantic import AliasPath, BaseModel, Field, ValidationError
 
 from launchplane.down_alert import eastern_time
 from launchplane.workflow import Publisher
+
+MERGER_UNAVAILABLE: Final = "The server that merges doesn't answer"
 
 
 class GitHostError(Exception):
@@ -637,6 +639,8 @@ def merge_client(repository: str, access: Access) -> GitHub[Any]:
 def explain_failed_reads() -> Generator[None]:
     try:
         yield
+    except RequestTimeout:
+        raise GitHostError(MERGER_UNAVAILABLE) from None
     except GitHubException, InvalidKeyError, AttributeError, KeyError, TypeError, ValueError:
         raise GitHostError("Could not verify the change with the git host.") from None
 
@@ -1093,6 +1097,8 @@ class MergeHost:
         try:
             landed = self.commit(change.candidate)
             return landed if self.is_on(change.target, landed.revision) else None
+        except RequestTimeout:
+            raise GitHostError(MERGER_UNAVAILABLE) from None
         except GitHubException, AttributeError, KeyError, TypeError, ValueError:
             raise GitHostError("Could not verify the merge with the git host.") from None
 

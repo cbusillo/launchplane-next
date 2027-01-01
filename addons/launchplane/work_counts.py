@@ -16,8 +16,8 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.control_adopt import ODOO
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.git_host import MERGER_UNAVAILABLE
 from launchplane.git_work import (
-    MERGER_UNAVAILABLE,
     MERGING_HELD,
     FinishedChanges,
     MergeReading,
@@ -51,6 +51,7 @@ from .store import RequestStore
 REFRESH = timedelta(minutes=5)
 LONG_MERGE_WAIT = timedelta(days=1)
 KEEP = timedelta(minutes=20)
+MISSING_REFRESH_AGE = 2 * REFRESH
 CACHE = SOCKET.with_name("work-counts.json")
 _logger = logging.getLogger(__name__)
 
@@ -134,7 +135,7 @@ def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[in
         reason = str(press.merge_wait or "")
         ready = not change_still_needs_work(reason, str(press.merge_next_actor or ""))
         waiting.setdefault(press["product_id"].ids[0], {})[int(press.change)] = MergeReading(
-            str(press.head), ready, reason, recorded=recorded_at(press["write_date"])
+            str(press.head), ready, reason, recorded=recorded_at(press.ready_at or press["write_date"])
         )
     reviews = merge_receipts(env).search(
         [scope, ("tree", "=", False), ("client_id", "!=", False), ("preview_build", "!=", False)], order="id"
@@ -147,7 +148,7 @@ def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[in
         client_wait = bool(review.finished or check_approval(product, review))
         ready = not client_wait and not change_still_needs_work(reason, str(review.merge_next_actor or ""))
         waiting.setdefault(product.ids[0], {})[int(review.change)] = MergeReading(
-            str(review.head), ready, reason, client_wait, recorded_at(review["write_date"])
+            str(review.head), ready, reason, client_wait, recorded_at(review.approved_at or review["write_date"])
         )
     return waiting
 
@@ -247,8 +248,9 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     if issue_count:
         issue_label = _("%(count)s issue", count=issue_count) if issue_count == 1 else _("%(count)s issues", count=issue_count)
     merge_label = home_finished(_, finished, now)
-    stale_issues = issues if cached.newest.issues is None else None
-    stale_changes = changes if cached.newest.changes is None else None
+    missed_refresh = now - cached.newest.at >= MISSING_REFRESH_AGE
+    stale_issues = issues if issue_label and (missed_refresh or cached.newest.issues is None) else None
+    stale_changes = changes if finished and finished.waiting and (missed_refresh or cached.newest.changes is None) else None
     return {
         "issues": issue_label,
         "issue_note": issue_note,
@@ -260,7 +262,8 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
         "finished": finished.model_dump(mode="json") if finished else None,
         "home_finished": merge_label,
         "home_age": stale_age(_, stale_issues if issue_label else None, stale_changes if merge_label else None),
-        "site_age": stale_age(_, stale_issues if issue_label else None, stale_changes if finished and finished.waiting else None),
+        "site_issue_age": stale_age(_, stale_issues) if not stale_changes else "",
+        "site_change_age": stale_age(_, stale_issues, stale_changes) if stale_changes else "",
     }
 
 
@@ -290,7 +293,7 @@ def wait_links(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
     if count := groups.get("agent"):
         links.append(work_link(url, _("%(count)s being worked on", count=count)))
     if count := groups.get("unknown"):
-        links.append(work_link(url, _("%(count)s with an unreadable wait", count=count)))
+        links.append(work_link(url, _("%(count)s with an unknown wait", count=count)))
     if count := groups.get("nobody"):
         links.append(work_link(url, _("%(count)s not started", count=count)))
     return Markup(" · ").join(links)
@@ -319,9 +322,10 @@ def issue_breakdown(env: api.Environment, shown: dict[str, Any]) -> Markup:
     _ = cast(Callable[..., str], env._)  # pyright: ignore[reportUnknownMemberType]
     if shown.get("note"):
         return Markup("%s") % shown["note"]
-    lines = [line for line in (wait_links(_, shown), finished_line(_, shown)) if line]
-    if lines and shown["site_age"]:
-        lines[-1] += Markup(" (%s)") % shown["site_age"]
+    lines: list[Markup] = []
+    for line, age in ((wait_links(_, shown), shown["site_issue_age"]), (finished_line(_, shown), shown["site_change_age"])):
+        if line:
+            lines.append(line + (Markup(" (%s)") % age if age else Markup()))
     return Markup().join(Markup("<div>%s</div>") % line for line in lines)
 
 

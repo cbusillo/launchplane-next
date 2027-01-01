@@ -6,7 +6,7 @@ import pytest
 from githubkit import GitHub
 
 from launchplane import git_work
-from launchplane.git_host import GitHostError
+from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError
 
 CREATED = datetime(2026, 12, 20, tzinfo=UTC)
 
@@ -154,7 +154,7 @@ def test_finished_changes_use_current_head_evidence_and_keep_the_hold_reason() -
     hold = ready | {
         "fullDatabaseId": "82",
         "createdAt": CREATED + timedelta(minutes=1),
-        "body": "Engineering ready; waiting for the Director's merge word",
+        "body": "Engineering ready; waiting for the hold on merging to end",
     }
     pull = git_work.OpenPull.model_validate(base | {"comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [ready, hold]}})
     assert git_work.ready_to_wait(pull, "main", {}) == (True, git_work.MERGING_HELD)
@@ -268,10 +268,14 @@ def test_finished_age_uses_the_checked_head_not_the_age_of_the_pull_request() ->
     pull.head = "b" * 40
     assert git_work.finished_since(pull, None) is None
     native = git_work.MergeReading(pull.head, ready=True, recorded=CREATED)
-    assert git_work.finished_since(pull, native) == CREATED
+    assert git_work.finished_since(pull, native) == passed
+    approved = git_work.MergeReading(head, ready=True, recorded=passed + timedelta(hours=2))
+    pull.head = head
+    assert git_work.finished_since(pull, approved, director_client=False) == approved.recorded
 
 
 def test_only_a_merge_hold_or_an_unanswered_merge_server_has_a_public_reason() -> None:
     assert git_work.waiting_reason("Merging is on hold.") == git_work.MERGING_HELD
-    assert git_work.waiting_reason("Launchplane's worker did not answer.") == git_work.MERGER_UNAVAILABLE
+    assert git_work.waiting_reason("Launchplane's worker did not answer.") == MERGER_UNAVAILABLE
     assert not git_work.waiting_reason("Bringing the change up to date.")
+    assert not git_work.waiting_reason("Waiting for the tester's pictures")
