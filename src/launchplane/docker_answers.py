@@ -49,6 +49,7 @@ UNFINISHED_LABEL: Final = "launchplane.unfinished"
 GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE: Final = "isolated"
 MOST_READS: Final = 3
+LONGEST_PATIENCE: Final = 600
 NO_REPLY: Final = (DockerException, requests.RequestException, ConnectionError, TimeoutError)
 
 type DockerState = Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
@@ -120,6 +121,22 @@ def attempting(action: str, address: str) -> Generator[None]:
         raise ContainerHostRefused(f"{action} on {address} was refused: {error}") from error
     except NO_REPLY as error:
         raise NoAnswer(f"{action} on {address} failed: {error}") from error
+
+
+# For a question that is safe to ask twice, while long work would be lost over one late answer. A refusal is an answer.
+def asked_until_answered[Answer](
+    ask: Callable[[], Answer], sleep: Callable[[float], None], clock: Callable[[], float], *, patience: float = LONGEST_PATIENCE
+) -> Answer:
+    asked_first = clock()
+    while True:
+        try:
+            return ask()
+        except APIError:
+            raise
+        except NO_REPLY:
+            if clock() - asked_first >= patience:
+                raise
+        sleep(1)
 
 
 # One command for one named container: its line is written before it is sent, and answered before anything else is sent.

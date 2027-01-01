@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from runpy import run_path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from odoo.tests import TransactionCase
 from psycopg2 import ProgrammingError
 from werkzeug.datastructures import Headers
 
+import launchplane.down_alert as down_alert
 import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
@@ -38,7 +40,9 @@ from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Res
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 from launchplane.steps import Outcome as MoveOutcome
+from launchplane.telling import Witness
 from launchplane.updating import NOT_FINISHED
+from launchplane.worker import Worker
 
 from .. import (
     boundary,
@@ -1296,7 +1300,7 @@ class TestHome(TransactionCase):
         newer = records(self.env, Product).search([("name", "=", "Passed over fixture")])
         self._move(newer, release_verdict=Verdict.COMMITTED)
         site("Cancelled fixture", stands="cancelled", cancel_asked_at=ended)
-        site("Keys fixture", settings_source_id=self._move(self._product("Keys source")).id)
+        keys = site("Keys fixture", settings_source_id=self._move(self._product("Keys source")).id)
         again = self._move(self._product("Queued source"))
         site("Queued again fixture", replaced_by_id=again.id, error=NOT_FINISHED)
         site("Down fixture", Outcome.DOWN)
@@ -1329,11 +1333,97 @@ class TestHome(TransactionCase):
             [message for message, _link in posted[1:]],
             [
                 *(f"{name}'s release failed. {runs}" for name, runs in expected.items()),
+                f"{keys}'s key change failed. {failed_releases.EARLIER}",
                 f"{unstarted}'s release didn't start. Updates were paused. {failed_releases.EARLIER}",
                 f"{passed_over}'s release didn't start. Updates were paused. {failed_releases.LATER}",
             ],
         )
         self.assertTrue(all(link.startswith("https://launchplane.example.com/odoo/") for _message, link in posted))
+
+    def test_a_live_site_that_a_failed_release_left_closed_is_told_also_after_a_restart(self) -> None:
+        product = self._product("shop")
+        product.public_address = "https://shop.example.com"
+        number, target = product.ids[0], home.production_targets(self.env)[product.ids[0]]
+        move = self._move(product, stands="waiting", attempt_ids=False)
+        lanes = MagicMock(move=MagicMock(side_effect=KeyError("unheard of")), is_closed=MagicMock(return_value=True))
+        lanes.fence.return_value.verdict, lanes.clean_up.return_value = Verdict.NONE, []
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        closed, sent = datetime(2027, 1, 1, 20, 41, tzinfo=UTC), MagicMock()
+        with patch.object(store, "transaction", side_effect=lambda: nullcontext(self.env)):
+            taken = store.take_up(move.ids[0])
+            if taken is None:
+                raise AssertionError("The release did not start.")
+            store.observe_pause(taken.attempt, True, closed)
+            worker = Worker(store, lanes, MagicMock(secrets_seen=MagicMock(return_value=frozenset())))
+            witness = Witness(generation=str(move.generation), attempt=taken.attempt)
+            self.assertTrue(worker.ended_or_left_open(requests.as_request(move), taken.attempt, witness, again=False))
+        move.invalidate_recordset()
+        self.assertEqual((move.stands, lanes.move.call_count), ("failed", 2))
+
+        look = datetime.now(UTC) + timedelta(seconds=1)
+        home.save_public_checks(self.env, {number: target}, {number: Result(Outcome.STUCK, home.PAUSED_CHECK, at=look)})
+        with (
+            patch.object(failed_releases, "read_alert_webhook", return_value="https://discord.com/api/webhooks/fixture"),
+            patch.object(home, "read_alert_webhook", return_value=""),
+            patch.object(down_alert, "HTTPSConnection", sent),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": "https://launchplane.example.com"}),
+        ):
+            sent.return_value.request.side_effect = OSError("Launchplane stopped while it sent this.")
+            self._checking_tick(look)
+            sent.return_value.request.side_effect, sent.return_value.getresponse.return_value.status = None, 204
+            # Another worker knows only what is saved.
+            self._checking_tick(look)
+            self._checking_tick(look)
+        self.assertEqual(sent.return_value.request.call_count, 2, "It is sent once it can be, and then no more.")
+        content = json.loads(sent.return_value.request.call_args.args[2])["content"]
+        self.assertRegex(
+            content,
+            r"^shop's release failed\. The site has been closed since .*3:41 PM ET\. Needs an agent\.\nhttps://launchplane\.",
+        )
+
+    def test_a_failed_key_change_is_told_and_those_from_before_this_version_stay_quiet(self) -> None:
+        now = datetime.now(UTC)
+        product = self._product("Keys site")
+        source = self._move(product)
+        at = now.replace(tzinfo=None) - timedelta(minutes=1)
+        failed = self._move(product, stands="failed", ended_at=at, release_verdict=Verdict.NONE)
+        failed["settings_source_id"] = source
+        up = cast(home.PublicCheck, SimpleNamespace(observed=now.replace(tzinfo=None), outcome=Outcome.HEALTHY, reason=""))
+        said = failed_releases.what_happened(failed), failed_releases.what_runs(failed, up, now)
+        self.assertEqual(said, ("'s key change failed.", failed_releases.EARLIER))
+        self.assertIn(failed, failed_releases.unreported_failures(self.env))
+        path = Path(__file__).parents[1] / "upgrades/20.0.1.39.0/post-old-key-changes.py"
+        self.env.flush_all()
+        run_path(str(path))["migrate"](self.env.cr, "20.0.1.38.0")
+        self.env.invalidate_all()
+        self.assertNotIn(failed, failed_releases.unreported_failures(self.env))
+
+    def test_a_closed_site_is_not_told_at_once_while_the_next_try_already_waits(self) -> None:
+        now = datetime.now(UTC)
+        at, product = now.replace(tzinfo=None), self._product("Tried again")
+        failed: dict[str, Any] = {"stands": "failed", "release_verdict": Verdict.NONE}
+        move = self._move(
+            product, **failed, ended_at=at - timedelta(seconds=30), release_pause_observed_at=at - timedelta(minutes=9)
+        )
+        self._move(product, stands="waiting", attempt_ids=False)
+        for minutes, is_told in ((0, False), (4, True)):
+            look = now + timedelta(minutes=minutes)
+            seen = SimpleNamespace(observed=look.replace(tzinfo=None), outcome=Outcome.STUCK, reason=home.PAUSED_CHECK)
+            said = failed_releases.what_runs(move, cast(home.PublicCheck, seen), look)
+            self.assertEqual("has been closed since" in (said or ""), is_told)
+
+    def test_only_a_site_the_release_closed_itself_is_told_as_closed(self) -> None:
+        now = datetime.now(UTC)
+        at = now.replace(tzinfo=None)
+        move = self._move(self._product("Paused"), stands="failed", ended_at=at - timedelta(minutes=4), release_verdict=Verdict.NONE)
+        seen = cast(home.PublicCheck, SimpleNamespace(observed=at, outcome=Outcome.STUCK, reason=home.PAUSED_CHECK))
+        self.assertEqual(
+            failed_releases.what_runs(move, seen, now), failed_releases.UNKNOWN, "Someone may have closed it on purpose."
+        )
+        move.release_pause_observed_at = at - timedelta(minutes=5)
+        for check in (seen, None):
+            with self.subTest(checked=bool(check)):
+                self.assertIn("has been closed since", failed_releases.what_runs(move, check, now) or "")
 
     def test_a_failed_release_waits_for_the_next_try_only_while_that_may_settle_what_runs(self) -> None:
         now = datetime.now(UTC).replace(microsecond=0)

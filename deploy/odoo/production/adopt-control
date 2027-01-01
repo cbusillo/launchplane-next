@@ -68,8 +68,7 @@ if [[ -z $now ]]; then
     web=$(docker compose ps -q odoo)
     docker inspect --format '{{.Image}}' "$web" > "$before/image"
     sed -n 's/^COMPOSE_FILE=//p' .env > "$before/compose-file"
-    # shellcheck disable=SC2154 # door.sh sets it.
-    cp "$door" "$before/door.conf"
+    cp "$(current_rules)" "$before/door.conf"
 fi
 image=$(cat "$before/image")
 build=$(docker image inspect --format '{{join .RepoDigests " "}}' "$image")
