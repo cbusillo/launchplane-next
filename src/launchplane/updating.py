@@ -8,7 +8,17 @@ from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_own_production
 from launchplane.copying import Copying
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneReading, RunningInstance, Verdict, WrittenRoute
+from launchplane.instance import (
+    BACK_SOON,
+    DataSet,
+    DataSetDatabase,
+    DataSetUse,
+    InstanceState,
+    LaneReading,
+    RunningInstance,
+    Verdict,
+    WrittenRoute,
+)
 from launchplane.judge import Judgement, Kind, Work, bot_mount_of, is_loaded_as_written, judge, subjects_of
 from launchplane.odoo import Odoo
 from launchplane.plan import Move
@@ -339,9 +349,9 @@ def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> De
     judged = judge(move.lane, move.product, Work.END_MAINTENANCE, control_roles=move.judged.control_roles)
     if candidate and not applying_testing_settings(move):
         return final_candidate(move, judged, candidate, source.data_set, copy.data_set)
-    if outdated := outdated_server(move, judged, source):
-        return outdated
     use = plan.prepared(judged, source.data_set, None, move.product, move.done)
+    if isinstance(use, steps.StartDatabase) and is_outdated(move, source.databases[0]):
+        return steps.Retire(use.container, may_stay=True)
     if not isinstance(use, DataSetUse):
         return use or steps.OperatorWait("The site is in maintenance. Its plain data is not ready.")
     start = steps.StartInstance(move.target, plain, use, move.generation)
@@ -357,17 +367,17 @@ def on_plain_data(move: Move, of: Copying, copy: DataSet, source: DataSet) -> De
     return final_candidate(move, judged, candidate, source.data_set, copy.data_set) if candidate else start
 
 
-# Only a release that has merged asks this: it made a server like the next one for its copy, and is about to start this one.
-# A server without room for its open files goes, and the next step makes it again on its data.
-def outdated_server(move: Move, judged: Judgement, source: DataSet) -> steps.Retire | None:
-    if move.product.database is None or {finding.kind for finding in judged.about_data_set(source)} != {Kind.STOPPED}:
-        return None
-    [server] = source.databases
-    if server.has_file_room or server.image != move.product.database.image or plan.removal_refused(move.done, server.container):
-        return None
-    size = move.product.database_limit or Limit(0, 0)
-    resized = "" if size == server.limit else f", and {size.label} instead of {server.limit.label}"
-    return steps.Retire(server.container, f". Its next server has room for more open files{resized}")
+# Asked once a release has merged. By then it has made a server like the next one for its copy. The size never changes here,
+# and the earlier version must still find the server if it has to come back.
+def is_outdated(move: Move, server: DataSetDatabase) -> bool:
+    database = move.product.database
+    return (
+        not server.has_file_room
+        and database is not None
+        and (move.original or move.product).database == database
+        and (server.image, server.limit) == (database.image, move.product.database_limit or Limit(0, 0))
+        and plan.removal_refused(move.done, server.container) is None
+    )
 
 
 def final_candidate(move: Move, judged: Judgement, candidate: RunningInstance, source: str, merged_from: str) -> Decided:

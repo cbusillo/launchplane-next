@@ -399,21 +399,17 @@ def described(summary: DockerContainerSummary, details: Mapping[str, DockerConta
 
 def database_part(summary: DockerContainerSummary, details: Mapping[str, DockerContainerDetails]) -> DataSetDatabase:
     state = state_of(summary)
-    database = DataSetDatabase(
+    stopped = described(summary, details, "database") if state == InstanceState.STOPPED else None
+    return DataSetDatabase(
         container=summary.name,
         state=state,
         networks=attached_networks(summary),
         mounts=mounts_of(summary),
+        exit_code=stopped.state.exit_code if stopped else None,
         image=summary.image,
+        has_file_room=stopped is None or POSTGRES[-1] in (stopped.config.command or ()),
+        limit=Limit(stopped.limits.cpu, stopped.limits.memory) if stopped else Limit(0, 0),
     )
-    if state != InstanceState.STOPPED:
-        return database
-    stopped = described(summary, details, "database")
-    made_with = {
-        "has_file_room": POSTGRES[-1] in (stopped.config.command or ()),
-        "limit": Limit(stopped.limits.cpu, stopped.limits.memory),
-    }
-    return database.model_copy(update={"exit_code": stopped.state.exit_code, **made_with})
 
 
 def network_from(network: DockerNetworkSummary) -> HostNetwork:

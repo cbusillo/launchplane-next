@@ -120,7 +120,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.ReadOdooUpdate: lambda _step: "check installed addons in the requested build",
     steps.StartInstance: lambda step: f"start the instance {step.container} of {step.target.build}",
     steps.StartBackgroundService: lambda step: f"start the background service of {step.instance}",
-    steps.Retire: lambda step: f"retire {step.container}{step.why}",
+    steps.Retire: lambda step: f"retire {step.container}",
     steps.RemoveLogins: lambda step: f"remove the logins no container holds from {step.database}",
     steps.Check: lambda step: (
         f"read the serving attachment in {step.container}"

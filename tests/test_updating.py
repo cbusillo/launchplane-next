@@ -2332,7 +2332,7 @@ class OldServerRelease:
     proxy: PretendProxy
     earlier: str
     database: str
-    told: Mock
+    settings: Product = TK
 
     def run(self, attempt: int = 1) -> steps.MoveResult:
         candidate = BUILD_B.model_copy(update={"lane": "production", "settings_revision": TK.settings_revision})
@@ -2340,9 +2340,9 @@ class OldServerRelease:
             candidate,
             GENERATION,
             attempt,
-            first(attempt, tell=self.told),
+            first(attempt),
             backup=(11, Mock()),
-            original=TK,
+            original=self.settings,
             original_instance=self.proxy.host.instances.get(self.earlier) or self.earlier_instance,
             writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
         )
@@ -2365,18 +2365,14 @@ def old_server(monkeypatch: pytest.MonkeyPatch) -> OldServerRelease:
     mount_release_overlays(monkeypatch, proxy)
     [database] = proxy.host.data_sets[str(proxy.host.instances[earlier].data_set)].databases
     proxy.host.change_database(database.container, has_file_room=False)
-    return OldServerRelease(lanes, proxy, earlier, database.container, Mock())
+    return OldServerRelease(lanes, proxy, earlier, database.container)
 
 
 def test_a_release_replaces_a_database_server_without_room_for_its_open_files(old_server: OldServerRelease) -> None:
-    old_server.proxy.host.change_database(old_server.database, limit=Limit(1000, 2048 * MIB))
-
     assert old_server.run().outcome is Outcome.SWITCHED
 
     name = old_server.database
     assert old_server.server_actions == [f"stop {name}", f"retire {name}", name.replace("-", " ", 1)]
-    said = [str(call) for call in old_server.told.call_args_list if "open files" in str(call)]
-    assert len(said) == 1 and "Uncapped instead of 1 CPU · 2 GiB" in said[0]
 
 
 def test_a_release_cut_off_without_its_database_server_makes_it_at_the_next_try(
@@ -2431,13 +2427,17 @@ def test_a_release_that_is_down_in_public_goes_back_on_the_new_database_server(
     assert old_server.server_actions.count(f"retire {old_server.database}") == 1
 
 
-@pytest.mark.parametrize("why", ["has room", "another image", "docker refuses"])
+@pytest.mark.parametrize("why", ["has room", "another image", "another size", "another address", "docker refuses"])
 def test_a_release_starts_a_database_server_it_should_not_or_cannot_replace(old_server: OldServerRelease, why: str) -> None:
     host = old_server.proxy.host
     if why == "has room":
         host.change_database(old_server.database, has_file_room=True)
     if why == "another image":
         host.change_database(old_server.database, image="postgres:17")
+    if why == "another size":
+        host.change_database(old_server.database, limit=Limit(1000, 2048 * MIB))
+    if why == "another address":
+        old_server.settings = TK.model_copy(update={"database": Database(image="postgres:18-alpine", address="earlier-name")})
     if why == "docker refuses":
         host.databases_kept_by_docker.add(old_server.database)
 
