@@ -528,6 +528,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | Call | What it does |
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
+| `GET /lanes` | The products the seat holds. |
 | `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
 | `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
@@ -567,11 +568,12 @@ seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop
 seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/changes/12
 ```
 
-- **A product:** each lane with its `state` as Home shows it, `why`, `address`, `version` (the build, the publishing run and since when), `checked_at` and `read_at`. Then the requests that wait or run, and who holds Testing or releases. Launchplane knows the publishing run and not the commit. The run's page on GitHub names it.
-- **A change:** `preview` is `Running`, `Asleep`, `None` or `Unknown`. Without a preview, `why` gives the reason in the words of the site's page, `next` says whose move it is, and `solve` what would help.
+- **All of the seat's products:** `GET /lanes` lists each with `waits_for_agent`, true when one of its requests waits for an agent. It asks no server, so a site that is down doesn't show here.
+- **A product:** each lane with its `state` as Home shows it, `why`, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run. That run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its health is then only what its public address says.
+- **A change:** `preview` is `Running`, `An older version runs`, `Asleep`, `None` or `Unknown`. `why` gives the reason in the words of the site's page where it has some, `next` says whose move it is, and `solve` what would help. Launchplane doesn't look at GitHub for this, so it can't say whether the pull request's build passed.
 - **A request:** `stands`, what it `waits_for`, who is `next`, and the `error` when it failed.
 
-`read_at` at the top is when Launchplane answered. What it could not read says `Unknown`, and a live site that another tool runs says so. A request's text goes through the same check for secrets as on the page. When it could not be checked, or when it names a setting, the text is left out and the answer says that.
+`read_at` is when Launchplane answered. What it could not read says `Unknown`, and `unread_servers` counts the servers that didn't answer. A request's text goes through the same check for secrets as on the page. A text that couldn't be checked, or that is about settings, keys, services or jobs, is left out, and the answer says which.
 
 ### Look a person up
 

@@ -1135,7 +1135,7 @@ def home_rows(
     from .store import reserved_previews
 
     env = products.env
-    signed_in = not request or current_request.session.uid == env.uid or is_seat(env)
+    signed_in = not request or current_request.session.uid == env.uid or (is_seat(env) and not is_test_copy())
     public = latest_public_checks(env, products.ids) if signed_in else {}
     targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
     backups = data_health(products, snapshot)

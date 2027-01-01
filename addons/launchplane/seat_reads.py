@@ -1,5 +1,4 @@
 import re
-from collections.abc import Iterable
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import Any, Final, cast
@@ -7,241 +6,197 @@ from typing import Any, Final, cast
 from odoo import api, fields, http
 
 from launchplane.act import Work
-from launchplane.product import Product as Description
+from launchplane.docker_answers import ContainerHostError
 from launchplane.product import ProductError
 from launchplane.record import COMMAND_HISTORY_PREFIX, Stands
 from launchplane.secret_boundary import JsonValue
 
 from . import inventory
-from .boundary import history_for_request
 from .controllers import bearer_get, current, json_response
-from .event_intake import wake_reason
 from .holds import product_holds
-from .home import Observed, home_rows, observe
-from .hosts import lane_host
-from .merges import BUILD_WAIT, NEEDS_SERVER, PREVIEW_CANCELLED, PREVIEW_FAILED, PREVIEW_STARTING
-from .people import can_work_on, who_acts
-from .preview_idle import describe_preview, pending_preview_move
+from .home import CHECKING, Observed, home_rows, host_rows
+from .hosts import host_connection
+from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, PREVIEW_FAILED, PREVIEW_STARTING, read_preview
+from .people import can_operate, can_work_on, who_acts
 from .reports import Product, product_named
-from .requests import MoveRequest, as_request, records
+from .requests import MoveRequest, records
 from .site_changes import REASONS
 from .store import RequestStore, last_lane_request
 
 NOT_HELD: Final = "This seat doesn't hold that product."
 NO_SUCH_REQUEST: Final = "This product has no request with that number."
-NAMES_A_SETTING: Final = "The details name a setting, so they are left out."
+ABOUT_SETTINGS: Final = "The details are about settings or keys, so they are left out."
 NOT_CHECKED: Final = "Unknown. The details could not be checked for secrets, so they are left out."
 UNKNOWN: Final = "Unknown"
-NOT_RUN_HERE: Final = "Not run by this Launchplane"
-LOOKS_LIKE_A_SETTING: Final = re.compile(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b|\bsettings? [\w-]+[._][\w.-]+")
-BY_ITSELF: Final = "Nothing. Launchplane does it by itself."
-NEW_VERSION: Final = "Push a new version."
+NOTHING_HERE: Final = "Nothing runs here"
+# Every error that names a setting, a key file, a service or a job also says what kind of thing it names.
+NAMES_A_SETTING: Final = re.compile(
+    r"setting|service|private|credential|secret|variable|parameter|token|password|\bkeys?\b|\bjobs?\b|\bbot\b|\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b",
+    re.IGNORECASE,
+)
 
 
 # The page says "You" to the Director. A seat reads who that is.
-def acts_next(actor: str | None) -> str:
+def acts_next(actor: str | bool | None) -> str:
+    if not isinstance(actor, str) or not actor:
+        return ""
     who = who_acts("Director" if actor == "Administrator" else actor)
-    return {"agent": "An agent", "": "Launchplane"}.get(who, who) if actor else ""
+    return {"agent": "An agent", "": "Launchplane"}.get(who, who)
 
 
-def read_time() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat()
+def iso(moment: object) -> str | None:
+    return moment.replace(tzinfo=UTC).isoformat() if isinstance(moment, datetime) else None
 
 
-def names_in(value: object) -> Iterable[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in cast(dict[str, object], value).items():
-            yield key
-            yield from names_in(item)
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for item in cast(Iterable[object], value):
-            yield from names_in(item)
+def readable(text: str | bool | None) -> str:
+    said = text.partition(COMMAND_HISTORY_PREFIX)[0] if isinstance(text, str) else ""
+    return ABOUT_SETTINGS if NAMES_A_SETTING.search(said) else said
 
 
-def setting_names(description: Description) -> set[str]:
-    declared: list[object] = [
-        description.production_settings,
-        description.background_settings,
-        description.production_destinations,
-        description.bot_settings,
-        description.private_names,
-    ]
-    if odoo := description.odoo:
-        testing = odoo.testing
-        declared += [
-            testing.parameters,
-            testing.credentials,
-            testing.jobs,
-            list(testing.sign_in_providers),
-            odoo.production_destinations,
-        ]
-        for name, service in testing.services.items():
-            declared += [name, service.parameters, service.credentials, service.jobs]
-    return {name for name in names_in([each for each in declared if each]) if len(name) > 2}
+def or_not_checked(text: str | bool | None, raw: object) -> str:
+    return readable(text) or (NOT_CHECKED if raw else "")
 
 
-class Words:
-    """What a seat may read of a text that Launchplane kept about its product."""
-
-    def __init__(self, product: Product) -> None:
-        try:
-            self.names = setting_names(RequestStore.description(product))
-        except ProductError:
-            self.names = None
-
-    def of(self, text: object) -> str:
-        if not isinstance(text, str) or not text:
-            return ""
-        said = text.partition(COMMAND_HISTORY_PREFIX)[0]
-        named = self.names is None or any(re.search(rf"(?<![\w.]){re.escape(name)}(?!\w)", said) for name in self.names)
-        return NAMES_A_SETTING if named or LOOKS_LIKE_A_SETTING.search(said) else said
-
-
-def describe_request(row: MoveRequest, words: Words) -> dict[str, JsonValue]:
-    asked = as_request(row)
-    kept = cast(dict[str, Any], history_for_request(row, asked.model_dump(mode="json")))
-    error = words.of(kept["error"]) or (NOT_CHECKED if row.sudo()["saved_error"] else "")
+# Read as the seat, a request's texts have passed the check for secrets, or are empty when it could not run. Without its
+# text a wait also loses whose move it is, and that is never a secret.
+def describe_request(row: MoveRequest) -> dict[str, JsonValue]:
+    kept = row.sudo()
     return {
         "request": row.ids[0],
-        "lane": kept["lane"],
-        "work": asked.work.value,
-        "stands": asked.stands.value,
-        "asked_by": asked.asked_by,
-        "asked_at": kept["asked_at"],
-        "run": asked.run,
-        "waits_for": words.of(kept["wait_reason"]),
-        "next": acts_next(asked.next_actor),
-        "since": kept["wait_since"],
-        "expected_by": kept["expected_by"],
-        "late": asked.overdue,
-        "error": error,
-        "ended_at": kept["ended_at"],
+        "lane": str(row.lane),
+        "work": str(row.work),
+        "stands": str(row.stands),
+        "asked_by": str(row.asked_by or ""),
+        "asked_at": iso(row["create_date"]),
+        "run": str(row.run or ""),
+        "waits_for": or_not_checked(row.wait_reason, kept.wait_reason),
+        "next": acts_next(kept.next_actor),
+        "since": iso(kept.wait_since),
+        "expected_by": iso(kept.expected_by),
+        "late": bool(kept.overdue),
+        "error": or_not_checked(row.error, kept["saved_error"]),
+        "ended_at": iso(row.ended_at),
     }
 
 
-def unfinished_requests(product: Product) -> MoveRequest:
-    domain = fields.Domain([("product_id", "=", product.id), ("stands", "in", [Stands.WAITING, Stands.WORKING])])
-    return records(product.env, MoveRequest).search(domain, order="id")
+def unfinished_requests(products: Product) -> MoveRequest:
+    domain = fields.Domain([("product_id", "in", products.ids), ("stands", "in", [Stands.WAITING, Stands.WORKING])])
+    return records(products.env, MoveRequest).search(domain, order="id")
 
 
-def observe_product(product: Product) -> tuple[inventory.Snapshot | None, Observed]:
-    try:
-        snapshot = inventory.read_hosts(product.env, set(product.ids))
-    except inventory.InventoryUnavailable:
-        return None, Observed(unavailable=True)
-    return snapshot, observe(snapshot)
-
-
-def describe_version(product: Product, lane: str, observed: Observed) -> dict[str, JsonValue] | str:
-    check = observed.checks.get((product.ids[0], lane))
-    active = check.active if check and check.serving else None
-    if not active or not isinstance(active.generation, str):
+def describe_version(product: Product, lane: str, build: str) -> dict[str, JsonValue] | str:
+    if not build:
         return UNKNOWN
-    move = records(product.env, MoveRequest).search(
-        [("product_id", "=", product.id), ("lane", "=", lane), ("generation", "=", active.generation)], limit=1
+    domain = fields.Domain(
+        [("product_id", "=", product.id), ("lane", "=", lane), ("build", "=", build), ("stands", "=", Stands.DONE)]
     )
-    source = RequestStore.description(product).publishing_source
-    run = str(move.run or "")
+    move = records(product.env, MoveRequest).search(domain, order="id desc", limit=1)
+    source, run = RequestStore.description(product).publishing_source, str(move.run or "")
     return {
-        "build": str(active.build).partition("@")[2] or str(active.build),
+        "build": build.partition("@")[2] or build,
         "run": run,
         "run_url": f"https://github.com/{source.repository}/actions/runs/{run}" if source and run else "",
-        "since": move.ended_at.replace(tzinfo=UTC).isoformat() if isinstance(move.ended_at, datetime) else UNKNOWN,
+        "update_ended_at": iso(move.ended_at),
     }
 
 
-# Home judges a lane with more rights than a seat has, and then a request's text isn't filtered. So only its number is used.
-def describe_lane(product: Product, card: dict[str, Any], observed: Observed, words: Words) -> dict[str, JsonValue]:
+# Home judges a lane with more rights than a seat has, and then a request's text isn't checked. So only its number is used.
+def describe_lane(product: Product, card: dict[str, Any], build: str, *, is_placed: bool) -> dict[str, JsonValue]:
     asked = cast(dict[str, Any], card.get("request") or {})
     row = records(product.env, MoveRequest).search([("id", "=", asked.get("id", 0))])
-    request = describe_request(row, words) if row else None
+    label = "" if card["label"] == CHECKING else card["label"]
+    state = label or (UNKNOWN if is_placed else NOTHING_HERE)
     return {
         "lane": card["lane"],
-        "state": card["label"] or NOT_RUN_HERE,
-        "why": words.of(card["reason"]),
-        "request": request,
+        "state": state,
+        "why": readable(card.get("reason")),
+        "request": describe_request(row) if row else None,
         "address": card.get("url") or "",
-        "version": describe_version(product, card["lane"], observed) if card["label"] else "",
+        "version": "" if state == NOTHING_HERE else describe_version(product, card["lane"], build),
         "checked_at": card.get("checked") or UNKNOWN,
         "read_at": card.get("observed") or UNKNOWN,
     }
 
 
 def describe_product(product: Product) -> dict[str, JsonValue]:
-    words = Words(product)
-    snapshot, observed = observe_product(product)
-    [row] = home_rows(product.sudo(), snapshot, observed)
-    cards = [row["testing"], row["production"], *row["previews"]]
+    site, name = product.sudo(), str(product.name)
+    [row] = home_rows(site, None, Observed(pending=True))
+    cards: dict[str, dict[str, Any]] = {card["lane"]: card for card in (row["testing"], row["production"], *row["previews"])}
+    builds: dict[str, str] = {}
+    unread = 0
+    for host in inventory.inventory_hosts(product.env, set(product.ids)):
+        try:
+            snapshot = inventory.read_from_host(product.env, set(product.ids), host_connection(host))
+        except ContainerHostError, inventory.InventoryUnavailable:
+            snapshot = None
+            unread += 1
+        for part in host_rows(site, host, snapshot):
+            shown = [part[lane] for lane in ("testing", "production") if lane in part]
+            cards |= {card["lane"]: card for card in (*shown, *part["previews"])}
+        if snapshot:
+            builds |= {lane: build for (owner, lane), build in snapshot.serving_builds.items() if owner == name}
+    placed = {str(lane["name"]) for lane in product.env["launchplane.lane.registration"].search([("product_id", "=", product.id)])}
+    lanes = [describe_lane(product, card, builds.get(lane, ""), is_placed=lane in placed) for lane, card in cards.items()]
     return {
-        "read_at": read_time(),
-        "product": str(product.name),
-        "servers": "Read" if snapshot else UNKNOWN,
-        "lanes": [describe_lane(product, card, observed, words) for card in cards],
-        "requests": [describe_request(request, words) for request in unfinished_requests(product)],
+        "product": name,
+        "live_site_runs_here": bool(row["moved"]),
+        "unread_servers": unread,
+        "lanes": cast(JsonValue, lanes),
+        "requests": [describe_request(request) for request in unfinished_requests(product)],
         "holds": cast(JsonValue, product_holds(product)[product.ids[0]]),
     }
 
 
-def explain_preview(reason: str, who: str, solve: str, **more: JsonValue) -> dict[str, JsonValue]:
-    return {"preview": "None", "why": REASONS.get(reason, reason), "next": who, "solve": solve, **more}
+def explain(preview: str, reason: str, who: str, solve: str) -> dict[str, JsonValue]:
+    return {"preview": preview, "why": REASONS.get(reason, reason), "next": who, "solve": solve}
 
 
-def explain_last_request(row: MoveRequest, words: Words) -> dict[str, JsonValue]:
-    asked = describe_request(row, words)
+def explain_last_request(row: MoveRequest) -> dict[str, JsonValue]:
     if row.stands in (Stands.WAITING, Stands.WORKING):
-        return explain_preview(PREVIEW_STARTING, str(asked["next"] or "Launchplane"), BY_ITSELF, request=asked)
+        asked = describe_request(row)
+        who = str(asked["next"] or "Launchplane")
+        reason = "It is being removed." if row.work == Work.RETIRE else str(asked["waits_for"] or PREVIEW_STARTING)
+        solve = "Nothing. Launchplane goes on by itself." if who == "Launchplane" else "See what the request waits for."
+        return explain("None", reason, who, solve)
+    if row.stands in (Stands.FAILED, Stands.CANCELLED) and row.work == Work.MOVE:
+        reason = PREVIEW_FAILED if row.stands == Stands.FAILED else PREVIEW_CANCELLED
+        return explain("None", reason, "An agent", "Push a new version, unless a newer run than this request's has finished.")
     if row.work == Work.RETIRE and row.stands == Stands.DONE:
-        return explain_preview("The preview was removed.", "An agent", "Reopen the change if it was closed.", request=asked)
-    if row.stands == Stands.FAILED:
-        return explain_preview(PREVIEW_FAILED, "An agent", NEW_VERSION, request=asked)
-    if row.stands == Stands.CANCELLED:
-        return explain_preview(PREVIEW_CANCELLED, "An agent", NEW_VERSION, request=asked)
-    return explain_preview("It was started, but it doesn't answer.", "An agent", NEW_VERSION, request=asked)
-
-
-def explain_no_build(product: Product, lane: str) -> dict[str, JsonValue]:
-    source = RequestStore.description(product).publishing_source
-    if source is None:
-        return explain_preview("This site has no build workflow.", "An agent", "Add the build workflow to the product.")
-    if lane_host(product.env, str(product.name), lane) is None:
-        return explain_preview(NEEDS_SERVER, "Director", "The Director chooses a server on the product's page.")
-    solve = (
-        "See that the pull request is open, comes from this repository, and that its build passed for its newest version. "
-        "Then run the build again or push a new version."
-    )
-    said = wake_reason(product.env, source.repository)
-    about_another = "preview-" in said and not re.search(rf"\b{lane}\b", said)
-    return explain_preview(BUILD_WAIT, "An agent", solve, launchplane_says="" if about_another else Words(product).of(said))
+        return explain("None", "It was removed.", "An agent", "Reopen the pull request if it was closed.")
+    return explain(UNKNOWN, "Launchplane couldn't confirm that it answers.", "An agent", "Open its address. Ask again in a minute.")
 
 
 def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
-    lane, words = f"preview-{number}", Words(product)
-    found: dict[str, JsonValue] = {"read_at": read_time(), "product": str(product.name), "change": number}
-    if RequestStore.is_bot(product):
-        return found | explain_preview("A bot has no previews.", "", "Nothing. It has a Testing site only.")
-    snapshot, observed = observe_product(product)
-    last = pending_preview_move(product.env, product.ids[0], lane) or last_lane_request(product.env, product.ids[0], lane)
-    last = last.with_env(product.env)
-    if snapshot is None:
-        known = explain_last_request(last, words) if last else None
-        unread: dict[str, JsonValue] = {
-            "preview": UNKNOWN,
-            "why": "The server didn't answer.",
-            "next": "Launchplane",
-            "solve": "Ask again later.",
-        }
-        unread["request"] = known["request"] if known else None
-        return found | unread
-    reading = describe_preview(product.env, product, lane, snapshot)
+    lane = f"preview-{number}"
+    try:
+        if RequestStore.description(product).single_instance:
+            return explain("None", "A bot has no previews.", "", "Nothing.")
+    except ProductError:
+        return explain(UNKNOWN, "The product's description could not be read.", "An agent", "Correct the product's description.")
+    last = last_lane_request(product.env, product.ids[0], lane).with_env(product.env(su=False))
+    request: dict[str, JsonValue] = {"request": describe_request(last) if last else None}
+    reading = read_preview(product.env, product, number)
+    if not reading.has_server:
+        return explain("None", NEEDS_SERVER, "Director", "The Director chooses a server on the product's page.") | request
+    if reading.build is None:
+        return explain(UNKNOWN, "Its server didn't answer.", "Launchplane", "Ask again in a minute.") | request
     if reading.build:
-        running: dict[str, JsonValue] = {"preview": "Running", "address": reading.address}
-        running["version"] = describe_version(product, lane, observed)
-        return found | running
-    if reading.paused:
-        return found | explain_preview("Nobody used it for a while.", "", "Open it. That wakes it.") | {"preview": "Asleep"}
-    return found | (explain_last_request(last, words) if last else explain_no_build(product, lane))
+        newest_failed = last.stands == Stands.FAILED and last.work == Work.MOVE and last.build != reading.build
+        told = explain_last_request(last) if newest_failed else explain("", "", "", "")
+        request["address"], request["version"] = reading.address, describe_version(product, lane, reading.build)
+        return told | {"preview": "An older version runs" if newest_failed else "Running"} | request
+    if reading.paused and last.stands not in (Stands.WAITING, Stands.WORKING):
+        return explain("Asleep", "Nobody used it for a while.", "Anyone", "Open it. That wakes it.") | request
+    if last:
+        return explain_last_request(last) | request
+    solve = (
+        "Check that the pull request is open, comes from this repository, and that its build passed. A preview starts after that."
+    )
+    return explain("None", "Launchplane has not been asked for one yet.", UNKNOWN, solve) | request
+
+
+def answer(body: dict[str, JsonValue]) -> http.Response:
+    return json_response({"read_at": datetime.now(UTC).replace(microsecond=0).isoformat(), **body})
 
 
 class SeatReads(http.Controller):
@@ -249,17 +204,26 @@ class SeatReads(http.Controller):
     def _held(env: api.Environment, name: str) -> Product | None:
         return product_named(env, name) if can_work_on(env, name) else None
 
+    @bearer_get("/lanes")
+    def read_products(self) -> http.Response:
+        if not can_operate(current.env):
+            return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
+        products = records(current.env, Product).search([], order="name")
+        waiting = {row["product_id"].id for row in unfinished_requests(products) if who_acts(row.sudo().next_actor) == "agent"}
+        listed: list[JsonValue] = [{"product": str(each.name), "waits_for_agent": each.id in waiting} for each in products]
+        return answer({"products": listed})
+
     @bearer_get("/lanes/<product>")
     def read_product(self, product: str) -> http.Response:
         if not (held := self._held(current.env, product)):
             return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
-        return json_response(describe_product(held))
+        return answer(describe_product(held))
 
     @bearer_get("/lanes/<product>/changes/<int:number>")
     def read_change(self, product: str, number: int) -> http.Response:
         if not (held := self._held(current.env, product)):
             return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
-        return json_response(describe_change(held, number))
+        return answer({"product": product, "change": number} | describe_change(held, number))
 
     @bearer_get("/lanes/<product>/requests/<int:number>")
     def read_request(self, product: str, number: int) -> http.Response:
@@ -268,4 +232,4 @@ class SeatReads(http.Controller):
         row = records(held.env, MoveRequest).search([("id", "=", number), ("product_id", "=", held.id)], limit=1)
         if not row:
             return json_response({"error": NO_SUCH_REQUEST}, HTTPStatus.NOT_FOUND)
-        return json_response({"read_at": read_time(), "product": product, **describe_request(row, Words(held))})
+        return answer({"product": product} | describe_request(row))
