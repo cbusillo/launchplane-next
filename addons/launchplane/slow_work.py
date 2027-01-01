@@ -2,8 +2,6 @@ from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
-from odoo import models
-
 from launchplane.down_alert import eastern_time
 from launchplane.record import Stands
 
@@ -34,7 +32,7 @@ def at_work_since(row: MoveRequest, now: datetime) -> datetime | None:
     return began if began != now else None
 
 
-class SlowWork(models.Model):
+class SlowWork(MoveRequest):
     _name = "launchplane.request"
     _inherit = "launchplane.request"
 

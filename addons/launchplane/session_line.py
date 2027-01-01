@@ -20,9 +20,10 @@ from .assistant_waits import AssistantWait
 from .brief import choices_of
 from .decisions import Decision, Question, Turn, is_director_session, refuse_secrets
 from .people import production_id, seat_scope
-from .requests import MoveRequest, records
+from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
 from .session_markdown import formatted
+from .slow_work import SlowWork
 
 _logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
@@ -419,7 +420,7 @@ class SessionLine(models.Model):
             command, text = f"{COMMAND}{waiting.id}", waiting.text
         elif person := records(self.env, AssistantWait).with_user(self["seat_id"])._first_untold(told):  # pyright: ignore[reportPrivateUsage]
             command, text = person
-        elif slow := records(self.env, MoveRequest).with_user(self["seat_id"])._first_slow(told):  # pyright: ignore[reportPrivateUsage]
+        elif slow := records(self.env, SlowWork).with_user(self["seat_id"])._first_slow(told):  # pyright: ignore[reportPrivateUsage]
             command, text = slow
         else:
             return None
