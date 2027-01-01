@@ -8,6 +8,7 @@ import { DiscussContent } from "@mail/core/public_web/discuss_content";
 import { ActionPanel } from "@mail/discuss/core/common/action_panel";
 import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
 import { Component, markup, onMounted, onWillDestroy, proxy, t, useOnChange, useProps } from "@odoo/owl";
+import { deserializeDateTime } from "@web/core/l10n/dates";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
@@ -15,15 +16,16 @@ import { patch } from "@web/core/utils/patch";
 
 const ACTION = "launchplane-questions";
 const CHAT_AND_QUESTIONS_WIDTH = 780;
+const ALL_AT_ONCE = 20;
 const LINK = { fields: {} };
 const SHOWN = {
     subject: {}, reason: {}, to_do: {}, brief: {}, choices: {}, answer: {}, withdrawn: {}, waiting_on: {},
-    older_note: {}, current_id: LINK, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
+    older_note: {}, current_id: { fields: { confirmed_at: {} } }, reading_id: { fields: { display_name: {} } }, older_id: LINK, replaced_by_id: LINK,
 };
 
 class SeatQuestions {
     constructor(orm, seat) {
-        Object.assign(this, { orm, seat, loads: 0, state: proxy({ rows: [] }) });
+        Object.assign(this, { orm, seat, loads: 0, allLoads: 0, state: proxy({ rows: [], all: null }) });
     }
 
     get waiting() {
@@ -39,6 +41,26 @@ class SeatQuestions {
         if (load === this.loads) {
             this.state.rows = found.records;
         }
+        if (this.state.all) {
+            await this.loadAll();
+        }
+    }
+
+    // A question asked meanwhile would push the buttons down under a finger. It only counts on Open until All opens again.
+    async loadAll({ more = 0 } = {}) {
+        const { upTo, limit } = this.state.all || { limit: ALL_AT_ONCE };
+        const domain = [["create_uid", "=", this.seat], ...(upTo ? [["id", "<=", upTo]] : [])];
+        const load = ++this.allLoads;
+        const options = { specification: SHOWN, order: "id desc", limit: limit + more };
+        const found = await this.orm.webSearchRead("launchplane.question", domain, options);
+        if (load === this.allLoads) {
+            this.state.all = { upTo: upTo || found.records[0]?.id, rows: found.records, limit: limit + more, hasMore: found.length > found.records.length };
+        }
+    }
+
+    leaveAll() {
+        this.allLoads++;
+        this.state.all = null;
     }
 
     recordOf(row) {
@@ -113,7 +135,30 @@ class QuestionsPanel extends Component {
         this.props = useProps({ channel: t.object(), close: t.function().optional() });
         this.list = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
         this.markup = markup;
+        this.list.leaveAll();
         this.list.load({ fresh: true });
+    }
+
+    get showsAll() {
+        return Boolean(this.list.state.all);
+    }
+
+    get rows() {
+        return this.showsAll ? this.list.state.all.rows : this.list.state.rows;
+    }
+
+    get openText() {
+        return this.list.waiting ? _t("Open %s", this.list.waiting) : _t("Open");
+    }
+
+    showOpen() {
+        this.list.leaveAll();
+        return this.list.load({ fresh: true });
+    }
+
+    answeredOn(row) {
+        const at = !row.reading_id && row.current_id?.confirmed_at;
+        return at ? deserializeDateTime(at).toLocaleString({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
     }
 }
 
