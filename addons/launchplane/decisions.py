@@ -45,6 +45,7 @@ TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered")
 REFUSED_MESSAGE = "This looks like it has a secret in it. Remove it and send again."
 POST_FIELDS = {"body", "message_type", "subtype_xmlid"}
 ONE_RING_WITHIN = timedelta(minutes=1)
+LAST_WORDS = 400
 
 
 def is_director_session(env: api.Environment) -> bool:
@@ -220,6 +221,13 @@ def _line(text: str | Markup, meta: str, kind: str, *, mine: bool) -> Markup:
 def _quoted(env: api.Environment, words: str) -> str:
     # noinspection PyProtectedMember
     return env._("From: %s", words) + "\n"  # pyright: ignore[reportUnknownMemberType]
+
+
+# A "yes" means nothing later without what it was a yes to. What a seat asks stands at the end.
+def _replied_to(env: api.Environment, said: str) -> str:
+    end = said if len(said) <= LAST_WORDS else f"…{said[-LAST_WORDS:]}"
+    # noinspection PyProtectedMember
+    return env._("The seat had said: %s", end) + "\n" if said else ""  # pyright: ignore[reportUnknownMemberType]
 
 
 def plain_text(body: object) -> str:
@@ -460,6 +468,7 @@ class Question(models.Model):
             told = not is_seat(self.env) or bool(reading and reading["turn_id"]["question_id"])
             if told and reading and reading["turn_id"]["entry"] != above:
                 text = _quoted(self.env, str(reading["turn_id"]["text"])) + text
+                text = _replied_to(self.env, str(reading["turn_id"]["answered_text"] or "")) + text
             above = str(message.id) if message["message_type"] == "comment" else ""
             mine = message["author_id"] != seat
             who = str(message["author_id"]["name"]) if is_seat(self.env) or not mine else self.env._("You")  # pyright: ignore[reportUnknownMemberType]
@@ -791,13 +800,7 @@ class Decision(models.Model):
             raise AccessError(self.env._("A seat submits only the question, its reading, the turn it read and whether it replaces."))  # pyright: ignore[reportUnknownMemberType]
         rows = self.browse()
         for values in vals_list:
-            question = self._question_read(values)
-            question._refuse_replaced()  # pyright: ignore[reportPrivateUsage]
-            older = question["older_id"].sudo()
-            if ("replaces" in values) != bool(older) or type(values.get("replaces", False)) is not bool:
-                # noinspection PyProtectedMember
-                refusal = self.env._("Send replaces, true or false, only when the question names an older decision.")  # pyright: ignore[reportUnknownMemberType]
-                raise ValidationError(refusal)
+            question, older = self._question_read(values)
             turn_id = values.get("turn_id")
             turn = self.env["launchplane.turn"].sudo().browse(turn_id if type(turn_id) is int else []).exists()
             if not turn or turn["question_id"] not in (question, question.browse()):
@@ -815,7 +818,7 @@ class Decision(models.Model):
             question._ring_when_it_comes_back(waited_on)  # pyright: ignore[reportPrivateUsage]
         return rows
 
-    def _question_read(self, values: dict[str, Any]) -> Question:
+    def _question_read(self, values: dict[str, Any]) -> tuple[Question, models.BaseModel]:
         question_id = values.get("question_id")
         if type(question_id) is not int:
             # noinspection PyProtectedMember
@@ -825,7 +828,13 @@ class Decision(models.Model):
         if question.sudo()["create_uid"].id != self.env.uid:
             # noinspection PyProtectedMember
             raise AccessError(self.env._("Only the seat that asked can send a reading."))  # pyright: ignore[reportUnknownMemberType]
-        return question
+        question._refuse_replaced()  # pyright: ignore[reportPrivateUsage]
+        older = question["older_id"].sudo()
+        if ("replaces" in values) != bool(older) or type(values.get("replaces", False)) is not bool:
+            # noinspection PyProtectedMember
+            refusal = self.env._("Send replaces, true or false, only when the question names an older decision.")  # pyright: ignore[reportUnknownMemberType]
+            raise ValidationError(refusal)
+        return question, older
 
     # A changed answer goes back whole. Otherwise the one before it would count again without a word from him.
     def _retract(self, question: Question) -> None:
@@ -850,6 +859,7 @@ class Decision(models.Model):
         *,
         replaces: bool = False,
         typed: Turn | None = None,
+        in_the_seats_words: bool = False,
     ) -> Self:
         older = question["older_id"].sudo()
         # He may have retracted the older answer meanwhile. Then this one stands by itself.
@@ -868,7 +878,10 @@ class Decision(models.Model):
             "launchplane": self.env._("Answered in the chat: %s", reading),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
+        put = self.env._("Answered in his own words above. The seat put it as: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        # noinspection PyProtectedMember
         told = answered_in[str(typed.harness)] if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        told = put if in_the_seats_words else told
         line = told + self._effect(older, replaces=replaces)  # pyright: ignore[reportUnknownMemberType]
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:

@@ -1,4 +1,5 @@
 import logging
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -8,7 +9,7 @@ from uuid import uuid4
 from lxml import html
 from markupsafe import Markup
 from odoo import api, fields, models
-from odoo.exceptions import AccessError, UserError
+from odoo.exceptions import AccessError, UserError, ValidationError
 from psycopg2 import OperationalError
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,6 +29,9 @@ LONGEST_REPLY = 16_000
 
 
 NOTHING = Markup("")
+# More stands under the Director's name than he wrote, such as Launchplane's wording of a press. Only these are his words.
+TYPED = Markup('<span class="lp_typed" style="white-space: pre-wrap">%s</span>')
+WRITTEN = Markup('<div class="lp_written">%s</div>')
 LEFT_OUT = "[Not copied: this looked like it had a secret in it.]"
 UNCHECKED = "[Not copied: this couldn't be checked for secrets. It is in the terminal.]"
 COMMAND = "message-"
@@ -41,6 +45,7 @@ NOT_COUNTED = {
     "unclear": "the line has other words too, so none of it counts.",
 }
 RECEIPTS = "event_receipts"
+WORDED_FIELDS = {"question_id", "reading", "words", "replaces"}
 ANSWERS = {"command_ack", "command_reject"}
 TRANSCRIPT = {"user_message", "turn_complete", "notice", "error"}
 
@@ -301,6 +306,70 @@ class SessionLine(models.Model):
             return "it already has an answer."
         return "it was withdrawn." if question["withdrawn"] else ""
 
+    # A retracted answer, or anything he wrote on the question since, makes an earlier line too old to settle it.
+    def _line_with(self, words: str, question: Question) -> models.BaseModel:
+        said = " ".join(words.split())
+        whole = re.compile(rf"(?<!\w){re.escape(said)}(?!\w)")
+        # noinspection PyProtectedMember
+        since = question._turns(question.ids)[question.ids[0]].floor  # pyright: ignore[reportPrivateUsage]
+        his = [
+            *self._in_the_chat(self._director()),
+            ("id", ">", since),
+            ("date", ">", max(question["create_date"], self["create_date"])),
+            "|",
+            ("body", "=like", '<span class="lp_typed"%'),
+            ("body", "=like", '<div class="lp_written"%'),
+        ]
+        for line in self.env["mail.message"].sudo().search(cast(Any, his), order="id desc") if said else ():
+            text = words_typed_in(line["body"]).strip()
+            if text not in (LEFT_OUT, UNCHECKED) and whole.search(" ".join(text.split())):
+                return line
+        return self.env["mail.message"]
+
+    def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
+        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id), ("message_type", "=", "comment")]
+        return [*chat, ("author_id", "=", author["partner_id"].id)]
+
+    def _keep_line_as_a_turn(self, line: models.BaseModel) -> Turn:
+        was_typed = str(line["body"]).startswith('<span class="lp_typed"')
+        source = {
+            "harness": "claude_code" if was_typed else "launchplane",
+            "session": f"chat-{self['chat_id'].id}",
+            "entry": str(line.ids[0]),
+        }
+        # One line may answer two questions.
+        if kept := records(self.env, Turn).sudo().search([(name, "=", value) for name, value in source.items()]):
+            return kept
+        before: Any = [*self._in_the_chat(self["seat_id"]), ("id", "<", line.ids[0])]
+        answered = self.env["mail.message"].sudo().search(before, order="id desc", limit=1)
+        said = {"text": words_typed_in(line["body"]).strip(), "answered_text": words_typed_in(answered["body"]).strip()}
+        return self._keep_as_a_turn(source | said | ({"answered_entry": str(answered.ids[0])} if answered else {}))
+
+    def _settle_in_the_seats_words(self, question: Question, reading: str, words: str, *, replaces: bool) -> Decision:
+        self._wait_for_a_turn()
+        question = question.with_env(self.env(user=self._director().ids[0], su=False))
+        # noinspection PyProtectedMember
+        question._make_a_withdrawal_retry()  # pyright: ignore[reportPrivateUsage]
+        if why := self._why_closed(question.sudo()):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Nothing counted: %s", why))  # pyright: ignore[reportUnknownMemberType]
+        if not (line := self._line_with(words, question.sudo())):
+            # noinspection PyProtectedMember
+            refusal = self.env._(  # pyright: ignore[reportUnknownMemberType]
+                "Nothing counted: the Director wrote no line with these words in your chat since the question last changed. "
+                "Copy the words exactly."
+            )
+            raise UserError(refusal)
+        turn = self._keep_line_as_a_turn(line)
+        # noinspection PyProtectedMember
+        decision = records(question.env, Decision)._decide(  # pyright: ignore[reportPrivateUsage]
+            question, reading, replaces=replaces, typed=turn, in_the_seats_words=True
+        )
+        # noinspection PyProtectedMember
+        told = self.env._("Q%(number)s is answered: %(answer)s", number=question.ids[0], answer=reading)  # pyright: ignore[reportUnknownMemberType]
+        self._show_body(self._linked(told, question, "Change or retract it"), is_new=False)
+        return decision
+
     def _keep_as_a_turn(self, source: dict[str, str]) -> Turn:
         said = {"text_sha256": sha256(source["text"].encode()).hexdigest(), "said_at": datetime.now(UTC).isoformat()}
         return records(self.env, Turn).sudo().create([source | said | {"author_id": self._director().id}])
@@ -416,7 +485,7 @@ class SessionChat(models.Model):
             # noinspection PyProtectedMember
             raise UserError(env._("Write between 1 and %s characters.", LONGEST_REPLY))  # pyright: ignore[reportUnknownMemberType]
         refuse_secrets(env, text, str(kwargs.get("body")))
-        message = self._hand_to_session(line, text, kwargs)
+        message = self._hand_to_session(line, text, kwargs | {"body": WRITTEN % kwargs["body"]})
         # noinspection PyProtectedMember
         line._settle_what_was_written(text, message)  # pyright: ignore[reportPrivateUsage]
         return message
@@ -469,8 +538,9 @@ class SessionChat(models.Model):
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
         # noinspection PyProtectedMember
         director = line._director()["partner_id"]  # pyright: ignore[reportPrivateUsage]
-        body = Markup('<span class="lp_typed" style="white-space: pre-wrap">%s</span>') % text
-        message = parent.message_post(body=body, author_id=director.id, message_type="comment", subtype_xmlid="mail.mt_comment")
+        message = parent.message_post(
+            body=TYPED % text, author_id=director.id, message_type="comment", subtype_xmlid="mail.mt_comment"
+        )
         members: Any = self.sudo()["channel_member_ids"]
         members.filtered_domain([("partner_id", "=", director.id)])._mark_as_read(message.id)
         # Odoo's ticks can't skip a message that still waits.
@@ -513,3 +583,34 @@ class QuestionInChat(models.Model):
         for seat in self.sudo()["create_uid"].ids:
             # noinspection PyProtectedMember
             director.partner_id._bus_send("launchplane.questions", {"seat": seat})
+
+
+class SeatsWording(models.Model):
+    _inherit = "launchplane.decision"
+
+    # The Director's own line is what decides. The seat only says where it is and puts it in one sentence.
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        rows = self.browse()
+        for values in vals_list:
+            rows |= self._settle_with_his_words(values) if "words" in values else super().create([values])  # pyright: ignore[reportUnknownMemberType]
+        return rows
+
+    def _settle_with_his_words(self, values: dict[str, Any]) -> models.BaseModel:
+        reading, words = values.get("reading"), values["words"]
+        if set(values) - WORDED_FIELDS or not isinstance(reading, str) or not reading.strip() or not isinstance(words, str):
+            # noinspection PyProtectedMember
+            refusal = self.env._("Send the question, the answer as one plain sentence in reading, and the Director's words.")  # pyright: ignore[reportUnknownMemberType]
+            raise ValidationError(refusal)
+        decisions = records(self.env, Decision)
+        # noinspection PyProtectedMember
+        question, _older = decisions._question_read(values)  # pyright: ignore[reportPrivateUsage]
+        refuse_secrets(self.env, reading)
+        # noinspection PyProtectedMember
+        line = records(self.env, SessionLine)._of_seat(self.env.uid)  # pyright: ignore[reportPrivateUsage]
+        if not line or line["is_an_agents_trial"]:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("Nothing counted: this seat has no conversation with the Director here."))  # pyright: ignore[reportUnknownMemberType]
+        # noinspection PyProtectedMember
+        settled = line._settle_in_the_seats_words(question, reading.strip(), words, replaces=values.get("replaces", True))  # pyright: ignore[reportPrivateUsage]
+        return settled.with_env(self.env)
