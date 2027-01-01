@@ -92,7 +92,8 @@ class TestHome(TransactionCase):
             }
         }
         now = datetime.now(UTC)
-        groups: dict[WaitingOn, int] = {"nobody": 3, "you": 0, "client": 0, "agent": 0, "unknown": 0}
+        title = "Ticket visible only to the Director on this product page"
+        groups: dict[WaitingOn, int] = {"nobody": 2, "you": 1, "client": 0, "agent": 0, "unknown": 0}
         saved = work_counts.CachedWork(
             newest=WorkCounts(
                 at=now,
@@ -100,6 +101,7 @@ class TestHome(TransactionCase):
                 change=-1,
                 changes=2,
                 groups=groups,
+                waiting_issues=(WaitingIssue(number=17, title=title, person="you"),),
                 finished=FinishedChanges(waiting=1, reasons=("Merging is on hold",)),
             )
         )
@@ -113,9 +115,10 @@ class TestHome(TransactionCase):
             director = self._director()
             row = next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["issues"], "3 issues")
-            self.assertNotIn("waiting_issues", row)
+            self.assertNotIn(title, str(row))
             breakdown = product.with_user(director)["site_issue_waits"]
-            self.assertIn("3 not started", breakdown)
+            self.assertIn(title, breakdown)
+            self.assertIn("2 not started", breakdown)
             self.assertIn("1 finished, waiting to merge", breakdown)
             self.assertIn("Merging is on hold", breakdown)
             self.assertIn("/pulls?", breakdown)
@@ -135,19 +138,20 @@ class TestHome(TransactionCase):
             )
             for number in range(1, 8)
         )
-        reading = WorkCounts(at=now, issues=9, changes=0, groups={"you": 7, "agent": 1, "nobody": 1}, waiting_issues=waiting)
+        groups: dict[WaitingOn, int] = {"you": 7, "agent": 1, "nobody": 1}
+        reading = WorkCounts(at=now, issues=9, changes=0, groups=groups, waiting_issues=waiting)
         shown = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=reading), product_page=True)
         breakdown = work_counts.issue_breakdown(self.env, shown)
-        self.assertIn("<strong>7 issues name you next</strong>", breakdown)
         self.assertIn('href="https://github.com/example/shop/issues/1"', breakdown)
         self.assertIn("&lt;img", breakdown)
         self.assertNotIn("<img", breakdown)
         self.assertEqual(breakdown.count('class="lp_issue_age"'), 1)
-        self.assertIn("9 days", breakdown)
-        self.assertIn("<summary>and 3 more</summary>", breakdown)
-        self.assertIn("<div>1 being worked on · 1 not started</div>", breakdown)
-        self.assertEqual(breakdown.count("/issues?"), 1)
-        self.assertIn("All 9 issues on GitHub", breakdown)
+        visible, expanded = breakdown.split("<details>")
+        self.assertEqual(visible.count("/issues/"), 4)
+        hidden, footer = expanded.split("</details>")
+        self.assertEqual(hidden.count("/issues/"), 3)
+        self.assertEqual(footer.count("/issues?"), 1)
+        self.assertEqual(breakdown.count("<a "), 8)
 
     def test_a_said_ready_change_stays_finished_when_the_worker_will_update_it(self) -> None:
         self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))

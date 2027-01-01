@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
 from typing import Any, Self, cast
+from zoneinfo import ZoneInfo
 
 from markupsafe import Markup
 from odoo import api, fields, models
@@ -16,6 +17,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.control_adopt import ODOO
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.down_alert import EASTERN
 from launchplane.git_host import MERGER_UNAVAILABLE
 from launchplane.git_work import (
     MERGING_HELD,
@@ -260,7 +262,7 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     missed_refresh = now - cached.newest.at >= MISSING_REFRESH_AGE
     stale_issues = issues if issue_label and (missed_refresh or cached.newest.issues is None) else None
     stale_changes = finished_answer if finished and finished.waiting and (missed_refresh or cached.newest.finished is None) else None
-    result = {
+    result: dict[str, Any] = {
         "issues": issue_label,
         "issue_note": issue_note,
         "trend": render_trend(_, issues.change) if issues and issue_count else "",
@@ -301,7 +303,12 @@ def issue_rows(_: Callable[..., str], repository: str, issues: list[WaitingIssue
         age = ""
         if issue.since is not None:
             days = max(0, (now - issue.since).days)
-            age = _("today") if not days else (_("1 day") if days == 1 else _("%(days)s days", days=days))
+            if days:
+                age = _("1 day") if days == 1 else _("%(days)s days", days=days)
+            elif now.astimezone(ZoneInfo(EASTERN)).date() == issue.since.astimezone(ZoneInfo(EASTERN)).date():
+                age = _("today")
+            else:
+                age = _("less than a day")
         label = Markup('<span class="lp_issue_age">%s</span>') % age if age else Markup()
         rows.append(Markup('<li class="lp_issue_wait">%s%s</li>') % (link, label))
     return Markup('<ul class="list-unstyled m-0">%s</ul>') % Markup().join(rows) if rows else Markup()

@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from itertools import pairwise
+from itertools import groupby, pairwise
 from threading import Event
 from typing import Any, Final, Literal, cast
 from urllib.parse import urlencode
@@ -114,10 +114,10 @@ query WaitStatusEdits($ids: [ID!]!) {
     nodes(ids: $ids) {
         id
         ... on Issue {
-            userContentEdits(first: 50) { totalCount nodes { editedAt diff deletedAt } }
+            userContentEdits(first: 12) { totalCount nodes { editedAt diff deletedAt } }
         }
         ... on IssueComment {
-            userContentEdits(first: 50) { totalCount nodes { editedAt diff deletedAt } }
+            userContentEdits(first: 12) { totalCount nodes { editedAt diff deletedAt } }
         }
     }
 }
@@ -302,18 +302,11 @@ class StatusHistory(BaseModel):
     versions: list[StatusVersion] = Field(validation_alias=AliasPath("userContentEdits", "nodes"))
 
 
-@dataclass(frozen=True)
-class IssueStatus:
-    at: datetime
-    role: str
-    edited: bool
-
-
 def status_role(actor: str) -> str:
     role = actor.strip().casefold().removeprefix("the ").partition(" ")[0]
     if role in {"person:owner", "person:director", "person:cbusillo", "director", "owner", "chris", "you"}:
         return "you"
-    return "client" if role in {"person:client", "client"} else role
+    return "client" if role in {"person:client", "client"} or role.startswith("client:") else role
 
 
 def status_documents(issue: OpenIssue) -> Iterator[OpenIssue | Comment]:
@@ -325,84 +318,71 @@ def document_role(document: OpenIssue | Comment, body: str) -> str:
     return status_role(actor_line(body, needs_status=isinstance(document, Comment)))
 
 
-def issue_statuses(issue: OpenIssue) -> list[IssueStatus]:
-    return sorted(
-        (
-            IssueStatus(document.edited or document.created, document_role(document, document.body), document.edited is not None)
-            for document in status_documents(issue)
-        ),
-        key=lambda status: status.at,
-    )
-
-
-def named_since(statuses: list[IssueStatus], role: str) -> datetime | None:
-    since = None
-    for status in reversed(statuses):
-        if status.role and status.role != role:
-            break
-        if status.edited:
-            return None
-        if status.role == role:
-            since = status.at
-    return since
-
-
-def document_versions(document: OpenIssue | Comment, history: StatusHistory | None) -> list[tuple[datetime, str]]:
+def document_versions(
+    document: OpenIssue | Comment, history: StatusHistory | None
+) -> tuple[list[tuple[datetime, str]], datetime | None]:
+    current = (document.edited or document.created, document_role(document, document.body))
     if document.edited is None:
-        return [(document.created, document_role(document, document.body))]
-    if history is None or not history.versions or history.total != len(history.versions):
-        return []
-    versions = history.versions[::-1]
-    if any(before.at > after.at for before, after in pairwise(versions)):
-        return []
-    if versions[0].at != document.created or versions[-1].at != document.edited or versions[-1].body != document.body:
-        return []
-    if any(version.body is None or version.deleted is not None for version in versions):
-        return []
-    return [(version.at, document_role(document, version.body or "")) for version in versions]
+        return [current], None
+    if history is None or not history.versions:
+        return [current], document.edited
+    newest = history.versions[0]
+    if newest.at != document.edited or newest.body != document.body:
+        return [current], document.edited
+    if any(before.at < after.at for before, after in pairwise(history.versions)):
+        return [current], document.edited
+    versions: list[tuple[datetime, str]] = []
+    for version in history.versions:
+        if version.body is None or version.deleted is not None or version.at < document.created:
+            break
+        versions.append((version.at, document_role(document, version.body)))
+    if not versions:
+        return [current], document.edited
+    oldest = versions[-1][0]
+    complete = oldest == document.created and len(versions) == history.total
+    return versions[::-1], None if complete else oldest
 
 
-def restored_since(issue: OpenIssue, histories: Mapping[str, StatusHistory]) -> datetime | None:
+def wait_start(issue: OpenIssue, histories: Mapping[str, StatusHistory]) -> tuple[str, datetime | None]:
     timeline: list[tuple[datetime, int, str]] = []
+    unknown_before = datetime.min.replace(tzinfo=UTC)
     for index, document in enumerate(status_documents(issue)):
-        versions = document_versions(document, histories.get(document.id))
-        if not versions:
-            return None
+        versions, unknown = document_versions(document, histories.get(document.id))
+        if unknown is not None:
+            unknown_before = max(unknown_before, unknown)
         timeline.extend((at, index, role) for at, role in versions)
     visible: dict[int, tuple[int, str]] = {}
     current = ""
     since = None
-    for order, (at, index, role) in enumerate(sorted(timeline, key=lambda event: event[:2])):
-        if role:
-            visible[index] = (order, role)
-        else:
-            visible.pop(index, None)
+    order = 0
+    for at, versions in groupby(sorted(timeline, key=lambda event: event[:2]), key=lambda event: event[0]):
+        for _, index, role in versions:
+            order += 1
+            if role:
+                visible[index] = (order, role)
+            else:
+                visible.pop(index, None)
         latest = max(visible.values(), default=(-1, ""))[1]
         if latest != current:
             current, since = latest, at
-    return since
+    return current, since if since is not None and since > unknown_before else None
 
 
 def issue_wait(issue: OpenIssue) -> tuple[WaitingOn, WaitingIssue | None]:
     if issue.comments.earlier:
         return "unknown", None
-    statuses = issue_statuses(issue)
-    role = next((status.role for status in reversed(statuses) if status.role), "")
-    person: PersonWaiting
-    if role == "you":
-        person = "you"
-    elif role == "client" or role.startswith("client:"):
-        person = "client"
-    else:
-        if role in {"nobody", "none"}:
-            return "nobody", None
-        if role.startswith(("person:", "event:")):
-            return "unknown", None
-        claim = working_agent(issue)
-        if claim == "nobody" and role and role != "agent" and not role.startswith("agent:"):
-            return "unknown", None
-        return claim, None
-    return person, WaitingIssue(number=issue.number, title=issue.title, person=person, since=named_since(statuses, role))
+    role, since = wait_start(issue, {})
+    if role in {"you", "client"}:
+        person = "you" if role == "you" else "client"
+        return person, WaitingIssue(number=issue.number, title=issue.title, person=person, since=since)
+    if role in {"nobody", "none"}:
+        return "nobody", None
+    if role.startswith(("person:", "event:")):
+        return "unknown", None
+    claim = working_agent(issue)
+    if claim == "nobody" and role and role != "agent" and not role.startswith("agent:"):
+        return "unknown", None
+    return claim, None
 
 
 def is_planning_comment(comment: Comment) -> bool:
@@ -652,30 +632,58 @@ def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], st
             reads += 1
 
 
+def wait_edit_ids(issue: OpenIssue, person: PersonWaiting) -> Iterator[str]:
+    documents = sorted(status_documents(issue), key=lambda document: document.edited or document.created, reverse=True)
+    for document in documents:
+        if (role := document_role(document, document.body)) and role != person:
+            break
+        if document.edited and document.id:
+            yield document.id
+
+
+def edit_nodes(client: GitHub[Any], ids: list[str]) -> list[object]:
+    try:
+        result = client.graphql(STATUS_EDITS, {"ids": ids})
+    except GraphQLFailed as error:
+        result = error.response.data
+        if not result:
+            raise
+    return cast(list[object], result["nodes"])
+
+
 def read_wait_dates(client: GitHub[Any], repository: str, answer: WorkCounts, issues: list[OpenIssue]) -> None:
-    missing = {waiting.number for waiting in answer.waiting_issues if waiting.since is None}
+    missing: dict[int, PersonWaiting] = {
+        waiting.number: waiting.person for waiting in answer.waiting_issues if waiting.since is None
+    }
     candidates = {issue.number: issue for issue in issues if issue.number in missing}
     ids = list(
-        dict.fromkeys(
-            document.id for issue in candidates.values() for document in status_documents(issue) if document.edited and document.id
-        )
+        dict.fromkeys(identifier for number, issue in candidates.items() for identifier in wait_edit_ids(issue, missing[number]))
     )
     if not ids:
         return
     try:
-        nodes = client.graphql(STATUS_EDITS, {"ids": ids[:EDIT_DOCUMENT_LIMIT]})["nodes"]
-        histories = {history.id: history for node in nodes if node is not None and (history := StatusHistory.model_validate(node))}
+        nodes = edit_nodes(client, ids[:EDIT_DOCUMENT_LIMIT])
     except READ_ERRORS as error:
         read_problem(repository, "wait dates", error, answer)
         return
-    answer.waiting_issues = sort_waiting_issues(
-        [
-            waiting.model_copy(update={"since": restored_since(issue, histories)})
-            if (issue := candidates.get(waiting.number))
-            else waiting
-            for waiting in answer.waiting_issues
-        ]
-    )
+    histories: dict[str, StatusHistory] = {}
+    for node in nodes:
+        if node is None:
+            continue
+        try:
+            history = StatusHistory.model_validate(node)
+        except ValidationError as error:
+            read_problem(repository, "wait date", error, answer)
+            continue
+        histories[history.id] = history
+    updated: list[WaitingIssue] = []
+    for waiting in answer.waiting_issues:
+        if issue := candidates.get(waiting.number):
+            role, since = wait_start(issue, histories)
+            if role == waiting.person and since is not None:
+                waiting = waiting.model_copy(update={"since": since})
+        updated.append(waiting)
+    answer.waiting_issues = sort_waiting_issues(updated)
 
 
 def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopped: Event) -> WorkCounts:

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from githubkit import GitHub
@@ -108,36 +109,51 @@ def test_the_current_wait_starts_after_the_last_actor_change() -> None:
     row = issue("## Current Status\nNext actor: person:owner", comments)
     person, details = git_work.issue_wait(row)
     assert person == "you"
-    assert details is not None and details.since == CREATED + timedelta(days=2)
+    assert details is not None
+    assert details.since == CREATED + timedelta(days=2)
 
 
-def test_a_body_edited_without_a_change_of_actor_keeps_the_start_from_github() -> None:
+def test_edited_waits_use_github_and_sort_older_verified_dates_first() -> None:
     first = "## Current Status\nNext actor: agent:builder"
     waiting = "## Current Status\nNext actor: person:client"
-    body = waiting + "\nNext action: Try the preview."
-    row = issue(body)
-    row.id = "I_fixture"
-    row.edited = CREATED + timedelta(days=4)
-    person, details = git_work.issue_wait(row)
-    assert person == "client"
-    assert details is not None and details.since is None
-    history = git_work.StatusHistory.model_validate(
-        {
-            "id": row.id,
-            "userContentEdits": {
-                "totalCount": 3,
-                "nodes": [
-                    {"editedAt": row.edited, "diff": body, "deletedAt": None},
-                    {"editedAt": CREATED + timedelta(days=2), "diff": waiting, "deletedAt": None},
-                    {"editedAt": CREATED, "diff": first, "deletedAt": None},
-                ],
-            },
+    body = "## Current Status\nNext actor: client:repair-shop\nNext action: Try the preview."
+    edit = CREATED + timedelta(days=5)
+    start = CREATED + timedelta(days=2)
+    documents: list[dict[str, Any]] = [
+        {"number": 1, "id": "I_new", "body": waiting, "lastEditedAt": None, "createdAt": CREATED + timedelta(days=3)},
+        {"number": 2, "id": "I_older", "body": body, "lastEditedAt": edit, "createdAt": CREATED},
+        {"number": 3, "id": "I_no_date", "body": waiting, "lastEditedAt": edit, "createdAt": CREATED},
+    ]
+    recent = [
+        {"editedAt": edit, "diff": body, "deletedAt": None},
+        {"editedAt": start, "diff": waiting, "deletedAt": None},
+        {"editedAt": CREATED + timedelta(days=1), "diff": first, "deletedAt": None},
+    ]
+
+    def graphql(query: str, values: dict[str, object]) -> dict[str, object]:
+        if query == git_work.STATUS_EDITS:
+            assert set(cast(list[str], values["ids"])) == {"I_older", "I_no_date"}
+            return {"nodes": [{"id": "I_older", "userContentEdits": {"totalCount": 9, "nodes": recent}}, None]}
+        nodes: list[dict[str, Any]] = (
+            [
+                {"title": f"Work {row['number']}", "author": None, "comments": {"nodes": [], "pageInfo": {"hasPreviousPage": False}}}
+                | row
+                for row in documents
+            ]
+            if query == git_work.OPEN_ISSUES
+            else []
+        )
+        return {
+            "repository": {
+                "nameWithOwner": "example/shop",
+                "issues": {"totalCount": len(nodes), "pageInfo": {"hasNextPage": False}, "nodes": nodes},
+            }
         }
-    )
-    assert git_work.restored_since(row, {row.id: history}) == CREATED + timedelta(days=2)
-    assert git_work.restored_since(row, {row.id: history.model_copy(update={"total": 4})}) is None
-    history.versions[1].body = None
-    assert git_work.restored_since(row, {row.id: history}) is None
+
+    client = cast(GitHub[Any], SimpleNamespace(graphql=graphql))
+    answer = git_work.issue_counts(client, "example/shop", git_work.WorkCounts(at=edit), Event())
+    assert answer.issues == 3
+    assert [(row.number, row.since) for row in answer.waiting_issues] == [(2, start), (1, documents[0]["createdAt"]), (3, None)]
 
 
 def test_an_unread_discussion_does_not_hide_other_issues() -> None:

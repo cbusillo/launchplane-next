@@ -288,9 +288,8 @@
     }
 
     @media (any-pointer: coarse) {
-        a, summary { min-block-size: 24px; }
+        a, summary { min-block-size: 44px; }
         a { display: inline-flex; align-items: center; }
-        .lp_issue_wait a, summary { min-block-size: 44px; }
         summary { padding-block: 10px; }
     }
 }
