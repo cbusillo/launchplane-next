@@ -472,7 +472,7 @@ Launchplane then reads the site's own chats. A person is waiting when their newe
 
 A seat with [a live conversation](../README.md#a-live-conversation-with-one-seat) hears of a waiting person there. Launchplane sends one line that says it is from Launchplane and not from the Director, names the product and the place, and gives the wait's `id`. It holds neither the person's name nor their words, because a session takes what arrives there as typed by its owner. The Director's own messages go first. The line doesn't show in the Director's chat. The seat hears it again when the person writes more, and a new session hears of everyone who still waits. When a session refuses the line, the next person's goes out and the refused one stays on Home.
 
-A seat can also ask who is waiting on the products it holds with `POST /json/2/launchplane.assistant.wait/listen`, at the control API address. Each answer lists the wait's `id`, `product`, `place`, `who`, `since` and the site's `url`. `listening` is true while a seat that holds the product has asked in the last two minutes and Launchplane's worker runs, so a listening seat still asks once a minute. Launchplane starts no agent. While nobody listens, the wait stays on Home.
+`listening` is true while a seat that holds the product has such a conversation, its session takes messages and was heard in the last two minutes, and Launchplane's worker runs. A session that says it ended stops counting at once. One that just disappears still counts for those two minutes. Launchplane starts no agent. While nobody listens, the wait stays on Home.
 
 ### Read a question and answer it
 

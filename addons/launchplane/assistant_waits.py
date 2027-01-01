@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 
 from docker.errors import DockerException
 from odoo import api, fields, http, models
-from odoo.exceptions import AccessError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tools import SQL
@@ -28,7 +27,7 @@ from .boundary import process_secrets
 from .controllers import allow_reader, current, json_response
 from .executor import executor_running
 from .hosts import lane_host
-from .people import is_seat, seat_scope
+from .people import seat_scope
 from .preview_idle import preview_link
 from .reports import Product, product_named
 from .requests import PREVIEW, LaneRegistration, is_routine_lane, records
@@ -36,7 +35,6 @@ from .sizing_status import serving_lane
 from .store import RequestStore
 
 RING_VERSION: Final = 1
-LISTENING: Final = timedelta(minutes=2)
 LOOK_INTERVAL: Final = 3
 FROM_THE_START: Final = datetime(2000, 1, 1, tzinfo=UTC)
 LOOK_AGAIN: Final = timedelta(minutes=1)
@@ -89,9 +87,7 @@ class AssistantRing(models.Model):
             self.unlink()
 
     def _tell_the_seats(self) -> None:
-        seats = self["lane_id"]["product_id"]["seat_user_ids"]
-        lines: Any = self.env["launchplane.session.line"]
-        for line in lines.search([("seat_id", "in", seats.ids), ("scope", "=", seat_scope())]):
+        for line in lines_for(self["lane_id"]["product_id"]):
             line._tell()
 
 
@@ -109,19 +105,6 @@ class AssistantWait(models.Model):
     since = fields.Datetime(required=True)
     _one_chat = models.Constraint("unique(ring_id, chat)", "One wait per chat.")
 
-    @api.model
-    def listen(self) -> list[dict[str, Any]]:
-        if not is_seat(self.env):
-            # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only a seat can listen for people."))  # pyright: ignore[reportUnknownMemberType]
-        seat, now = self.env.user.sudo(), fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
-        heard = seat["launchplane_listened_at"]
-        if not heard or now - heard >= LISTENING / 4:
-            seat.write({"launchplane_listened_at": now})
-        if not heard or now - heard > LISTENING:
-            refresh_homes(self.env)
-        return [{"product": wait["product_id"].name, **describe_wait(wait)} for wait in self.search([])]
-
     # A client knows a repeat by its ID, so a new connection may say it again. Newer words from the person are news.
     def _first_untold(self, told: Collection[str]) -> tuple[str, str] | None:
         for wait in self.search([]):
@@ -131,10 +114,10 @@ class AssistantWait(models.Model):
         return None
 
 
-class ListeningSeat(models.Model):
-    _inherit = "res.users"
-
-    launchplane_listened_at = fields.Datetime(copy=False, groups=fields.NO_ACCESS)
+# The conversations of the seats that hold a product. Each says whether its session can be told something now.
+def lines_for(product: Product) -> Any:  # noqa: ANN401
+    seats = product.sudo()["seat_user_ids"].filtered("active")
+    return product.env["launchplane.session.line"].sudo().search([("seat_id", "in", seats.ids), ("scope", "=", seat_scope())])
 
 
 def site_url(lane: LaneRegistration) -> str:
@@ -160,9 +143,7 @@ def describe_wait(wait: AssistantWait) -> dict[str, Any]:
 
 
 def is_listened_for(product: Product) -> bool:
-    since = datetime.now(UTC).replace(tzinfo=None) - LISTENING
-    seats = product.sudo()["seat_user_ids"].filtered_domain([("active", "=", True), ("launchplane_listened_at", ">=", since)])
-    return bool(seats) and executor_running()
+    return executor_running() and any(line._can_be_told() for line in lines_for(product))
 
 
 def product_waits(products: Product) -> dict[int, dict[str, Any]]:
