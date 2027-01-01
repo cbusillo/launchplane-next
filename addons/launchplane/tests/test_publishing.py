@@ -231,6 +231,7 @@ class TestPublishing(TransactionCase):
         with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             self.store.admit(self.asked, self.env.user["id"], "testing")
         self.event_move("preview-7", run=8, build=other, commit="d" * 40)
+        self.event_move("preview-8", run=9, build=self.image, commit="e" * 40)
         bed, production = Mock(), Mock()
         self_move.BedLanes(bed, Mock(), self.store)
         attached = Mock(connect=Mock(return_value=production))

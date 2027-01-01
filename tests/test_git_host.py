@@ -572,7 +572,7 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     if signed_in:
         (tmp_path / "installation-id").write_text("42")
     monkeypatch.setattr(git_host, "reader" if signed_in else "public_reader", MagicMock(return_value=nullcontext(client)))
-    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, VerifiedBuild(build_of(RUN), TIP)] * 3))
+    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, VerifiedBuild(build_of(RUN), ready.head_sha)] * 3))
     image = ProductionBuild(ready.id, 1, build_of(RUN))
     monkeypatch.setattr(git_host, "production_build", MagicMock(side_effect=[failure, image] * 3))
     monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))

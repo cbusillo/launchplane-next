@@ -1555,10 +1555,10 @@ class RequestStore:
             raise key_reused(kept)
         return kept
 
-    # Whichever request starts the build, it was verified once, when it was first asked for.
+    # Commits that change nothing in the image publish the same build. The first stays its commit, so no later one changes it.
     def commit_of(self, build: str) -> str | None:
         with self.transaction() as env:
-            row = records(env, MoveRequest).search([("build", "=", build), ("build_commit", "!=", False)], order="id desc", limit=1)
+            row = records(env, MoveRequest).search([("build", "=", build), ("build_commit", "!=", False)], order="id", limit=1)
             return row.build_commit or None
 
     def product_for_move(self, generation: str) -> Product:

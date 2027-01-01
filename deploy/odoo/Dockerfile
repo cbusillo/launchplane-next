@@ -1,4 +1,4 @@
-FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:ca6e21da1f300f68d5c1ea6e9cc2015ddcda0d91fa4b89fc5da18b851fbe343f AS site
+FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:ca6e21da1f300f68d5c1ea6e9cc2015ddcda0d91fa4b89fc5da18b851fbe343f AS production
 USER root
 WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
@@ -29,10 +29,9 @@ LABEL launchplane.run-id=$LAUNCHPLANE_RUN_ID
 LABEL launchplane.run-attempt=$LAUNCHPLANE_RUN_ATTEMPT
 USER ubuntu
 
-# Only a published build is made from a known commit.
-FROM site AS production
-ARG LAUNCHPLANE_REVISION
+# Only a build made from a known commit says so.
+FROM production AS published
 ENV ODOO_RELEASE_COMMIT=$LAUNCHPLANE_REVISION
 
-FROM site AS bed
+FROM production AS bed
 COPY --from=shared /test_support /opt/extra_addons/test_support
