@@ -21,7 +21,6 @@ from ..session_line import SessionLine
 from ..session_socket import SessionSocket
 from .test_decisions import TestDecisions
 from .test_release_reviews import ODOO_DESCRIPTION
-from .test_seats import api_key
 from .test_session_line import director
 
 TESTING = "https://testing.bikes.example"
@@ -60,17 +59,17 @@ class AssistantCase(HttpCase):
         seat.write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
         return seat
 
+    def _connects(self, seat: models.BaseModel) -> Any:  # noqa: ANN401
+        line: Any = records(self.env, SessionLine)._open_for(seat)  # pyright: ignore[reportPrivateUsage]
+        hello = {"session_id": "first", "session_epoch": "one", "session_kind": "director", "capabilities": ["reply"]}
+        line._begin(SessionEvent.model_validate({"type": "hello", **hello}), "now")
+        return line
+
 
 class TestAssistantRings(AssistantCase):
     def _ring(self, origin: str) -> dict[str, Any]:
         response = self.url_open("/house-assistant", headers={"Origin": origin}, method="POST")  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(response.status_code, 200)
-        return response.json()
-
-    def _listen(self, seat: models.BaseModel) -> list[dict[str, Any]]:
-        headers = {"Authorization": f"Bearer {api_key(seat)}"}
-        response = self.url_open("/json/2/launchplane.assistant.wait/listen", headers=headers, json={}, method="POST")  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
     def _rung(self) -> set[str]:
@@ -92,36 +91,48 @@ class TestAssistantRings(AssistantCase):
         self.assertEqual(self._rung(), {"bikes/testing", "bikes/preview-12"})
         wait = records(self.env, AssistantRing).search([("lane_id", "=", self.preview.id)])
         wait._keep([waiting(4, 40)], LOOKED)  # pyright: ignore[reportPrivateUsage]
-        heard = {each["place"]: each["url"] for each in self._listen(self.seat)}
-        self.assertEqual(heard, {"PR #12": "https://pr-12.bikes-preview.example/"})
+        [told] = records(self.env, AssistantWait).search([("ring_id", "=", wait.id)])
+        shown = assistant_waits.describe_wait(told)
+        self.assertEqual((shown["place"], shown["url"]), ("PR #12", "https://pr-12.bikes-preview.example/"))
 
-    def test_a_person_is_told_someone_listens_only_while_the_products_own_seat_does(self) -> None:
-        self._listen(self.boats_seat)
+    def test_a_person_is_told_someone_listens_only_while_the_products_own_seat_is_connected(self) -> None:
+        director(self.env)
+        self._connects(self.boats_seat)
         self.assertFalse(self._ring(TESTING)["listening"])
-        with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
-            self._listen(self.seat)
-            told.assert_called_once_with(self.env.ref("base.group_system"), "launchplane.progress", [])
-            for minutes, refreshes in ((1, 1), (3, 2)):
-                seen = fields.Datetime.now() - timedelta(minutes=minutes)  # pyright: ignore[reportUnknownMemberType]
-                self.seat.sudo().write({"launchplane_listened_at": seen})
-                self._listen(self.seat)
-                self.assertEqual(told.call_count, refreshes, f"The seat last listened {minutes} minutes ago.")
+        line = self._connects(self.seat)
         self.assertTrue(self._ring(TESTING)["listening"])
+        for changed in ({"takes_messages": False}, {"session": False}, {"heard_at": LOOKED}):
+            with self.subTest(changed=changed):
+                line.write(changed)
+                self.assertFalse(self._ring(TESTING)["listening"])
+                self._connects(self.seat)
+                self.assertTrue(self._ring(TESTING)["listening"])
         self.running.return_value = False
         self.assertFalse(self._ring(TESTING)["listening"])
         self.running.return_value = True
-        self.seat.sudo().write({"launchplane_listened_at": fields.Datetime.now() - timedelta(minutes=3)})  # pyright: ignore[reportUnknownMemberType]
+        self.seat.sudo()["active"] = False
         self.assertFalse(self._ring(TESTING)["listening"])
 
-    def test_a_seat_hears_only_the_people_on_the_products_it_holds(self) -> None:
-        for lane, who in ((self.testing, "Pat Example"), (self.boats_testing, "Sam Example")):
-            ring = records(self.env, AssistantRing).create([{"lane_id": lane.id, "rung_at": LOOKED}])
-            ring._keep([waiting(4, 40, who)], LOOKED)  # pyright: ignore[reportPrivateUsage]
-        [heard] = self._listen(self.seat)
-        self.assertEqual(
-            (heard["product"], heard["who"], heard["place"], heard["url"]), ("bikes", "Pat Example", "Testing", f"{TESTING}/")
-        )
-        self.assertEqual([each["who"] for each in self._listen(self.boats_seat)], ["Sam Example"])
+    def test_home_hears_at_once_that_a_seat_came_or_went_and_not_of_every_heartbeat(self) -> None:
+        director(self.env)
+
+        def refreshes(act: Callable[[], object]) -> int:
+            with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
+                act()
+            return sum(call.args[1] == "launchplane.progress" for call in told.call_args_list)
+
+        line = self._connects(self.seat)
+        said = {"session_id": "first", "session_epoch": "one"}
+
+        def says(kind: str) -> Callable[[], object]:
+            return lambda: line._hear(SessionEvent.model_validate({"type": kind, **said}), "now")
+
+        self.assertEqual(refreshes(says("heartbeat")), 0)
+        line["heard_at"] = LOOKED
+        self.assertEqual(refreshes(says("heartbeat")), 1, "It was away.")
+        self.assertEqual(refreshes(says("session_end")), 1)
+        self.assertEqual(refreshes(lambda: self._connects(self.seat)), 1)
+        self.assertEqual(refreshes(lambda: self._connects(self.seat)), 0, "A reconnect changes nothing.")
 
     def test_a_wait_stays_until_answered_and_shows_whether_anyone_listens(self) -> None:
         ring = records(self.env, AssistantRing).create([{"lane_id": self.preview.id, "rung_at": LOOKED - timedelta(minutes=1)}])
@@ -149,14 +160,8 @@ class TestPeopleReachTheSeat(AssistantCase):
     def setUp(self) -> None:
         super().setUp()
         director(self.env)
-        self.line, self.boats_line = self._connected(self.seat), self._connected(self.boats_seat)
+        self.line, self.boats_line = self._connects(self.seat), self._connects(self.boats_seat)
         self.ring = records(self.env, AssistantRing).create([{"lane_id": self.testing.id, "rung_at": LOOKED}])
-
-    def _connected(self, seat: models.BaseModel) -> Any:  # noqa: ANN401
-        line: Any = records(self.env, SessionLine)._open_for(seat)  # pyright: ignore[reportPrivateUsage]
-        hello = {"session_id": "first", "session_epoch": "one", "session_kind": "director", "capabilities": ["reply"]}
-        line._begin(SessionEvent.model_validate({"type": "hello", **hello}), "now")
-        return line
 
     def _finds(self, *found: WaitingChat) -> set[int]:
         with patch.object(type(self.env["bus.bus"]), "_sendone") as sent:

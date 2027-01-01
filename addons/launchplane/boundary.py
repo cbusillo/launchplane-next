@@ -462,7 +462,6 @@ SEAT_RPC_READ_MODELS = {
 SEAT_RPC_READ = {"search", "search_count", "search_read", "read", "fields_get"}
 SEAT_RPC_WRITE = {
     ("launchplane.product", "assign_lane_host"),
-    ("launchplane.assistant.wait", "listen"),
     ("launchplane.assistant.wait", "read_chat"),
     ("launchplane.assistant.wait", "answer"),
     ("launchplane.question", "create"),
