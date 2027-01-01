@@ -43,7 +43,9 @@ def image_repository(product: Product) -> str | None:
 
 def way_back(release: MoveRequest, released: MoveRequest) -> MoveRequest:
     if is_host_control_request(release):
-        return released.filtered(lambda row: row.ids[0] < release.ids[0] and row.stands == Stands.DONE)[:1]
+        move = [("product_id", "=", release["product_id"].id), ("lane", "=", "production"), ("work", "=", Work.MOVE)]
+        worked = fields.Domain([*move, ("stands", "=", Stands.DONE), ("id", "<", release.ids[0]), ("build", "!=", release.build)])
+        return records(release.env, MoveRequest).search(worked, order="id desc", limit=1)
     try:
         origin = RequestStore.build_origin(release)
         if origin["rollback_to_id"] or not origin["release_review_id"]:

@@ -7049,19 +7049,22 @@ class TestReleaseReviews(HttpCase):
 
     def test_old_images_keep_launchplanes_own_way_back(self) -> None:
         original = self._serving_control()
-        builds = [f"fixture@sha256:{digit * 64}" for digit in "1234"]
-
-        def release(build: str, stands: Stands) -> None:
+        adopted = f"fixture@sha256:{'0' * 64}"
+        records(self.env, MoveRequest).search([("generation", "=", original.generation)]).build = adopted
+        product = self.store.registration(self.env, "launchplane").ids[0]
+        first, second, third, failed = (f"fixture@sha256:{digit * 64}" for digit in "1234")
+        for build, stands, kept in (
+            (first, Stands.DONE, {adopted, first}),
+            (second, Stands.DONE, {first, second}),
+            (third, Stands.DONE, {second, third}),
+            (third, Stands.DONE, {second, third}),
+            (failed, Stands.FAILED, {second, third, failed}),
+        ):
             request = control_request.begin_control_request(self.store, self.env, original, build, 22)
             row = records(self.env, MoveRequest).browse(request.number)
             row.record_end(stands, {"release_verdict": Verdict.COMMITTED})
-
-        for build in builds[:3]:
-            release(build, Stands.DONE)
-        product = self.store.registration(self.env, "launchplane").ids[0]
-        self.assertEqual(image_retention.needed_builds(self.env, product) & set(builds), set(builds[1:3]))
-        release(builds[3], Stands.FAILED)
-        self.assertEqual(image_retention.needed_builds(self.env, product) & set(builds), set(builds[1:]))
+            needed = image_retention.needed_builds(self.env, product)
+            self.assertEqual(needed & {adopted, first, second, third, failed}, kept)
 
     def test_old_images_stay_when_the_records_cannot_be_read(self) -> None:
         self._rollback_fixture()
