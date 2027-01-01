@@ -145,7 +145,7 @@ def test_a_signed_out_page_gets_the_sign_in_and_a_scripts_call_does_not(
     assert ask_door(tmp_path, SEAT_ROUTE, ask).stdout.startswith(answer)
 
 
-QUESTION, TURN, DECISION = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision"))
+QUESTION, TURN, DECISION, WAIT = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision", "assistant.wait"))
 OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
@@ -153,6 +153,7 @@ OPEN_CALLS = [
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
+    *(("POST", f"{WAIT}/{call}") for call in ("read_chat", "answer")),
 ]
 CLOSED_CALLS = [
     *(
@@ -163,6 +164,7 @@ CLOSED_CALLS = [
     *(("POST", f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
     *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
     *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
+    *(("POST", f"{WAIT}/{call}") for call in ("listen", "read", "unlink")),
     ("POST", "/json/2/launchplane.request/search_read"),
     ("POST", "/json/2/launchplane%2Equestion/create"),
     ("POST", "/decisions"),
