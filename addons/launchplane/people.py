@@ -10,6 +10,9 @@ from .requests import records
 
 SEAT = "launchplane.group_agent"
 SEAT_SCOPE = "launchplane"
+# One account for all sessions the Director starts themselves. Any agent on that computer could use its key, so it can do
+# nothing but hold those conversations.
+OWN_SESSIONS = "launchplane.group_own_sessions"
 
 
 def seat_scope() -> str:
@@ -37,8 +40,9 @@ class Groups(models.Model):
     def _get_user_type_groups(self) -> models.BaseModel:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
         groups = cast(models.BaseModel, super()._get_user_type_groups())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        seat = self.env.ref(SEAT, raise_if_not_found=False)
-        return groups | seat if seat else groups
+        for name in (SEAT, OWN_SESSIONS):
+            groups |= self.env.ref(name, raise_if_not_found=False) or self.browse()
+        return groups
 
 
 def has_group(env: api.Environment, name: str) -> bool:
@@ -88,6 +92,15 @@ class Users(models.Model):
 
 def is_seat(env: api.Environment | None) -> bool:
     return bool(env and env.uid and has_group(env, SEAT))
+
+
+def is_for_own_sessions(env: api.Environment | None) -> bool:
+    return bool(env and env.uid and has_group(env, OWN_SESSIONS))
+
+
+# Nobody signs in with these accounts.
+def has_only_a_key(env: api.Environment | None) -> bool:
+    return is_seat(env) or is_for_own_sessions(env)
 
 
 def can_operate(env: api.Environment) -> bool:

@@ -503,6 +503,7 @@ def prove_quiet_log(odoo: str, instance: str) -> None:
     assert not leaked, leaked[:3]
 
 
+@pytest.mark.studio_only
 @pytest.mark.isolated_bed
 @pytest.mark.parametrize("odoo", [(*MODULES, "auth_oauth")], indirect=True)
 def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest) -> None:

@@ -24,6 +24,8 @@ DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
 PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
 SITE_LANE_VARIABLE: Final = "PLATFORM_INSTANCE"
+# The shared base image puts it in the version Odoo shows, and counts anything but a full commit as an error.
+RELEASE_COMMIT_VARIABLE: Final = "ODOO_RELEASE_COMMIT"
 LAUNCHPLANE_ORIGIN_VARIABLE: Final = "LAUNCHPLANE_ORIGIN"
 
 

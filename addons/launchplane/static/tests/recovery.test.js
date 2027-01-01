@@ -34,6 +34,7 @@ class Site extends models.Model {
     site_live = fields.Char();
     site_state = fields.Char();
     site_release_busy = fields.Boolean();
+    site_release_first = fields.Boolean();
     site_step = fields.Char();
     site_step_times = fields.Char();
     site_step_now = fields.Char();
@@ -216,7 +217,7 @@ test("a release under way shows each step as soon as it is recorded", async () =
     await mountView({
         type: "form", resModel: "launchplane.product", resId: 1,
         arch: arch.replace("</form>", /* language=XML */ `<field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/>
-            <field name="site_release_request"/><field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_live"/><field name="site_release_busy"/>${steps}</form>`),
+            <field name="site_release_request"/><field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_live"/><field name="site_release_busy"/><field name="site_release_first"/>${steps}</form>`),
     });
     await advanceTime(1_000);
     expect(".o_field_widget[name=site_release_line]").toHaveText(line);
@@ -244,7 +245,7 @@ test("the box and the list change together, and hold still while a window is ope
         arch: `<form js_class="launchplane_work" edit="0"><field name="site_running"/><field name="site_live"/><field name="site_work"/><field name="site_now"/>
             <field name="site_check"/><field name="site_unread"/><field name="site_update"/><field name="site_update_seen"/><field name="site_update_again"/><field name="site_update_left"/><field name="site_update_request"/>
             <field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/><field name="site_release_request"/>
-            <field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_release_busy"/>${steps}
+            <field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_release_busy"/><field name="site_release_first"/>${steps}
             <field name="site_updates"><list><field name="site_state"/></list></field></form>`,
     });
     await advanceTime(1_000);
@@ -291,7 +292,7 @@ test("a new step clears Running now in the same moment, before the servers answe
         type: "form", resModel: "launchplane.product", resId: 1,
         arch: `<form js_class="launchplane_work" edit="0"><field name="site_running"/><field name="site_live"/><field name="site_check"/><field name="site_unread"/><field name="site_progress"/>
             <field name="site_release"/><field name="site_release_line"/><field name="site_release_kept"/><field name="site_release_changes"/><field name="site_release_request"/>
-            <field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_release_busy"/>${steps}
+            <field name="site_release_cancel"/><field name="site_release_time"/><field name="site_release_state"/><field name="site_release_busy"/><field name="site_release_first"/>${steps}
             <field name="site_updates"><list><field name="site_state"/></list></field></form>`,
     });
     await advanceTime(1_000);

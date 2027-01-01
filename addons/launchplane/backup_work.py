@@ -64,6 +64,7 @@ class ProductionStorage:
             yield target
             return
         with closing(self.attached.connect(target.secrets, reading=reading)) as host:
+            host.commit_of = target.commit_of
             yield host
 
     def proxy(self, host: ContainerHost) -> TraefikProxy:

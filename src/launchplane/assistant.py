@@ -5,11 +5,11 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Final
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import DATABASE_NAME, Ask, psql_command
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.instance import SITE_LANE_VARIABLE
 from launchplane.odoo import FILES_PATH
 
@@ -100,6 +100,26 @@ FILE_SECONDS: Final = 50
 FILE_START: Final = 'timeout "$1" head -c "$2" -- "$3" 2>/dev/null | base64'
 
 
+# The menu that Odoo itself would show this person, in their own language. With two logins it isn't known which one wrote.
+PERSON: Final = """\
+import json, os
+if os.environ.get({lane_variable!r}) not in ("testing", "preview"):
+    raise SystemExit("This is not a test site.")
+env.cr.execute("SET TRANSACTION READ ONLY")
+user = env["mail.message"].browse({message}).author_id.user_ids
+if len(user) == 1:
+    menu = env["ir.ui.menu"].with_user(user).with_context(lang=user.lang).load_menus(False)
+    apps = [menu[app]["name"] for app in menu["root"]["children"]]
+    print("PERSON " + json.dumps({{"apps": apps, "is_administrator": user._is_system()}}))
+"""
+PERSON_SECONDS: Final = 10
+
+
+class Person(BaseModel, frozen=True):
+    apps: list[str]
+    is_administrator: bool
+
+
 class ChatFile(BaseModel, frozen=True):
     id: int
     type: str
@@ -142,9 +162,24 @@ def read_chat_file(host: ContainerHost, web: str, file: ChatFile, most: int) -> 
     return start
 
 
+def run_in_odoo(host: ContainerHost, web: str, shell: str, script: str, seconds: int) -> CommandResult:
+    return host.run_in(web, ["timeout", str(seconds), "sh", "-c", f"exec {shell} <<'ODOO'\n{script}ODOO\n"])
+
+
+# A seat can answer without this, so whatever goes wrong here only leaves it unknown.
+def read_person(host: ContainerHost, web: str, shell: str, message: int) -> Person | None:
+    script = PERSON.format(lane_variable=SITE_LANE_VARIABLE, message=message)
+    try:
+        result = run_in_odoo(host, web, shell, script, PERSON_SECONDS)
+        said = re.findall(r"^PERSON (.+)$", result.output, re.MULTILINE)
+        return Person.model_validate_json(said[0]) if result.succeeded and len(said) == 1 else None
+    except ContainerHostError, ValidationError:
+        return None
+
+
 def answer_chat(host: ContainerHost, web: str, shell: str, chat: int, read: int, text: str) -> Answered:
     script = ANSWER.format(lane_variable=SITE_LANE_VARIABLE, given=json.dumps([chat, read, text]))
-    result = host.run_in(web, ["timeout", str(ANSWER_SECONDS), "sh", "-c", f"exec {shell} <<'ANSWER'\n{script}ANSWER\n"])
+    result = run_in_odoo(host, web, shell, script, ANSWER_SECONDS)
     said = re.findall(r"^ANSWER (\w+)$", result.output, re.MULTILINE)
     if not result.succeeded or len(said) != 1:
         reason = "Launchplane could not confirm the answer was posted. Read the chat before trying again."

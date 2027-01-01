@@ -21,7 +21,7 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
-from docker.types import EndpointConfig
+from docker.types import EndpointConfig, Ulimit
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
 from requests.adapters import HTTPAdapter
@@ -114,6 +114,7 @@ from launchplane.instance import (
     LAUNCHPLANE_ORIGIN_VARIABLE,
     ODOO_PRIVATE_FILES,
     PREVIEW,
+    RELEASE_COMMIT_VARIABLE,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -155,7 +156,7 @@ from launchplane.odoo import FOUND_EMPTY, JOBS_COMMAND, SERVER
 from launchplane.overlay_copy import FolderRead
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
-from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve, unclaimed
+from launchplane.sizing import DATABASE_OPEN_FILES, MIB, MILLICPU, POSTGRES, SIZE_LABEL, Limit, room_after_reserve, unclaimed
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, ReadOdooUpdate, RestoreDataSet, Update
 from launchplane.storage import (
     DATA,
@@ -271,6 +272,7 @@ class RunOptions:
     restart: RestartPolicy = STAYS_STOPPED_WHEN_STOPPED
     user: str | None = None
     limit: Limit | None = None
+    open_files: int | None = None
     entrypoint: list[str] | None = None
     private_volume: str | None = None
     scoped_mounts: tuple[Mount, ...] = ()
@@ -315,7 +317,9 @@ def database_options(
         container=f"{product}-{lane}-database-{data_set}",
         labels=data_set_labels(product, lane, data_set) | marks,
         networks={network: list(dict.fromkeys([DATABASE_ADDRESS, address or DATABASE_ADDRESS]))},
+        command=list(POSTGRES),
         volumes={volume: DATA_PATH},
+        open_files=DATABASE_OPEN_FILES,
     )
 
 
@@ -341,9 +345,10 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
 
 
 # Only Testing and previews learn where Launchplane is, so no release bar or House Assistant can call it from the live site.
-def site_environment(lane: str) -> dict[str, str]:
+def site_environment(lane: str, commit: str | None) -> dict[str, str]:
     origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if is_routine_lane(lane) else None
-    return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
+    known = {LAUNCHPLANE_ORIGIN_VARIABLE: origin, RELEASE_COMMIT_VARIABLE: commit}
+    return {SITE_LANE_VARIABLE: site_lane(lane)} | {name: value for name, value in known.items() if value}
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
@@ -456,6 +461,8 @@ class ContainerHost:
         self.restricted = restricted
         self.control_roles: ControlRoles | None = None
         self.earlier_control_roles: ControlRoles | None = None
+        # The commit a build was verified with. Nobody verifies the test bed's own builds.
+        self.commit_of: Callable[[str], str | None] = lambda _build: None
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
@@ -940,6 +947,7 @@ class ContainerHost:
             nano_cpus=limit.nano_cpus if limit else None,
             mem_limit=limit.memory if limit else None,
             memswap_limit=limit.memory if limit else None,
+            ulimits=[Ulimit(name="nofile", soft=files, hard=files)] if (files := options.open_files) else None,
         )
 
     def run_part(
@@ -955,11 +963,12 @@ class ContainerHost:
         if LANE_NETWORK in options.networks:
             self.ensure_network(LANE_NETWORK, quiet=True)
         ready = options if use is None else on_data_set(options, use, login_on(use))
+        commit = self.commit_of(ready.image)
         # The build was fetched before the site closed, and a site must not stay closed because its image has gone since.
         self.images.ensure(ready.image, published=target is not None and target.published)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
-            environment = mounted.environment | site_environment(mounted.labels[LANE_LABEL])
-            made = self.create(replace(mounted, environment=environment))
+            said = site_environment(mounted.labels[LANE_LABEL], commit)
+            made = self.create(replace(mounted, environment=mounted.environment | said))
         if prepare is not None:
             prepare(made)
         with sent(by, "start", ready.container):

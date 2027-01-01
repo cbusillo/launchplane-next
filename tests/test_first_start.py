@@ -8,7 +8,14 @@ from launchplane.act import Lanes, ReleaseWriteCheck, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import SITE_LANE_VARIABLE, InstanceState, LaneBuild, new_generation, web_address_of
+from launchplane.instance import (
+    RELEASE_COMMIT_VARIABLE,
+    SITE_LANE_VARIABLE,
+    InstanceState,
+    LaneBuild,
+    new_generation,
+    web_address_of,
+)
 from launchplane.judge import Work
 from launchplane.odoo import FOUND_EMPTY
 from launchplane.product import Product
@@ -47,9 +54,11 @@ def test_the_first_install_gets_the_lane_before_it_creates_site_content(monkeypa
     host = ContainerHost(docker.as_client(), "bed")
     monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
     host.logins.make = Mock(return_value={})
+    host.commit_of = {BUILD_A.build: "c" * 40}.get
     step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
     host.run_initializer(step, "install", "database", Witness(cancel_asked=lambda: True))
-    assert given_to(docker, "install")[SITE_LANE_VARIABLE] == "testing"
+    given = given_to(docker, "install")
+    assert (given[SITE_LANE_VARIABLE], given[RELEASE_COMMIT_VARIABLE]) == ("testing", "c" * 40)
 
 
 def test_factory_password_is_gone_when_the_completion_row_commits() -> None:

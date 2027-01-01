@@ -118,7 +118,7 @@ if [[ -d $installed/self-state/gate/routes ]]; then
 fi
 target=bed
 if [[ $production == 1 ]]; then
-    target=production
+    target=published
     if [[ -e $installed/.env ]]; then
         if ! grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$revision" "$installed/.env"; then
             echo 'The production installer needs a fresh guest or its original installed revision.' >&2

@@ -55,7 +55,8 @@ NOT_COUNTED = {
 RECEIPTS = "event_receipts"
 WORDED_FIELDS = {"question_id", "reading", "words", "replaces"}
 ANSWERS = {"command_ack", "command_reject"}
-TRANSCRIPT = {"user_message", "turn_complete", "notice", "error"}
+# A title is often taken from the first thing that was typed, so it is checked for secrets like a line.
+TRANSCRIPT = {"user_message", "turn_complete", "notice", "error", "title_changed"}
 
 
 def now() -> datetime:
@@ -69,6 +70,9 @@ class Event(BaseModel):
     session_id: str = Field(pattern=NAME)
     session_epoch: str = Field(pattern=NAME)
     session_kind: str = "spawned"
+    cwd: str = ""
+    branch: str | None = None
+    title: str | None = None
     message: str | None = None
     typed_by: str | None = None
     assistant_message: str | None = None
@@ -134,11 +138,13 @@ class SessionLine(models.Model):
         help="The one question the session last asked, until it asks something else or the Director writes.",
     )
 
-    _one_for_each_seat = models.UniqueIndex("(seat_id, scope)")
+    own_session = fields.Char(help="Which of the Director's own sessions this is. A seat has one chat for all of its sessions.")
+
+    _one_for_each_seat = models.UniqueIndex("(seat_id, scope, COALESCE(own_session, ''))")
 
     @api.model
     def _of_seat(self, seat: int) -> Self:
-        return self.sudo().search([("seat_id", "=", seat), ("scope", "=", seat_scope())])
+        return self.sudo().search([("seat_id", "=", seat), ("scope", "=", seat_scope()), ("own_session", "=", False)])
 
     @api.model
     def _open_for(self, seat: models.BaseModel) -> Self:
@@ -370,7 +376,7 @@ class SessionLine(models.Model):
         return self.env["mail.message"]
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
-        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id)]
+        chat = [("model", "=", "discuss.channel"), ("res_id", "in", self["chat_id"].ids)]
         return [*chat, ("author_id", "=", author["partner_id"].id)]
 
     def _keep_line_as_a_turn(self, line: models.BaseModel) -> Turn:
@@ -432,8 +438,9 @@ class SessionLine(models.Model):
     def _not_counted(self, answer: Answer, question: Question, why: str, where: str) -> Markup:
         if not question:
             return Markup("<div>%s</div>") % f"{answer.question} didn't count: {why}"
-        # noinspection PyProtectedMember
-        question._log(f"Written in {self['seat_id']['name']}'s {where}: {answer.label}. It didn't count: {why}")  # pyright: ignore[reportPrivateUsage]
+        if not self["own_session"]:
+            # noinspection PyProtectedMember
+            question._log(f"Written in {self['seat_id']['name']}'s {where}: {answer.label}. It didn't count: {why}")  # pyright: ignore[reportPrivateUsage]
         return self._linked(f"Q{question.ids[0]} didn't count: {why}", question, "Open the question")
 
     def _linked(self, told: str, question: Question, name: str) -> Markup:
@@ -451,7 +458,7 @@ class SessionLine(models.Model):
     def _say_it_was_not_copied(self, event: Event) -> bool:
         if not self._is_from_its_session(event):
             return False
-        if not self._has_stored(event):
+        if not self._has_stored(event) and event.type != "title_changed":
             self["just_asked_id"] = False
             self._show(UNCHECKED)
         return True
@@ -461,10 +468,8 @@ class SessionLine(models.Model):
             return None
         if waiting := self._first_waiting():
             command, text = f"{COMMAND}{waiting.id}", waiting.text
-        elif person := records(self.env, AssistantWait).with_user(self["seat_id"])._first_untold(told):  # pyright: ignore[reportPrivateUsage]
-            command, text = person
-        elif slow := records(self.env, SlowWork).with_user(self["seat_id"])._first_slow(told):  # pyright: ignore[reportPrivateUsage]
-            command, text = slow
+        elif news := self._news_of_its_products(told):
+            command, text = news
         else:
             return None
         message: dict[str, object] = {
@@ -477,6 +482,12 @@ class SessionLine(models.Model):
             "issued_by": "Launchplane",
         }
         return message
+
+    def _news_of_its_products(self, told: Collection[str]) -> tuple[str, str] | None:
+        # noinspection PyProtectedMember
+        person = records(self.env, AssistantWait).with_user(self["seat_id"])._first_untold(told)  # pyright: ignore[reportPrivateUsage]
+        # noinspection PyProtectedMember
+        return person or records(self.env, SlowWork).with_user(self["seat_id"])._first_slow(told)  # pyright: ignore[reportPrivateUsage]
 
     def _first_waiting(self) -> SessionMessage:
         return records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id", limit=1)
@@ -499,6 +510,9 @@ class SessionLine(models.Model):
         if event.delivery_unconfirmed:
             note = f"{start} may not have reached the session. Look there before you send it again."
         self._show(note)
+
+    def _name_of_picture(self, picture: int) -> str:
+        return str(picture)
 
     def _tell(self) -> None:
         bus: Any = self.env["bus.bus"].sudo()
@@ -539,13 +553,18 @@ class SessionChat(models.Model):
         if not is_director_session(env):
             # noinspection PyProtectedMember
             raise AccessError(env._("Only the Director, signed in, can write to a session."))  # pyright: ignore[reportUnknownMemberType]
+        if kwargs.get("message_type") == "notification":
+            # Odoo writes this itself, such as that he renamed the chat or pinned a message.
+            return parent.message_post(**kwargs)
         pictures = self._pictures_in(kwargs)
         text = words_typed_in(kwargs.get("body"))
         if not (text.strip() or pictures) or len(text) > LONGEST_REPLY:
             # noinspection PyProtectedMember
             raise UserError(env._("Write between 1 and %s characters.", LONGEST_REPLY))  # pyright: ignore[reportUnknownMemberType]
         refuse_secrets(env, text, str(kwargs.get("body")))
-        told = "\n\n".join([*([text] if text.strip() else []), *(PICTURE.format(picture) for picture in pictures)])
+        # noinspection PyProtectedMember
+        names = [line._name_of_picture(picture) for picture in pictures]  # pyright: ignore[reportPrivateUsage]
+        told = "\n\n".join([*([text] if text.strip() else []), *(PICTURE.format(name) for name in names)])
         message = self._hand_to_session(line, told, kwargs | {"body": WRITTEN % (kwargs.get("body") or "")})
         # noinspection PyProtectedMember
         line._settle_what_was_written(text, message)  # pyright: ignore[reportPrivateUsage]

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from launchplane.down_alert import BACK_SOON_TITLE
+
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy/odoo"
 SITE = "control.example"
 # One nginx is the door, and beside it stands the site it asks: first who is signed in, then the page.
@@ -103,6 +105,8 @@ def test_visitors_see_back_soon_during_a_release_and_an_error_when_the_site_is_b
     assert code == expected
     assert words in body
     assert words == "Back soon" or "Back soon" not in body
+    # The outside check reads only the beginning, and takes this page for a release.
+    assert (BACK_SOON_TITLE in body[:1024]) == (words == "Back soon")
 
 
 SEAT_ROUTE = """
@@ -151,7 +155,10 @@ OPEN_CALLS = [
     ("POST", "/people"),
     ("GET", "/agent-session/connect"),
     *(("GET", f"/seat-files/{name}") for name in ("chat-12", "person-5-12")),
-    *(("GET", f"/lanes{rest}") for rest in ("", "/sample", "/3d-shop", "/sample/changes/12", "/sample/requests/345")),
+    *(
+        ("GET", f"/lanes{rest}")
+        for rest in ("", "/sample", "/3d-shop", "/sample/release", "/sample/changes/12", "/sample/requests/345")
+    ),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
@@ -168,7 +175,10 @@ CLOSED_CALLS = [
         ("POST", f"/lanes/sample{rest}")
         for rest in ("", "/changes/12", "/changes/12/ready", "/requests/345", "/requests/345/cancel")
     ),
-    *(("GET", f"/lanes/sample/{rest}") for rest in ("testing", "changes/12/ready", "changes/0", "requests/345?all=1", "changes/")),
+    *(
+        ("GET", f"/lanes/sample/{rest}")
+        for rest in ("testing", "release/", "release?now=1", "changes/12/ready", "changes/0", "requests/345?all=1", "changes/")
+    ),
     *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
     *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
     *(("POST", f"{WAIT}/{call}") for call in ("listen", "read", "unlink")),
@@ -236,6 +246,16 @@ def test_without_a_seat_key_every_call_gets_the_same_refusal_whether_it_exists_o
     refusals = keyless.split(" 401\n")
     assert len(refusals) == len(posts) + 1
     assert len(set(refusals[:-1])) == 1
+
+
+def test_the_site_hears_which_call_a_key_is_for_and_a_caller_cannot_say_otherwise(tmp_path: Path) -> None:
+    only_sessions = 'if ($http_x_asked_for = "/agent-session/connect") { return 204; } return 403;'
+    site = SEAT_ROUTE.replace('if ($http_authorization = "Bearer seat-key") { return 204; }', only_sessions)
+    calls = [call_door("GET", path, key="own-key") for path in ("/agent-session/connect", "/decisions")]
+    calls.append(calls[1].replace("curl -s", "curl -s -H 'X-Asked-For: /agent-session/connect'"))
+    said = ask_door(tmp_path, site, "\n".join(calls)).stdout.splitlines()
+
+    assert [line[-3:] for line in said] == ["200", "403", "403"]
 
 
 def test_a_seat_call_is_no_larger_than_it_needs_to_be(tmp_path: Path) -> None:

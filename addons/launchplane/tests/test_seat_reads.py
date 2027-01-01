@@ -8,6 +8,7 @@ from odoo import models
 from odoo.tests import HttpCase
 
 from launchplane.act import Work
+from launchplane.git_host import GitHostError, Standing
 from launchplane.instance import Verdict
 from launchplane.record import RELEASE_HELD, Stands
 
@@ -29,6 +30,7 @@ class TestSeatReads(AssistantCase):
         cast(TestCase, self).addCleanup(patch.stopall)
         patch.object(requests, "executor_running", return_value=True).start()
         self.reading = patch.object(seat_reads, "read_preview", return_value=PreviewReading("")).start()
+        self.github = patch.object(seat_reads, "change_standing", return_value=Standing.OPEN).start()
 
     def _get(self, path: str, seat: models.BaseModel | None = None) -> tuple[int, dict[str, Any]]:
         headers = {"Authorization": f"Bearer {api_key(seat or self.seat)}"}
@@ -57,7 +59,7 @@ class TestSeatReads(AssistantCase):
 
     def test_another_seats_product_and_one_that_does_not_exist_get_the_same_refusal(self) -> None:
         number = self._request().id
-        for rest in ("", "/changes/12", f"/requests/{number}"):
+        for rest in ("", "/release", "/changes/12", f"/requests/{number}"):
             with self.subTest(rest=rest):
                 self._read(f"/bikes{rest}")
                 refused = self._get(f"/bikes{rest}", self.boats_seat)
@@ -161,6 +163,34 @@ class TestSeatReads(AssistantCase):
                 self.assertTrue(told["why"] and told["next"] and told["solve"])
                 states = says(PreviewReading(None)), says(silent), says(serving)
                 self.assertEqual(states, (UNKNOWN, NOT_SEEN, "Running"))
+
+    def test_a_change_that_is_over_sends_nobody_to_start_a_preview(self) -> None:
+        unasked = self._change(PreviewReading(""))
+        self._request(work=Work.RETIRE, stands=Stands.DONE)
+        for reading in (PreviewReading(""), PreviewReading(None, has_server=False)):
+            with self.subTest(reading=reading):
+                self.github.return_value = Standing.MERGED
+                merged = self._change(reading)
+                self.assertEqual((merged["preview"], merged["next"]), (NOT_SEEN, ""))
+                self.github.return_value = Standing.CLOSED
+                closed = self._change(reading)
+                self.assertEqual(closed["next"], "An agent")
+                self.assertEqual(len({unasked["why"], merged["why"], closed["why"]}), 3)
+        self.github.return_value = Standing.MERGED
+        self.assertEqual(self._change(PreviewReading(None))["preview"], UNKNOWN, "Its server didn't answer.")
+        removal = self._request(work=Work.RETIRE, stands=Stands.WORKING, saved_error="Help.", waiting_for="Control administrator")
+        self.assertEqual(self._change(PreviewReading(""))["next"], "An agent", "Its removal still waits for someone.")
+        removal.stands = Stands.DONE
+        self.github.return_value = Standing.MISSING
+        self.reading.return_value = PreviewReading("")
+        self.assertEqual(self._get("/bikes/changes/12")[0], HTTPStatus.NOT_FOUND)
+
+    def test_a_silent_github_is_said_and_never_taken_for_an_open_change(self) -> None:
+        opened = self._change(PreviewReading(""))
+        self.github.side_effect = GitHostError("Secret of another product.")
+        silent = self._change(PreviewReading(""))
+        self.assertNotEqual(silent["why"], opened["why"])
+        self.assertNotIn("Secret", str(silent))
 
     def test_a_running_preview_names_the_request_that_started_it_and_says_when_a_newer_one_failed(self) -> None:
         start = datetime(2026, 12, 31, 20, 0, tzinfo=UTC).replace(tzinfo=None)

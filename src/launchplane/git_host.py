@@ -229,8 +229,15 @@ def verified_manifest(
     return manifest
 
 
-def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> str:
-    return f"{source.image}@{verified_manifest(client, source, run, preview=preview).digest}"
+@dataclass(frozen=True)
+class VerifiedBuild:
+    image: str
+    commit: str
+
+
+def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> VerifiedBuild:
+    manifest = verified_manifest(client, source, run, preview=preview)
+    return VerifiedBuild(f"{source.image}@{manifest.digest}", manifest.source_commit)
 
 
 def has_reader() -> bool:
@@ -240,7 +247,7 @@ def has_reader() -> bool:
         raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
 
 
-def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
+def published_build(source: Publisher, run: int, *, preview: int | None = None) -> VerifiedBuild:
     if preview is None and not has_reader():
         return public_build(source, run)
     with reader(source.repository) as client:
@@ -296,20 +303,19 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
     return production_build(client, source, commit, runs[0])
 
 
-def public_build(source: Publisher, number: int) -> str:
+def public_build(source: Publisher, number: int) -> VerifiedBuild:
     owner, name = source.repository.split("/")
     try:
         with public_reader() as client:
             run = client.rest.actions.get_workflow_run(owner, name, number).parsed_data
             if run.id != number:
                 raise NotABuild(f"The git host returned a different run for {number}.")
-            build = production_build(client, source, run.head_sha, run)
+            return VerifiedBuild(production_build(client, source, run.head_sha, run).image, run.head_sha)
     except (GitHubException, ValidationError) as error:
         reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
         raise GitHostError(
             f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
         ) from None
-    return build.image
 
 
 def is_main_push(run: WorkflowRun, repository: str, workflow: str, commit: str) -> bool:
@@ -334,6 +340,33 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}")
 
 
+# The commits that two runs published, and how many commits the newer one has that the other doesn't.
+@dataclass(frozen=True)
+class PublishedCommits:
+    live: str = ""
+    testing: str = ""
+    ahead: int | None = None
+
+
+def published_commits(source: Publisher, live_run: int | None, testing_run: int | None) -> PublishedCommits:
+    owner, name = source.repository.split("/")
+    with explain_failed_reads(), reader(source.repository, events=True) if has_reader() else public_reader() as client:
+
+        def commit_of(run: int | None) -> str:
+            try:
+                return client.rest.actions.get_workflow_run(owner, name, run).parsed_data.head_sha if run else ""
+            except RequestFailed as error:
+                if error.response.status_code != HTTPStatus.NOT_FOUND:
+                    raise
+                return ""
+
+        live, testing = commit_of(live_run), commit_of(testing_run)
+        if not live or not testing:
+            return PublishedCommits(live, testing)
+        compared = client.rest.repos.compare_commits(owner, name, f"{live}...{testing}", per_page=1).parsed_data
+        return PublishedCommits(live, testing, compared.ahead_by)
+
+
 TRAIN_BRANCHES: Final = "launchplane/train/"
 
 
@@ -349,6 +382,7 @@ class Update:
     build: str
     newer: bool = True
     changes: tuple[MergedChange, ...] = ()
+    commit: str | None = None
 
 
 def newest_update(source: Publisher, live_run: int | None) -> Update | None:
@@ -363,13 +397,11 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
             for run in runs:
                 try:
                     build = (
-                        verify_run(client, source, run.id)
-                        if signed_in
-                        else production_build(client, source, run.head_sha, run).image
-                    )
+                        verify_run(client, source, run.id) if signed_in else production_build(client, source, run.head_sha, run)
+                    ).image
                 except NotABuild:
                     continue
-                update = Update(run.id, build)
+                update = Update(run.id, build, commit=run.head_sha)
                 if live_run is None:
                     return update
                 try:
@@ -470,6 +502,7 @@ class Publication:
     run: int
     attempt: int
     build: str
+    commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -544,7 +577,7 @@ class EventSource:
                 manifest = verified_manifest(self.client, self.source, run.id, expected=expected)
             except NotABuild:
                 continue
-            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
+            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}", manifest.source_commit)
         return None
 
 
@@ -682,6 +715,18 @@ def review_host(repository: str, known_id: int | None = None) -> Generator[Merge
         if known_id is None:
             known_id = repository_id(client, repository)
         yield MergeHost(client, RepositoryIdentity(repository=repository, repository_id=known_id))
+
+
+class Standing(StrEnum):
+    OPEN = "open"
+    CLOSED = "closed"
+    MERGED = "merged"
+    MISSING = "missing"
+
+
+def change_standing(source: Publisher, number: int) -> Standing:
+    with review_host(source.repository) as host:
+        return host.standing(number)
 
 
 def refusal_of(error: GitHubException) -> RequestFailed | None:
@@ -923,6 +968,15 @@ class MergeHost:
         if (value["number"], value["base"]["repo"]["id"]) != (number, self.identity.repository_id):
             raise GitHostError("The git host returned a different change.")
         return value
+
+    def standing(self, number: int) -> Standing:
+        try:
+            value = self._pull_request(number)
+        except GitHubException as error:
+            if refusal_status(error) != HTTPStatus.NOT_FOUND:
+                raise
+            return Standing.MISSING
+        return Standing.MERGED if value["merged"] else Standing(value["state"])
 
     def review_body(self, number: int, head: str) -> str:
         value = self._pull_request(number)
