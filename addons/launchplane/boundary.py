@@ -541,7 +541,15 @@ class IrHttp(models.AbstractModel):
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
         if incoming.path.startswith("/json/2/") and is_seat(request.env):
             return seat_rpc_error(exception, incoming.path)
-        ours = incoming.path.lstrip("/").partition("/")[0] in {"decisions", "lanes", "launchplane", "people", "requests", "running"}
+        ours = incoming.path.lstrip("/").partition("/")[0] in {
+            "decisions",
+            "lanes",
+            "launchplane",
+            "people",
+            "requests",
+            "running",
+            "seat-files",
+        }
         key = bearer_key(incoming.headers.get("Authorization", "")) if ours or incoming.path.startswith("/json/2/") else ""
         if key and isinstance(exception, Unauthorized):
             return refused_key(cast(api.Environment, request.env), key)

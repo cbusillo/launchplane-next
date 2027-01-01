@@ -22,11 +22,14 @@ from .decisions import Decision, Question, Turn, is_director_session, refuse_sec
 from .people import production_id, seat_scope
 from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
+from .seat_files import LARGEST, ONLY_PICTURES, is_a_picture
 from .session_markdown import formatted
 
 _logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
+# A session gets only words. The seat fetches the picture itself, with its own key.
+PICTURE = "[A picture in Launchplane's chat. Fetch it with your key: GET /seat-files/chat-{}]"
 
 
 NOTHING = Markup("")
@@ -514,18 +517,29 @@ class SessionChat(models.Model):
         if not is_director_session(env):
             # noinspection PyProtectedMember
             raise AccessError(env._("Only the Director, signed in, can write to a session."))  # pyright: ignore[reportUnknownMemberType]
-        if kwargs.get("attachment_ids") or kwargs.get("attachments"):
-            # noinspection PyProtectedMember
-            raise UserError(env._("A file can't reach the session. Send it as words."))  # pyright: ignore[reportUnknownMemberType]
+        pictures = self._pictures_in(kwargs)
         text = words_typed_in(kwargs.get("body"))
-        if not text.strip() or len(text) > LONGEST_REPLY:
+        if not (text.strip() or pictures) or len(text) > LONGEST_REPLY:
             # noinspection PyProtectedMember
             raise UserError(env._("Write between 1 and %s characters.", LONGEST_REPLY))  # pyright: ignore[reportUnknownMemberType]
         refuse_secrets(env, text, str(kwargs.get("body")))
-        message = self._hand_to_session(line, text, kwargs | {"body": WRITTEN % kwargs["body"]})
+        told = "\n\n".join([*([text] if text.strip() else []), *(PICTURE.format(picture) for picture in pictures)])
+        message = self._hand_to_session(line, told, kwargs | {"body": WRITTEN % (kwargs.get("body") or "")})
         # noinspection PyProtectedMember
         line._settle_what_was_written(text, message)  # pyright: ignore[reportPrivateUsage]
         return message
+
+    def _pictures_in(self, post: dict[str, object]) -> list[int]:
+        env = self.sudo(False).env
+        sent = cast(list[int], post.get("attachment_ids") or [])
+        found: Any = env["ir.attachment"].sudo().browse(sent).exists()
+        are_his = all(
+            each.create_uid.id == env.uid and each.file_size <= LARGEST and is_a_picture(bytes(each.raw)) for each in found
+        )
+        if post.get("attachments") or len(found) != len(sent) or not are_his:
+            # noinspection PyProtectedMember
+            raise UserError(env._(ONLY_PICTURES))  # pyright: ignore[reportUnknownMemberType]
+        return found.ids
 
     def _hand_to_session(self, line: SessionLine, text: str, post: dict[str, object]) -> models.BaseModel:
         parent: Any = super()
