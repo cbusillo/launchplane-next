@@ -321,8 +321,9 @@ class ClientQuestion(models.Model):
         if reply.status < HTTPStatus.BAD_REQUEST:
             answered = body.get("review")
             return 2 * (answered if isinstance(answered, int) else release.ids[0]) + 1
-        if body.get("incident_reported") is True:
-            message = RELEASE_STOPPED if release.decision == "accept" else REJECTION_OUTAGE_MESSAGE
+        stopped = body.get("release_stopped") is True
+        if stopped or body.get("incident_reported") is True:
+            message = RELEASE_STOPPED if stopped else REJECTION_OUTAGE_MESSAGE
             raise RedirectWarning(message, leave_for(product_report_link(self["product_id"])), "Contact us")
         raise UserError(client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status))
 

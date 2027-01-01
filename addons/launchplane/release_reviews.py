@@ -362,7 +362,7 @@ def invitation_evidence(
         return lanes.invitation_backup(production.product, build, at, defer=True, testing=testing, production=production)
     proof = lanes.tested_proof(testing, registration, build, at, production=production)
     if proof is None:
-        raise ReviewNotReady("This version needs a new check on fresh data. Request the release again.", "Release requester")
+        raise NeedsFreshCheck("This version needs a new check on fresh data. Request the release again.", "Release requester")
     return proof
 
 
@@ -370,6 +370,11 @@ class ReviewNotReady(Refused):
     def __init__(self, reason: str, actor: str) -> None:
         super().__init__(reason)
         self.actor = actor
+
+
+# The version may be good, but no check on fresh data proves it now.
+class NeedsFreshCheck(ReviewNotReady):
+    pass
 
 
 def prepare_review(env: api.Environment, product: Product, build: str, changes: str) -> int:
@@ -1256,8 +1261,9 @@ def unavailable_decision(env: api.Environment, number: int, decision: str, error
     body: dict[str, JsonValue] = {"error": "Could not confirm the release. Retry this review."}
     if decision == "reject" and isinstance(error, (ContainerHostError, DockerException, OSError)):
         try:
-            stopped = stop_accepted_release(env, number)
-            alerted = record_rejection_incident(env, number) or stopped
+            if stop_accepted_release(env, number):
+                body["release_stopped"] = True
+            alerted = record_rejection_incident(env, number)
         except AccessError, NotFound:
             alerted = False
         except DatabaseError, RecordError:
@@ -1330,48 +1336,57 @@ def take_back_acceptance(store: RequestStore, review: ReleaseReview, actor: int)
     copy_review(review, {"reopened_review_id": review.id})
 
 
-# The Client's no ends first, so what follows is a new answer to a new question, with every check made again.
+# Their no stands until the new yes is saved, or until the version is really being checked again.
 def accept_after_all(env: api.Environment, review: ReleaseReview, release_at: datetime | None, replaces: int | None) -> Reply:
-    reopened = next(iter(review["reopened_review_id"].ids), None) or withdraw_rejection(env, review.ids[0])
+    number, actor = review.ids[0], env.uid
+    if answered := review["reopened_review_id"]:
+        # The same press sent twice is one answer. It never decides a question that was asked or answered since.
+        if answered["decided_by_id"].id == actor and is_decided(answered, actor, "accept", "", release_at):
+            return reply_for(answered)
+        raise Refused(REVIEW_REPLACED)
+    if not can_accept_after_all(review, actor):
+        raise Refused(CANNOT_GO_LIVE)
     try:
-        return decide(env, reopened, "accept", "", release_at, replaces)
-    except ReviewNotReady as error:
-        if error.actor == "Release requester" and ask_again(env, reopened):
-            raise ReviewNotReady(ASKED_AGAIN, "Launchplane") from error
-        raise
+        reading = observe(env, review["product_id"], str(review.build), invited_at=fresh_invitation(review))
+        return save_decision(reading.store, actor, number, "accept", "", reading, release_at, replaces)
+    except NeedsFreshCheck as error:
+        if not check_again(env, number):
+            raise Refused(CANNOT_GO_LIVE) from error
+        raise ReviewNotReady(ASKED_AGAIN, "Launchplane") from error
 
 
-def withdraw_rejection(env: api.Environment, number: int) -> int:
+def fresh_invitation(review: ReleaseReview) -> datetime:
+    return datetime.now(UTC).replace(microsecond=0) if review_expired(review) else invitation_time(review)
+
+
+def reopen_rejected(store: RequestStore, review: ReleaseReview, actor: int) -> ReleaseReview:
+    if not can_accept_after_all(review, actor):
+        raise Refused(CANNOT_GO_LIVE)
+    cancel_earlier_acceptance(store, review, actor)
+    undecided = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
+    reopened = copy_review(review, {**undecided, "invited_at": fresh_invitation(review).replace(tzinfo=None)})
+    review["reopened_review_id"] = reopened.id
+    return reopened
+
+
+# The release request behind the question asks again, as it did the first time.
+def check_again(env: api.Environment, number: int) -> bool:
     store = RequestStore(env.registry, Gate(process_secrets))
     actor = env.uid
     with store.transaction() as transaction:
-        client = transaction(user=actor, su=False)
-        review = review_for(client, number)
+        review = review_for(transaction(user=actor, su=False), number)
         review_lock(review["product_id"])
-        review = review_for(client, number)
-        if not can_accept_after_all(review, actor):
-            raise Refused(CANNOT_GO_LIVE)
-        cancel_earlier_acceptance(store, review, actor)
-        invited = datetime.now(UTC).replace(tzinfo=None) if review_expired(review) else review["invited_at"]
-        undecided = {"decision": False, "reason": False, "decided_by_id": False, "decided_at": False}
-        reopened = copy_review(review, {**undecided, "invited_at": invited})
-        review["reopened_review_id"] = reopened.id
-        return reopened.ids[0]
-
-
-# The release request behind the question opens it again, as it did the first time.
-def ask_again(env: api.Environment, number: int) -> bool:
-    store = RequestStore(env.registry, Gate(process_secrets))
-    with store.transaction() as transaction:
-        review = records(transaction, ReleaseReview).browse(number)
+        review = review_for(transaction(user=actor, su=False), number)
         asked = [("product_id", "=", review["product_id"].id), ("lane", "=", "testing"), ("stands", "=", Stands.DONE)]
-        domain = fields.Domain([*asked, ("build", "=", review.build), ("saved_release_changes", "!=", False)])
-        intent = records(transaction, MoveRequest).search(domain, order="id desc", limit=1)
-        lock_requests(intent)
-        intent.write(
-            {"answer": (intent["answer"] or {}) | {"release_review": {}}, "retry_at": datetime.now(UTC).replace(tzinfo=None)}
+        intent = records(transaction, MoveRequest).search(
+            fields.Domain([*asked, ("saved_release_changes", "!=", False)]), order="ended_at desc,id desc", limit=1
         )
-        return bool(intent)
+        lock_requests(intent)
+        if not intent or intent.build != review.build or opening_refusal(intent, review["product_id"]):
+            return False
+        reopen_rejected(store, review, actor)
+        intent.retry_at = datetime.now(UTC).replace(tzinfo=None)
+        return True
 
 
 def save_decision(
@@ -1390,6 +1405,8 @@ def save_decision(
         initial = review_for(env(user=actor, su=False), number)
         review_lock(initial["product_id"])
         review = review_for(env(user=actor, su=False), number)
+        if (review.decision, decision) == ("reject", "accept"):
+            review = reopen_rejected(store, review, actor)
         taking_back = takes_back_acceptance(review, actor, decision)
         if taking_back:
             lock_requests(decision_request(review))
@@ -1446,12 +1463,10 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     backup: Backup = review["backup_id"]
     same_testing = is_same_testing(review, reading)
     if isinstance(proof, InvitationBackup) and proof.snapshot is not None:
-        if (
-            not same_testing
-            or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
-            or not reading.store.matches_check(backup, proof)
-        ):
-            raise ReviewNotReady("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
+        same_check = backup == reading.store.backup_record(backup, proof.registration, proof.snapshot)
+        if not same_testing or not same_check or not reading.store.matches_check(backup, proof):
+            changed = ReviewNotReady if not same_testing else NeedsFreshCheck
+            raise changed("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
     elif backup:
         raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
     elif not same_testing:

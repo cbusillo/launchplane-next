@@ -239,22 +239,29 @@ def agreed_replacement(pending: MoveRequest, number: int | None) -> MoveRequest:
     return planned
 
 
+# The same version with the same settings is still what the Client was asked about.
 def was_review_testing_replaced(review: ReleaseReview) -> bool:
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
         return False
-    moved = fields.Domain(
+    later = records(review.env, MoveRequest).search(
         [
             ("product_id", "=", review["product_id"].id),
             ("lane", "=", "testing"),
-            ("work", "=", Work.MOVE),
+            ("id", "!=", review["testing_id"].id),
+            ("work", "in", [Work.MOVE, Work.REFRESH]),
             ("stands", "=", Stands.DONE),
             ("release_verdict", "=", Verdict.COMMITTED),
             ("ended_at", ">", invited),
-        ]
+        ],
+        order="ended_at desc, id desc",
+        limit=1,
     )
-    newest = records(review.env, MoveRequest).search(moved, order="ended_at desc, id desc", limit=1)
-    return bool(newest) and newest.build != review.build
+    if not later:
+        return False
+    serving = testing_description(RequestStore.description(review["product_id"]), later)
+    same_settings = isinstance(serving, Product) and serving.matches_revision(review.testing_settings or None, "testing")
+    return later.build != review.build or not same_settings
 
 
 def protects_release(row: MoveRequest) -> bool:
