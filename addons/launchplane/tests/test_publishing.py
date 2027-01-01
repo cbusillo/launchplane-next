@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
-from unittest.mock import create_autospec, patch
+from unittest.mock import Mock, create_autospec, patch
 
 from odoo import fields
 from odoo.exceptions import ValidationError
@@ -21,10 +21,11 @@ from launchplane.test_settings import TestingPolicy
 from launchplane.workflow import Publisher
 
 from .. import requests as request_model
-from .. import store
+from .. import self_move, store
+from ..backup_work import ProductionStorage
 from ..reports import Product as ProductRecord
 from ..requests import LaneRegistration, applied_to_lane, records
-from .test_release_reviews import ODOO_DESCRIPTION
+from .test_release_reviews import COMMIT, ODOO_DESCRIPTION
 
 
 class TestPublishing(TransactionCase):
@@ -53,7 +54,7 @@ class TestPublishing(TransactionCase):
 
     def test_applied_testing_settings_follow_commit_order(self) -> None:
         refresh = self.store.admit(Asked(product="site", lane="testing", work=Work.REFRESH), self.env.uid, "older-refresh")
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             deploy = self.store.admit(self.asked, self.env.uid, "newer-deploy")
         model = records(self.env, store.MoveRequest)
         old, new = model.browse(refresh.id), model.browse(deploy.id)
@@ -161,7 +162,7 @@ class TestPublishing(TransactionCase):
         return self.store.product_for_move(str(request.generation)).testing_settings
 
     def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             first = self.store.admit(self.asked, self.env.user["id"], "first")
             another = self.store.admit(self.asked, self.env.user["id"], "another")
             self.assertEqual(first.id, another.id)
@@ -186,7 +187,7 @@ class TestPublishing(TransactionCase):
 
     def test_release_intent_is_part_of_the_testing_request_and_its_idempotency_key(self) -> None:
         intent = self.asked.model_copy(update={"release_changes": "New layout", "release_asked_by_id": self.env.uid})
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             ordinary = self.store.admit(self.asked, self.env.uid, "ordinary")
             self._testing_moves().record_end(Stands.DONE)
             requested = self.store.admit(intent, self.env.uid, "release")
@@ -206,9 +207,9 @@ class TestPublishing(TransactionCase):
         with patch.object(git_host, "published_build", side_effect=GitHostError("Publisher unavailable")), self.raises(GitHostError):
             self.store.admit(self.asked, self.env.user["id"], "unread")
 
-        def replace_publisher(*_args: object) -> str:
+        def replace_publisher(*_args: object) -> git_host.VerifiedBuild:
             self.site.write({"description": {"publisher": self.source | {"workflow": ".github/workflows/replacement.yml"}}})
-            return self.image
+            return git_host.VerifiedBuild(self.image, COMMIT)
 
         with patch.object(git_host, "published_build", replace_publisher), self.raises(Refused):
             self.store.admit(self.asked, self.env.user["id"], "changed")
@@ -216,7 +217,7 @@ class TestPublishing(TransactionCase):
 
     def test_a_product_default_only_sizes_new_lanes_and_a_request_keeps_its_chosen_size(self) -> None:
         size = {"cpu_millis": 500, "memory_mib": 256}
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             old = self.store.admit(self.asked, self.env.user["id"], "old")
             self.site.write({"description": {"publisher": self.source, "sizing": size}})
             preview = self.store.admit(self.asked.model_copy(update={"lane": "preview-7"}), self.env.user["id"], "preview")
@@ -225,8 +226,19 @@ class TestPublishing(TransactionCase):
         picked = self.store.product_for_move(preview.generation).sizing
         self.assertEqual(picked.model_dump() if picked else None, size)
 
+    def test_whatever_starts_a_build_later_finds_the_commit_it_was_verified_with(self) -> None:
+        other, literal = "ghcr.io/owner/site@sha256:" + "b" * 64, "bed@sha256:" + "a" * 64
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
+            self.store.admit(self.asked, self.env.user["id"], "testing")
+        self.event_move("preview-7", run=8, build=other, commit="d" * 40)
+        bed, production = Mock(), Mock()
+        self_move.BedLanes(bed, Mock(), self.store)
+        attached = Mock(connect=Mock(return_value=production))
+        with ProductionStorage(attached).open(bed) as host:
+            self.assertEqual([host.commit_of(build) for build in (self.image, other, literal)], [COMMIT, "d" * 40, None])
+
     def test_a_verified_run_cannot_enqueue_against_a_replacement_registration(self) -> None:
-        def replace_registration(*_args: object) -> str:
+        def replace_registration(*_args: object) -> git_host.VerifiedBuild:
             self.site.unlink()
             admin = self.env.ref("base.user_admin")
             self.products.create(
@@ -237,7 +249,7 @@ class TestPublishing(TransactionCase):
                     "description": {"publisher": self.source},
                 }
             )
-            return self.image
+            return git_host.VerifiedBuild(self.image, COMMIT)
 
         with patch.object(git_host, "published_build", replace_registration), self.raises(Refused):
             self.store.admit(self.asked, self.env.user["id"], "replaced-during-verification")
@@ -270,11 +282,12 @@ class TestPublishing(TransactionCase):
         work: Work = Work.MOVE,
         observed: LaneReading | None = None,
         build: str | None = None,
+        commit: str | None = None,
     ) -> store.Request:
         from launchplane.git_host import Publication
 
         source = Publisher(**self.source)
-        publication = Publication(run or 7, 1, build or self.image) if work is Work.MOVE else None
+        publication = Publication(run or 7, 1, build or self.image, commit) if work is Work.MOVE else None
         asked = Asked(product="site", lane=lane, work=work, run=publication.run if publication else None)
         reading = observed or (self._serving("older") if lane == "testing" else LaneReading("site", lane, LaneRoute(None, None)))
         return self.store.keep(
@@ -285,6 +298,7 @@ class TestPublishing(TransactionCase):
             source,
             self.site.ids[0],
             event=store.EventAdmission(publication, lambda: reading),
+            commit=commit,
         )
 
     @staticmethod
@@ -358,7 +372,7 @@ class TestPublishing(TransactionCase):
         with self.raises(Refused):
             self.event_move("testing")
         store.set_testing_hold(self.env, self.site, False)
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             agent = self.store.admit(self.asked, self.env.uid, "agent", agent=True)
         with self.raises(Refused):
             self.event_move("testing")
@@ -781,7 +795,7 @@ class TestPublishing(TransactionCase):
         early = self.asked.model_copy(update={"release_changes": "Larger text"})
         self._follow(build)
         moving = self._testing_moves().ensure_one()
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             with self.raises(Refused):
                 self.store.admit(early, self.env.uid, "early")
             self.assertEqual(moving.stands, "waiting")
@@ -798,7 +812,7 @@ class TestPublishing(TransactionCase):
         if run is None:
             self.fail("The fixture request names no run.")
         self._follow(git_host.Update(run, self.image))
-        with patch.object(git_host, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(self.image, COMMIT)):
             asked = self.store.admit(self.asked, self.env.uid, "same-build")
         newer = git_host.Update(run + 1, self.image[:-64] + "b" * 64)
         with self.raises(Refused):
@@ -862,7 +876,7 @@ class TestPublishing(TransactionCase):
         older = self._checks().ensure_one()
         older.stands = "working"
         newest = self.image[:-64] + "d" * 64
-        with patch.object(git_host, "published_build", return_value=newest):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(newest, COMMIT)):
             moving = self.store.admit(self.asked, self.env.uid, "newest")
         self.assertTrue(older.cancel_asked_at, "A newer version waits for a check nobody needs.")
         older.write({"stands": "waiting", "cancel_asked_at": False})
@@ -987,7 +1001,7 @@ class TestPublishing(TransactionCase):
         self._switch("testing", version)
         check = self._checks().ensure_one()
         check.stands = "working"
-        with patch.object(git_host, "published_build", return_value=version):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(version, COMMIT)):
             self.store.admit(self.asked.model_copy(update={"release_changes": "Larger text"}), self.env.uid, "release")
         self.assertEqual(check.stands, "working")
         with self.raises(Refused):
@@ -1003,7 +1017,7 @@ class TestPublishing(TransactionCase):
         check = self._checks().ensure_one()
         with (
             patch.object(store, "has_standing_acceptance", return_value=True),
-            patch.object(git_host, "published_build", return_value=version),
+            patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(version, COMMIT)),
         ):
             asked = self.store.admit(self.asked.model_copy(update={"release_changes": "Larger text"}), self.env.uid, "release")
         self.assertEqual(asked.lane, "production")

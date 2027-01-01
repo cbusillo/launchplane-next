@@ -242,6 +242,8 @@ class MoveRequest(models.Model):
     release_pause_seconds = fields.Integer(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
+    # What the run was verified to have built its image from.
+    build_commit = fields.Char(readonly=True, copy=False)
     preview_idle_before = fields.Datetime(readonly=True, copy=False)
     agent_move = fields.Boolean(readonly=True, copy=False)
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]

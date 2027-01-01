@@ -1555,6 +1555,12 @@ class RequestStore:
             raise key_reused(kept)
         return kept
 
+    # Whichever request starts the build, it was verified once, when it was first asked for.
+    def commit_of(self, build: str) -> str | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("build", "=", build), ("build_commit", "!=", False)], order="id desc", limit=1)
+            return row.build_commit or None
+
     def product_for_move(self, generation: str) -> Product:
         with self.transaction() as env:
             request = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
@@ -1801,7 +1807,7 @@ class RequestStore:
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
-        build = asked.build
+        build, commit = asked.build, None
         verified_product_id = release_scope[0] if release_scope else None
         release_client = release_scope[1] if release_scope else None
         if asked.run is not None:
@@ -1818,20 +1824,23 @@ class RequestStore:
             try:
                 preview = PREVIEW.fullmatch(asked.lane) if agent and release_scope is None else None
                 if preview is None:
-                    build = git_host.published_build(publisher, number)
+                    verified = git_host.published_build(publisher, number)
                 else:
-                    build = git_host.published_build(publisher, number, preview=int(preview.group(1)))
+                    verified = git_host.published_build(publisher, number, preview=int(preview.group(1)))
             except GitHostError:
                 with self.transaction() as env:
                     product = self.registration(env, asked.product, verified_product_id, release_client)
                     if previous := self.replay(env, digest, asked, product, by):
                         return previous
                 raise
+            build, commit = verified.image, verified.commit
             self.gate.refuse(build)
             if shown_build and build != shown_build:
                 raise Refused("This version was published again. Reload the page.")
 
-        return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
+        return self.keep(
+            asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent, commit=commit
+        )
 
     def invitation_check(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
@@ -1884,6 +1893,7 @@ class RequestStore:
         release_client: int | None = None,
         agent: bool = False,
         event: EventAdmission | None = None,
+        commit: str | None = None,
     ) -> Request:
         observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
@@ -1917,7 +1927,7 @@ class RequestStore:
                     raise Refused("The lane changed while checking the source event. Waiting to read it again.")
                 check_event(env, product, asked, publication, lane, active)
             if asked.release_changes and has_standing_acceptance(product):
-                return self.answer(self.ask_for_release(product, asked, by, build, active), digest)
+                return self.answer(self.ask_for_release(product, asked, by, build, active), digest, commit)
             verified = asked.model_copy(update={"build": build})
             testing_settings_move = self.selects_testing_settings(asked, description, event=event is not None)
             picked = self.testing_move_selection(product, description) if testing_settings_move else None
@@ -1958,7 +1968,7 @@ class RequestStore:
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
                 self.stop_older_check(active, asked, build)
-            return self.answer(matching, digest)
+            return self.answer(matching, digest, commit)
 
     # A newer version, perhaps a fix, need not wait for a check of the one it replaces.
     @staticmethod
@@ -1971,7 +1981,9 @@ class RequestStore:
         )
 
     @staticmethod
-    def answer(row: MoveRequest, digest: str | None) -> Request:
+    def answer(row: MoveRequest, digest: str | None, commit: str | None) -> Request:
+        if commit is not None:
+            row.build_commit = commit
         if digest is not None:
             records(row.env, RequestKey).create({"digest": digest, "request_id": row.id})
         return as_request(row)

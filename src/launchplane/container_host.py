@@ -114,6 +114,7 @@ from launchplane.instance import (
     LAUNCHPLANE_ORIGIN_VARIABLE,
     ODOO_PRIVATE_FILES,
     PREVIEW,
+    RELEASE_COMMIT_VARIABLE,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -341,9 +342,10 @@ def part_options(target: LaneBuild, container: str, part: Part, networks: list[s
 
 
 # Only Testing and previews learn where Launchplane is, so no release bar or House Assistant can call it from the live site.
-def site_environment(lane: str) -> dict[str, str]:
+def site_environment(lane: str, commit: str | None) -> dict[str, str]:
     origin = os.environ.get("LAUNCHPLANE_NOTICE_ORIGIN") if is_routine_lane(lane) else None
-    return {SITE_LANE_VARIABLE: site_lane(lane)} | ({LAUNCHPLANE_ORIGIN_VARIABLE: origin} if origin else {})
+    known = {LAUNCHPLANE_ORIGIN_VARIABLE: origin, RELEASE_COMMIT_VARIABLE: commit}
+    return {SITE_LANE_VARIABLE: site_lane(lane)} | {name: value for name, value in known.items() if value}
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
@@ -456,6 +458,8 @@ class ContainerHost:
         self.restricted = restricted
         self.control_roles: ControlRoles | None = None
         self.earlier_control_roles: ControlRoles | None = None
+        # The commit a build was verified with. Nobody verifies the test bed's own builds.
+        self.commit_of: Callable[[str], str | None] = lambda _build: None
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
@@ -955,11 +959,12 @@ class ContainerHost:
         if LANE_NETWORK in options.networks:
             self.ensure_network(LANE_NETWORK, quiet=True)
         ready = options if use is None else on_data_set(options, use, login_on(use))
+        commit = self.commit_of(ready.image)
         # The build was fetched before the site closed, and a site must not stay closed because its image has gone since.
         self.images.ensure(ready.image, published=target is not None and target.published)
         with self.with_odoo_private_mount(ready, target) as mounted, sent(by, "make", ready.container):
-            environment = mounted.environment | site_environment(mounted.labels[LANE_LABEL])
-            made = self.create(replace(mounted, environment=environment))
+            said = site_environment(mounted.labels[LANE_LABEL], commit)
+            made = self.create(replace(mounted, environment=mounted.environment | said))
         if prepare is not None:
             prepare(made)
         with sent(by, "start", ready.container):

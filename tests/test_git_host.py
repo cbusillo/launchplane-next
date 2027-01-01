@@ -32,6 +32,7 @@ from launchplane.git_host import (
     GitHostError,
     NotABuild,
     ProductionBuild,
+    VerifiedBuild,
     main_build,
     newest_update,
     publish_preview_comment,
@@ -98,13 +99,14 @@ def test_bed_run_verification_uses_the_recorded_publisher_on_both_reader_paths(
         monkeypatch.setenv("LAUNCHPLANE_GIT_HOST", "http://127.0.0.1:1")
         monkeypatch.setattr(git_host, "reader", odoo_probe.use_recorded_publisher(git_host.reader))
         monkeypatch.setattr(git_host, "public_reader", odoo_probe.use_recorded_publisher(git_host.public_reader))
-        assert published_build(Publisher(REPOSITORY, WORKFLOW, image), run) == build
+        assert published_build(Publisher(REPOSITORY, WORKFLOW, image), run).image == build
 
 
 def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
     builds = builds_from(answers())
-    assert verify_run(builds, PUBLISHER, RUN) == build_of(RUN)
-    assert verify_run(builds, PUBLISHER, LATER_RUN) == build_of(LATER_RUN) != build_of(RUN)
+    assert verify_run(builds, PUBLISHER, RUN).image == build_of(RUN)
+    assert verify_run(builds, PUBLISHER, LATER_RUN).image == build_of(LATER_RUN) != build_of(RUN)
+    assert verify_run(builds, PUBLISHER, RUN).commit == TIP
 
 
 @pytest.mark.parametrize(
@@ -136,7 +138,7 @@ def test_a_preview_requires_the_run_to_prove_its_pull_request(
     ]
     with builds_from(runs) as client:
         if allowed:
-            assert verify_run(client, PUBLISHER, RUN, preview=7) == build_of(RUN)
+            assert verify_run(client, PUBLISHER, RUN, preview=7).image == build_of(RUN)
         else:
             with pytest.raises(NotABuild, match="does not verify the head"):
                 verify_run(client, PUBLISHER, RUN, preview=7)
@@ -213,7 +215,7 @@ def no_app(public_actions: PublicActions, tmp_path: Path, monkeypatch: pytest.Mo
 
 @pytest.mark.usefixtures("no_app")
 def test_a_public_run_without_an_app_uses_its_own_successful_attempt() -> None:
-    assert published_build(PUBLISHER, RUN) == build_of(RUN)
+    assert published_build(PUBLISHER, RUN).image == build_of(RUN)
 
 
 @pytest.mark.parametrize("setup", ["partial", "missing mount", "preview"])
@@ -428,7 +430,7 @@ def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, 
     client = reader(REPOSITORY)
     client.config = replace(client.config, transport=httpx2.MockTransport(respond))
     with client:
-        assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
+        assert verify_run(client, PUBLISHER, RUN).image == build_of(RUN)
     assert len(installations) == 1
 
 
@@ -570,12 +572,17 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     if signed_in:
         (tmp_path / "installation-id").write_text("42")
     monkeypatch.setattr(git_host, "reader" if signed_in else "public_reader", MagicMock(return_value=nullcontext(client)))
-    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, build_of(RUN)] * 3))
+    monkeypatch.setattr(git_host, "verify_run", MagicMock(side_effect=[failure, VerifiedBuild(build_of(RUN), TIP)] * 3))
     image = ProductionBuild(ready.id, 1, build_of(RUN))
     monkeypatch.setattr(git_host, "production_build", MagicMock(side_effect=[failure, image] * 3))
     monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
     found = newest_update(PUBLISHER, live.id)
-    assert found is not None and (found.run, found.build, found.newer) == (ready.id, build_of(RUN), True)
+    assert found is not None and (found.run, found.build, found.newer, found.commit) == (
+        ready.id,
+        build_of(RUN),
+        True,
+        ready.head_sha,
+    )
     assert [change.title for change in found.changes] == ["Newer change", "Older change"]
     gone = RequestFailed(MagicMock(status_code=404))
     client.rest.actions.get_workflow_run.side_effect = gone

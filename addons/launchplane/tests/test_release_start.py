@@ -42,7 +42,7 @@ from ..release_state import minutes_and_seconds
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..store import EVENT_ACTOR, RequestStore, build_due_for_check
-from .test_release_reviews import BASELINE, BUILD, ODOO_DESCRIPTION, transaction
+from .test_release_reviews import BASELINE, BUILD, COMMIT, ODOO_DESCRIPTION, transaction
 
 BOT_DESCRIPTION = {
     "publisher": {"repository": "owner/bot", "workflow": ".github/workflows/build.yml", "image": "fixture"},
@@ -144,7 +144,7 @@ class TestReleaseStart(HttpCase):
             patch.object(release_start, "newest_update", return_value=update) as newest,
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
-            patch.object(git_host, "published_build", return_value=BUILD),
+            patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(BUILD, COMMIT)),
         ):
             yield newest
 
@@ -278,7 +278,9 @@ class TestReleaseStart(HttpCase):
     def test_a_version_published_again_after_the_window_opened_is_not_released(self) -> None:
         with self._live(self.bot):
             dialog = self._open(self.bot)
-            with patch.object(git_host, "published_build", return_value="fixture@sha256:" + "d" * 64):
+            with patch.object(
+                git_host, "published_build", return_value=git_host.VerifiedBuild("fixture@sha256:" + "d" * 64, COMMIT)
+            ):
                 self.assertIn("error", self._press(dialog))
         self.assertFalse(self._releases(self.bot))
 
@@ -986,7 +988,7 @@ class TestReleaseStart(HttpCase):
             newest.return_value = replace(UPDATE, run=RUN + 1, build=build)
             with (
                 patch.object(release_start, "passed_on_testing", return_value=True),
-                patch.object(git_host, "published_build", return_value=build),
+                patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(build, COMMIT)),
             ):
                 dialog = self._open(self.bot)
                 self.assertFalse(dialog["blocked"])

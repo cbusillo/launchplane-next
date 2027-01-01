@@ -12,6 +12,7 @@ from launchplane.instance import (
     BOT_STATE,
     DEFAULT_HTTP_PORT,
     PREVIEW,
+    RELEASE_COMMIT_VARIABLE,
     SITE_LANE_VARIABLE,
     OdooJobs,
     Run,
@@ -222,9 +223,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.production_destinations.keys() - self.private_names:
             reason = "Every production destination must name a declared private field."
             raise ValueError(reason)
-        if SITE_LANE_VARIABLE in self.production_settings.keys() | self.background_settings.keys():
-            reason = f"Launchplane sets {SITE_LANE_VARIABLE} itself. Leave it out of production_settings."
-            raise ValueError(reason)
+        for variable in (SITE_LANE_VARIABLE, RELEASE_COMMIT_VARIABLE):
+            if variable in self.production_settings.keys() | self.background_settings.keys():
+                reason = f"Launchplane sets {variable} itself. Leave it out of production_settings."
+                raise ValueError(reason)
         if self.odoo_bundle and self.single_instance:
             reason = "A bot keeps its private files in bot_settings."
             raise ValueError(reason)
