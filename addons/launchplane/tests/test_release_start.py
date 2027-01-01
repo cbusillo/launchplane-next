@@ -412,7 +412,8 @@ class TestReleaseStart(HttpCase):
             self.assertEqual(listed["site_note"], WHAT_CHANGED)
             self.assertNotIn(WRITTEN_FOR_A_RELEASE, rekeyed["site_note"])
             tested = self._request(self.bot, "testing", ended_at=noon)
-            self.assertRegex(home.serving_name(tested), r"^Dec \d+, \d+:\d\d [AP]M$", "Two on one day read differently.")
+            # A date from an earlier year names its year.
+            self.assertRegex(home.serving_name(tested), r"^Dec \d+(, \d{4})?, \d+:\d\d [AP]M$", "Two on one day read differently.")
             refreshed = self._request(self.bot, "testing", work=Work.REFRESH, build=False)
             self.assertTrue(refreshed["site_title"])
 

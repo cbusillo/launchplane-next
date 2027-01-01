@@ -18,10 +18,13 @@ from launchplane.secret_scan import SecretScanUnavailable
 
 from .. import session_line, session_socket
 from ..decisions import Decision, Question, Turn
+from ..headline import headline_of
 from ..reports import Product
 from ..requests import records
 from ..seat_answers import answers_in
+from ..seats_tab import SeatsTab
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
+from ..session_markdown import formatted
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
 from .test_release_reviews import ODOO_DESCRIPTION
@@ -147,6 +150,7 @@ class TestSessionLine(SessionLineCase):
     def test_what_stands_above_a_typed_line_is_read_and_the_answer_below_it_is_not(self) -> None:
         member: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
         reader: Any = self.env["discuss.channel.member"].with_user(self.director).search(member)
+        self._hears("user_message", message="Hello", typed_by="human")
         self._hears("turn_complete", assistant_message="First answer.")
         self.assertEqual(reader.message_unread_counter, 1)
         self._hears("user_message", message="Thanks", typed_by="human")
@@ -183,6 +187,26 @@ class TestSessionLine(SessionLineCase):
         self.line.heard_at = session_line.now() - timedelta(minutes=3)
         self.assertTrue(self._begins("second"))
         self.assertTrue(self.line._is_held_by_another("first"))
+
+    def test_what_waited_for_one_session_is_not_handed_to_another(self) -> None:
+        self._writes("Stop the release")
+        self.assertTrue(self._begins("first", "after a restart", session_epoch="two"))
+        self.assertEqual(self.line._next_message("after a restart")["text"], "Stop the release")
+        self.line.heard_at = session_line.now() - timedelta(minutes=3)
+        self.assertTrue(self._begins("second"))
+        self.assertIsNone(self._next())
+        self.assertIn("“Stop the release” may not have reached the session it was for.", self._shown()[-1][1])
+
+    def test_what_is_written_while_nobody_is_there_goes_to_whoever_comes_next(self) -> None:
+        self._hears("session_end")
+        self._writes("Good morning")
+        self.assertTrue(self._begins("second"))
+        self.assertEqual(self._next(), "Good morning")
+        self.line.heard_at = session_line.now() - timedelta(minutes=3)
+        self._writes("Is anybody there?")
+        self.assertTrue(self._begins("third"))
+        self.assertEqual(self._next(), "Is anybody there?")
+        self.assertIn("“Good morning” may not have reached", self._shown()[-1][1])
 
     def test_a_session_an_agent_started_gets_in_only_on_a_copy_and_a_missing_label_counts_as_an_agent(self) -> None:
         self._hears("session_end")
@@ -328,6 +352,162 @@ class TestSeatAnswers(TransactionCase):
             self._reads(text, {1789: ["Yes", "No"]}, {}, {789: "unknown"})
 
 
+class TestSeatUpdates(SessionLineCase):
+    def _updates(self) -> dict[str, Any]:
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            return self.line.chat_id.with_user(self.director).seat_updates()
+
+    def _folded(self) -> list[str]:
+        return [update["headline"] for update in self._updates()["news"]]
+
+    def _reader(self) -> Any:  # noqa: ANN401
+        mine: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
+        member: Any = self.env["discuss.channel.member"].with_user(self.director).search(mine)
+        member.invalidate_recordset()
+        return member
+
+    def _turn(self, answer: str, *prompts: str | None) -> None:
+        for typed_by in prompts:
+            self._hears("user_message", message="Go on", **({"typed_by": typed_by} if typed_by else {}))
+        self._hears("turn_complete", assistant_message=answer)
+
+    def test_what_nobody_asked_for_folds_and_marks_nothing_unread_while_an_answer_to_the_director_stays(self) -> None:
+        self._turn("**An answer to you.**", "human")
+        self._turn("The first news after it.", "unknown")
+        self.assertEqual((self._folded(), self._reader().message_unread_counter), ([], 2))
+        self.assertNotIn("Go on", str([text for who, text in self._shown() if who == "seat"]))
+        self._turn("The job has ended well.", "unknown")
+        self.assertEqual((self._folded(), self._reader().message_unread_counter), (["The job has ended well."], 2))
+        self._writes("Thanks")
+        self._answers()
+        self._turn("You're welcome, always.")
+        self.assertEqual((len(self._folded()), self._reader().message_unread_counter), (1, 1))
+
+    def test_who_started_a_turn_decides_and_the_director_joining_it_makes_it_his(self) -> None:
+        for prompts, stays in (
+            (["human"], True),
+            (["unknown", "human"], True),
+            (["human", "unknown"], True),
+            ([None], True),
+            (["unknown"], False),
+            ([], False),
+        ):
+            with self.subTest(prompts=prompts):
+                self.line.owes_a_result = False
+                before = len(self._folded())
+                self._turn("**Something happened just now.**", *prompts)
+                self.assertEqual(len(self._folded()) == before, stays)
+
+    def test_a_check_without_news_is_quiet_and_does_not_take_the_place_of_the_promised_result(self) -> None:
+        self._turn("I tell you when it's done.", "human")
+        self._turn("All sites are healthy.")
+        self._turn("**The release is out.**", "unknown")
+        self._turn("**One site is down.** I look.")
+        self.assertEqual((self._folded(), self._updates()["quiet"]), (["One site is down."], 0))
+        for _check in range(60):
+            self._turn("All sites are healthy.")
+        found = self._updates()
+        self.assertEqual((self._folded(), found["unseen"], found["quiet"]), (["One site is down."], 1, 60))
+
+    def test_an_answer_to_the_director_never_folds_while_the_connection_changes(self) -> None:
+        self._writes("Is it done?")
+        sent = self.line._next_message("now")["command_id"]
+        self.assertTrue(self._begins("first", "again"))
+        self._turn("It's done since noon.")
+        self._hears("command_ack", command_id=sent)
+        self._turn("And it stays that way.")
+        self.assertEqual(self._folded(), [])
+        self.line.owes_a_result = False
+        self._hears("user_message", message="Go", typed_by="human")
+        self.assertTrue(self._begins("first", "again", session_epoch="two"))
+        self._hears("turn_complete", epoch="two", assistant_message="I went there already.")
+        self.assertEqual(self._folded(), [])
+
+    def test_another_session_owes_nothing_from_the_one_before(self) -> None:
+        self._turn("I tell you when it's done.", "human")
+        self._hears("user_message", message="Go", typed_by="human")
+        self._hears("session_end")
+        self.assertTrue(self._begins("second"))
+        self.assertEqual((self.line.turn_started_by, self.line.owes_a_result), (False, False))
+
+    def test_a_question_in_a_folded_answer_is_not_settled_by_a_plain_choice(self) -> None:
+        asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
+        questions: Any = records(self.env, Question).with_user(self.seat).create([asked, asked])
+        seen, folded = questions
+        self._turn(f"Q{seen.id}: Should I paint it?", "human")
+        self.line.owes_a_result = False
+        self._turn(f"Q{folded.id}: Should I paint it too?", "unknown")
+        self._hears("user_message", message="yes", typed_by="human")
+        self.assertEqual(questions.sudo().mapped("answer"), [False, False])
+
+    def test_a_line_launchplane_sent_for_somebody_else_never_counts_as_the_directors(self) -> None:
+        self._hears("command_ack", command_id="person-5-1")
+        self._turn("I answered the person there.")
+        self.assertEqual(self._folded(), ["I answered the person there."])
+
+    def test_updates_are_new_until_the_list_was_open_and_only_for_the_director(self) -> None:
+        self._turn("The first job has ended.", "unknown")
+        self._turn("The second job has ended.", "unknown")
+        newest = self._updates()["news"][0]["id"]
+        self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, True])
+        chat = self.line.chat_id.with_user(self.director)
+        chat.see_seat_updates(newest)
+        self.assertTrue(self._updates()["news"][0]["is_new"])
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            chat.see_seat_updates(newest)
+        self._turn("The third job has ended.", "unknown")
+        self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, False, False])
+        self.assertEqual(self.line.chat_id.with_user(self.seat).seat_updates()["news"], [])
+        colleague = person(self.env, "colleague", "base.group_system", "launchplane.group_director")
+        with TestDecisions._session(colleague.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            theirs = self.line.chat_id.with_user(colleague)
+            self.assertEqual((theirs.seat_updates()["news"], theirs.read_seat_update(newest)), ([], ""))
+
+    def test_a_seat_works_from_what_starts_a_turn_until_its_answer(self) -> None:
+        self.assertFalse(self._updates()["works"])
+        self._hears("user_message", message="Go", typed_by="unknown")
+        self.assertTrue(self._updates()["works"])
+        self.line.heard_at = session_line.now() - timedelta(minutes=3)
+        self.assertFalse(self._updates()["works"])
+        self.line.heard_at = session_line.now()
+        self._hears("turn_complete", assistant_message="It's done now.")
+        self.assertFalse(self._updates()["works"])
+
+
+class TestHeadline(TestCase):
+    def test_a_headline_is_what_opens_in_bold_or_else_the_first_sentence(self) -> None:
+        for answer, headline in {
+            "**The bot is live on your Mac.** It made a backup first.": "The bot is live on your Mac.",
+            "**Done.** The bot is live. More follows.": "Done. The bot is live.",
+            "## Three things are ready\n\nThe first one.": "Three things are ready",
+            "- **Seats page:** it's up at v1.2.3 now. Try it.": "Seats page: it's up at v1.2.3 now.",
+            "I looked at **both** files. They match.": "I looked at both files.",
+            "word " * 40: "word " * 17 + "word…",
+            "`uv sync` ran": "uv sync ran",
+        }.items():
+            with self.subTest(answer=answer):
+                self.assertEqual(headline_of(formatted(answer)), headline)
+
+
+class TestSeatsTab(SessionLineCase):
+    def test_seats_are_listed_by_themselves_and_not_among_the_chats_with_people(self) -> None:
+        friend = person(self.env, "friend", "base.group_user")
+        channels: Any = self.env["discuss.channel"].with_user(self.director)
+        seats, people = self.line.chat_id, channels._get_or_create_chat([friend["partner_id"].id])
+        menu: Any = SeatsTab()
+
+        def listed(tab: str, reader: Any = self.director) -> set[int]:  # noqa: ANN401
+            with patch.object(SeatsTab, "env", channels.with_user(reader).env, create=True):
+                found = channels.sudo().search(menu._get_menu_tab_domain(tab))
+            return {*found.ids} & {*seats.ids, *people.ids}
+
+        self.assertEqual(listed("launchplane_seats"), {*seats.ids})
+        self.assertEqual(listed("chat"), {*people.ids})
+        # A chat is pinned for the other side once something is written in it.
+        self._writes("Hello")
+        self.assertEqual((listed("launchplane_seats", self.seat), listed("chat", self.seat)), (set(), {*seats.ids}))
+
+
 class TestTypedAnswers(SessionLineCase):
     def _asks(self, subject: str, seat: models.BaseModel | None = None, **values: object) -> int:
         asked = TestDecisions._question_values(**({"subject": subject, "choices": YES_NO} | values))  # pyright: ignore[reportPrivateUsage]
@@ -339,15 +519,26 @@ class TestTypedAnswers(SessionLineCase):
     def test_a_numbered_answer_typed_in_the_terminal_counts_at_once_and_shows_its_words(self) -> None:
         paint, sell, move = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Move it?")
         words = f"q{paint} yes, Q{sell} no"
-        self._hears("user_message", message=words)
+        self._hears("user_message", message=words, typed_by="human")
         self.assertEqual(self._answers_to(paint, sell, move), ["Yes", "No", None])
         question = records(self.env, Question).browse(paint).with_user(self.director)
         self.assertEqual((question["current_id"]["turn_id"]["text"], question["current_id"]["confirmed_by"]), (words, self.director))
         self.assertIn("Answered in the terminal: Yes", session_line.words_typed_in(question["conversation"]))
         self.assertIn(words, session_line.words_typed_in(question["conversation"]))
-        [(author, shown)] = self._shown()
+        [_line, (author, shown)] = self._shown()
         self.assertEqual(author, "seat")
         self.assertIn(f"Settled in the terminal: Q{paint}, Yes. Change answer", shown)
+
+    def test_a_line_that_does_not_say_a_person_typed_it_answers_nothing(self) -> None:
+        paint = self._asks("Paint it?")
+        for more in ({}, {"typed_by": "unknown"}, {"typed_by": "a new kind"}):
+            with self.subTest(**more):
+                self._says(f"Q{paint}: Should I paint it?")
+                self._hears("user_message", message=f"Q{paint} yes", **more)
+                self._hears("user_message", message="yes", **more)
+                self.assertEqual(self._answers_to(paint), [None])
+        self._hears("user_message", message="yes", typed_by="human")
+        self.assertEqual(self._answers_to(paint), ["Yes"])
 
     def test_a_typed_answer_counts_over_a_seats_reading_but_never_changes_an_answer(self) -> None:
         paint = self._asks("Paint it?")
@@ -357,9 +548,9 @@ class TestTypedAnswers(SessionLineCase):
         read.create([{"question_id": paint, "reading": "Yes", "turn_id": turn.id}])
         question = records(self.env, Question).browse(paint)
         self.assertTrue(question["reading_id"])
-        self._hears("user_message", message=f"Q{paint} no")
+        self._hears("user_message", message=f"Q{paint} no", typed_by="human")
         self.assertEqual((self._answers_to(paint), bool(question["reading_id"])), (["No"], False))
-        self._hears("user_message", message=f"Q{paint} yes")
+        self._hears("user_message", message=f"Q{paint} yes", typed_by="human")
         self.assertEqual(self._answers_to(paint), ["No"])
 
     def test_only_the_directors_own_plain_answer_settles_anything(self) -> None:
@@ -375,7 +566,7 @@ class TestTypedAnswers(SessionLineCase):
             "yes",
         ):
             with self.subTest(told=told):
-                self._hears("user_message", message=told)
+                self._hears("user_message", message=told, typed_by="human")
                 self.assertEqual(self._answers_to(paint), [None])
         self._hears("turn_complete", assistant_message=answer)
         self._hears("notice", message=answer)
@@ -395,6 +586,7 @@ class TestTypedAnswers(SessionLineCase):
 
     def test_a_line_the_client_says_nobody_typed_answers_nothing_and_leaves_the_question_asked(self) -> None:
         paint = self._asks("Paint it?")
+        self._hears("user_message", message="What's next?", typed_by="human")
         self._hears("turn_complete", assistant_message=f"Q{paint}: Shall I paint it?")
         for prompt in (f"Q{paint} yes", "yes"):
             self._hears("user_message", message=prompt, typed_by="unknown")
@@ -407,15 +599,15 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("session_end")
         with patch.object(session_line, "is_test_copy", return_value=True):
             self.assertTrue(self._begins("first", session_kind="spawned"))
-        self._hears("user_message", message=f"Q{paint} yes")
+        self._hears("user_message", message=f"Q{paint} yes", typed_by="human")
         self.assertEqual((self._answers_to(paint), self._shown()), ([None], [("seat", f"Typed in the terminal:\nQ{paint} yes")]))
 
     def test_an_answer_that_cannot_count_says_why_there_and_on_its_question_and_the_others_count(self) -> None:
         paint, sell, move = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Move it?")
         other = self._asks("Keep it?", person(self.env, "other", "launchplane.group_agent"))
-        self._hears("user_message", message=f"Q{sell} yes")
+        self._hears("user_message", message=f"Q{sell} yes", typed_by="human")
         records(self.env, Question).browse(move).with_user(self.seat).withdraw("It moved by itself.")
-        self._hears("user_message", message=f"Q{paint} yes, Q{sell} no, Q{move} yes, Q{other} yes")
+        self._hears("user_message", message=f"Q{paint} yes, Q{sell} no, Q{move} yes, Q{other} yes", typed_by="human")
         self.assertEqual(self._answers_to(paint, sell, move, other), ["Yes", "Yes", None, None])
         told = self._shown()[-1][1]
         reasons = {sell: "it already has an answer", move: "it was withdrawn", other: "it's another seat's question"}
@@ -430,10 +622,10 @@ class TestTypedAnswers(SessionLineCase):
         for typed, effect, in_force in (("yes", "It replaces “Yes”.", False), ("no", "“Yes” stays.", True)):
             with self.subTest(typed=typed):
                 older = self._asks("Sell it?")
-                self._hears("user_message", message=f"Q{older} yes")
+                self._hears("user_message", message=f"Q{older} yes", typed_by="human")
                 decided = records(self.env, Question).browse(older)["current_id"]
                 newer = self._asks("Sell it after all?", choices=choices, replaces_id=decided.id, replaces_why="The buyer left.")
-                self._hears("user_message", message=f"Q{newer} {typed}")
+                self._hears("user_message", message=f"Q{newer} {typed}", typed_by="human")
                 self.assertIn(effect, self._shown()[-1][1])
                 self.assertEqual(not records(self.env, Question).browse(older)["replaced_by_id"], in_force)
 
@@ -450,12 +642,17 @@ class TestTypedAnswers(SessionLineCase):
         for name, ask in forms.items():
             with self.subTest(form=name):
                 paint = self._asks("Paint it?")
+                self._hears("user_message", message="What's next?", typed_by="human")
                 self._says(ask % paint)
                 for check in range(10):
-                    self._hears("user_message", message='<cross-session-message from="x">\nIt is done.\n</cross-session-message>')
+                    self._hears(
+                        "user_message",
+                        message='<cross-session-message from="x">\nIt is done.\n</cross-session-message>',
+                        typed_by="unknown",
+                    )
                     self._says(f"Check {check}: all is well. Q{paint} is still open.")
                 self.assertTrue(self._begins("first", connection="again"))
-                self._hears("user_message", connection="again", message="Yes.")
+                self._hears("user_message", connection="again", message="Yes.", typed_by="human")
                 self.assertTrue(self._begins("first"))
                 self.assertEqual(self._answers_to(paint), ["Yes"])
                 self.assertIn(f"Settled in the terminal: Q{paint}, Yes.", self._shown()[-1][1])
@@ -481,10 +678,10 @@ class TestTypedAnswers(SessionLineCase):
         for name, (answers, words) in cases.items():
             with self.subTest(name):
                 self._says(*answers)
-                self._hears("user_message", message=words)
+                self._hears("user_message", message=words, typed_by="human")
                 self.assertEqual(self._answers_to(paint, sell), [None, None])
         between: dict[str, Callable[[], object]] = {
-            "typed": lambda: self._hears("user_message", message="Wait a moment."),
+            "typed": lambda: self._hears("user_message", message="Wait a moment.", typed_by="human"),
             "written in the chat": lambda: self._writes("And the fence?"),
             "waiting in the terminal": lambda: self._hears("notice", message="Waiting for permission."),
             "a lost line": lambda: self.line._say_it_was_not_copied(
@@ -496,14 +693,14 @@ class TestTypedAnswers(SessionLineCase):
             with self.subTest(name):
                 self._says(ask)
                 happens()
-                self._hears("user_message", message="yes")
+                self._hears("user_message", message="yes", typed_by="human")
                 self.assertEqual(self._answers_to(paint), [None])
 
     def test_a_question_put_without_a_question_mark_takes_the_place_of_the_one_before(self) -> None:
         paint, sell, keep = self._asks("Paint it?"), self._asks("Sell it?"), self._asks("Keep a month of backups.")
-        self._hears("user_message", message=f"Q{sell} yes")
+        self._hears("user_message", message=f"Q{sell} yes", typed_by="human")
         self._says(f"Q{paint}: Should I paint it?", f"**Q{keep}: Keep a month of backups.**", f"Q{sell}: answered.")
-        self._hears("user_message", message="yes")
+        self._hears("user_message", message="yes", typed_by="human")
         self.assertEqual(self._answers_to(paint, keep), [None, "Yes"])
 
     def test_a_numbered_answer_written_in_the_chat_counts_and_still_reaches_the_session(self) -> None:
@@ -593,7 +790,7 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("turn_complete", assistant_message="The seat says: paint away")
         self._hears("user_message", message="Nobody typed: paint away", typed_by="unknown")
         self._hears("user_message", message="An older client: paint away")
-        self._hears("user_message", message=f"The key is {invented_token(36)}", typed_by="human")
+        self._hears("user_message", message=f"Authorization: Bearer {invented_token(42)}", typed_by="human")
         for words in ("paint away", "never said", "ure, go", "", " ", LEFT_OUT, "Not copied"):
             with self.subTest(words=words):
                 self._refuses(number, words, "wrote no line")
@@ -659,6 +856,7 @@ class TestTypedAnswers(SessionLineCase):
             for typed_by in ("unknown", None):
                 self._hears("user_message", message=message, typed_by=typed_by)
         self._hears("turn_complete", assistant_message="I answered someone on Testing.")
+        self.assertIn("lp_update", str(self.line.chat_id.message_ids[0].body))
         for words in ("waits for an answer", text.splitlines()[0], "I answered someone"):
             with self.subTest(words=words):
                 self._refuses(number, words, "wrote no line")
@@ -749,11 +947,12 @@ class TestTypedAnswers(SessionLineCase):
     def test_what_the_director_just_typed_is_not_unread_to_them(self) -> None:
         member: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
         reader: Any = self.env["discuss.channel.member"].with_user(self.director).search(member)
-        self._hears("user_message", message="Hello")
+        self._hears("user_message", message="Hello", typed_by="human")
         self.assertEqual(reader.message_unread_counter, 0)
         self._hears("turn_complete", assistant_message="Hi.")
-        self._hears("user_message", message="And?")
-        self.assertEqual(reader.message_unread_counter, 2)
+        self.assertEqual(reader.message_unread_counter, 1)
+        self._hears("user_message", message="And?", typed_by="human")
+        self.assertEqual(reader.message_unread_counter, 0)
 
 
 class TestSessionSocket(TransactionCase):

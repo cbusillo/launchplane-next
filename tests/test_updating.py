@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from json import loads
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
@@ -64,7 +64,7 @@ from launchplane.odoo import DestinationCheck, Odoo, ProductionJobs
 from launchplane.overlay_copy import FolderRead
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, DestinationChecks, Product, WebsiteDestinationCheck
-from launchplane.proxy import CheckFailed, kind_check_failure
+from launchplane.proxy import CheckFailed, ProxySeen, kind_check_failure
 from launchplane.record import RELEASE_HELD, RELEASE_HOLD_CHANGED, Event, Kept, Reply, Stands
 from launchplane.sizing import MIB, Limit, WebSize
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
@@ -4224,6 +4224,149 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
         Outcome.SWITCHED,
         sorted(["data-1", switched.data_set or "", result.data_set or ""]),
     )
+
+
+def work_to_its_end(
+    lanes: Lanes, target: LaneBuild, generation: str, *, attempt: int = 1, cancel: Callable[[], bool] = lambda: False
+) -> tuple[Stands, str, list[str]]:
+    record = Mock()
+    record.read.return_value = None
+
+    def cancel_asked(_request: int) -> bool:
+        return cancel()
+
+    def carry(_target: LaneBuild, generation: str, attempt: int, by: Witness) -> steps.MoveResult:
+        return move(target, generation, attempt, by)
+
+    record.cancel_asked.side_effect = cancel_asked
+    worker = Worker(record, lanes, Mock(secrets_seen=Mock(return_value=frozenset())))
+    request = Mock(id=1, work=Work.MOVE, product=target.product, lane=target.lane, build=target.build, generation=generation)
+    again = attempt > 1
+    by = worker.witness_of(request, attempt, lambda: True, again=again)
+    move = lanes.move
+    with patch.object(lanes, "move", side_effect=carry):
+        assert worker.ended_or_left_open(request, attempt, by, again)
+    record.leave_open.assert_not_called()
+    _, stands, saved, error = record.end.call_args.args
+    answer: dict[str, list[str]] = saved or {}
+    return stands, str(error or ""), answer.get("data_sets_kept", [])
+
+
+def test_good_failed_cancelled_and_killed_updates_in_a_row_leave_only_the_data_the_site_runs_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, _ = serving()
+    mount_release_overlays(monkeypatch, proxy)
+    builds = {BUILD_A.build: BUILD_B, BUILD_B.build: BUILD_A}
+
+    def updated() -> bool:
+        return any(each.startswith("update ") for each in proxy.host.actions)
+
+    for number, ends in enumerate(("switched", "failed", "cancelled", "killed", "failed", "switched", "cancelled"), 20):
+        target = builds[proxy.host.instances[proxy.loaded_to(WEB_ADDRESS)].build or ""]
+        generation = copy_generation(number)
+        proxy.host.actions.clear()
+        proxy.host.updates_that_fail = {target.build} if ends == "failed" else set()
+        if ends == "killed":
+            proxy.host.killed_after = 10
+            with pytest.raises(LaunchplaneKilled):
+                lanes.move(target, generation, 1, Witness(generation=generation, attempt=1))
+            proxy.host.killed_after = None
+            assert len(proxy.host.data_sets) == 2
+        stands, error, kept = work_to_its_end(
+            lanes,
+            target,
+            generation,
+            attempt=2 if ends == "killed" else 1,
+            cancel=updated if ends == "cancelled" else lambda: False,
+        )
+        expected = {"switched": Stands.DONE, "cancelled": Stands.CANCELLED}.get(ends, Stands.FAILED)
+        assert (stands, kept, list(proxy.host.data_sets)) == (expected, [], ["data-1"]), (ends, error)
+
+
+def test_an_update_refused_half_way_through_making_its_copy_leaves_none_of_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+    make = proxy.host.create_data_set_volume
+
+    def refuse_the_files(product: str, lane: str, data_set: str, files: bool = False, *rest: Any) -> None:  # noqa: ANN401
+        if files:
+            raise ContainerHostRefused("no space left")
+        make(product, lane, data_set, files, *rest)
+
+    monkeypatch.setattr(proxy.host, "create_data_set_volume", refuse_the_files)
+    stands, error, _ = work_to_its_end(lanes, BUILD_B, GENERATION)
+    assert (stands, "no space left" in error, proxy.loaded_to(WEB_ADDRESS)) == (Stands.FAILED, True, old)
+    assert list(proxy.host.data_sets) == ["data-1"]
+
+
+def test_a_failed_update_clears_what_piled_up_and_still_says_why_it_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _ = serving()
+    mount_release_overlays(monkeypatch, proxy)
+    left = {
+        name: proxy.host.data_sets["data-1"].model_copy(
+            update={
+                "data_set": name,
+                "copy_of": "data-1",
+                "generation": EARLIER,
+                "release_copy": name != "asked-for",
+                "databases": (),
+            }
+        )
+        for name in ("asked-for", *(f"left-{number}" for number in range(40)))
+    }
+    proxy.host.data_sets.update(left)
+    delete = proxy.host.delete_data_set
+
+    def refuse_one(found: DataSet, *, automatic: bool = False) -> None:
+        if found.data_set == "left-3":
+            raise ContainerHostRefused("Data set left-3 is marked to keep.")
+        delete(found, automatic=automatic)
+
+    monkeypatch.setattr(proxy.host, "delete_data_set", refuse_one)
+    proxy.host.updates_that_fail = {BUILD_B.build}
+    stands, error, _ = work_to_its_end(lanes, BUILD_B, GENERATION)
+    assert (stands, "module not found" in error) == (Stands.FAILED, True)
+    assert sorted(proxy.host.data_sets) == ["asked-for", "data-1", "left-3"]
+
+
+def test_a_cancelled_update_never_says_it_kept_a_copy_it_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _ = serving()
+    mount_release_overlays(monkeypatch, proxy)
+    read = proxy.read
+
+    def lose_the_server_once_the_copy_is_gone() -> ProxySeen:
+        if any(each.startswith("delete ") for each in proxy.host.actions):
+            raise ContainerHostError("the server did not answer")
+        return read()
+
+    monkeypatch.setattr(proxy, "read", lose_the_server_once_the_copy_is_gone)
+    stands, _, kept = work_to_its_end(
+        lanes, BUILD_B, GENERATION, cancel=lambda: any(each.startswith("update ") for each in proxy.host.actions)
+    )
+    assert (stands, kept, list(proxy.host.data_sets)) == (Stands.CANCELLED, [], ["data-1"])
+
+
+def test_a_copy_that_has_a_part_twice_is_never_cleared() -> None:
+    lanes, proxy, _ = serving()
+    copied = proxy.host.data_sets["data-1"].model_copy(
+        update={"data_set": "twice", "copy_of": "data-1", "generation": EARLIER, "release_copy": True}
+    )
+    proxy.host.data_sets["twice"] = copied.model_copy(update={"volumes": ("volume-twice", "volume-again"), "databases": ()})
+    proxy.host.updates_that_fail = {BUILD_B.build}
+    stands, _, _ = work_to_its_end(lanes, BUILD_B, GENERATION)
+    assert (stands, sorted(proxy.host.data_sets)) == (Stands.FAILED, ["data-1", "twice"])
+
+
+def test_a_live_sites_failed_update_leaves_its_copy_until_a_new_version_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    live = {"lane": "production"}
+    lanes, proxy, _ = serving(BUILD_A.model_copy(update=live))
+    mount_release_overlays(monkeypatch, proxy)
+    proxy.host.updates_that_fail = {BUILD_B.build}
+    stands, _, _ = work_to_its_end(lanes, BUILD_B.model_copy(update=live), GENERATION)
+    assert (stands, len(proxy.host.data_sets)) == (Stands.FAILED, 2)
+    proxy.host.updates_that_fail = set()
+    stands, _, _ = work_to_its_end(lanes, BUILD_B.model_copy(update=live), LATER)
+    assert (stands, list(proxy.host.data_sets)) == (Stands.DONE, ["data-1"])
 
 
 def switched_bot_release(

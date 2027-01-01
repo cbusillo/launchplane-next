@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from docker.errors import APIError
 from requests import Timeout
 
 from launchplane import control_entry
@@ -18,6 +19,7 @@ from launchplane.control_handoff import ControlHandoff
 from launchplane.control_move import ControlResult
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.down_alert import Door
+from launchplane.host_images import HostImages
 from launchplane.instance import (
     InstanceState,
     LoadedRoute,
@@ -450,3 +452,65 @@ def test_the_proxy_is_swapped_only_behind_back_soon_and_the_door_is_proven_again
     barrier.open_door.assert_called_once_with(returned=returned)
     # What is asked of the door later in the release goes through the proxy that stands there now.
     assert (barrier.door is renewed.door) == swaps
+
+
+OWN = "registry.example/launchplane"
+BEFORE_THAT, EARLIER, NEW, HELD = (f"{OWN}@sha256:{letter * 64}" for letter in "abcd")
+OTHERS = "registry.example/shop@sha256:" + "e" * 64
+
+
+def finish_release(tmp_path: Path, outcome: Outcome, client: Mock) -> int:
+    state = tmp_path / "control-release.json"
+    state.touch()
+    pending = Mock()
+    pending.handoff.configure_mock(build=NEW, original=Mock(build=EARLIER))
+    move = Mock(move=Mock(outcome=outcome))
+    pending.move.return_value = (move, Verdict.COMMITTED)
+    control = Mock()
+    control.host.configure_mock(client=client, address="fixture", images=HostImages(client, "fixture", Mock()))
+    client.api.images.return_value = [{"Id": name, "RepoDigests": [name]} for name in (BEFORE_THAT, EARLIER, NEW, HELD, OTHERS)]
+    client.api.containers.return_value = [
+        {"Names": [f"/{name}"], "Image": image, "ImageID": image, "State": state, "Labels": {}, "Mounts": []}
+        | {"NetworkSettings": {"Networks": {}}}
+        for name, image, state in (("web", NEW, "running"), ("old-updater", HELD, "exited"))
+    ]
+
+    def record(*_details: object) -> dict[str, int]:
+        client.images.remove.assert_not_called()
+        return {"request": 1}
+
+    with (
+        patch.object(control_entry, "STATE", state),
+        patch.object(control_entry, "SOURCE", tmp_path / "source"),
+        patch.object(control_entry, "PendingControlMove", return_value=pending),
+        patch.object(control_entry, "Lanes"),
+        patch.object(control_entry, "fetch_own_proxy"),
+        patch.object(control_entry, "record_result", side_effect=record),
+    ):
+        result = control_entry.resume(control)
+    assert not state.exists()
+    return result
+
+
+def test_a_recorded_release_leaves_the_version_that_serves_and_the_one_before_it(tmp_path: Path) -> None:
+    client = Mock()
+    assert finish_release(tmp_path, Outcome.SWITCHED, client) == 0
+    client.images.remove.assert_called_once_with(BEFORE_THAT)
+
+
+@pytest.mark.parametrize("outcome", [Outcome.PUBLIC_CHECK_FAILED, Outcome.CHECK_FAILED, Outcome.NOT_UPDATED, Outcome.UNCHANGED])
+def test_a_release_that_did_not_bring_a_new_version_removes_nothing(tmp_path: Path, outcome: Outcome) -> None:
+    client = Mock()
+    finish_release(tmp_path, outcome, client)
+    client.images.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("failing", ["api.images", "images.remove"])
+@pytest.mark.parametrize("error", [Timeout("No answer."), APIError("In use.")])
+def test_a_release_still_counts_when_an_old_image_cannot_be_removed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failing: str, error: Exception
+) -> None:
+    client = Mock()
+    client.configure_mock(**{f"{failing}.side_effect": error})
+    assert finish_release(tmp_path, Outcome.SWITCHED, client) == 0
+    assert capsys.readouterr().err
