@@ -1,5 +1,5 @@
 import re
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from contextlib import suppress
 from datetime import UTC
 from http import HTTPStatus
@@ -72,10 +72,7 @@ def file_of_a_waiting_person(env: api.Environment, rest: str) -> bytes | None:
     if not (asked := A_FILE.fullmatch(rest)):
         return None
     wait = records(env, AnsweredWait).search([("id", "=", int(asked[1]))])
-    try:
-        return b64decode(wait._ask_the_site(75, file=int(asked[2]))["start"]) if wait else None  # pyright: ignore[reportPrivateUsage]
-    except UserError:
-        return None
+    return b64decode(wait._ask_the_site(75, file=int(asked[2]))["start"]) if wait else None  # pyright: ignore[reportPrivateUsage]
 
 
 def wake_site(lane: LaneRegistration, env: api.Environment) -> str:
@@ -114,12 +111,14 @@ def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Re
     chat = cast(int, wait["chat"])
     try:
         with open_site(lane) as site:
-            if type(file) is int:
-                start = read_chat_file((site.host, site.web, site.database), chat, file, LARGEST + 1)
-                return Reply(status=HTTPStatus.OK, body={"start": start})
-            if type(read) is not int or not isinstance(text, str):
+            if not isinstance(text, str) or type(read) is not int:
                 messages = read_chat(site.host, site.database, chat)
-                if not messages or messages[-1].answers:
+                waits = messages and not messages[-1].answers
+                if type(file) is int:
+                    sent = next((each for message in messages for each in message.files if waits and each.id == file), None)
+                    start = read_chat_file(site.host, site.web, sent, LARGEST + 1) if sent else b""
+                    return Reply(status=HTTPStatus.OK, body={"start": b64encode(start).decode()})
+                if not waits:
                     return Reply(status=HTTPStatus.CONFLICT, body={"error": ALREADY_ANSWERED})
                 return Reply(status=HTTPStatus.OK, body=describe_chat(wait, messages))
             odoo = RequestStore.description(lane["product_id"]).odoo
