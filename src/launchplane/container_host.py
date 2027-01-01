@@ -1773,8 +1773,9 @@ class ContainerHost:
         directory = self.lane_storage().directory(data_set)
         if files_only:
             directory /= "plain/files"
-        containers = container_summaries(self.client.api.containers(all=stopped_too))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        listed = checked(DOCKER_VOLUME_LIST, self.client.api.volumes(), "volume list").volumes or []  # pyright: ignore[reportUnknownMemberType]
+        with attempting(f"Looking for what still uses the data set {data_set}", self.address):
+            containers = container_summaries(self.client.api.containers(all=stopped_too))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            listed = checked(DOCKER_VOLUME_LIST, self.client.api.volumes(), "volume list").volumes or []  # pyright: ignore[reportUnknownMemberType]
         devices = {item.name: (item.options or {}).get("device") for item in listed if item.driver == "local"}
         for container in containers:
             for mount in container.mounts:
