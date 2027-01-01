@@ -130,7 +130,7 @@ class SessionSocket(Websocket):
             self.say({"type": "event_ack", **self.identity, "event_seq": event.event_seq})
         if event.type == "heartbeat":
             self.on_its_way = None
-        elif event.type in ANSWERS and event.command_id:
+        elif event.type == "command_ack" and stored and event.command_id:
             self.told.add(event.command_id)
         if event.type in ANSWERS or event.type == "heartbeat":
             self.hand_over()

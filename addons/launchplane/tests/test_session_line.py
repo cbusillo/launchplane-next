@@ -743,29 +743,6 @@ class TestSessionSocket(TransactionCase):
             socket.hear(beat)
             self.assertEqual(say.call_count, 2)
 
-    def test_what_the_client_confirmed_is_not_handed_over_again_on_this_connection(self) -> None:
-        socket: Any = SessionSocket.__new__(SessionSocket)
-        socket.name, socket.on_its_way, socket.one_at_a_time, socket.told = "now", None, Lock(), set()
-        line = Mock()
-
-        def next_message(_name: str, told: set[str]) -> dict[str, str] | None:
-            return None if "person-1-40" in told else {"command_id": "person-1-40"}
-
-        def with_line(act: Callable[[Any], Any]) -> Any:  # noqa: ANN401
-            return act(line)
-
-        line._next_message.side_effect = next_message
-        taken = Event(type="command_ack", session_id="first", session_epoch="one", command_id="person-1-40")
-        beat = Event(type="heartbeat", session_id="first", session_epoch="one")
-        with (
-            patch.object(SessionSocket, "with_line", side_effect=with_line),
-            patch.object(SessionSocket, "say") as say,
-        ):
-            socket.hand_over()
-            for event in (taken, beat, beat):
-                socket.hear(event.model_dump_json())
-        say.assert_called_once_with({"command_id": "person-1-40"})
-
     def _hears_one(self, answer: object, number: int | None = 4) -> tuple[list[Any], list[Any]]:
         socket: Any = SessionSocket.__new__(SessionSocket)
         socket.name, socket.key, socket.on_its_way, socket.identity = (

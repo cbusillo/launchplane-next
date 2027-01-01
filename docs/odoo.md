@@ -483,7 +483,7 @@ Both calls work at [Launchplane's normal address](../README.md#reach-launchplane
 `POST /json/2/launchplane.assistant.wait/answer` with `{"ids": [<id>], "read": <read>, "text": "<answer>"}` posts plain text in the same chat as the House Assistant. It takes a few seconds, because the site's own Odoo posts it.
 
 - If the person wrote again after the seat read the chat, nothing is posted. Read it again first.
-- Sending an answer again never posts a second one. If the reply was lost, ask who is waiting: a person no longer listed has their answer.
+- Sending an answer again never posts a second one. If the reply was lost, read the chat again. Once the person has their answer, the seat can't read it any more.
 - An answer that looks like it holds a secret is refused.
 - A sleeping preview is woken, and the reply says to try again in a minute.
 - A seat reaches only people who wait on products it holds. Once a chat is answered, it is closed to seats until the person writes again.
