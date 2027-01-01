@@ -133,6 +133,10 @@ class ChatAnswerBox extends AnswerBox {
     }
 
     refresh() {}
+
+    get leadsToChat() {
+        return false;
+    }
 }
 
 class QuestionsPanel extends Component {
@@ -142,6 +146,9 @@ class QuestionsPanel extends Component {
     setup() {
         this.props = useProps({ channel: t.object(), close: t.function().optional() });
         this.list = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
+        this.orm = useService("orm");
+        this.ui = useService("ui");
+        this.store = useService("mail.store");
         this.markup = markup;
         this.state = proxy({ history: null, settling: false });
         this.list.load({ fresh: true });
@@ -199,6 +206,17 @@ class QuestionsPanel extends Component {
         this.list.histories.delete(this.state.history);
         this.state.history = null;
         return this.list.load({ fresh: true });
+    }
+
+    async showInChat(row) {
+        const found = await this.orm.call("launchplane.question", "find_in_chat", [[row.id]]);
+        if (!found?.message) {
+            return;
+        }
+        if (this.ui.isSmall || !this.store.discuss.fitsQuestions) {
+            this.props.close?.();
+        }
+        this.props.channel.thread.highlightMessage = found.message;
     }
 
     answeredOn(row) {

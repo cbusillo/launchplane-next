@@ -8,8 +8,7 @@ from .decisions import is_director_session
 from .headline import headline_of, opens_in_bold
 from .people import production_id
 from .requests import records
-from .session_line import COMMAND, FINISHED, FROM_ANOTHER_SESSION, Event, without_secrets
-from .session_markdown import formatted
+from .session_line import COMMAND, FINISHED, FROM_ANOTHER_SESSION, Event
 
 DIRECTOR, UNKNOWN, OTHER, TIMER = "director", "unknown", "other", "timer"
 # Who counts when several start or join one turn.
@@ -101,7 +100,7 @@ class SeatUpdates(models.Model):
 
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
-        shown = formatted(without_secrets(answer))
+        shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         is_quiet = started_by == TIMER and not opens_in_bold(shown)
         if folds(started_by, owes_a_result=bool(self.owes_a_result) and not is_quiet):
             folded = Markup(str(shown).replace(FINISHED, QUIET if is_quiet else FOLDED, 1))  # noqa: S704
