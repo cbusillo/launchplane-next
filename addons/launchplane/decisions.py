@@ -878,7 +878,7 @@ class Decision(models.Model):
             "launchplane": self.env._("Answered in the chat: %s", reading),  # pyright: ignore[reportUnknownMemberType]
         }
         # noinspection PyProtectedMember
-        put = self.env._("Answered in his own words above. The seat put it as: %s", reading)  # pyright: ignore[reportUnknownMemberType]
+        put = self.env._("Answered. In the seat's words: %s", reading)  # pyright: ignore[reportUnknownMemberType]
         # noinspection PyProtectedMember
         told = answered_in[str(typed.harness)] if typed else self.env._("Answered: %s", reading)  # pyright: ignore[reportUnknownMemberType]
         told = put if in_the_seats_words else told

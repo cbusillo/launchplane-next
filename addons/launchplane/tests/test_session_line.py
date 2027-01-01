@@ -531,6 +531,7 @@ class TestTypedAnswers(SessionLineCase):
         self.assertIsNone(self._next())
 
     def _asked_a_while_ago(self, subject: str, seat: models.BaseModel | None = None) -> int:
+        self.env.cr.execute("UPDATE launchplane_session_line SET create_date = now()::timestamp - '1 day'::interval")  # pyright: ignore[reportUnknownMemberType]
         return self._as_if_asked(self._asks(subject, seat), "1 hour ago")
 
     def _as_if_asked(self, number: int, when: str) -> int:
@@ -558,14 +559,20 @@ class TestTypedAnswers(SessionLineCase):
         number = self._asked_a_while_ago("Does the keyboard come up?")
         line = "It works in Safari and PWA\nand the tooltip is nice, but don't change it!"
         self._hears("turn_complete", assistant_message="Loads first in Purchase, no tile. Shall I?")
+        self._hears("notice", message="A scheduled check ran.")
         self._hears("user_message", message=line, typed_by="human")
         answer = self._puts(number, "works in Safari  and PWA and the", "The keyboard comes up.")
         question = records(self.env, Question).browse(number).with_user(self.director)
         self.assertEqual((question["waiting_on"], question["answer"]), ("answered", "The keyboard comes up."))
         self.assertEqual(answer.sudo()["confirmed_by"], self.director)
         page = session_line.words_typed_in(question["conversation"])
-        for shown in (*line.split("\n"), "Loads first in Purchase, no tile. Shall I?", "The seat put it as: The keyboard comes up."):
+        for shown in (
+            *line.split("\n"),
+            "Loads first in Purchase, no tile. Shall I?",
+            "In the seat's words: The keyboard comes up.",
+        ):
             self.assertIn(shown, page)
+        self.assertNotIn("A scheduled check", page)
         self.assertIn(f"Q{number} is answered: The keyboard comes up. Change or retract it", self._shown()[-1][1])
         self.assertIsNone(self._next())
 

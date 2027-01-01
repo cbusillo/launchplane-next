@@ -340,9 +340,19 @@ class SessionLine(models.Model):
         # One line may answer two questions.
         if kept := records(self.env, Turn).sudo().search([(name, "=", value) for name, value in source.items()]):
             return kept
-        before: Any = [*self._in_the_chat(self["seat_id"]), ("id", "<", line.ids[0])]
+        # Notices and receipts stand under the seat's name too. Only a finished answer is what it said.
+        before: Any = [
+            *self._in_the_chat(self["seat_id"]),
+            ("id", "<", line.ids[0]),
+            ("date", ">", self["create_date"]),
+            ("body", "=like", '<div class="lp_formatted"%'),
+        ]
         answered = self.env["mail.message"].sudo().search(before, order="id desc", limit=1)
-        said = {"text": words_typed_in(line["body"]).strip(), "answered_text": words_typed_in(answered["body"]).strip()}
+        said = {
+            "text": words_typed_in(line["body"]).strip(),
+            "said_at": line["date"].replace(tzinfo=UTC).isoformat(),
+            "answered_text": words_typed_in(answered["body"]).strip(),
+        }
         return self._keep_as_a_turn(source | said | ({"answered_entry": str(answered.ids[0])} if answered else {}))
 
     def _settle_in_the_seats_words(self, question: Question, reading: str, words: str, *, replaces: bool) -> Decision:
@@ -372,7 +382,7 @@ class SessionLine(models.Model):
 
     def _keep_as_a_turn(self, source: dict[str, str]) -> Turn:
         said = {"text_sha256": sha256(source["text"].encode()).hexdigest(), "said_at": datetime.now(UTC).isoformat()}
-        return records(self.env, Turn).sudo().create([source | said | {"author_id": self._director().id}])
+        return records(self.env, Turn).sudo().create([said | source | {"author_id": self._director().id}])
 
     def _not_counted(self, answer: Answer, question: Question, why: str, where: str) -> Markup:
         if not question:
