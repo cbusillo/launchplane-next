@@ -1463,8 +1463,11 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     backup: Backup = review["backup_id"]
     same_testing = is_same_testing(review, reading)
     if isinstance(proof, InvitationBackup) and proof.snapshot is not None:
-        same_check = backup == reading.store.backup_record(backup, proof.registration, proof.snapshot)
-        if not same_testing or not same_check or not reading.store.matches_check(backup, proof):
+        if (
+            not same_testing
+            or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
+            or not reading.store.matches_check(backup, proof)
+        ):
             changed = ReviewNotReady if not same_testing else NeedsFreshCheck
             raise changed("Testing or its check on fresh data changed. Request a new release review.", "Testing operator")
     elif backup:
