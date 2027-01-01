@@ -100,7 +100,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS, answer_within, docker_client
+from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS, docker_client
 from launchplane.docker_sizing import HostCapacity, charged_while_running, configured_limit, observed_limit
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
 from launchplane.host_images import HostImages, ImageUnreachable
@@ -373,7 +373,7 @@ def helper_options(helper: HelperContainer) -> RunOptions:
 
 async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
     # Nothing can stop the thread a check runs in, so Docker's client gives up on an answer that is not in by the deadline.
-    answer_within(host.client, max(1, ceil(deadline - time.monotonic())))
+    host.client.api.timeout = max(1, ceil(deadline - time.monotonic()))
     checker = ThreadPoolExecutor(max_workers=1)
     try:
         answer = await asyncio.get_running_loop().run_in_executor(checker, host.run_in, container, command)

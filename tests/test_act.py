@@ -481,12 +481,20 @@ def test_a_request_without_an_answer_for_ten_minutes_ends_and_names_what_is_left
         pytest.param(silent_lanes(closed=True), {}, id="the site is on back soon"),
         pytest.param(silent_lanes(verdict=Verdict.COMMITTED), {}, id="the switch happened"),
         pytest.param(silent_lanes(left=SILENT), {"lane": "production"}, id="a live site's clean-up is not done"),
+        pytest.param(silent_lanes(verdict=Verdict.ABANDONED), {"lane": "production"}, id="a live site is not put back"),
     ],
 )
 def test_an_unanswered_request_stays_open_where_ending_it_could_leave_a_site_wrong(lanes: Mock, changed: dict[str, Any]) -> None:
     record = worked(lanes, **changed)
     record.end.assert_not_called()
     record.leave_open.assert_called_once()
+
+
+def test_a_cancelled_request_ends_too_where_no_site_can_be_left_wrong() -> None:
+    record = worked(silent_lanes(verdict=Verdict.ABANDONED))
+    assert record.end.call_args.args[1] is Stands.FAILED
+    assert record.end.call_args.kwargs["decided"] is Verdict.ABANDONED
+    assert "It was cancelled, and what it made may be left." in record.end.call_args.args[3]
 
 
 def test_a_silence_a_check_reports_as_its_own_wait_still_ends_it() -> None:

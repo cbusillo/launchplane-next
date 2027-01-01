@@ -454,12 +454,15 @@ class Worker:
         )
         failed = replace(ending, wait=None, error=why)
         try:
-            if self.lanes.fence(product, lane, generation, attempt).verdict is not Verdict.NONE:
+            verdict = self.lanes.fence(product, lane, generation, attempt).verdict
+            if verdict is Verdict.COMMITTED or (verdict is Verdict.ABANDONED and lane == "production"):
                 return ending
             if self.lanes.is_closed(product, lane, generation):
                 return ending
         except STOPPED:
             return ending
+        if verdict is Verdict.ABANDONED:
+            return replace(failed, verdict=verdict, error=f"{why} It was cancelled, and what it made may be left.")
         if not request.work.switches_route or ending.skip_cleanup:
             return failed
         try:
@@ -472,8 +475,8 @@ class Worker:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.verdict is Verdict.NONE and request.work.switches_route:
             came_to = self.fenced_ending(request, attempt, witness, came_to)
-        silence = silence_behind(came_to.wait)
-        if self.has_gone_unanswered(request.id, silence) and came_to.stands is Stands.FAILED:
+        silence = silence_behind(came_to.wait) if came_to.stands is Stands.FAILED else None
+        if self.has_gone_unanswered(request.id, silence):
             came_to = self.unanswered_ending(request, attempt, witness, came_to)
         recheck = came_to.unexpected and came_to.verdict is Verdict.COMMITTED
         if recheck:

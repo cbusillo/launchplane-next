@@ -62,8 +62,3 @@ def docker_client(address: str, version: str, tls: TLSConfig | bool = False) -> 
     client = docker.DockerClient(base_url=address, version=version, tls=tls, timeout=ANSWER_TIMEOUT_SECONDS)
     client.api = LimitedAnswers(base_url=address, version=version, tls=tls, timeout=ANSWER_TIMEOUT_SECONDS)
     return client
-
-
-def answer_within(client: docker.DockerClient, seconds: int) -> None:
-    client.api.timeout = seconds
-    client.api.command_seconds = seconds  # pyright: ignore[reportAttributeAccessIssue]
