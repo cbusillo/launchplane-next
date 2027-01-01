@@ -550,6 +550,155 @@ class TestTypedAnswers(SessionLineCase):
         self._answers()
         self.assertIsNone(self._next())
 
+    def _asked_a_while_ago(self, subject: str, seat: models.BaseModel | None = None) -> int:
+        self.env.cr.execute("UPDATE launchplane_session_line SET create_date = now()::timestamp - '1 day'::interval")  # pyright: ignore[reportUnknownMemberType]
+        return self._as_if_asked(self._asks(subject, seat), "1 hour ago")
+
+    def _as_if_asked(self, number: int, when: str) -> int:
+        # A test is one transaction, so everything in it is asked at its start.
+        query = "UPDATE launchplane_question SET create_date = now()::timestamp + %s::interval WHERE id = %s"
+        self.env.cr.execute(query, (when, number))  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+        return number
+
+    def _puts(
+        self, number: int, words: str, reading: str = "It works.", seat: models.BaseModel | None = None, **more: object
+    ) -> Decision:
+        values = {"question_id": number, "reading": reading, "words": words} | more
+        return records(self.env, Decision).with_user(seat or self.seat).create([values])
+
+    def _refuses(self, number: int, words: str, why: str, seat: models.BaseModel | None = None) -> None:
+        before = self._answers_to(number)
+        with TestCase.assertRaises(self, UserError) as refused, self.env.cr.savepoint():
+            self._puts(number, words, seat=seat)
+        self.assertIn(why, str(refused.exception))
+        self.env.invalidate_all()
+        self.assertEqual(self._answers_to(number), before)
+
+    def test_what_the_director_typed_closes_the_question_in_the_seats_sentence(self) -> None:
+        number = self._asked_a_while_ago("Does the keyboard come up?")
+        line = "It works in Safari and PWA\nand the tooltip is nice, but don't change it!"
+        self._hears("turn_complete", assistant_message="Loads first in Purchase, no tile. Shall I?")
+        self._hears("notice", message="A scheduled check ran.")
+        self._hears("user_message", message=line, typed_by="human")
+        answer = self._puts(number, "works in Safari  and PWA and the", "The keyboard comes up.")
+        question = records(self.env, Question).browse(number).with_user(self.director)
+        self.assertEqual((question["waiting_on"], question["answer"]), ("answered", "The keyboard comes up."))
+        self.assertEqual(answer.sudo()["confirmed_by"], self.director)
+        page = session_line.words_typed_in(question["conversation"])
+        for shown in (
+            *line.split("\n"),
+            "Loads first in Purchase, no tile. Shall I?",
+            "In the seat's words: The keyboard comes up.",
+        ):
+            self.assertIn(shown, page)
+        self.assertNotIn("A scheduled check", page)
+        self.assertIn(f"Q{number} is answered: The keyboard comes up. Change or retract it", self._shown()[-1][1])
+        self.assertIsNone(self._next())
+
+    def test_words_written_in_the_chat_count_too_and_one_line_may_answer_two_questions(self) -> None:
+        first, second = self._asked_a_while_ago("Paint it?"), self._asked_a_while_ago("Sell it?")
+        self._writes("Do both, please")
+        self._puts(first, "Do both", "Paint it.")
+        self._puts(second, "Do both", "Sell it.")
+        self.assertEqual(self._answers_to(first, second), ["Paint it.", "Sell it."])
+
+    def test_only_a_line_the_director_wrote_since_the_question_was_asked_settles_it(self) -> None:
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        late = self._as_if_asked(self._asks("Asked after the line?"), "1 minute")
+        self._refuses(late, "Sure, go", "wrote no line")
+        number = self._asked_a_while_ago("Paint it?")
+        self._hears("turn_complete", assistant_message="The seat says: paint away")
+        self._hears("user_message", message="Nobody typed: paint away", typed_by="unknown")
+        self._hears("user_message", message="An older client: paint away")
+        self._hears("user_message", message=f"The key is {invented_token(36)}", typed_by="human")
+        for words in ("paint away", "never said", "ure, go", "", " ", LEFT_OUT, "Not copied"):
+            with self.subTest(words=words):
+                self._refuses(number, words, "wrote no line")
+
+    def test_another_seats_question_and_an_answered_or_withdrawn_one_stay_as_they_are(self) -> None:
+        other = person(self.env, "other", "launchplane.group_agent")
+        theirs, paint, gone = (
+            self._asked_a_while_ago("Theirs?", other),
+            self._asked_a_while_ago("Paint it?"),
+            self._asked_a_while_ago("Gone?"),
+        )
+        records(self.env, Question).with_user(self.seat).browse(gone).withdraw("No longer needed.")
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        self._refuses(theirs, "Sure, go", "Only the seat that asked")
+        self._refuses(theirs, "Sure, go", "no conversation", seat=other)
+        self._refuses(gone, "Sure, go", "withdrawn")
+        self._puts(paint, "Sure, go", "Paint it.")
+        self._refuses(paint, "Sure, go", "already has an answer")
+
+    def test_what_launchplane_words_for_a_press_and_what_stood_there_before_the_chat_was_on_settle_nothing(self) -> None:
+        number, other = self._asked_a_while_ago("Paint it?"), self._asked_a_while_ago("Sell it?")
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            records(self.env, Question).with_user(self.director).browse(other).action_choose(0)
+        self._refuses(number, "Yes", "wrote no line")
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        self.env.cr.execute("UPDATE launchplane_session_line SET create_date = now()::timestamp + '1 minute'::interval")  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+        self._refuses(number, "Sure, go", "wrote no line")
+
+    def test_an_answer_stands_by_itself_once_the_older_one_it_would_replace_is_retracted(self) -> None:
+        first = self._asked_a_while_ago("Keep the old name?")
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        older = self._puts(first, "Sure, go", "Keep it.")
+        choices = [YES_NO[0], YES_NO[1] | {"keeps": True}]
+        newer = self._asks("Use the new name?", choices=choices, replaces_id=older.id, replaces_why="The old one is taken.")
+        self._as_if_asked(newer, "1 hour ago")
+        question = records(self.env, Question).with_user(self.director).browse(first)
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.with_context({"current_id": question["current_id"].id}).action_retract()  # pyright: ignore[reportUnknownMemberType]
+        self._hears("user_message", message="New name then", typed_by="human")
+        answer = self._puts(newer, "New name then", "The new name.")
+        self.assertIn(answer.sudo(), records(self.env, Decision).sudo()._in_force())  # pyright: ignore[reportPrivateUsage]
+
+    def test_nothing_from_a_session_an_agent_started_settles_a_question(self) -> None:
+        number = self._asked_a_while_ago("Paint it?")
+        self.line["is_an_agents_trial"] = True
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        self._refuses(number, "Sure, go", "no conversation")
+        self.line["is_an_agents_trial"] = False
+        self._refuses(number, "Sure, go", "wrote no line")
+
+    def test_a_retracted_answer_is_not_put_back_with_the_same_line_or_with_launchplanes_own_wording(self) -> None:
+        number = self._asked_a_while_ago("Paint it?")
+        self._hears("user_message", message="Sure, go", typed_by="human")
+        self._puts(number, "Sure, go", "Paint it.")
+        question = records(self.env, Question).with_user(self.director).browse(number)
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.with_context({"current_id": question["current_id"].id}).action_retract()  # pyright: ignore[reportUnknownMemberType]
+        self._refuses(number, "Sure, go", "wrote no line")
+        self._refuses(number, "Paint it", "wrote no line")
+        self._hears("user_message", message="Sure, go now", typed_by="human")
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.action_write_back("Wait, not yet")
+        self._refuses(number, "Sure, go now", "wrote no line")
+        self._refuses(number, "not yet", "wrote no line")
+
+    def test_what_the_director_writes_on_a_question_reaches_the_seat_and_is_no_answer(self) -> None:
+        paint = self._asks("Paint it?")
+        question = records(self.env, Question).with_user(self.director).browse(paint)
+
+        def hears(words: str, action: str, *args: object) -> None:
+            with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                getattr(question, action)(*args)
+            self.assertEqual(self._next(), words)
+            self._answers()
+
+        hears(f"Q{paint}, not an answer yet: Yes, but where?", "action_write_back", "Yes, but where?")
+        hears(f"Q{paint}, not an answer yet: Not quite.", "action_not_quite")
+        self.assertEqual(self._answers_to(paint), [None])
+        hears(f"Q{paint}: Yes", "action_choose", 0)
+        hears(f"Q{paint}, not a new answer: Thanks.", "action_write_back", "Thanks.")
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.action_write_back("word " * session_line.LONGEST_REPLY)
+        told = str(self._next())
+        self.assertEqual(len(told), session_line.LONGEST_REPLY)
+        self.assertTrue(told.endswith("The rest is on the question."))
+
     def test_the_seats_session_hears_that_an_answer_was_retracted(self) -> None:
         paint = self._asks("Paint it?")
         question = records(self.env, Question).with_user(self.director).browse(paint)
