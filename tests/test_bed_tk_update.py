@@ -172,10 +172,21 @@ def original_serves_everything_written() -> dict[str, str]:
     return lane
 
 
+def volumes_on_the_server() -> list[str]:
+    return sorted(
+        on_scratch(
+            f"docker volume ls --quiet --filter label=launchplane.product={PRODUCT} --filter label=launchplane.lane={LANE}"
+        ).split()
+    )
+
+
 def failed_with_no_switch(request: int, outcome: str) -> dict[str, Any]:
     ended = request_ended(request)
     assert (ended["stands"], ended["answer"]["outcome"], ended["release_verdict"]) == ("failed", outcome, "none"), ended
     assert lines_of(ended, "switch ") == []
+    assert len(lines_of(ended, "delete the data set ")) == 1
+    [data] = of_this_lane(read_running()["data_sets"])
+    assert volumes_on_the_server() == sorted([*data["volumes"], *data["files"]])
     return ended
 
 
@@ -344,7 +355,6 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
         f"docker exec {PRODUCT}-{LANE}-database-{old_database.split('-')[2]} {PSQL} --command \"select pg_database_size('app')\""
     ).strip()
     files = size_of(old_files)
-    old_copies = sorted(each["data_set"] for each in copies_of(PRODUCT, LANE))
     key = {"Idempotency-Key": str(uuid4())}
     behind_back_soon, (status, moved) = back_soon_seconds("/web/login", lambda: ask_and_wait(MOVE, NEXT, timeout=300, headers=key))
     assert (status, moved["outcome"]) == (200, "switched"), moved
@@ -385,15 +395,7 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
     assert [each["source"] for each in instance["mounts"]] == used["files"] == [old_files]
     assert [quiet[each] for each in instance["networks"]] == [True, True]
 
-    gone = lines_of(ended, "delete the data set ")
-    volumes = on_scratch(f"docker volume ls --quiet --filter label=launchplane.product={PRODUCT}").split()
-    said(
-        "6. The older copies are gone",
-        deleted=gone,
-        volumes_on_the_scratch_host=volumes,
-    )
-    assert {f"delete the data set {each}" for each in old_copies}.issubset(gone)
-    assert sorted(volumes) == sorted([old_database, old_files])
+    assert volumes_on_the_server() == sorted([old_database, old_files])
 
     write("after the switch")
     replayed = ask(MOVE, NEXT, headers=key)[1]

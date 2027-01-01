@@ -57,6 +57,8 @@ ADDRESS: Final = web_address_of(*LANE)
 STATE: Final = DEPLOYMENT / "private/control-release.json"
 SOURCE: Final = DEPLOYMENT / "private/host-backups" / SERVING_FILE
 SOURCE_LIFETIME: Final = timedelta(minutes=10)
+# A server with many images takes several seconds to list them or to remove a large one.
+IMAGE_SECONDS: Final = 60
 REPLY: Final = "CONTROL-REQUEST "
 HOST_RETRY: Final = (Waiting, ContainerHostError, ProxyError, *NO_REPLY)
 REQUEST_UNANSWERED: Final = (
@@ -316,7 +318,32 @@ def resume(control: InstalledControl) -> int:
         raise
     STATE.unlink()
     sys.stdout.write(f"Control release request {value['request']}: {result.move.outcome}.\n")
+    remove_old_images(control.host, handoff, result.move.outcome)
     return int(result.move.outcome in NOT_A_SUCCESS)
+
+
+# The release is done and recorded, so an image that stays only takes room until the next one.
+def remove_old_images(host: ContainerHost, handoff: ControlHandoff, outcome: Outcome) -> None:
+    if outcome is not Outcome.SWITCHED:
+        return
+    host.client.api.timeout = IMAGE_SECONDS
+    removed, left = 0, False
+    try:
+        unused = host.images.unused({handoff.build.partition("@")[0]})
+        for image in unused:
+            if image in (handoff.build, handoff.original.build):
+                continue
+            try:
+                with attempting("Removing an old image", host.address):
+                    host.client.images.remove(image)
+                removed += 1
+            except ContainerHostRefused:
+                left = True
+    except ContainerHostError:
+        left = True
+    sys.stdout.write(f"Removed {removed} old images.\n")
+    if left:
+        sys.stderr.write("Some old images could not be removed. The next release tries again.\n")
 
 
 def record_result(control: InstalledControl, generation: str, result: ControlResult, verdict: Verdict) -> dict[str, JsonValue]:
@@ -428,8 +455,8 @@ def update_own_proxy(host: ContainerHost, proxy: TraefikProxy) -> None:
         before = read_own_answers(proxy)
         if not before.bad:
             replace_proxy(host, before, partial(read_own_answers, proxy))
-    except SwapFailed:
-        sys.stderr.write("The new proxy did not work, so the old one is back.\n")
+    except SwapFailed as failure:
+        sys.stderr.write(f"The new proxy did not work, so the old one is back: {failure}\n")
         await_own_proxy(host, proxy)
     except ContainerHostError, ProxyError:
         sys.stderr.write("The host did not answer during the proxy update, so it is undone or finished now.\n")
