@@ -29,7 +29,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
-from launchplane.git_work import WaitingOn, WorkCounts
+from launchplane.git_work import FinishedChanges, WaitingOn, WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -93,7 +93,16 @@ class TestHome(TransactionCase):
         }
         now = datetime.now(UTC)
         groups: dict[WaitingOn, int] = {"nobody": 3, "you": 0, "client": 0, "agent": 0, "unknown": 0}
-        saved = work_counts.CachedWork(newest=WorkCounts(at=now, issues=3, change=-1, changes=2, groups=groups))
+        saved = work_counts.CachedWork(
+            newest=WorkCounts(
+                at=now,
+                issues=3,
+                change=-1,
+                changes=2,
+                groups=groups,
+                finished=FinishedChanges(waiting=1, reasons=("Merging is on hold",)),
+            )
+        )
         admin = self.env.ref("base.user_admin")
         request = SimpleNamespace(session=SimpleNamespace(uid=admin.id), httprequest=SimpleNamespace(headers=Headers()))
         with (
@@ -104,7 +113,11 @@ class TestHome(TransactionCase):
             director = self._director()
             row = next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["issues"], "3 issues")
-            self.assertIn("3 unclaimed", product.with_user(director)["site_issue_waits"])
+            breakdown = product.with_user(director)["site_issue_waits"]
+            self.assertIn("3 unclaimed", breakdown)
+            self.assertIn("1 finished change waiting to merge", breakdown)
+            self.assertIn("Merging is on hold", breakdown)
+            self.assertIn("/pulls?", breakdown)
             request.httprequest.headers["Authorization"] = "Bearer fixture"
             self.assertIsNone(next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id))
             product.invalidate_recordset(["site_issue_waits"])

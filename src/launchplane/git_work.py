@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from threading import Event
@@ -21,6 +21,10 @@ LIST_PARAGRAPH_LEVEL: Final = 2
 ACTOR: Final = re.compile(r"(?im)^(?:[-*][ \t]+)?(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
 CLAIM: Final = re.compile(r"^<!-- github-plan:claim (\{.+}) -->$")
 RELEASE: Final = re.compile(r"^Released claim (\d+)\b")
+HANDOFF_HEAD: Final = re.compile(r"(?m)^Head(?: SHA)?:[ \t]*([0-9a-f]{40})[ \t]*$")
+READY: Final = "Ready for the merge train"
+HELD: Final = "Engineering ready; waiting for "
+REVIEWED: Final = "Review result: weighed"
 type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
 READ_ERRORS: Final = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
 markdown = MarkdownIt()
@@ -31,6 +35,28 @@ query WorkCounts($owner: String!, $repo: String!) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
         pullRequests(states: OPEN) { totalCount }
+    }
+}
+"""
+
+OPEN_CHANGES: Final = """
+query OpenChanges($owner: String!, $repo: String!, $cursor: String) {
+    repository(owner: $owner, name: $repo) {
+        nameWithOwner
+        defaultBranchRef { name }
+        pullRequests(first: 50, after: $cursor, states: OPEN) {
+            totalCount
+            pageInfo { hasNextPage endCursor }
+            nodes {
+                number headRefOid baseRefName isDraft mergeStateStatus reviewDecision
+                labels(first: 20) { nodes { name } }
+                commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+                comments(last: 30) {
+                    pageInfo { hasPreviousPage }
+                    nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
+                }
+            }
+        }
     }
 }
 """
@@ -88,11 +114,18 @@ query IssueHistory($owner: String!, $repo: String!, $cursor: String, $since: Dat
 """
 
 
+class FinishedChanges(BaseModel):
+    waiting: int
+    reasons: tuple[str, ...] = ()
+    incomplete: bool = False
+
+
 class WorkCounts(BaseModel):
     at: AwareDatetime
     issues: int | None = None
     change: int | None = None
     changes: int | None = None
+    finished: FinishedChanges | None = None
     groups: dict[WaitingOn, int] | None = None
     issues_denied: bool = False
     repository_denied: bool = False
@@ -123,6 +156,29 @@ class Comments(BaseModel):
     nodes: list[Comment]
     earlier: bool = Field(validation_alias=AliasPath("pageInfo", "hasPreviousPage"))
     cursor: str | None = Field(default=None, validation_alias=AliasPath("pageInfo", "startCursor"))
+
+
+class ChangeLabel(BaseModel):
+    name: str
+
+
+class PullCommit(BaseModel):
+    state: str | None = Field(default=None, validation_alias=AliasPath("commit", "statusCheckRollup", "state"))
+
+
+class OpenPull(BaseModel):
+    number: int
+    head: str = Field(alias="headRefOid")
+    base: str = Field(alias="baseRefName")
+    draft: bool = Field(alias="isDraft")
+    state: str = Field(alias="mergeStateStatus")
+    review: str | None = Field(alias="reviewDecision")
+    labels: list[ChangeLabel] = Field(validation_alias=AliasPath("labels", "nodes"))
+    commits: list[PullCommit] = Field(validation_alias=AliasPath("commits", "nodes"))
+    comments: Comments
+
+    def green(self) -> bool:
+        return any(commit.state == "SUCCESS" for commit in self.commits)
 
 
 class OpenIssue(Issue):
@@ -255,6 +311,77 @@ def pull_request_list(repository: str) -> str:
     return f"https://github.com/{repository}/pulls?" + urlencode({"q": "is:pr is:open"})
 
 
+def finish_note(comment: Comment) -> str:
+    lines = comment.body.splitlines()
+    return lines[0].strip().strip("*").removesuffix(".") if lines else ""
+
+
+def finish_head(comment: Comment, head: str) -> bool:
+    return HANDOFF_HEAD.findall(comment.body) == [head]
+
+
+def ready_to_wait(pull: OpenPull, target: str, native: Mapping[tuple[int, str], str]) -> tuple[bool | None, str]:
+    if pull.draft or pull.base != target or pull.state == "DIRTY" or pull.review == "CHANGES_REQUESTED":
+        return False, ""
+    comments = sorted(
+        (comment for comment in pull.comments.nodes if is_planning_comment(comment)),
+        key=lambda comment: (comment.edited or comment.created, comment.number),
+        reverse=True,
+    )
+    handoff = next((comment for comment in comments if (note := finish_note(comment)) == READY or note.startswith(HELD)), None)
+    note = finish_note(handoff) if handoff else ""
+    hold = note.removeprefix(HELD).strip() if note.startswith(HELD) else ""
+    if hold.casefold() == "the client's acceptance" or pull.review == "REVIEW_REQUIRED":
+        return False, ""
+    known = native.get((pull.number, pull.head))
+    unpinned_hold = bool(hold and handoff and not HANDOFF_HEAD.search(handoff.body))
+    declared = bool(handoff and finish_head(handoff, pull.head))
+    if not declared and unpinned_hold:
+        declared = any(finish_note(comment) == READY and finish_head(comment, pull.head) for comment in comments)
+    reviewed = pull.green() and any(finish_note(comment) == REVIEWED and finish_head(comment, pull.head) for comment in comments)
+    if known is None and not (declared or reviewed):
+        return (None if pull.comments.earlier else False), ""
+    if hold and (declared or unpinned_hold):
+        return True, f"Waiting for {hold}"
+    if any(label.name == "merge-blocked" for label in pull.labels):
+        return True, "Merging is on hold"
+    return True, known or ""
+
+
+def finished_changes(
+    client: GitHub[Any], repository: str, total: int, stopped: Event, native: Mapping[tuple[int, str], str]
+) -> FinishedChanges:
+    cursor = None
+    seen: set[int] = set()
+    waiting, incomplete = 0, False
+    reasons: set[str] = set()
+    for _ in range(PAGE_LIMIT):
+        if stopped.is_set():
+            break
+        data = repository_data(client, repository, OPEN_CHANGES, cursor=cursor)
+        default = data.get("defaultBranchRef")
+        if not default:
+            break
+        connection = data["pullRequests"]
+        if connection["totalCount"] != total:
+            break
+        for node in connection["nodes"]:
+            pull = OpenPull.model_validate(node)
+            if pull.number in seen:
+                message = "The pull request list changed during the read."
+                raise GitHostError(message)
+            seen.add(pull.number)
+            ready, reason = ready_to_wait(pull, default["name"], native)
+            waiting += int(ready is True)
+            incomplete |= ready is None
+            if reason:
+                reasons.add(reason)
+        if not connection["pageInfo"]["hasNextPage"]:
+            break
+        cursor = connection["pageInfo"]["endCursor"]
+    return FinishedChanges(waiting=waiting, reasons=tuple(sorted(reasons)), incomplete=incomplete or len(seen) != total)
+
+
 def access_refused(error: Exception) -> bool:
     if isinstance(error, GraphQLFailed):
         return any(entry.type in {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND"} for entry in error.response.errors or ())
@@ -356,7 +483,7 @@ def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopp
     return answer
 
 
-def read_work(repository: str, stopped: Event) -> WorkCounts:
+def read_work(repository: str, stopped: Event, native: Mapping[tuple[int, str], str] | None = None) -> WorkCounts:
     answer = WorkCounts(at=datetime.now(UTC))
     try:
         with reader(repository, events=True) as client:
@@ -368,6 +495,11 @@ def read_work(repository: str, stopped: Event) -> WorkCounts:
                 answer.changes = pulls
             except READ_ERRORS as error:
                 read_problem(repository, "changes", error, answer)
+            if answer.changes is not None and not stopped.is_set():
+                try:
+                    answer.finished = finished_changes(client, repository, answer.changes, stopped, native or {})
+                except READ_ERRORS as error:
+                    read_problem(repository, "finished changes", error, answer)
             if not (stopped.is_set() or answer.repository_denied or answer.retry_after is not None):
                 return issue_counts(client, repository, answer, stopped)
     except READ_ERRORS as error:

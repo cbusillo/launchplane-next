@@ -123,6 +123,10 @@ Director, the Client, an agent with an active claim, or nobody. It says how
 many issues it could not place. The links open the repository's full lists
 of open issues and pull requests. The automatic dependency dashboard is
 excluded from the issue counts.
+Finished changes waiting to merge have their own line on the site page.
+Launchplane checks the open pull request against its recorded readiness or
+merge request, or a weighed review with passing GitHub checks. A recorded
+merge hold names its reason. The count links to the open pull requests.
 
 The worker reads GitHub every five minutes and keeps a recent answer for up
 to 20 minutes. A read that fails shows the age of any recent answer it can

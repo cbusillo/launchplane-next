@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,8 +21,10 @@ from launchplane.instance import is_test_copy
 from launchplane.product import ProductError
 
 from .decisions import is_director_session
+from .merges import check_approval, merge_receipts, merges_without_client
 from .models import human_age
 from .operations import SOCKET
+from .pressed_merges import pressed_merges
 from .reports import Product
 from .requests import records
 from .store import RequestStore
@@ -86,10 +89,28 @@ def product_repository(product: Product) -> str:
     return source.repository if source else ""
 
 
-def monitored_repositories(registry: Registry) -> set[str]:
+def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[tuple[int, str], str]]:
+    waiting: dict[int, dict[tuple[int, str], str]] = {}
+    scope = ("product_id", "in", products.ids)
+    for press in pressed_merges(env).search([scope, ("ended", "=", False)]):
+        waiting.setdefault(press["product_id"].ids[0], {})[int(press.change), str(press.head)] = str(press.merge_wait or "")
+    for review in merge_receipts(env).search(
+        [scope, ("finished", "=", False), ("tree", "=", False), ("approved_by_id", "!=", False)]
+    ):
+        product = cast(Product, review["product_id"])
+        if not merges_without_client(product) and check_approval(product, review) is None:
+            waiting.setdefault(product.ids[0], {})[int(review.change), str(review.head)] = str(review.merge_wait or "")
+    return waiting
+
+
+def monitored_repositories(registry: Registry) -> dict[str, dict[tuple[int, str], str]]:
     with registry.cursor() as cr:
-        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([])
-        return {repo for product in products if (repo := product_repository(product))}
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        products = records(env, Product).search([])
+        sources = {product.ids[0]: repo for product in products if (repo := product_repository(product))}
+        counts = Counter(sources.values())
+        waiting = pending_merges(env, products)
+        return {repo: waiting.get(number, {}) if counts[repo] == 1 else {} for number, repo in sources.items()}
 
 
 def run_work_counts(registry: Registry, stopped: Event) -> None:
@@ -104,12 +125,12 @@ def run_work_counts(registry: Registry, stopped: Event) -> None:
         stopped.wait(delay)
 
 
-def refresh_counts(repositories: set[str], stopped: Event) -> float:
+def refresh_counts(repositories: dict[str, dict[tuple[int, str], str]], stopped: Event) -> float:
     cache = {repo: saved for repo, saved in load_counts().items() if repo in repositories}
     for repository in sorted(repositories):
         if stopped.is_set():
             break
-        answer = read_work(repository, stopped)
+        answer = read_work(repository, stopped, repositories[repository])
         if stopped.is_set():
             return 0
         previous = cache.get(repository)
@@ -150,6 +171,7 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
         return {"note": _("Launchplane's App can't read this repository")}
     issue_count = issues.issues if issues else None
     change_count = changes.changes if changes else None
+    finished = changes.finished if changes else None
     issues_age = human_age(issues.at) if issues and (cached.newest.issues is None or now - issues.at >= READ_AGE) else ""
     changes_age = human_age(changes.at) if changes and (cached.newest.changes is None or now - changes.at >= READ_AGE) else ""
     return {
@@ -163,6 +185,7 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
         "changes_age": changes_age,
         "pull_url": pull_request_list(repository),
         "groups": issues.groups if issues else None,
+        "finished": finished.model_dump(mode="json") if finished else None,
     }
 
 
@@ -194,6 +217,24 @@ def wait_links(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
     return Markup(" · ").join(links) + Markup(" <small>(%s)</small>") % title
 
 
+def finished_line(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
+    if not shown["changes"]:
+        return Markup()
+    finished = shown["finished"]
+    if finished is None or (finished["incomplete"] and not finished["waiting"]):
+        return Markup("%s") % _("Finished changes unavailable")
+    count = finished["waiting"]
+    if finished["incomplete"]:
+        label = _("At least %(count)s finished changes waiting to merge", count=count)
+    elif count == 1:
+        label = _("1 finished change waiting to merge")
+    else:
+        label = _("%(count)s finished changes waiting to merge", count=count)
+    line = work_link(shown["pull_url"], label, _("See all open pull requests on GitHub"))
+    reasons = tuple(Markup("%s") % reason for reason in finished["reasons"])
+    return Markup(" · ").join((line, *reasons))
+
+
 def issue_breakdown(env: api.Environment, shown: dict[str, Any]) -> Markup:
     _ = cast(Callable[..., str], env._)  # pyright: ignore[reportUnknownMemberType]
     if shown.get("note"):
@@ -205,7 +246,7 @@ def issue_breakdown(env: api.Environment, shown: dict[str, Any]) -> Markup:
     if shown["changes_age"]:
         changes += Markup(" (%s)") % shown["changes_age"]
     totals = Markup(" · ").join((issues, changes))
-    return totals + Markup("<div>%s</div>") % wait_links(_, shown)
+    return totals + Markup("<div>%s</div><div>%s</div>") % (wait_links(_, shown), finished_line(_, shown))
 
 
 class ProductWork(models.Model):

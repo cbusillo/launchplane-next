@@ -131,3 +131,78 @@ def test_dependency_dashboard_does_not_count_ordinary_issues_with_its_name() -> 
     report = {"title": "Dependency Dashboard", "author": {"login": "developer"}}
     assert not git_work.Issue.model_validate(report).is_dashboard()
     assert git_work.Issue.model_validate(report | {"author": {"login": "renovate"}}).is_dashboard()
+
+
+def test_finished_changes_use_current_head_evidence_and_keep_the_hold_reason() -> None:
+    head = "a" * 40
+    ready: dict[str, Any] = {
+        "fullDatabaseId": "81",
+        "createdAt": CREATED,
+        "body": f"Ready for the merge train\n\nHead: {head}",
+        "author": {"login": "shiny-code-app"},
+    }
+    base: dict[str, Any] = {
+        "number": 38,
+        "headRefOid": head,
+        "baseRefName": "main",
+        "isDraft": False,
+        "mergeStateStatus": "BEHIND",
+        "reviewDecision": None,
+        "labels": {"nodes": []},
+        "commits": {"nodes": []},
+    }
+    hold = ready | {
+        "fullDatabaseId": "82",
+        "createdAt": CREATED + timedelta(minutes=1),
+        "body": "Engineering ready; waiting for the Director's merge word",
+    }
+    pull = git_work.OpenPull.model_validate(base | {"comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": [ready, hold]}})
+    assert git_work.ready_to_wait(pull, "main", {}) == (True, "Waiting for the Director's merge word")
+    assert git_work.ready_to_wait(pull, "main", {(38, head): "Another merge is in progress."}) == (
+        True,
+        "Waiting for the Director's merge word",
+    )
+    pull.comments.nodes.pop()
+    assert git_work.ready_to_wait(pull, "main", {}) == (True, "")
+    pull.head = "b" * 40
+    assert git_work.ready_to_wait(pull, "main", {}) == (False, "")
+    assert git_work.ready_to_wait(pull, "main", {(38, head): "An obsolete merge wait."}) == (False, "")
+
+
+def test_weighed_review_needs_green_checks_before_it_counts_as_finished() -> None:
+    head = "a" * 40
+    pull = git_work.OpenPull.model_validate(
+        {
+            "number": 38,
+            "headRefOid": head,
+            "baseRefName": "main",
+            "isDraft": False,
+            "mergeStateStatus": "BEHIND",
+            "reviewDecision": None,
+            "labels": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING"}}}]},
+            "comments": {
+                "pageInfo": {"hasPreviousPage": False},
+                "nodes": [
+                    {
+                        "fullDatabaseId": "81",
+                        "createdAt": CREATED,
+                        "author": {"login": "shiny-code-app"},
+                        "body": f"Review result: weighed\nHead: {head}\n\nFindings addressed.",
+                    }
+                ],
+            },
+        }
+    )
+    assert git_work.ready_to_wait(pull, "main", {}) == (False, "")
+    pull.commits[0].state = "SUCCESS"
+    assert git_work.ready_to_wait(pull, "main", {}) == (True, "")
+    pull.comments.nodes.append(
+        pull.comments.nodes[0].model_copy(
+            update={
+                "number": 82,
+                "body": f"Engineering ready; waiting for the Client's acceptance\n\nHead: {head}",
+            }
+        )
+    )
+    assert git_work.ready_to_wait(pull, "main", {}) == (False, "")
