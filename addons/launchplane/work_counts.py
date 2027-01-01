@@ -66,7 +66,7 @@ def load_counts() -> dict[str, CachedWork]:
 
 
 def save_counts(cache: dict[str, CachedWork]) -> None:
-    with NamedTemporaryFile(dir=CACHE.parent, prefix=(".work-counts-"), delete=False) as staged:
+    with NamedTemporaryFile(dir=CACHE.parent, prefix=".work-counts-", delete=False) as staged:
         path = Path(staged.name)
         try:
             staged.write(cache_type.dump_json(cache))

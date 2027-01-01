@@ -17,15 +17,16 @@ from launchplane.git_host import GitHostError, reader
 
 PAGE_LIMIT: Final = 6
 HISTORY: Final = timedelta(days=7)
+LIST_PARAGRAPH_LEVEL: Final = 2
 ACTOR: Final = re.compile(r"(?im)^(?:[-*][ \t]+)?(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
-CLAIM: Final = re.compile(r"^<!-- github-plan:claim (\{.+\}) -->$")
+CLAIM: Final = re.compile(r"^<!-- github-plan:claim (\{.+}) -->$")
 RELEASE: Final = re.compile(r"^Released claim (\d+)\b")
 type WaitingOn = Literal["you", "client", "agent", "nobody", "unknown"]
-READ_ERRORS = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
+READ_ERRORS: Final = (GitHostError, GitHubException, ValidationError, KeyError, TypeError, AttributeError, ValueError)
 markdown = MarkdownIt()
 _logger = logging.getLogger(__name__)
 
-COUNTS = """
+COUNTS: Final = """
 query WorkCounts($owner: String!, $repo: String!) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
@@ -34,7 +35,7 @@ query WorkCounts($owner: String!, $repo: String!) {
 }
 """
 
-OPEN_ISSUES = """
+OPEN_ISSUES: Final = """
 query OpenIssues($owner: String!, $repo: String!, $cursor: String) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
@@ -53,7 +54,7 @@ query OpenIssues($owner: String!, $repo: String!, $cursor: String) {
 }
 """
 
-OLDER_COMMENTS = """
+OLDER_COMMENTS: Final = """
 query OlderIssueComments($owner: String!, $repo: String!, $issue: Int!, $before: String!) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
@@ -67,7 +68,7 @@ query OlderIssueComments($owner: String!, $repo: String!, $issue: Int!, $before:
 }
 """
 
-ISSUE_HISTORY = """
+ISSUE_HISTORY: Final = """
 query IssueHistory($owner: String!, $repo: String!, $cursor: String, $since: DateTime!) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
@@ -142,7 +143,8 @@ class HistoryIssue(Issue):
         if self.is_dashboard():
             return 0
         if self.transfers:
-            raise GitHostError("An issue moved between repositories this week.")
+            message = "An issue moved between repositories this week."
+            raise GitHostError(message)
         if self.created >= cutoff:
             return int(self.state == "OPEN")
         if not self.transitions:
@@ -160,7 +162,7 @@ def actor_line(body: str, *, needs_status: bool = False) -> str:
                 return ""
             in_status = tokens[index + 1].content.casefold() == "current status"
         top_level = token.level == 0
-        top_level_item = token.level == 2 and tokens[index - 1].type == "list_item_open"
+        top_level_item = token.level == LIST_PARAGRAPH_LEVEL and tokens[index - 1].type == "list_item_open"
         if token.type != "paragraph_open" or not (top_level or top_level_item):
             continue
         if match := ACTOR.search(tokens[index + 1].content):
@@ -275,35 +277,39 @@ def read_problem(repository: str, section: str, error: Exception, answer: WorkCo
 
 
 def repository_data(client: GitHub[Any], repository: str, query: str, **values: str | int | None) -> dict[str, Any]:
+    missing = "GitHub didn't return this repository."
     owner, name = repository.split("/", 1)
     result = client.graphql(query, {"owner": owner, "repo": name, **values}).get("repository")
     if not isinstance(result, dict):
-        raise GitHostError("GitHub didn't return this repository.")
+        raise GitHostError(missing)
     data = cast(dict[str, Any], result)
     found = data.get("nameWithOwner")
     if not isinstance(found, str) or found.casefold() != repository.casefold():
-        raise GitHostError("GitHub didn't return this repository.")
+        raise GitHostError(missing)
     return data
 
 
 def issue_pages(client: GitHub[Any], repository: str, query: str, stopped: Event, **values: str) -> Iterator[dict[str, Any]]:
     cursor = None
     fetched: set[int] = set()
+    changed = "The issue list changed during the read."
     for _ in range(PAGE_LIMIT):
         if stopped.is_set():
-            raise GitHostError("The work count read stopped.")
+            message = "The work count read stopped."
+            raise GitHostError(message)
         connection = repository_data(client, repository, query, cursor=cursor, **values)["issues"]
         for node in connection["nodes"]:
             if node["number"] in fetched:
-                raise GitHostError("The issue list changed during the read.")
+                raise GitHostError(changed)
             fetched.add(node["number"])
             yield node
         if not connection["pageInfo"]["hasNextPage"]:
             if len(fetched) != connection["totalCount"]:
-                raise GitHostError("The issue list changed during the read.")
+                raise GitHostError(changed)
             return
         cursor = connection["pageInfo"]["endCursor"]
-    raise GitHostError("GitHub didn't return the whole issue list in one refresh.")
+    message = "GitHub didn't return the whole issue list in one refresh."
+    raise GitHostError(message)
 
 
 def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], stopped: Event) -> None:
@@ -357,7 +363,8 @@ def read_work(repository: str, stopped: Event) -> WorkCounts:
             try:
                 pulls = repository_data(client, repository, COUNTS)["pullRequests"]["totalCount"]
                 if not isinstance(pulls, int):
-                    raise GitHostError("GitHub didn't return a pull request count.")
+                    message = "GitHub didn't return a pull request count."
+                    raise GitHostError(message)
                 answer.changes = pulls
             except READ_ERRORS as error:
                 read_problem(repository, "changes", error, answer)

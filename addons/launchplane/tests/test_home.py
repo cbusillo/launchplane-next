@@ -29,7 +29,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
-from launchplane.git_work import WorkCounts
+from launchplane.git_work import WaitingOn, WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -92,9 +92,8 @@ class TestHome(TransactionCase):
             }
         }
         now = datetime.now(UTC)
-        saved = work_counts.CachedWork(
-            newest=WorkCounts(at=now, issues=3, change=-1, changes=2, groups={"nobody": 3, "you": 0, "client": 0, "agent": 0})
-        )
+        groups: dict[WaitingOn, int] = {"nobody": 3, "you": 0, "client": 0, "agent": 0, "unknown": 0}
+        saved = work_counts.CachedWork(newest=WorkCounts(at=now, issues=3, change=-1, changes=2, groups=groups))
         admin = self.env.ref("base.user_admin")
         request = SimpleNamespace(session=SimpleNamespace(uid=admin.id), httprequest=SimpleNamespace(headers=Headers()))
         with (

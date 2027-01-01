@@ -79,7 +79,6 @@ class LaneWorker(Command):
             from ..production_secrets import serve_private_settings
             from ..self_move import BedLanes
             from ..store import RequestStore
-            from ..work_counts import run_work_counts
         else:
             from odoo.addons.launchplane.assistant_waits import run_assistant_looks
             from odoo.addons.launchplane.boundary import process_secrets
@@ -90,7 +89,8 @@ class LaneWorker(Command):
             from odoo.addons.launchplane.production_secrets import serve_private_settings
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
-            from odoo.addons.launchplane.work_counts import run_work_counts
+
+        from odoo.addons.launchplane.work_counts import run_work_counts  # noqa: PLC0415, RUF100
 
         from launchplane.docker_answers import ContainerHostError
         from launchplane.proxy import TraefikProxy
