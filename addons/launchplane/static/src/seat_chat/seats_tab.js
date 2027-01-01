@@ -15,7 +15,7 @@ patch(MessagingMenu.prototype, {
         super.setup(...arguments);
         this.seatsTab = fields.One("MessagingMenuTab", {
             compute() {
-                if (!this.store.reads_seats) {
+                if (!this.store.seats_with_a_chat?.length) {
                     return;
                 }
                 return {
@@ -41,7 +41,8 @@ patch(DiscussChannel.prototype, {
         this.messagingMenuTabs = fields.Many("MessagingMenuTab", {
             inverse: "channels",
             compute() {
-                const isElsewhere = (tab) => this.session_seat && tab.id === MENU_TABS.CHAT;
+                const isASeat = this.store.seats_with_a_chat?.includes(this.session_seat);
+                const isElsewhere = (tab) => isASeat && tab.id === MENU_TABS.CHAT;
                 return [...this.store.MessagingMenuTab.records.values()].filter((tab) => tab.includesChannel(this) && !isElsewhere(tab));
             },
             eager: true,
@@ -74,7 +75,7 @@ patch(MessagingMenuItem.prototype, {
     },
     get waitingQuestions() {
         const seat = this.channel?.session_seat;
-        return seat ? this.seatQuestions.waitingFrom(seat) : 0;
+        return this.store.seats_with_a_chat?.includes(seat) ? this.seatQuestions.waitingFrom([seat]) : 0;
     },
 });
 
@@ -85,6 +86,6 @@ patch(MessagingMenuList.prototype, {
         this.seatQuestions = useService("launchplane.seat_questions");
     },
     waitingQuestionsIn(tab) {
-        return tab.id === MENU_TABS.SEATS ? this.seatQuestions.waitingFrom() : 0;
+        return tab.id === MENU_TABS.SEATS ? this.seatQuestions.waitingFrom(this.store.seats_with_a_chat) : 0;
     },
 });

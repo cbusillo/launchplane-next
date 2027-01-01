@@ -46,8 +46,6 @@ class SeatQuestions {
     }
 }
 
-const SUPERUSER = 1;
-
 class WaitingCounts {
     constructor(orm) {
         Object.assign(this, { orm, loads: 0, state: proxy({ bySeat: {} }) });
@@ -55,18 +53,21 @@ class WaitingCounts {
 
     async load() {
         const load = ++this.loads;
-        // What Launchplane asks itself stands under no seat.
-        const domain = [["waiting_on", "=", "you"], ["create_uid", "!=", SUPERUSER]];
-        const groups = await this.orm.formattedReadGroup("launchplane.question", domain, ["create_uid"], ["__count"]);
+        let groups;
+        try {
+            groups = await this.orm.formattedReadGroup("launchplane.question", [["waiting_on", "=", "you"]], ["create_uid"], ["__count"]);
+        } catch (error) {
+            this.loads = 0;
+            throw error;
+        }
         if (load === this.loads) {
             this.state.bySeat = Object.fromEntries(groups.map((group) => [group.create_uid[0], group.__count]));
         }
     }
 
-    from(seat) {
+    from(seats) {
         this.loads || this.load();
-        const { bySeat } = this.state;
-        return seat ? bySeat[seat] || 0 : Object.values(bySeat).reduce((sum, count) => sum + count, 0);
+        return seats.reduce((sum, seat) => sum + (this.state.bySeat[seat] || 0), 0);
     }
 }
 
@@ -80,8 +81,9 @@ registry.category("services").add("launchplane.seat_questions", {
             seats.get(seat)?.load();
             counts.loads && counts.load();
         });
+        bus.addEventListener("BUS:RECONNECT", () => counts.loads && counts.load());
         return {
-            waitingFrom: (seat) => counts.from(seat),
+            waitingFrom: (seats) => counts.from(seats),
             of(seat) {
                 if (!seats.has(seat)) {
                     seats.set(seat, new SeatQuestions(orm.silent, seat));

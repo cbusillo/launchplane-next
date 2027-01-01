@@ -4,11 +4,19 @@ from odoo import api, models
 from odoo.addons.mail.controllers.discuss.messaging_menu import DiscussMessagingMenuController
 from odoo.fields import Domain
 
-from .people import production_id, seat_scope
+from .decisions import DIRECTOR
+from .people import has_group, production_id, seat_scope
 from .requests import records
 from .session_line import SessionLine
 
 SEATS = "launchplane_seats"
+
+
+def _lines_read_by(env: api.Environment) -> SessionLine:
+    lines = records(env, SessionLine).sudo()
+    if env.uid != production_id(env, "admin") or not has_group(env, DIRECTOR):
+        return lines.browse()
+    return lines.search([("scope", "=", seat_scope())])
 
 
 class SeatReader(models.Model):
@@ -17,16 +25,14 @@ class SeatReader(models.Model):
     def _store_init_global_fields(self, res: Any) -> None:  # noqa: ANN401
         parent: Any = super()
         parent._store_init_global_fields(res)
-        res.attr("reads_seats", self.ids == [production_id(self.env, "admin")])
+        res.attr("seats_with_a_chat", _lines_read_by(self.env)["seat_id"].ids)
 
 
 class SeatsTab(DiscussMessagingMenuController):
     def _get_menu_tab_domain(self, tab_id: str) -> Domain:
         parent: Any = super()
+        if tab_id not in (SEATS, "chat"):
+            return cast(Domain, parent._get_menu_tab_domain(tab_id))
         env = cast(api.Environment, self.env)  # pyright: ignore[reportUnknownMemberType]
-        lines = records(env, SessionLine).sudo().search([("scope", "=", seat_scope())])
-        seats = Domain("id", "in", lines["chat_id"].ids)
-        if tab_id == SEATS:
-            return seats
-        domain: Domain = parent._get_menu_tab_domain(tab_id)
-        return domain & ~seats if tab_id == "chat" else domain
+        seats = Domain("id", "in", _lines_read_by(env)["chat_id"].ids)
+        return seats if tab_id == SEATS else cast(Domain, parent._get_menu_tab_domain(tab_id)) & ~seats

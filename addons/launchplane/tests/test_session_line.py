@@ -334,13 +334,16 @@ class TestSeatsTab(SessionLineCase):
         seats, people = self.line.chat_id, channels._get_or_create_chat([friend["partner_id"].id])
         menu: Any = SeatsTab()
 
-        def listed(tab: str) -> set[int]:
-            with patch.object(SeatsTab, "env", channels.env, create=True):
-                found = channels.search(menu._get_menu_tab_domain(tab))
+        def listed(tab: str, reader: Any = self.director) -> set[int]:  # noqa: ANN401
+            with patch.object(SeatsTab, "env", channels.with_user(reader).env, create=True):
+                found = channels.sudo().search(menu._get_menu_tab_domain(tab))
             return {*found.ids} & {*seats.ids, *people.ids}
 
         self.assertEqual(listed("launchplane_seats"), {*seats.ids})
         self.assertEqual(listed("chat"), {*people.ids})
+        # A chat is pinned for the other side once something is written in it.
+        self._writes("Hello")
+        self.assertEqual((listed("launchplane_seats", self.seat), listed("chat", self.seat)), (set(), {*seats.ids}))
 
 
 class TestTypedAnswers(SessionLineCase):
