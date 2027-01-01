@@ -421,7 +421,7 @@ class SessionLine(models.Model):
             command, text = person
         else:
             return None
-        return {
+        message: dict[str, object] = {
             "type": "command",
             "kind": "reply",
             "command_id": command,
@@ -430,6 +430,7 @@ class SessionLine(models.Model):
             "text": text,
             "issued_by": "Launchplane",
         }
+        return message
 
     def _first_waiting(self) -> SessionMessage:
         return records(self.env, SessionMessage).sudo().search([("line_id", "=", self.id)], order="id", limit=1)
