@@ -562,11 +562,12 @@ class TestTypedAnswers(SessionLineCase):
 
     def test_only_a_numbered_line_that_a_person_typed_answers_and_a_plain_choice_never_does(self) -> None:
         paint = self._asks("Paint it?")
-        self._hears("turn_complete", assistant_message=f"Q{paint}: Should I paint it?")
         for more in ({}, {"typed_by": "unknown"}, {"typed_by": "a new kind"}):
             with self.subTest(**more):
                 self._hears("user_message", message=f"Q{paint} yes", **more)
                 self.assertEqual(self._answers_to(paint), [None])
+        self._hears("user_message", message="What's next?", typed_by="human")
+        self._hears("turn_complete", assistant_message=f"Q{paint}: Should I paint it?")
         self._hears("user_message", message="yes", typed_by="human")
         self.assertEqual(self._answers_to(paint), [None])
         self._hears("user_message", message=f"Q{paint} yes", typed_by="human")
