@@ -7,6 +7,7 @@ import { useService } from "@web/core/utils/hooks";
 import { patch } from "@web/core/utils/patch";
 
 const { DateTime } = luxon;
+const AT_ONCE = 50;
 const FOLDED = '<div class="lp_formatted lp_update';
 
 // One place above the box: a question that waits, or else what the seat did that nobody asked for.
@@ -17,7 +18,8 @@ export class SeatCard extends Component {
         this.props = useProps({ channel: t.object(), openQuestions: t.function(), showsQuestions: t.boolean() });
         this.orm = useService("orm").silent;
         this.questions = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
-        this.state = proxy({ works: false, updates: [], isOpen: false, whole: {} });
+        this.state = proxy({ works: false, news: [], unseen: 0, more: false, quiet: 0, isOpen: false, whole: {} });
+        this.limit = AT_ONCE;
         this.loads = 0;
         this.questions.load();
         this.load();
@@ -36,25 +38,13 @@ export class SeatCard extends Component {
 
     async load() {
         const load = ++this.loads;
-        const found = await this.orm.call("discuss.channel", "seat_updates", [[this.props.channel.id]]);
+        const found = await this.orm.call("discuss.channel", "seat_updates", [[this.props.channel.id], this.limit]);
         if (load === this.loads) {
             Object.assign(this.state, found);
-            if (this.state.isOpen) {
+            if (this.state.isOpen && this.shows === "updates") {
                 this.see();
             }
         }
-    }
-
-    get news() {
-        return this.state.updates.filter((update) => !update.is_quiet);
-    }
-
-    get quiet() {
-        return this.state.updates.length - this.news.length;
-    }
-
-    get unseen() {
-        return this.news.filter((update) => update.is_new).length;
     }
 
     get questionsText() {
@@ -62,14 +52,14 @@ export class SeatCard extends Component {
     }
 
     get quietText() {
-        return this.quiet === 1 ? _t("and 1 check without news") : _t("and %s checks without news", this.quiet);
+        return this.state.quiet === 1 ? _t("and 1 check without news") : _t("and %s checks without news", this.state.quiet);
     }
 
     get shows() {
         if (this.props.showsQuestions && this.questions.waiting) {
             return "questions";
         }
-        return this.news.length && (this.unseen || this.state.works || this.state.isOpen) ? "updates" : "";
+        return this.state.news.length && (this.state.unseen || this.state.works || this.state.isOpen) ? "updates" : "";
     }
 
     time(update) {
@@ -77,8 +67,16 @@ export class SeatCard extends Component {
         return at.toLocaleString(at.hasSame(DateTime.now(), "day") ? DateTime.TIME_SIMPLE : { month: "short", day: "numeric" });
     }
 
-    whole(update) {
-        return markup(update.body);
+    async show(update) {
+        const { whole } = this.state;
+        whole[update.id] = whole[update.id]
+            ? ""
+            : markup(await this.orm.call("discuss.channel", "read_seat_update", [[this.props.channel.id], update.id]));
+    }
+
+    showMore() {
+        this.limit += AT_ONCE;
+        return this.load();
     }
 
     toggle() {
@@ -86,13 +84,14 @@ export class SeatCard extends Component {
         if (this.state.isOpen) {
             this.see();
         } else {
-            this.state.updates.forEach((update) => (update.is_new = false));
-            this.state.whole = {};
+            Object.assign(this.state, { unseen: 0, whole: {} });
+            this.limit = AT_ONCE;
+            this.load();
         }
     }
 
     see() {
-        return this.orm.call("discuss.channel", "see_seat_updates", [[this.props.channel.id], this.state.updates[0]?.id || 0]);
+        return this.orm.call("discuss.channel", "see_seat_updates", [[this.props.channel.id], this.state.news[0]?.id || 0]);
     }
 }
 
