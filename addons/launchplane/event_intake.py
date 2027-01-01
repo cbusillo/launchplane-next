@@ -22,7 +22,7 @@ from psycopg2 import IntegrityError, OperationalError
 import launchplane.git_host as git_host
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
-from launchplane.git_host import EventSource, GitHostError, PreviewChange, PreviewChanges, Publication
+from launchplane.git_host import EventSource, GitHostError, PreviewChange, PreviewChanges, PreviewSigns, Publication
 from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -382,8 +382,9 @@ def follow_main(registry: Registry, number: int) -> None:
         admit_event(registry, name, number, source, "testing", newest)
 
 
-# An event sent while Launchplane was closed never arrives, so previews are also looked at without one.
-def wake_previews(registry: Registry, number: int) -> None:
+# The live site gets no events, and one sent while Launchplane was closed never arrives. So a change of what the git host
+# shows wakes the previews too. What was seen is kept once the wake is, so a failed look asks again.
+def wake_previews(registry: Registry, number: int, seen: dict[int, PreviewSigns]) -> None:
     with registry.cursor() as cr:
         product = records(api.Environment(cr, SUPERUSER_ID, {}), Product).browse(number).exists()
         if not product:
@@ -391,10 +392,14 @@ def wake_previews(registry: Registry, number: int) -> None:
         source = RequestStore.description(product).publishing_source
     if source is None or not git_host.has_reader():
         return
+    signs = git_host.preview_signs(source)
+    if seen.get(number) == signs:
+        return
     with git_host.explain_failed_reads(), git_host.reader(source.repository) as client:
         repository = git_host.repository_id(client, source.repository)
     with registry.cursor() as cr:
         keep_wake(api.Environment(cr, SUPERUSER_ID, {}), WakeHint(source.repository, repository, None))
+    seen[number] = signs
 
 
 def check_newest(registry: Registry, number: int) -> None:
@@ -436,7 +441,7 @@ def was_just_edited(product: Product) -> bool:
     return bool(product.search_count([("id", "in", product.ids), ("write_date", ">", since)], limit=1))
 
 
-def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = False) -> None:
+def keep_testing_newest(registry: Registry, stopped: Event, seen: dict[int, PreviewSigns]) -> None:
     with registry.cursor() as cr:
         products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).search([]).ids
     for number in products:
@@ -459,19 +464,22 @@ def keep_testing_newest(registry: Registry, stopped: Event, *, previews: bool = 
         try:
             with registry.cursor() as cr:
                 env = api.Environment(cr, SUPERUSER_ID, {})
-                due = previews or has_changed_sleep(env, number) or was_just_edited(records(env, Product).browse(number))
-            if due:
-                wake_previews(registry, number)
+                if has_changed_sleep(env, number) or was_just_edited(records(env, Product).browse(number)):
+                    seen.pop(number, None)
+            wake_previews(registry, number, seen)
         except (GitHostError, IntegrityError, ProductError) as error:
             _logger.warning("Could not look at the previews of product %s. %s", number, error)
 
 
 def run_testing_updates(registry: Registry, stopped: Event) -> None:
+    seen: dict[int, PreviewSigns] = {}
     for look in count():
         if stopped.is_set():
             return
+        if look % LOOKS_PER_PREVIEW_WAKE == 0:
+            seen.clear()
         try:
-            keep_testing_newest(registry, stopped, previews=look % LOOKS_PER_PREVIEW_WAKE == 1)
+            keep_testing_newest(registry, stopped, seen)
         except OperationalError:
             _logger.warning("Could not read the products to keep Testing on main. The lane worker will retry.")
         stopped.wait(TESTING_INTERVAL)

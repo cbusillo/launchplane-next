@@ -510,6 +510,24 @@ def test_publication_rechecks_the_exact_repository_head_attempt_and_change(
                 verified_manifest(client, PUBLISHER, RUN, expected=mismatch)
 
 
+def test_every_push_close_and_finished_build_changes_what_a_look_at_previews_sees(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = MagicMock()
+    monkeypatch.setattr(git_host, "reader", MagicMock(return_value=nullcontext(client)))
+
+    def seen(opened: dict[int, str], finished: list[tuple[int, int]]) -> git_host.PreviewSigns:
+        changes = [SimpleNamespace(number=number, head=SimpleNamespace(sha=sha)) for number, sha in opened.items()]
+        client.rest.pulls.list.return_value.parsed_data = changes
+        runs = [SimpleNamespace(id=run, run_attempt=attempt) for run, attempt in finished]
+        client.rest.actions.list_workflow_runs.return_value.parsed_data.workflow_runs = runs
+        return git_host.preview_signs(PUBLISHER)
+
+    before = seen({7: "a", 8: "b"}, [(92, 1)])
+    assert before == seen({8: "b", 7: "a"}, [(92, 1)])
+    older_build_finished_later = seen({7: "a", 8: "b"}, [(92, 1), (91, 1)])
+    pushed, closed, built_again = seen({7: "c", 8: "b"}, [(92, 1)]), seen({7: "a"}, [(92, 1)]), seen({7: "a", 8: "b"}, [(92, 2)])
+    assert before not in (older_build_finished_later, pushed, closed, built_again)
+
+
 def test_one_unconfirmed_preview_does_not_hide_other_closed_changes() -> None:
     from unittest.mock import MagicMock
 

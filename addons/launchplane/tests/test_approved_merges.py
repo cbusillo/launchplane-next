@@ -271,9 +271,10 @@ class TestApprovedMerges(MergeFixture):
             patch.object(event_intake.git_host, "has_reader", return_value=True),
             patch.object(event_intake.git_host, "reader", return_value=nullcontext(None)),
             patch.object(event_intake.git_host, "repository_id", return_value=FIXTURE.repository_id),
+            patch.object(event_intake.git_host, "preview_signs", return_value=frozenset()),
             patch.object(event_intake, "keep_wake") as wake,
         ):
-            event_intake.wake_previews(self.env.registry, self.product.ids[0])
+            event_intake.wake_previews(self.env.registry, self.product.ids[0], {})
             wake.assert_called_once()
 
     def test_a_press_never_stands_in_for_a_client(self) -> None:
