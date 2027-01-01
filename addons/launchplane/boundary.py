@@ -30,6 +30,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import TEST_KEY, is_test_copy
 from launchplane.record import Gate, Stands
+from launchplane.seat_door import is_open_to_seats, seat_refusal
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
 from launchplane.worker import UNANSWERED
 
@@ -494,6 +495,16 @@ def check_seat_rpc(env: api.Environment, params: dict[str, object]) -> None:
         raise AccessDenied()
 
 
+# A copy has no front door, so it refuses by itself what the live site's door refuses, in the same words.
+class ClosedToSeats(NotFound):
+    pass
+
+
+# Launchplane calls itself too, and no door sees that. The proxy in front always says whom it asks for.
+def comes_from_outside(incoming: Request) -> bool:
+    return "HTTP_X_FORWARDED_FOR" in incoming.environ or incoming.environ.get("REMOTE_ADDR") not in ("127.0.0.1", "::1")
+
+
 class IrHttp(models.AbstractModel):
     _inherit = "ir.http"
 
@@ -519,6 +530,9 @@ class IrHttp(models.AbstractModel):
                 raise
         if is_seat(request.env) and not json2 and routing.get("bearer_scope") != SEAT_SCOPE:
             raise AccessDenied()
+        is_checked_here = is_test_copy() and is_seat(request.env) and comes_from_outside(incoming)
+        if is_checked_here and not is_open_to_seats(incoming.method, incoming.environ["REQUEST_URI"]):
+            raise ClosedToSeats
 
     @classmethod
     def _dispatch(cls, endpoint: Callable[..., object]) -> object:
@@ -541,6 +555,8 @@ class IrHttp(models.AbstractModel):
     def _handle_error(cls, exception: Exception) -> http.Response | HTTPException:
         # noinspection PyUnnecessaryCast
         incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
+        if isinstance(exception, ClosedToSeats):
+            return request.make_json_response(seat_refusal(), status=HTTPStatus.NOT_FOUND, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
         if incoming.path.startswith("/json/2/") and is_seat(request.env):
             return seat_rpc_error(exception, incoming.path)
         ours = incoming.path.lstrip("/").partition("/")[0] in {

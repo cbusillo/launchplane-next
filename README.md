@@ -551,7 +551,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, or its answer with the Director's own `words`, and `read` or `search_read` every answer. |
 | `POST /json/2/launchplane.assistant.wait/…` | `read_chat` and `answer`: [a person who waits](docs/odoo.md#read-a-question-and-answer-it) for the House Assistant on a product the seat holds. |
 
-Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added.
+Everything else is closed to a call with a key, whatever the key may do at the control API address. The list is at the top of `deploy/odoo/production/door.conf`, and a new route stays closed until it is added. Launchplane's own Testing and previews have no such door. They read the same list from the copy of that file in their image, and refuse a test key everything else in the same words. If they can't read it, they refuse every call with a key.
 
 | Answer | Meaning |
 | --- | --- |

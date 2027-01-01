@@ -1,3 +1,4 @@
+import json
 import os
 import runpy
 from collections.abc import Generator, Mapping
@@ -20,6 +21,7 @@ from launchplane.git_host import Change, MergeHost, MergeReadiness, RepositoryId
 from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY, Verdict
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
+from launchplane.seat_door import seat_refusal
 from launchplane.secret_boundary import JsonValue
 
 from .. import moves, operations, pressed_merges
@@ -174,6 +176,36 @@ class TestSeats(HttpCase):
                     ):
                         self.assertEqual(answer.status_code, HTTPStatus.UNAUTHORIZED)
                         self.assertIn(said, answer.json()["error"])
+
+    def test_a_copy_opens_from_outside_only_what_the_live_door_opens_and_says_the_same(self) -> None:
+        outside = {"X-Forwarded-For": "203.0.113.9"}
+        test = {"Authorization": f"Bearer {api_key(self.seat, TEST_KEY)}"}
+
+        def answer(path: str, method: str = "GET", lane: str = "testing", **more: str) -> tuple[int, str]:
+            body: dict[str, list[object]] | None = {"domain": []} if method == "POST" else None
+            with patch.dict(os.environ, {SITE_LANE_VARIABLE: lane}):
+                said = self.url_open(path, headers=test | outside | more, json=body, method=method)  # pyright: ignore[reportUnknownMemberType]
+            return said.status_code, said.text
+
+        question, product = (f"/json/2/launchplane.{name}/search_read" for name in ("question", "product"))
+        opened = [("/decisions", "GET"), ("/lanes", "GET"), (question, "POST")]
+        closed = [
+            ("/running", "GET"),
+            ("/requests", "GET"),
+            (product, "POST"),
+            ("/decisions?all=1", "GET"),
+            ("/launchplane/seat", "GET"),
+        ]
+        closed.append(("/lanes/sample-one/testing/refresh", "POST"))
+        for lane in ("testing", "preview"):
+            self.assertEqual({answer(path, method, lane)[0] for path, method in opened}, {HTTPStatus.OK})
+            said = {answer(path, method, lane) for path, method in closed}
+            self.assertEqual(said, {(HTTPStatus.NOT_FOUND, json.dumps(seat_refusal()))})
+        with patch("launchplane.seat_door.DOOR", Path("/no/such/door")):
+            self.assertEqual({answer(path, method)[0] for path, method in opened}, {HTTPStatus.NOT_FOUND}, "No door, nothing open.")
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
+            inside = self.url_open("/running", headers=test)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(inside.status_code, HTTPStatus.OK, "Launchplane's own calls pass no door.")
 
     def test_one_key_reads_only_the_seats_products_and_related_records(self) -> None:
         held, outside = (self._related(product) for product in (self.first, self.second))
