@@ -74,6 +74,9 @@ def _why_not_here(event: Event, words: str) -> str:
         return KEPT_BACK
     if len(words) > LONGEST:
         return "It's too long to show whole."
+    # Outside a command, line breaks arrive as signs in one long line. Nobody should allow what they can't read.
+    if event.command_text is None and "\\n" in words:
+        return "It has several lines in it, which are hard to read here."
     if could_mislead(words) or could_mislead(event.cwd):
         return "It has characters in it that could mislead."
     # A page drops a line break at the very start, so it would show something else.
@@ -269,7 +272,7 @@ class SessionPrompts(models.Model):
             place = "Look in the terminal for its folder."
         else:
             place = f"In {where}" if event.cwd else f"The session began in {where}"
-        said = f"It says: {event.reason}" if event.reason and not why_not and not could_mislead(event.reason) else ""
+        said = f"The session says: {event.reason}" if event.reason and not why_not and not could_mislead(event.reason) else ""
         return CARD % (asks, place, WORDS % words if words else Markup(""), said)
 
     def _hear(self, event: Event, connection: str) -> bool:

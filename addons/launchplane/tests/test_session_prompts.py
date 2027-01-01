@@ -61,7 +61,7 @@ class TestSessionPrompts(PromptCase):
             "workshop asks for your permission",
             "In /Users/someone/Developer/workshop",
             COMMAND,
-            "It says: Push the branch",
+            "The session says: Push the branch",
         ):
             self.assertIn(part, shown)
         self.assertEqual((prompt.words, prompt._shown()["state"]), (COMMAND, "waiting"))
@@ -231,6 +231,8 @@ class TestSessionPrompts(PromptCase):
     def test_what_cannot_be_shown_whole_and_plainly_is_left_to_the_terminal(self) -> None:
         plan = json.dumps({"tool": "ExitPlanMode", "input": {}})
         write = json.dumps({"tool": "Write", "input": {"file_path": "/a", "content": "b"}})
+        edit = {"file_path": "/a", "old_string": "b\n", "new_string": "c\n"}
+        several_lines = json.dumps({"tool": "Edit", "input": edit}, indent=2)
         secret = f"curl -H 'Authorization: Bearer {invented_token(42)}' https://example.com"
         refused: dict[str, dict[str, Any]] = {
             "secret": {"command": secret},
@@ -240,6 +242,7 @@ class TestSessionPrompts(PromptCase):
             "first line": {"command": "\nls"},
             "plan": {"command_text": None, "content_text": plan, "approval_kind": "tool"},
             "unknown kind": {"command_text": None, "content_text": write, "approval_kind": "permissions"},
+            "several lines": {"command_text": None, "content_text": several_lines, "approval_kind": "tool"},
             "no json": {"command_text": None, "content_text": "Write it", "approval_kind": "tool"},
             "nothing": {"command_text": None},
         }
@@ -255,6 +258,8 @@ class TestSessionPrompts(PromptCase):
         self.assertEqual(plain._shown()["state"], "waiting")
         shown = self._asks("write", command_text=None, content_text=write, approval_kind="tool", cwd="")
         self.assertEqual((shown._shown()["state"], shown.words), ("waiting", write))
+        loop = "for each in a b; do\n  printf '%s\\n' $each\ndone"
+        self.assertEqual(self._asks("loop", loop).words, loop)
         self.assertIn("The session began in /Users/someone/Developer/workshop", words_typed_in(shown.message_id.body))
 
     def test_a_question_window_shows_that_the_terminal_waits(self) -> None:
@@ -276,9 +281,10 @@ class TestSessionPrompts(PromptCase):
             self._asks("quick")
             self._hears("approval_resolved", approval_id="quick")
             self._asks("slow")
+            self.line._ring_for_prompt("slow", "an earlier one")
+            self.assertEqual(rang, [])
             for number in ("quick", "slow", "slow", "unknown"):
                 self.line._ring_for_prompt(number, "now")
-            self.line._ring_for_prompt("slow", "an earlier one")
         self.assertEqual(rang, [("workshop asks", "It waits for your permission.", self.chat)])
 
     def test_prompts_are_offered_only_where_they_can_be_answered(self) -> None:
