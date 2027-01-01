@@ -20,6 +20,7 @@ from launchplane.instance import SITE_LANE_VARIABLE
 from .. import assistant_answers
 from ..assistant_waits import AssistantRing, AssistantWait, OpenSite, SiteAsleep
 from ..requests import records
+from ..seat_files import LARGEST
 from .test_assistant_waits import LOOKED, AssistantCase, ChatCase, waiting
 from .test_seats import TestSeats, api_key
 
@@ -94,6 +95,11 @@ class TestAssistantAnswers(AssistantCase):
             said = {refused(self.boats_seat, file["name"])}
             said |= {refused(self.seat, f"person-{rest}") for rest in (wait.id, f"{wait.id}-0", f"{wait.id}-7-1", "999999-7")}
             said.add(refused(self.seat, f"person-{wait.id}-8"))
+            [sent] = self.said[0].files
+            self.said[0].files[:] = [sent.model_copy(update={"size": LARGEST + 1})]
+            self.assertEqual(self._fetch(self.seat, file["name"]).status_code, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            read.assert_not_called()
+            self.said[0].files[:] = [sent]
             self.said.append(self.said[0].model_copy(update={"id": 41, "answers": True, "files": []}))
             said.add(refused(self.seat, file["name"]))
             self.said.pop()
@@ -106,7 +112,7 @@ class TestAssistantAnswers(AssistantCase):
         asleep = patch.object(assistant_answers, "open_site", side_effect=SiteAsleep)
         with asleep, patch.object(assistant_answers, "queue_wake", return_value=True):
             answer = self._fetch(self.seat, name)
-        self.assertNotIn(answer.status_code, (HTTPStatus.OK, HTTPStatus.NOT_FOUND))
+        self.assertEqual(answer.status_code, HTTPStatus.UNPROCESSABLE_CONTENT, answer.text)
 
     def test_a_seat_never_reaches_the_chats_of_a_product_it_does_not_hold(self) -> None:
         wait = self.waits[self.boats_seat.ids[0]]
@@ -189,9 +195,11 @@ class TestAnswerInOdoo(ChatCase):
         with patch.multiple("launchplane.assistant", FILES_PATH=str(store.parents[1]), DATABASE_NAME=store.name):
             self.assertEqual(read_chat_file(host, "web", found, 100), PICTURE)
             self.assertEqual(read_chat_file(host, "web", found, 5), PICTURE[:5])
-            for broken in ({"stored": f"ab/{'0' * 40}"}, {"stored": "../../etc/passwd"}, {"stored": ""}, {"size": 99}):
+            for broken, is_tried in (({"stored": f"ab/{'0' * 40}"}, True), ({"size": 99}, True), ({"stored": "../../x"}, False)):
+                host.run_in.reset_mock()
                 with self.subTest(broken=broken), cast(TestCase, self).assertRaises(ContainerHostError):
                     read_chat_file(host, "web", found.model_copy(update=broken), 100)
+                self.assertEqual(host.run_in.called, is_tried)
 
     def test_a_live_site_refuses_an_answer(self) -> None:
         read = self._say(self.chat, self.people[0])

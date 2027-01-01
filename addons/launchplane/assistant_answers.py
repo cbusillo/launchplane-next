@@ -72,7 +72,11 @@ def file_of_a_waiting_person(env: api.Environment, rest: str) -> bytes | None:
     if not (asked := A_FILE.fullmatch(rest)):
         return None
     wait = records(env, AnsweredWait).search([("id", "=", int(asked[1]))])
-    return b64decode(wait._ask_the_site(75, file=int(asked[2]))["start"]) if wait else None  # pyright: ignore[reportPrivateUsage]
+    if not wait:
+        return None
+    told = wait._ask_the_site(75, file=int(asked[2]))  # pyright: ignore[reportPrivateUsage]
+    # Its size is known before it is read, and a byte too many is how a source says so.
+    return bytes(LARGEST + 1) if told["is_too_large"] else b64decode(told["content"])
 
 
 def wake_site(lane: LaneRegistration, env: api.Environment) -> str:
@@ -116,8 +120,9 @@ def house_assistant(env: api.Environment, arguments: dict[str, JsonValue]) -> Re
                 waits = messages and not messages[-1].answers
                 if type(file) is int:
                     sent = next((each for message in messages for each in message.files if waits and each.id == file), None)
-                    start = read_chat_file(site.host, site.web, sent, LARGEST + 1) if sent else b""
-                    return Reply(status=HTTPStatus.OK, body={"start": b64encode(start).decode()})
+                    is_too_large = bool(sent and sent.size > LARGEST)
+                    content = read_chat_file(site.host, site.web, sent, LARGEST) if sent and not is_too_large else b""
+                    return Reply(status=HTTPStatus.OK, body={"content": b64encode(content).decode(), "is_too_large": is_too_large})
                 if not waits:
                     return Reply(status=HTTPStatus.CONFLICT, body={"error": ALREADY_ANSWERED})
                 return Reply(status=HTTPStatus.OK, body=describe_chat(wait, messages))
