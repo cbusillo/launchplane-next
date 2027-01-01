@@ -120,6 +120,65 @@ class TestDecisions(TransactionCase):
         self.question.withdraw("No longer needed.")
         self.assertEqual(self._waiting_on(self.question), "withdrawn")
 
+    def _data(self, question: models.BaseModel) -> list[dict[str, Any]]:
+        self.env.invalidate_all()
+        [row] = question.with_user(self.agent).read(["lines"])
+        return row["lines"]
+
+    def test_a_seat_reads_a_questions_conversation_as_data(self) -> None:
+        question = self.question
+        self._write(question, "Here is <more>.", self.agent)
+        self._write(question, "The short one,\nplease")
+        words = records(self.env, decisions.Turn).sudo().search([("question_id", "=", question.id)])
+        reading = self.decisions.create({"question_id": question.id, "reading": "Use the short name.", "turn_id": words.id})
+        self._press(question, "action_confirm_reading")
+        question.invalidate_recordset()
+        self._press(question, "action_choose", 1, changing=True)
+        newest = question.with_user(self.director)["current_id"]
+        lines = self._data(question)
+        self.assertEqual(
+            [(line["from"], line["kind"]) for line in lines],
+            [
+                ("seat", "message"),
+                ("director", "message"),
+                ("launchplane", "reading"),
+                ("launchplane", "answer"),
+                ("launchplane", "answer"),
+            ],
+        )
+        self.assertEqual([line["text"] for line in lines[:2]], ["Here is <more>.", "The short one,\nplease"])
+        self.assertEqual([line["id"] for line in lines], sorted(line["id"] for line in lines))
+        self.assertEqual([(line["decision_id"], line["stands"]) for line in lines[3:]], [(reading.id, False), (newest.id, True)])
+        self._press_seen(question, "action_retract")
+        *_earlier, last = self._data(question)
+        self.assertEqual(last["kind"], "retraction")
+        self.assertFalse(any(line.get("stands") for line in self._data(question)))
+        question.sudo()._log("Something new that Launchplane says.")  # pyright: ignore[reportPrivateUsage]
+        question.withdraw("No longer needed.")
+        self.assertEqual([line["kind"] for line in self._data(question)[-2:]], ["note", "withdrawal"])
+
+    def test_an_answer_that_another_question_replaced_no_longer_stands_in_the_data(self) -> None:
+        self._press(self.question, "action_choose", 0)
+        newer = self._newer(self.question["current_id"])
+        self.assertTrue(self._data(self.question)[-1]["stands"])
+        self._press_seen(newer, "action_choose", 0)
+        self.assertEqual([self._data(each)[-1]["stands"] for each in (self.question, newer)], [False, True])
+
+    def test_the_conversations_of_many_questions_cost_no_more_reads_of_messages_than_one(self) -> None:
+        asked = self.questions.create([self._question_values() for _ in range(12)])
+        for question in asked:
+            self._write(question, "More on this.", self.agent)
+
+        def reads(questions: models.BaseModel) -> int:
+            self.env.invalidate_all()
+            with patch.object(
+                self.env.registry["mail.message"], "search", autospec=True, side_effect=models.BaseModel.search
+            ) as search:
+                questions.with_user(self.agent).read(["lines"])
+            return search.call_count
+
+        self.assertEqual(reads(asked), reads(asked[0]))
+
     def test_the_newest_question_stands_first_until_another_order_is_asked_for(self) -> None:
         older, newer = (self.questions.create(self._question_values(subject=subject)) for subject in ("A?", "B?"))
         mine: Any = [("id", "in", (older | newer).ids)]

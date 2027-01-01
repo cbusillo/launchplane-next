@@ -218,6 +218,20 @@ def _line(text: str | Markup, meta: str, kind: str, *, mine: bool) -> Markup:
     ) % (side, tone, text, meta)
 
 
+def _as_data(
+    message: models.BaseModel, words: str | None, note: dict[str, object] | None, seat: models.BaseModel
+) -> dict[str, object]:
+    is_note = message["message_type"] != "comment"
+    said_at: datetime = message["date"]
+    return {
+        "id": message.ids[0],
+        "from": "launchplane" if is_note else "seat" if message["author_id"] == seat else "director",
+        "text": words or plain_text(message["body"]),
+        "at": said_at.replace(tzinfo=UTC).isoformat(),
+        **((note or {"kind": "note"}) if is_note else {"kind": "message"}),
+    }
+
+
 def _quoted(env: api.Environment, words: str) -> str:
     # noinspection PyProtectedMember
     return env._("From: %s", words) + "\n"  # pyright: ignore[reportUnknownMemberType]
@@ -307,6 +321,11 @@ class Question(models.Model):
     since = fields.Datetime(compute="_compute_turn", compute_sql="_since_sql", compute_sudo=False)
     reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
     conversation = fields.Html(compute="_compute_conversation", sanitize=False, groups=f"{DIRECTOR},{AGENT}")
+    lines = fields.Json(
+        compute="_compute_lines",
+        groups=f"{DIRECTOR},{AGENT}",
+        help="The conversation as data, oldest first: id, from (seat, director or launchplane), kind, text and at.",
+    )
     brief = fields.Html(compute="_compute_brief", sanitize=False)
     reason = fields.Html("Why, with its links", compute="_compute_brief", sanitize=False)
     to_do = fields.Html("What is left to do", compute="_compute_brief", sanitize=False)
@@ -449,6 +468,36 @@ class Question(models.Model):
     def _compute_conversation(self) -> None:
         for question in self:
             question.conversation = Markup("").join(question._lines())
+
+    def _compute_lines(self) -> None:
+        thread: Any = [("model", "=", "launchplane.question"), ("res_id", "in", self.ids)]
+        said: Any = [*thread, ("message_type", "in", ["comment", "notification"])]
+        messages: dict[int, models.BaseModel] = cast(Any, self.env["mail.message"].sudo().search(said, order="id").grouped("res_id"))
+        turns = records(self.env, Turn).sudo().search([("question_id", "in", self.ids)])
+        words = {str(turn.entry): str(turn.text) for turn in turns}
+        for question in self:
+            noted = question._notes_of_decisions()
+            seat = question.sudo()["create_uid"]["partner_id"]
+            question.lines = [
+                _as_data(message, words.get(str(message.ids[0])), noted.get(message.ids[0]), seat)
+                for message in messages.get(question.ids[0] if question.ids else 0, [])
+            ]
+
+    def _notes_of_decisions(self) -> dict[int, dict[str, object]]:
+        mine = self.sudo()
+        stands = self["current_id"] if not self["replaced_by_id"] else self["current_id"].browse()
+        noted: dict[int, dict[str, object]] = {mine["withdrawn_message_id"].id: {"kind": "withdrawal"}}
+        for row in mine["decision_ids"]:
+            noted[row["retracted_message_id"].id] = {"kind": "retraction"}
+        for row in mine["decision_ids"]:
+            answer: dict[str, object] = {"kind": "answer", "decision_id": row.id, "stands": row.id == stands.id}
+            reading: dict[str, object] = {"kind": "reading"}
+            if row["answer_message_id"]:
+                noted[row["message_id"].id] = reading
+                noted[row["answer_message_id"].id] = answer
+            else:
+                noted[row["message_id"].id] = reading if row["state"] == "proposed" else answer
+        return noted
 
     def _lines(self) -> list[Markup]:
         if not self.ids:
@@ -793,6 +842,9 @@ class Decision(models.Model):
         help="Until it is confirmed: the older decision that a reading is about.",
     )
     message_id = fields.Many2one("mail.message", ondelete="restrict")
+    answer_message_id = fields.Many2one(
+        "mail.message", ondelete="restrict", help="On a confirmed reading: the line that says he confirmed it."
+    )
 
     _first = models.UniqueIndex("(question_id) WHERE state = 'decided' AND predecessor_id IS NULL")
     _successor = models.UniqueIndex("(predecessor_id) WHERE state = 'decided' AND predecessor_id IS NOT NULL")
@@ -890,7 +942,7 @@ class Decision(models.Model):
         answered = question._log(line)  # pyright: ignore[reportPrivateUsage]
         if proposal:
             # A confirmed reading keeps its own line, which the page needs to quote the words it read.
-            super(Decision, proposal.sudo()).write(values)
+            super(Decision, proposal.sudo()).write(values | {"answer_message_id": answered})
             decision = proposal
         else:
             values |= {"message_id": answered, "turn_id": typed and typed.id, "question_id": question.ids[0]}
