@@ -530,7 +530,9 @@ Point the client's `server_url` and `token_file` at the same address and at this
 - Any agent on that computer could use the key, so it can only hold these conversations. It reads no record and files or settles no question, and every other address refuses it.
 - The launcher says who started a session with `DISCORD_BLUE_SESSION_KIND=director`. Any other label, or none, is refused and makes no chat. This tells sessions apart; it doesn't stop an agent that lies.
 - A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
-- These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
+- These chats stand below the seats in the **Seats** tab, the newest first. After `/clear` the same chat goes on, and a line says so.
+- When a session ends, or after a day without a sign of it, its chat moves to **Ended** below them. That line is folded, without a number, until the Director opens it. It holds the last ten, the newest first; search still finds the older ones. One in which neither the Director nor the session said a word takes no place there.
+- An ended chat can be read but not written to, and says so. Resuming the session brings the chat back up.
 - A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
 - Turns, updates, Markdown, pictures and waiting messages work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
 - A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
