@@ -3,13 +3,12 @@ from typing import Any, Final, cast
 from markupsafe import Markup
 from odoo import fields, models
 
-from .assistant_waits import SOMEONE_WAITS
+from .assistant_waits import FROM_LAUNCHPLANE
 from .decisions import is_director_session
 from .headline import headline_of, opens_in_bold
 from .people import production_id
 from .requests import records
-from .session_line import COMMAND, FINISHED, FROM_ANOTHER_SESSION, Event, without_secrets
-from .session_markdown import formatted
+from .session_line import COMMAND, FINISHED, FROM_ANOTHER_SESSION, Event
 
 DIRECTOR, UNKNOWN, OTHER, TIMER = "director", "unknown", "other", "timer"
 # Who counts when several start or join one turn.
@@ -17,8 +16,6 @@ RANKS: Final = {DIRECTOR: 2, UNKNOWN: 1, OTHER: 0}
 FOLDED = '<div class="lp_formatted lp_update'
 QUIET = f"{FOLDED} lp_quiet"
 SHOWN_AT_ONCE = 50
-# A client may send back, without saying who typed it, the line Launchplane gave it for a waiting person.
-OUR_OWN_LINE: Final = SOMEONE_WAITS.split("{", 1)[0].strip()
 
 
 # The Director reads in the chat what answers him. What nobody asked for stands in the card above the box.
@@ -30,7 +27,7 @@ def who_typed(event: Event) -> str:
     if event.typed_by == "human":
         return DIRECTOR
     message = event.message or ""
-    is_known = event.typed_by or message.lstrip().startswith(FROM_ANOTHER_SESSION) or OUR_OWN_LINE in message
+    is_known = event.typed_by or message.lstrip().startswith(FROM_ANOTHER_SESSION) or FROM_LAUNCHPLANE in message
     return OTHER if is_known else UNKNOWN
 
 
@@ -101,7 +98,7 @@ class SeatUpdates(models.Model):
 
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
-        shown = formatted(without_secrets(answer))
+        shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         is_quiet = started_by == TIMER and not opens_in_bold(shown)
         if folds(started_by, owes_a_result=bool(self.owes_a_result) and not is_quiet):
             folded = Markup(str(shown).replace(FINISHED, QUIET if is_quiet else FOLDED, 1))  # noqa: S704

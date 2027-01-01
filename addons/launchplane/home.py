@@ -52,7 +52,7 @@ from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, visible_products, who_acts, who_is_needed
+from .people import has_group, is_seat, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import (
@@ -133,8 +133,9 @@ def public_target(product: Product, registered: Collection[str]) -> Target | Non
     return Target(product.public_address, description.health_path, second_name=description.production_alias)
 
 
-def public_targets(env: api.Environment) -> dict[int, Target]:
-    products = records(env, Product).search([("public_address", "!=", False)])
+def public_targets(env: api.Environment, only: Collection[int] | None = None) -> dict[int, Target]:
+    domain = fields.Domain("public_address", "!=", False)
+    products = records(env, Product).search(domain if only is None else domain & fields.Domain("id", "in", list(only)))
     registered: dict[int, set[str]] = defaultdict(set)
     for lane in records(env, LaneRegistration).search([("product_id", "in", products.ids)]):
         registered[lane["product_id"].id].add(str(lane.name))
@@ -1135,9 +1136,10 @@ def home_rows(
     from .store import reserved_previews
 
     env = products.env
-    signed_in = not request or current_request.session.uid == env.uid
+    signed_in = not request or current_request.session.uid == env.uid or (is_seat(env) and not is_test_copy())
     public = latest_public_checks(env, products.ids) if signed_in else {}
-    targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
+    everything = env(su=True)
+    targets = production_targets(everything, public_targets(everything, products.ids)) if observed.pending and signed_in else {}
     backups = data_health(products, snapshot)
     default_host = default_host_record(env).name or ""
     registered: dict[int, dict[str, str]] = defaultdict(dict)

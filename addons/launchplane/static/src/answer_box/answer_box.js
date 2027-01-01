@@ -1,5 +1,6 @@
 import { Component, markup, onWillDestroy, proxy, signal, t, useProps } from "@odoo/owl";
 import { isMobileOS } from "@web/core/browser/feature_detection";
+import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
@@ -28,6 +29,8 @@ export class AnswerBox extends Component {
 
     setup() {
         this.orm = useService("orm");
+        this.action = useService("action");
+        this.notification = useService("notification");
         const model = this.props.record.model;
         shared.set(model, shared.get(model) || proxy({ drafts: {}, changing: {}, newest: {}, busy: false, settling: false }));
         this.state = shared.get(model);
@@ -144,6 +147,25 @@ export class AnswerBox extends Component {
         await this.run(method, { ...kwargs, context });
         await new Promise(requestAnimationFrame);
         this.toDoRef()?.scrollIntoView({ block: "nearest" });
+    }
+
+    // Beside the chat each question has its own way there.
+    get leadsToChat() {
+        return true;
+    }
+
+    async showInChat() {
+        const found = await this.orm.call(this.props.record.resModel, "find_in_chat", [[this.props.record.resId]]);
+        if (!found) {
+            this.notification.add(_t("This question doesn't belong to a chat."), { type: "info" });
+            return;
+        }
+        await this.action.doAction({
+            type: "ir.actions.client",
+            tag: "mail.action_discuss",
+            context: { active_id: `discuss.channel_${found.chat}` },
+            params: { highlight_message_id: found.message || undefined },
+        });
     }
 
     async send() {

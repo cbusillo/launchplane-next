@@ -352,6 +352,47 @@ class TestSeatAnswers(TransactionCase):
             self._reads(text, {1789: ["Yes", "No"]}, {}, {789: "unknown"})
 
 
+class TestQuestionLinks(SessionLineCase):
+    def _asks(self, seat: models.BaseModel | None = None) -> Question:
+        asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
+        return records(self.env, Question).with_user(seat or self.seat).create([asked])
+
+    def _found(self, question: Question, reader: models.BaseModel | None = None) -> Any:  # noqa: ANN401
+        who = reader or self.director
+        with TestDecisions._session(who.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            return question.with_user(who).find_in_chat()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+    def test_a_questions_number_leads_to_it_except_in_code_a_link_or_an_unknown_one(self) -> None:
+        number = self._asks().ids[0]
+        answer = f"**Q{number}: Paint it?** See `Q{number}`, [Q{number}](https://example.com/1) and Q999999."
+        self._hears("turn_complete", assistant_message=answer)
+        body = str(self.line.chat_id.message_ids[0].body)
+        self.assertEqual(body.count(f'/{number}"'), 1)
+        self.assertIn(f"<code>Q{number}</code>", body)
+        self.assertNotIn('/999999"', body)
+
+    def test_a_question_leads_to_the_first_line_that_names_it_or_else_to_where_the_chat_was(self) -> None:
+        self._hears("user_message", message="What's next?", typed_by="human")
+        self._hears("turn_complete", assistant_message="I look into it now.")
+        before = self.line.chat_id.message_ids[0].id
+        named, unnamed = self._asks(), self._asks()
+        self.env.cr.execute("UPDATE launchplane_question SET create_date = now()::timestamp + '2 seconds'::interval")  # pyright: ignore[reportUnknownMemberType]
+        self.env.cr.execute("UPDATE mail_message SET date = now()::timestamp WHERE id = %s", (before,))  # pyright: ignore[reportUnknownMemberType]
+        number = named.ids[0]
+        self._hears("turn_complete", assistant_message=f"Part AQ{number}B, Q{number}0 and [this](https://example.com/Q{number}).")
+        self._hears("turn_complete", assistant_message=f"Q{number}: Should I paint it?")
+        after = self.line.chat_id.message_ids[0].id
+        later = "UPDATE mail_message SET date = now()::timestamp + '3 seconds'::interval WHERE id IN %s"
+        self.env.cr.execute(later, ((after - 1, after),))  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(self._found(named)["message"], after)
+        self.assertEqual(self._found(unnamed), {"chat": self.line.chat_id.id, "message": before})
+
+    def test_nobody_else_learns_where_a_question_stands_and_one_without_a_chat_has_no_place(self) -> None:
+        self.assertFalse(self._found(self._asks(), self.seat))
+        self.assertFalse(self._found(self._asks(), person(self.env, "colleague", "base.group_system", "launchplane.group_director")))
+        self.assertFalse(self._found(self._asks(person(self.env, "other", "launchplane.group_agent"))))
+
+
 class TestSeatUpdates(SessionLineCase):
     def _updates(self) -> dict[str, Any]:
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
@@ -844,9 +885,28 @@ class TestTypedAnswers(SessionLineCase):
         wait = {"ring_id": ring.id, "chat": 4, "message": 40, "who": "Pat Example", "since": session_line.now()}
         self.env["launchplane.assistant.wait"].create([wait])
 
+    def _work_is_slow(self) -> None:
+        owner = self.env.ref("base.user_admin")
+        product = records(self.env, Product).create(
+            [{"name": "bikes", "client_id": owner["partner_id"].id, "responsible_id": owner.id}]
+        )
+        self.seat.write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
+        values = {"product": "bikes", "product_id": product.id, "lane": "testing", "work": "checking", "build": "b"}
+        request = self.env["launchplane.request"].create([values | {"stands": "working"}])
+        attempt = self.env["launchplane.attempt"].create([{"request_id": request.id}])
+        began = [session_line.now() - timedelta(minutes=31), attempt.id]
+        self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE id = %s", began)  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+
     def test_a_line_about_a_waiting_person_and_the_turn_it_starts_never_count_as_the_directors_words(self) -> None:
+        self._check_a_line_of_our_own(self._someone_waits, "waits for an answer")
+
+    def test_a_line_about_slow_work_and_the_turn_it_starts_never_count_as_the_directors_words(self) -> None:
+        self._check_a_line_of_our_own(self._work_is_slow, "has been at work since")
+
+    def _check_a_line_of_our_own(self, happen: Callable[[], None], said: str) -> None:
         number = self._asked_a_while_ago("Paint it?")
-        self._someone_waits()
+        happen()
         handed = self.line._next_message("now")
         text = handed["text"]
         self._answers(command=handed["command_id"])
@@ -857,7 +917,7 @@ class TestTypedAnswers(SessionLineCase):
                 self._hears("user_message", message=message, typed_by=typed_by)
         self._hears("turn_complete", assistant_message="I answered someone on Testing.")
         self.assertIn("lp_update", str(self.line.chat_id.message_ids[0].body))
-        for words in ("waits for an answer", text.splitlines()[0], "I answered someone"):
+        for words in (said, text.splitlines()[0], "I answered someone"):
             with self.subTest(words=words):
                 self._refuses(number, words, "wrote no line")
         self.assertEqual({who for who, _text in self._shown()}, {"seat"})
