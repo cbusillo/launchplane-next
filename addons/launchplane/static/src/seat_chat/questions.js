@@ -117,21 +117,6 @@ class QuestionsPanel extends Component {
     }
 }
 
-// Leads to the questions where they don't fit beside the chat.
-class QuestionsBar extends Component {
-    static template = "launchplane.QuestionsBar";
-
-    setup() {
-        this.props = useProps({ channel: t.object(), open: t.function() });
-        this.list = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
-        this.list.load();
-    }
-
-    get label() {
-        return this.list.waiting === 1 ? _t("1 question") : _t("%s questions", this.list.waiting);
-    }
-}
-
 registerThreadAction(ACTION, {
     actionPanelComponent: QuestionsPanel,
     actionPanelComponentProps: ({ channel }) => ({ channel }),
@@ -216,7 +201,6 @@ function openQuestions(owner) {
     owner.threadActions.actions.find((action) => action.id === ACTION)?.actionPanelOpen();
 }
 
-Object.assign(DiscussContent.components, { QuestionsBar });
 patch(DiscussContent.prototype, {
     setup() {
         super.setup(...arguments);
@@ -238,7 +222,6 @@ patch(DiscussContent.prototype, {
     },
 });
 
-Object.assign(ChatWindow.components, { QuestionsBar });
 patch(ChatWindow.prototype, {
     openQuestions() {
         openQuestions(this);

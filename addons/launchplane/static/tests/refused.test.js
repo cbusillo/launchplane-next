@@ -20,6 +20,7 @@ async function sendWords({ seat, answer, next = "" }) {
     });
     onRpc("launchplane.question", "web_search_read", () => ({ length: 0, records: [] }));
     onRpc("launchplane.question", "formatted_read_group", () => []);
+    onRpc("discuss.channel", "seat_updates", () => ({ works: false, updates: [] }));
     await start();
     await openDiscuss(channelId);
     await contains(".o-mail-Composer-input");

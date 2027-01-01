@@ -18,10 +18,12 @@ from launchplane.secret_scan import SecretScanUnavailable
 
 from .. import session_line, session_socket
 from ..decisions import Decision, Question, Turn
+from ..headline import headline_of
 from ..requests import records
 from ..seat_answers import answers_in
 from ..seats_tab import SeatsTab
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
+from ..session_markdown import formatted
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
 
@@ -146,6 +148,7 @@ class TestSessionLine(SessionLineCase):
     def test_what_stands_above_a_typed_line_is_read_and_the_answer_below_it_is_not(self) -> None:
         member: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
         reader: Any = self.env["discuss.channel.member"].with_user(self.director).search(member)
+        self._hears("user_message", message="Hello", typed_by="human")
         self._hears("turn_complete", assistant_message="First answer.")
         self.assertEqual(reader.message_unread_counter, 1)
         self._hears("user_message", message="Thanks", typed_by="human")
@@ -345,6 +348,108 @@ class TestSeatAnswers(TransactionCase):
     def test_a_number_never_means_a_question_it_only_ends(self) -> None:
         for text in ("Q789 yes", "789 yes"):
             self._reads(text, {1789: ["Yes", "No"]}, {}, {789: "unknown"})
+
+
+class TestSeatUpdates(SessionLineCase):
+    def _updates(self) -> dict[str, Any]:
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            return self.line.chat_id.with_user(self.director).seat_updates()
+
+    def _folded(self) -> list[str]:
+        return [update["headline"] for update in self._updates()["updates"]]
+
+    def _reader(self) -> Any:  # noqa: ANN401
+        mine: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
+        member: Any = self.env["discuss.channel.member"].with_user(self.director).search(mine)
+        member.invalidate_recordset()
+        return member
+
+    def _turn(self, answer: str, *prompts: str | None) -> None:
+        for typed_by in prompts:
+            self._hears("user_message", message="Go on", **({"typed_by": typed_by} if typed_by else {}))
+        self._hears("turn_complete", assistant_message=answer)
+
+    def test_what_nobody_asked_for_folds_and_marks_nothing_unread_while_an_answer_to_the_director_stays(self) -> None:
+        self._turn("**An answer to you.**", "human")
+        self._turn("The first news after it.", "unknown")
+        self.assertEqual((self._folded(), self._reader().message_unread_counter), ([], 2))
+        self.assertNotIn("Go on", str([text for who, text in self._shown() if who == "seat"]))
+        self._turn("The job has ended well.", "unknown")
+        self.assertEqual((self._folded(), self._reader().message_unread_counter), (["The job has ended well."], 2))
+        self._writes("Thanks")
+        self._answers()
+        self._turn("You're welcome, always.")
+        self.assertEqual((len(self._folded()), self._reader().message_unread_counter), (1, 1))
+
+    def test_who_started_a_turn_decides_and_the_director_joining_it_makes_it_his(self) -> None:
+        for prompts, stays in (
+            (["human"], True),
+            (["unknown", "human"], True),
+            (["human", "unknown"], True),
+            ([None], True),
+            (["unknown"], False),
+            ([], False),
+        ):
+            with self.subTest(prompts=prompts):
+                self.line.owes_a_result = False
+                before = len(self._folded())
+                self._turn("Something happened just now.", *prompts)
+                self.assertEqual(len(self._folded()) == before, stays)
+
+    def test_a_check_without_news_is_quiet_and_does_not_take_the_place_of_the_promised_result(self) -> None:
+        self._turn("I tell you when it's done.", "human")
+        self._turn("All sites are healthy.")
+        self._turn("**The release is out.**", "unknown")
+        self._turn("**One site is down.** I look.")
+        found = self._updates()["updates"]
+        self.assertEqual(
+            [(update["headline"], update["is_quiet"]) for update in found],
+            [("One site is down.", False), ("All sites are healthy.", True)],
+        )
+
+    def test_a_line_launchplane_sent_for_somebody_else_never_counts_as_the_directors(self) -> None:
+        self._hears("command_ack", command_id="person-5-1")
+        self._turn("I answered the person there.")
+        self.assertEqual(self._folded(), ["I answered the person there."])
+
+    def test_updates_are_new_until_the_list_was_open_and_only_for_the_director(self) -> None:
+        self._turn("The first job has ended.", "unknown")
+        self._turn("The second job has ended.", "unknown")
+        newest = self._updates()["updates"][0]["id"]
+        self.assertEqual([update["is_new"] for update in self._updates()["updates"]], [True, True])
+        chat = self.line.chat_id.with_user(self.director)
+        chat.see_seat_updates(newest)
+        self.assertTrue(self._updates()["updates"][0]["is_new"])
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            chat.see_seat_updates(newest)
+        self._turn("The third job has ended.", "unknown")
+        self.assertEqual([update["is_new"] for update in self._updates()["updates"]], [True, False, False])
+        self.assertEqual(self.line.chat_id.with_user(self.seat).seat_updates()["updates"], [])
+
+    def test_a_seat_works_from_what_starts_a_turn_until_its_answer(self) -> None:
+        self.assertFalse(self._updates()["works"])
+        self._hears("user_message", message="Go", typed_by="unknown")
+        self.assertTrue(self._updates()["works"])
+        self.line.heard_at = session_line.now() - timedelta(minutes=3)
+        self.assertFalse(self._updates()["works"])
+        self.line.heard_at = session_line.now()
+        self._hears("turn_complete", assistant_message="It's done now.")
+        self.assertFalse(self._updates()["works"])
+
+
+class TestHeadline(TestCase):
+    def test_a_headline_is_what_opens_in_bold_or_else_the_first_sentence(self) -> None:
+        for answer, headline in {
+            "**The bot is live on your Mac.** It made a backup first.": "The bot is live on your Mac.",
+            "**Done.** The bot is live. More follows.": "Done. The bot is live.",
+            "## Three things are ready\n\nThe first one.": "Three things are ready",
+            "- **Seats page:** it's up at v1.2.3 now. Try it.": "Seats page: it's up at v1.2.3 now.",
+            "I looked at **both** files. They match.": "I looked at both files.",
+            "word " * 40: "word " * 17 + "word…",
+            "`uv sync` ran": "uv sync ran",
+        }.items():
+            with self.subTest(answer=answer):
+                self.assertEqual(headline_of(formatted(answer)), headline)
 
 
 class TestSeatsTab(SessionLineCase):
