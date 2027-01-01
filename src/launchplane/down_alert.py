@@ -23,6 +23,7 @@ CHECKS_HEADER: Final = "X-Launchplane-Checks"
 CHECKS_STOPPED: Final = "stopped"
 STOPPED_NOTICE: Final = "Launchplane has stopped checking sites."
 RELEASE_CLOSED = "Release in progress."
+BACK_SOON_TITLE: Final = "<title>Back soon</title>"
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
 CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
 REQUEST_ERRORS = (OSError, HTTPException, ValueError)
@@ -156,8 +157,9 @@ def read_door(address: str) -> Door:
             redirect = urlsplit(urljoin(address, response.getheader("Location", "")))
             if (redirect.scheme, redirect.netloc, redirect.path) == ("https", url.netloc, "/authentik/login"):
                 return Door.CHECKS_STOPPED if response.getheader(CHECKS_HEADER) == CHECKS_STOPPED else Door.ANSWERING
-        if response.status == 503 and release is Door.RELEASE:
-            return release
+        # While its data is copied, a release shows Back soon and its status doesn't say so yet.
+        if response.status == 503 and (release is Door.RELEASE or BACK_SOON_TITLE in response.read(1024).decode(errors="replace")):
+            return Door.RELEASE
         return Door.FAILED
     except REQUEST_ERRORS:
         return Door.FAILED
@@ -174,14 +176,14 @@ class Watch:
     checks_stopped_since: float | None = None
 
     def observe(self, door: Door, now: float) -> tuple[Watch, Outcome]:
-        release_since = checks_stopped_since = None
+        # One missed look says nothing about the release or the checks.
+        missed_one = door is Door.FAILED and not self.failed
+        release_since = self.release_since if missed_one else None
+        checks_stopped_since = self.checks_stopped_since if missed_one else None
         if door is Door.RELEASE:
             release_since = now if self.release_since is None else self.release_since
         if door is Door.CHECKS_STOPPED:
             checks_stopped_since = now if self.checks_stopped_since is None else self.checks_stopped_since
-        elif door is Door.FAILED and not self.failed:
-            # One missed look says nothing about the checks.
-            checks_stopped_since = self.checks_stopped_since
         quiet = (door is Door.RELEASE and now - (release_since or now) < RELEASE_GRACE) or (
             door is Door.CHECKS_STOPPED and now - (checks_stopped_since or now) < CHECKS_GRACE
         )
