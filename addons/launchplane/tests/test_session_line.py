@@ -20,6 +20,7 @@ from .. import session_line, session_socket
 from ..decisions import Decision, Question, Turn
 from ..requests import records
 from ..seat_answers import answers_in
+from ..seats_tab import SeatsTab
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
@@ -324,6 +325,22 @@ class TestSeatAnswers(TransactionCase):
     def test_a_number_never_means_a_question_it_only_ends(self) -> None:
         for text in ("Q789 yes", "789 yes"):
             self._reads(text, {1789: ["Yes", "No"]}, {}, {789: "unknown"})
+
+
+class TestSeatsTab(SessionLineCase):
+    def test_seats_are_listed_by_themselves_and_not_among_the_chats_with_people(self) -> None:
+        friend = person(self.env, "friend", "base.group_user")
+        channels: Any = self.env["discuss.channel"].with_user(self.director)
+        seats, people = self.line.chat_id, channels._get_or_create_chat([friend["partner_id"].id])
+        menu: Any = SeatsTab()
+
+        def listed(tab: str) -> set[int]:
+            with patch.object(SeatsTab, "env", channels.env, create=True):
+                found = channels.search(menu._get_menu_tab_domain(tab))
+            return {*found.ids} & {*seats.ids, *people.ids}
+
+        self.assertEqual(listed("launchplane_seats"), {*seats.ids})
+        self.assertEqual(listed("chat"), {*people.ids})
 
 
 class TestTypedAnswers(SessionLineCase):

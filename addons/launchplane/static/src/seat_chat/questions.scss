@@ -10,3 +10,22 @@
     width: 100% !important;
     max-width: none;
 }
+
+// Unread messages have a red number. Questions have their own mark, the same as on the chat's Questions button.
+.lp_waiting_questions {
+    gap: 0.125rem;
+    margin-left: 0.375rem;
+    color: $o-white;
+    background-color: var(--primary, #{$primary});
+
+    .o-mail-MessagingMenu-tab & {
+        margin: 0.25rem 0 0;
+    }
+}
+
+// On a tablet the list is too narrow for a seat's name and the time.
+@include media-breakpoint-between(md, lg) {
+    .lp_seat_row .o-mail-NotificationItem-date {
+        display: none;
+    }
+}
