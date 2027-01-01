@@ -404,7 +404,7 @@ def waiting_reason(reason: str) -> str:
 def finished_since(pull: OpenPull, native: MergeReading | None, *, director_client: bool = True) -> datetime | None:
     times: list[datetime] = []
     passed = pull.commits[0].passed_at() if pull.commits else None
-    if native and native.head == pull.head and native.ready and native.recorded:
+    if passed and native and native.head == pull.head and native.ready and native.recorded:
         if not director_client:
             return max(native.recorded, passed or native.recorded)
         times.append(native.recorded)
@@ -414,7 +414,8 @@ def finished_since(pull: OpenPull, native: MergeReading | None, *, director_clie
         note = finish_note(comment)
         at = comment.edited or comment.created
         if note == READY or (note.startswith(HELD) and note.removeprefix(HELD).casefold() != "the client's acceptance"):
-            times.append(at)
+            if director_client or not (native and native.head == pull.head and native.ready):
+                times.append(at)
         elif note == REVIEWED and director_client and passed:
             times.append(max(at, passed))
     if not times:

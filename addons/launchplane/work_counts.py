@@ -63,7 +63,7 @@ class CachedWork(BaseModel):
 
     def refreshed(self, answer: WorkCounts) -> Self:
         last_issues = self.issue_counts(answer.at) if answer.issues is None else None
-        last_changes = self.pull_counts(answer.at) if answer.changes is None else None
+        last_changes = self.finished_counts(answer.at) if answer.changes != 0 and answer.finished is None else None
         return type(self)(newest=answer, last_issues=last_issues, last_changes=last_changes)
 
     def issue_counts(self, now: datetime) -> WorkCounts | None:
@@ -72,6 +72,11 @@ class CachedWork(BaseModel):
 
     def pull_counts(self, now: datetime) -> WorkCounts | None:
         data = self.newest if self.newest.changes is not None else self.last_changes
+        return data if data and now - data.at < KEEP else None
+
+    def finished_counts(self, now: datetime) -> WorkCounts | None:
+        newest = self.newest
+        data = newest if newest.finished is not None or newest.changes == 0 else self.last_changes
         return data if data and now - data.at < KEEP else None
 
 
@@ -240,7 +245,8 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     if cached.newest.repository_denied and issues is None and changes is None:
         return {"note": _("Launchplane's App can't read this repository")}
     issue_count = issues.issues if issues else None
-    finished = changes.finished if changes else None
+    finished_answer = cached.finished_counts(now)
+    finished = finished_answer.finished if finished_answer else None
     issue_note = ""
     if issue_count is None:
         issue_note = _("Launchplane's App can't read issues here") if cached.newest.issues_denied else _("Issues unavailable")
@@ -250,7 +256,7 @@ def shown_counts(env: api.Environment, repository: str, cached: CachedWork | Non
     merge_label = home_finished(_, finished, now)
     missed_refresh = now - cached.newest.at >= MISSING_REFRESH_AGE
     stale_issues = issues if issue_label and (missed_refresh or cached.newest.issues is None) else None
-    stale_changes = changes if finished and finished.waiting and (missed_refresh or cached.newest.changes is None) else None
+    stale_changes = finished_answer if finished and finished.waiting and (missed_refresh or cached.newest.finished is None) else None
     return {
         "issues": issue_label,
         "issue_note": issue_note,

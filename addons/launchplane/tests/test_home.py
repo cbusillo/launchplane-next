@@ -147,6 +147,22 @@ class TestHome(TransactionCase):
             "Issues unavailable",
         )
 
+    def test_a_failed_finished_read_can_keep_the_previous_merge_hold(self) -> None:
+        now = datetime.now(UTC)
+        before = WorkCounts(
+            at=now - timedelta(minutes=7),
+            issues=18,
+            changes=4,
+            finished=FinishedChanges(waiting=3, reasons=("Merging is on hold",)),
+        )
+        current = work_counts.CachedWork(newest=before).refreshed(WorkCounts(at=now, issues=19, changes=4))
+        shown = work_counts.shown_counts(self.env, "example/shop", current)
+        self.assertEqual(shown["issues"], "19 issues")
+        self.assertEqual(shown["home_finished"], "3 finished changes waiting")
+        self.assertEqual(shown["home_age"], "as of 7 min ago")
+        cleared = current.refreshed(WorkCounts(at=now, issues=19, changes=0))
+        self.assertFalse(work_counts.shown_counts(self.env, "example/shop", cleared)["home_finished"])
+
     def test_home_omits_healthy_changes_and_flags_a_day_old_merge(self) -> None:
         now = datetime.now(UTC)
         recent = FinishedChanges(waiting=3, oldest=now - timedelta(hours=23))

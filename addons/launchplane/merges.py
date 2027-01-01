@@ -20,11 +20,13 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import WakeHint
 from launchplane.git_host import (
+    MERGER_UNAVAILABLE,
     Change,
     ChangedTarget,
     CheckedChange,
     Commit,
     GitHostError,
+    GitHostUnresponsive,
     MergeHost,
     MergeReadiness,
     MergeRefused,
@@ -715,7 +717,7 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
     try:
         landed = landed_change(host, change, expected, receipt)
     except GitHostError as error:
-        landed = unknown(str(error))
+        landed = unknown(MERGER_UNAVAILABLE if isinstance(error, GitHostUnresponsive) else str(error))
     if isinstance(landed, Result):
         if receipt and not receipt.finished and change.merged:
             if landed.status == HTTPStatus.SERVICE_UNAVAILABLE:
@@ -946,7 +948,7 @@ def merge_change(
     except ProductError as error:
         return waiting(str(error))
     except GitHostError as error:
-        return unknown(str(error))
+        return unknown(MERGER_UNAVAILABLE if isinstance(error, GitHostUnresponsive) else str(error))
     except OperationalError:
         return unknown("Could not verify the merge receipt in Launchplane's database.")
 
