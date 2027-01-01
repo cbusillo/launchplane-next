@@ -489,6 +489,22 @@ def last_lane_request(env: api.Environment, product: int, lane: str) -> MoveRequ
     return records(env(su=True), MoveRequest).search(lane_request_domain(product, lane), order="id desc", limit=1)
 
 
+# Sleeping and waking in between change nothing. A preview that closed and opened again starts afresh.
+def last_start(env: api.Environment, product: int, lane: str) -> MoveRequest:
+    domain = lane_request_domain(product, lane) & fields.Domain("work", "in", [Work.MOVE, Work.RETIRE])
+    last = records(env(su=True), MoveRequest).search(domain, order="id desc", limit=1)
+    return last if last.work == Work.MOVE else last.browse()
+
+
+def starts_build(request: MoveRequest, publication: Published) -> bool:
+    return request.work == Work.MOVE and (request.run, request.build) == (str(publication.run), publication.build)
+
+
+# A source event never repeats a start that failed or that someone cancelled. A press does.
+def gave_up_on(start: MoveRequest, publication: Published) -> bool:
+    return start.stands in (Stands.FAILED, Stands.CANCELLED) and starts_build(start, publication)
+
+
 def last_testing_move(env: api.Environment, product: int, build: str) -> MoveRequest:
     domain = lane_request_domain(product, "testing") & fields.Domain(
         [("work", "=", Work.MOVE), ("build", "=", build), ("saved_release_changes", "=", False)]
@@ -661,7 +677,6 @@ def check_event(
         if vacant and ((retired and automatic_request(last)) or ((retired or not last) and not observed.data_sets)):
             raise EventUnchanged()
         return
-    last = requests.search(domain, order="id desc", limit=1)
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
@@ -681,8 +696,7 @@ def check_event(
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and (testing or str(proof.run) == str(publication.run)):
             raise EventUnchanged()
-    cancelled = last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build)
-    if cancelled and PREVIEW.fullmatch(asked.lane):
+    if PREVIEW.fullmatch(asked.lane) and gave_up_on(last_start(env, product.ids[0], asked.lane), publication):
         raise EventUnchanged()
 
 

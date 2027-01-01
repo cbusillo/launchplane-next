@@ -295,22 +295,21 @@ class TestSiteChanges(MergeFixture):
 
     def test_a_cancelled_or_failed_start_says_so_and_the_next_press_starts_it_again(self) -> None:
         self._assign_client()
+        self._press_while_the_preview_starts()
+        accepted = SimpleNamespace(status_code=HTTPStatus.ACCEPTED)
         for stands, status, who, reason in (
             (Stands.FAILED, "in_progress", "An agent", merges.PREVIEW_FAILED),
             (Stands.CANCELLED, "ready_to_show", "You", merges.PREVIEW_CANCELLED),
         ):
-            self._press_while_the_preview_starts()
             ended = self._end_preview_start(stands)
             with patch.object(merges, "read_preview", return_value=PreviewReading("")):
                 self._work()
             self.assertEqual(self._shown()[:3], (status, who, True))
             self.assertIn(reason, self._row().detail)
-            self._press_while_the_preview_starts() if stands == Stands.FAILED else None
-        accepted = SimpleNamespace(status_code=HTTPStatus.ACCEPTED)
-        with patch.object(moves, "admit_request", return_value=accepted) as admit:
-            self._press_while_the_preview_starts()
-        (_, asked, key), _ = admit.call_args
-        self.assertEqual((asked.lane, asked.run, key), (ended.lane, 1, f"restart-preview:{ended.id}"))
+            with patch.object(moves, "admit_request", return_value=accepted) as admit:
+                self._press_while_the_preview_starts()
+            (_, asked, key), _ = admit.call_args
+            self.assertEqual((asked.lane, asked.run, key), (ended.lane, 1, f"restart-preview:{ended.id}"))
         with patch.object(merges, "read_preview", return_value=PreviewReading("")):
             self._work()
         self.assertEqual(self._shown()[0], "preparing")

@@ -51,7 +51,16 @@ from .people import can_work_on, has_group, is_director_client, is_seat, visible
 from .preview_idle import PreviewReading, describe_preview, is_idle_pause, pending_idle_pause, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import MoveRequest, records
-from .store import ROOM_WAIT, RequestStore, last_lane_request, preview_update_failed, waits_for_room
+from .store import (
+    ROOM_WAIT,
+    RequestStore,
+    gave_up_on,
+    last_lane_request,
+    last_start,
+    preview_update_failed,
+    starts_build,
+    waits_for_room,
+)
 
 if TYPE_CHECKING:
     from .pressed_merges import PressedMerge
@@ -424,11 +433,11 @@ def keep_client_review(
     )
 
 
-def restart_preview(env: api.Environment, product: Product, publication: Publication, cancelled: MoveRequest) -> Result:
+def restart_preview(env: api.Environment, product: Product, publication: Publication, ended: MoveRequest) -> Result:
     from .moves import admit_request
 
-    asked = Asked(product=str(product.name), lane=str(cancelled.lane), work=Work.MOVE, run=publication.run)
-    reply = admit_request(env, asked, f"restart-preview:{cancelled.id}")
+    asked = Asked(product=str(product.name), lane=str(ended.lane), work=Work.MOVE, run=publication.run)
+    reply = admit_request(env, asked, f"restart-preview:{ended.id}")
     if reply.status_code != HTTPStatus.ACCEPTED:  # pyright: ignore[reportUnknownMemberType]
         return waiting(json.loads(reply.get_data())["error"])  # pyright: ignore[reportUnknownMemberType]
     return waiting(PREVIEW_STARTING, "Preview worker")
@@ -454,17 +463,17 @@ def request_preview(
         return follow_start(env, source, publication, pending, last, lane)
     if paused:
         queue_wake(env, row, lane)
-    # A source event never repeats a start someone cancelled. A press does.
-    if last.stands == Stands.CANCELLED and starts_build(last, publication):
-        return waiting(PREVIEW_CANCELLED) if pending else restart_preview(env, row, publication, last)
+    start = last_start(env, row.ids[0], lane)
+    if gave_up_on(start, publication):
+        return why_it_ended(start) if pending else restart_preview(env, row, publication, start)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
     return waiting(PREVIEW_STARTING, "Preview worker")
 
 
-def starts_build(request: MoveRequest, publication: Publication) -> bool:
-    return request.work == Work.MOVE and (request.run, request.build) == (str(publication.run), publication.build)
+def why_it_ended(start: MoveRequest) -> Result:
+    return waiting(PREVIEW_CANCELLED) if start.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
 
 
 def follow_start(
@@ -473,7 +482,7 @@ def follow_start(
     ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
-            return waiting(PREVIEW_CANCELLED) if last.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
+            return why_it_ended(last)
         return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":
