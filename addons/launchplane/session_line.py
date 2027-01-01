@@ -94,6 +94,10 @@ def needs_a_persons_label(hello: Event) -> bool:
     return was_started_by_an_agent(hello) and not is_test_copy()
 
 
+def _quoted_start(text: str) -> str:
+    return f"“{text if len(text) <= QUOTED else f'{text[:QUOTED]}…'}”"
+
+
 def without_secrets(text: str) -> str:
     try:
         return LEFT_OUT if transcript_matches(text, "") else text
@@ -155,6 +159,7 @@ class SessionLine(models.Model):
         if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
+        self._keep_back_what_was_meant_for_another(hello.session_id)
         self.write(
             {
                 "session": hello.session_id,
@@ -168,6 +173,15 @@ class SessionLine(models.Model):
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
+
+    # What he wrote while nobody was there goes to whoever comes next.
+    def _keep_back_what_was_meant_for_another(self, session: str) -> None:
+        meant = [("line_id", "=", self.id), ("session", "!=", False), ("session", "!=", session)]
+        for message in records(self.env, SessionMessage).sudo().search(cast(Any, meant), order="id"):
+            self._show(
+                f"{_quoted_start(str(message.text))} may not have reached the session it was for. Send it again if it still counts."
+            )
+            message.unlink()
 
     # What an earlier connection of the same session still sends is taken too. Only the connection that holds the line now
     # can confirm a message, keep the line or end it. Says whether the client may forget the event.
@@ -214,23 +228,20 @@ class SessionLine(models.Model):
         text = event.message or ""
         if not text.strip() or text.lstrip().startswith(FROM_ANOTHER_SESSION):
             return
-        # A client that says who wrote a line can also say that nobody typed it. Then it answers nothing.
-        is_a_persons = event.typed_by in (None, "human")
-        told = self._settle_what_was_typed(text) if is_a_persons else NOTHING
         if self._is_the_directors_own(event):
+            told = self._settle_what_was_typed(text)
             # noinspection PyProtectedMember
             self["chat_id"]._post_what_was_typed(self, without_secrets(text))
             if told:
                 self._show_body(told, is_new=False)
+            self["just_asked_id"] = False
         else:
             # noinspection PyProtectedMember
             body = Markup('<div class="small text-muted">%s</div>') % self.env._("Typed in the terminal:")  # pyright: ignore[reportUnknownMemberType]
-            self._show(without_secrets(text), before=body, after=told, is_new=False)
-        if is_a_persons:
-            self["just_asked_id"] = False
+            self._show(without_secrets(text), before=body, is_new=False)
 
     # Notices, scheduled prompts and messages from other sessions start a turn like a typed line does. Only what the harness
-    # recorded as a person's gets his name. Everything else, a kind nobody knows yet included, stays the seat's.
+    # recorded as a person's gets his name and can answer. Everything else, a kind nobody knows yet included, stays the seat's.
     def _is_the_directors_own(self, event: Event) -> bool:
         return event.typed_by == "human" and not self["is_an_agents_trial"]
 
@@ -260,8 +271,6 @@ class SessionLine(models.Model):
         return [choice.label for choice in choices_of(question["choices"])]
 
     def _settle_what_was_typed(self, text: str) -> Markup:
-        if self["is_an_agents_trial"]:
-            return NOTHING
         source = {"harness": "claude_code", "session": str(self.session), "entry": uuid4().hex}
         return self._settle_answers(self._answers_typed_in(text), source | {"text": text}, "terminal")
 
@@ -443,10 +452,10 @@ class SessionLine(models.Model):
         waiting.unlink()
 
     def _say_it_did_not_arrive(self, text: str, event: Event) -> None:
-        start = text if len(text) <= QUOTED else f"{text[:QUOTED]}…"
-        note = f"“{start}” didn't reach the session: {event.reason}"
+        start = _quoted_start(text)
+        note = f"{start} didn't reach the session: {event.reason}"
         if event.delivery_unconfirmed:
-            note = f"“{start}” may not have reached the session. Look there before you send it again."
+            note = f"{start} may not have reached the session. Look there before you send it again."
         self._show(note)
 
     def _tell(self) -> None:
@@ -462,6 +471,7 @@ class SessionMessage(models.Model):
     line_id = fields.Many2one("launchplane.session.line", required=True, ondelete="cascade", index=True)
     message_id = fields.Many2one("mail.message", required=True, ondelete="cascade")
     text = fields.Text(required=True)
+    session = fields.Char(help="The session that had the chat when it was written.")
 
     @api.private
     def show_as_reached(self) -> None:
@@ -506,7 +516,9 @@ class SessionChat(models.Model):
         line._wait_for_a_turn()  # pyright: ignore[reportPrivateUsage]
         message = cast(models.BaseModel, parent.message_post(**post))
         line["just_asked_id"] = False
-        records(self.env, SessionMessage).sudo().create([{"line_id": line.id, "message_id": message.id, "text": text}])
+        records(self.env, SessionMessage).sudo().create(
+            [{"line_id": line.id, "message_id": message.id, "text": text, "session": line.session}]
+        )
         # noinspection PyProtectedMember
         line._tell()  # pyright: ignore[reportPrivateUsage]
         return message
