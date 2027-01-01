@@ -31,6 +31,7 @@ from launchplane.host_secrets import HostSecrets
 from launchplane.instance import TEST_KEY, is_test_copy
 from launchplane.record import Gate, Stands
 from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
+from launchplane.worker import UNANSWERED
 
 from .operations import ApiKeys, OperationsUnavailable, call_operation
 from .people import SEAT_SCOPE, can_work_on, is_seat, seat_scope
@@ -280,6 +281,8 @@ def saved_history(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, 
             safe[key] = actor
     if (error := body.get("error")) == SECRET_REMOVED or (isinstance(error, str) and error in process_secrets.secrets_seen()):
         safe["error"] = SECRET_REMOVED
+    elif isinstance(error, str) and UNANSWERED in error:
+        safe["error"] = UNANSWERED
     if row.stands in ("working", "waiting"):
         keep_wait(row, body, safe)
     if body.get("next_actor") in ("Lane worker", "Control administrator"):

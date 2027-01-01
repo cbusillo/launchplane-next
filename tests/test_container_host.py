@@ -542,6 +542,29 @@ def test_a_refused_restore_delete_does_not_hide_a_later_successful_delete(monkey
     assert delete.call_count == 2
 
 
+def test_a_helper_docker_cannot_answer_about_is_named_and_does_not_hide_a_later_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    client.api.containers.side_effect = [[container("busy_name", "web", []) | {"Image": storage.OVERLAY_IMAGE, "Id": "1f0c"}], []]
+    client.api.remove_container.side_effect = ReadTimeout("Read timed out.")
+    host = ContainerHost(client, "test")
+    attempts = Mock(restore_attempts=Mock(return_value=["stuck", "removed"]))
+    monkeypatch.setattr(host, "lane_storage", Mock(return_value=attempts))
+    monkeypatch.setattr(host, "read_for_move", Mock(return_value=OnHost([], [], [])))
+    monkeypatch.setattr(host, "delete_data_set", Mock())
+    recorded = Mock()
+    assert host.discard_restores("shop", "testing", GENERATION, on_result=recorded) == {"removed"}
+    assert recorded.call_args_list[0].args == ("stuck", "Removing the earlier helper busy_name on test failed: Read timed out.")
+    client.containers.list.assert_not_called()
+    client.api.remove_container.assert_called_once_with("1f0c", force=True)
+
+
+def test_a_storage_helper_docker_says_has_ended_is_not_waited_for_again() -> None:
+    helper = Mock(status="exited", attrs={"State": {"ExitCode": 0}})
+    helper.wait.side_effect = [ReadTimeout(), AssertionError("It was waited for again.")]
+    helper.logs.return_value = b"kept"
+    assert storage.complete_storage_command(helper, "reading") == "kept"
+
+
 def test_an_unstamped_volume_keeps_its_unknown_owner_alongside_a_stamped_network() -> None:
     volume = {"Name": "retained", "Labels": DATA_SET_LABELS}
     stamped = network(True, QUIET_OPTIONS, labels=DATA_SET_LABELS | {"launchplane.generation": GENERATION})

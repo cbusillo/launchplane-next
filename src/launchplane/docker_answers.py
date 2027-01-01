@@ -73,6 +73,10 @@ class InventoryDeadline(ContainerHostError):
     pass
 
 
+class NoAnswer(ContainerHostError):
+    pass
+
+
 class TornRead(Exception):
     pass
 
@@ -115,7 +119,7 @@ def attempting(action: str, address: str) -> Generator[None]:
     except APIError as error:
         raise ContainerHostRefused(f"{action} on {address} was refused: {error}") from error
     except NO_REPLY as error:
-        raise ContainerHostError(f"{action} on {address} failed: {error}") from error
+        raise NoAnswer(f"{action} on {address} failed: {error}") from error
 
 
 # One command for one named container: its line is written before it is sent, and answered before anything else is sent.
@@ -178,6 +182,7 @@ type DockerLabels = Annotated[dict[str, str], BeforeValidator(empty_labels_if_nu
 
 
 class DockerContainerSummary(BaseModel, extra="ignore", frozen=True):
+    id: str = Field(default="", alias="Id")
     names: list[str] = Field(alias="Names", min_length=1)
     image: str = Field(alias="Image")
     image_id: str = Field(default="", alias="ImageID")

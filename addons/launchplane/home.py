@@ -23,9 +23,9 @@ from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
 from launchplane.act import HOST_OPERATOR
-from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
+from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS
 from launchplane.down_alert import EASTERN, confirm_outcome, eastern_time, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, background_service_container_of, is_test_copy, web_address_of
