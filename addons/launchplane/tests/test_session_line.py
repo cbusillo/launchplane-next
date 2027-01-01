@@ -378,15 +378,20 @@ class TestQuestionLinks(SessionLineCase):
         named, unnamed = self._asks(), self._asks()
         self.env.cr.execute("UPDATE launchplane_question SET create_date = now()::timestamp + '2 seconds'::interval")  # pyright: ignore[reportUnknownMemberType]
         self.env.cr.execute("UPDATE mail_message SET date = now()::timestamp WHERE id = %s", (before,))  # pyright: ignore[reportUnknownMemberType]
-        self._hears("turn_complete", assistant_message=f"Q{named.ids[0]}: Should I paint it?")
+        number = named.ids[0]
+        self._hears("turn_complete", assistant_message=f"Part AQ{number}B, Q{number}0 and [this](https://example.com/Q{number}).")
+        self._hears("turn_complete", assistant_message=f"Q{number}: Should I paint it?")
         after = self.line.chat_id.message_ids[0].id
-        self.env.cr.execute("UPDATE mail_message SET date = now()::timestamp + '3 seconds'::interval WHERE id = %s", (after,))  # pyright: ignore[reportUnknownMemberType]
+        self.env.cr.execute(
+            "UPDATE mail_message SET date = now()::timestamp + '3 seconds'::interval WHERE id IN %s", ((after - 1, after),)
+        )  # pyright: ignore[reportUnknownMemberType]
         self.env.invalidate_all()
         self.assertEqual(self._found(named)["message"], after)
         self.assertEqual(self._found(unnamed), {"chat": self.line.chat_id.id, "message": before})
 
     def test_nobody_else_learns_where_a_question_stands_and_one_without_a_chat_has_no_place(self) -> None:
         self.assertFalse(self._found(self._asks(), self.seat))
+        self.assertFalse(self._found(self._asks(), person(self.env, "colleague", "base.group_system", "launchplane.group_director")))
         self.assertFalse(self._found(self._asks(person(self.env, "other", "launchplane.group_agent"))))
 
 

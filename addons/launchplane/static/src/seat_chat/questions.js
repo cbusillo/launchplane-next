@@ -148,6 +148,7 @@ class QuestionsPanel extends Component {
         this.list = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
         this.orm = useService("orm");
         this.ui = useService("ui");
+        this.notification = useService("notification");
         this.store = useService("mail.store");
         this.markup = markup;
         this.state = proxy({ history: null, settling: false });
@@ -211,6 +212,7 @@ class QuestionsPanel extends Component {
     async showInChat(row) {
         const found = await this.orm.call("launchplane.question", "find_in_chat", [[row.id]]);
         if (!found?.message) {
+            this.notification.add(_t("The chat has nothing from that time."), { type: "info" });
             return;
         }
         if (this.ui.isSmall || !this.store.discuss.fitsQuestions) {

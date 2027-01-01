@@ -629,14 +629,14 @@ class QuestionInChat(models.Model):
         self.ensure_one()
         # noinspection PyProtectedMember
         line = records(self.env, SessionLine)._of_seat(self.sudo()["create_uid"].id)  # pyright: ignore[reportPrivateUsage]
-        if not line or not is_director_session(self.env):
+        if not line or self.env.uid != line._director().id or not is_director_session(self.env):  # pyright: ignore[reportPrivateUsage]
             return False
         chat: Any = [("model", "=", "discuss.channel"), ("res_id", "=", line["chat_id"].id)]
         messages: Any = self.env["mail.message"].sudo()
-        asked = self.sudo()["create_date"]
-        named = messages.search(
-            [*chat, ("body", "like", f"Q{self.ids[0]}"), ("date", ">=", asked - NAMED_BEFORE)], order="id", limit=1
-        )
+        asked, number = self.sudo()["create_date"], f"Q{self.ids[0]}"
+        whole = re.compile(rf"\b{number}\b")
+        since = messages.search([*chat, ("body", "like", number), ("date", ">=", asked - NAMED_BEFORE)], order="id")
+        named = next((message for message in since if whole.search(words_typed_in(message.body))), None)
         found = named or messages.search([*chat, ("date", "<=", asked)], order="id desc", limit=1)
         return {"chat": line["chat_id"].id, "message": found.id or 0}
 
