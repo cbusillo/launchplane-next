@@ -4,7 +4,7 @@ import time
 import traceback
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Final, Protocol
 
@@ -21,7 +21,13 @@ from launchplane.act import (
     Stopped,
     Waiting,
 )
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused, RollbackAddonsMissing
+from launchplane.docker_answers import (
+    ContainerHostError,
+    ContainerHostRefused,
+    LoginRemovalRefused,
+    NoAnswer,
+    RollbackAddonsMissing,
+)
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
 from launchplane.judge import Work
@@ -57,6 +63,9 @@ SECONDS_BETWEEN_LOOKS: Final = 0.5
 MOST_LANES_AT_ONCE: Final = 4
 # How long a request that could not be ended is left before it is taken up again.
 SECONDS_BEFORE_TAKING_UP_AGAIN: Final = 5.0
+# How long every attempt of a request may end without the host's answer before the request ends.
+LONGEST_SILENCE: Final = timedelta(minutes=10)
+UNANSWERED: Final = "Docker gave no answer for 10 minutes. It can be asked for again."
 HOST_UNREAD: Final = (ContainerHostError, ProxyError)
 STOPPED: Final = (*HOST_UNREAD, ProductError, Stopped)
 NOT_A_SUCCESS: Final = {
@@ -82,6 +91,7 @@ class Carries(Protocol):
     def clean_up(self, product: str, lane: str, generation: str, attempt: int, by: Witness, /, *, logins: bool) -> list[str]: ...
     def clear_old_copies(self, product: str, lane: str, generation: str, by: Witness, /) -> set[str]: ...
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, /) -> GateAnswer: ...
+    def is_closed(self, product: str, lane: str, generation: str, /) -> bool: ...
     def abandon(self, product: str, lane: str, generation: str, /) -> str | None: ...
     def retire(self, product: str, lane: str, delete_data_set: str | None, witness: Witness, /) -> RetireResult: ...
     def begin_maintenance(self, product: str, lane: str, witness: Witness, /) -> MaintenanceResult: ...
@@ -100,6 +110,12 @@ class Ending:
     # A database server refused to remove a login. The request ends on that, and the removal is not sent again.
     write_refused: bool = False
     skip_cleanup: bool = False
+
+
+def silence_behind(error: BaseException | None) -> NoAnswer | None:
+    while error is not None and not isinstance(error, NoAnswer):
+        error = error.__cause__
+    return error
 
 
 def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness) -> Answer:
@@ -252,6 +268,7 @@ class Worker:
         self.asked = threading.Condition()
         self.times_asked = 0
         self.stopping = False
+        self.silent_since: dict[int, datetime] = {}
 
     def start(self) -> list[threading.Thread]:
         threads = [
@@ -422,10 +439,44 @@ class Worker:
             return replace(ending, wait=Waiting(why), error=why)
         return replace(ending, verdict=verdict)
 
+    # An attempt that ends in any other way starts the count again, and so does a restart of the worker.
+    def has_gone_unanswered(self, request: int, silence: NoAnswer | None) -> bool:
+        if silence is None:
+            self.silent_since.pop(request, None)
+            return False
+        now = datetime.now(UTC)
+        return now - self.silent_since.setdefault(request, now) >= LONGEST_SILENCE
+
+    # A site that is closed, a switch that may still come and a live site's half-done work wait for the host instead.
+    def unanswered_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
+        product, lane, generation = request.product, request.lane, request.generation
+        why = f"{request.attempted()} stopped: {UNANSWERED} {ending.error}"
+        failed = replace(ending, wait=None, error=why)
+        try:
+            verdict = self.lanes.fence(product, lane, generation, attempt).verdict
+            if verdict is Verdict.COMMITTED or (verdict is Verdict.ABANDONED and lane == "production"):
+                return ending
+            if self.lanes.is_closed(product, lane, generation):
+                return ending
+        except STOPPED:
+            return ending
+        if verdict is Verdict.ABANDONED:
+            return replace(failed, verdict=verdict, error=f"{why} It was cancelled, and what it made may be left.")
+        if not request.work.switches_route or ending.skip_cleanup:
+            return failed
+        try:
+            ended = self.cleaned_up(request.id, failed, (product, lane, generation, attempt), witness)
+        except STOPPED as error:
+            ended = replace(failed, error=f"{why} What it made is left: {error}")
+        return ending if lane == "production" and ended != failed else ended
+
     def ended_or_left_open(self, request: Request, attempt: int, witness: Witness, again: bool) -> bool:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.verdict is Verdict.NONE and request.work.switches_route:
             came_to = self.fenced_ending(request, attempt, witness, came_to)
+        silence = silence_behind(came_to.wait) if came_to.stands is Stands.FAILED else None
+        if self.has_gone_unanswered(request.id, silence):
+            came_to = self.unanswered_ending(request, attempt, witness, came_to)
         recheck = came_to.unexpected and came_to.verdict is Verdict.COMMITTED
         if recheck:
             witness.hold()
