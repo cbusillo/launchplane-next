@@ -11,11 +11,15 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from odoo import fields, models
+from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import mute_logger
+from psycopg2.errors import ReadOnlySqlTransaction
 from requests import Response
 
-from launchplane.assistant import ANSWER, CHAT, Answered, ChatFile, ChatMessage, read_chat_file
+from launchplane.assistant import ANSWER, CHAT, PERSON, Answered, ChatFile, ChatMessage, Person, read_chat_file, read_person
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.instance import SITE_LANE_VARIABLE
+from launchplane.product import ProductError
 
 from .. import assistant_answers
 from ..assistant_waits import AssistantRing, AssistantWait, OpenSite, SiteAsleep
@@ -44,6 +48,9 @@ class TestAssistantAnswers(AssistantCase):
         patch.object(assistant_answers, "open_site", self._open).start()
         patch.object(assistant_answers, "read_chat", return_value=self.said).start()
         patch.object(assistant_answers, "call_operation", TestSeats._forwarded).start()  # pyright: ignore[reportPrivateUsage]
+        self.person = patch.object(
+            assistant_answers, "read_person", return_value=Person(apps=["Parts"], is_administrator=False)
+        ).start()
         self.post = patch.object(assistant_answers, "answer_chat", return_value=Answered.POSTED).start()
         self.look = patch.object(assistant_answers, "look").start()
 
@@ -66,6 +73,15 @@ class TestAssistantAnswers(AssistantCase):
         self.assertEqual(read.status_code, HTTPStatus.OK, read.text)
         chat = read.json()
         self.assertEqual((chat["place"], chat["read"]), ("PR #12", 40))
+        self.assertEqual(chat["person"], {"apps": ["Parts"], "is_administrator": False})
+        self.said.insert(0, self.said[0].model_copy(update={"id": 39}))
+        self._call(self.seat, "read_chat", wait)
+        self.assertEqual(self.person.call_args.args[-1], 40, "The newest message says who waits.")
+        self.said.pop(0)
+        with patch.object(assistant_answers.RequestStore, "description", side_effect=ProductError("Old.")):
+            self.assertIsNone(self._call(self.seat, "read_chat", wait).json()["person"])
+        self.person.return_value = None
+        self.assertIsNone(self._call(self.seat, "read_chat", wait).json()["person"])
         [message] = chat["messages"]
         self.assertEqual((message["who"], message["assistant"]), ("Pat Example", False))
         answered = self._call(self.seat, "answer", wait, read=chat["read"], text=" It is on the Parts page. ")
@@ -200,6 +216,61 @@ class TestAnswerInOdoo(ChatCase):
                 with self.subTest(broken=broken), cast(TestCase, self).assertRaises(ContainerHostError):
                     read_chat_file(host, "web", found.model_copy(update=broken), 100)
                 self.assertEqual(host.run_in.called, is_tried)
+
+    def _run(self, script: str, lane: str = "testing") -> str:
+        said = StringIO()
+        # What makes the script read only ends with the savepoint.
+        with redirect_stdout(said), patch.dict("os.environ", {SITE_LANE_VARIABLE: lane}), self.env.cr.savepoint():
+            exec(script, {"env": self.env})  # noqa: S102
+            with cast(TestCase, self).assertRaises(ReadOnlySqlTransaction), mute_logger("odoo.sql_db"), self.env.cr.savepoint():
+                self.env.cr.execute("UPDATE res_users SET active = active")  # pyright: ignore[reportUnknownMemberType]
+        return said.getvalue()
+
+    def _person(self, message: int, lane: str = "testing") -> Person | None:
+        host: Any = Mock()
+        script = PERSON.format(lane_variable=SITE_LANE_VARIABLE, message=message)
+
+        def run(_web: str, command: list[str]) -> CommandResult:
+            self.assertIn(script, command[-1])
+            return CommandResult(0, self._run(script, lane))
+
+        host.run_in.side_effect = run
+        return read_person(host, "web", "odoo shell", message)
+
+    def test_a_person_has_the_apps_their_own_menu_shows_and_an_administrator_is_called_one(self) -> None:
+        apps: Any = self.env["ir.ui.menu"]
+        open_app, closed_app = apps.create([{"name": "Open to all"}, {"name": "For managers"}])
+        action = self.env["ir.actions.act_window"].create([{"name": "Countries", "res_model": "res.country"}])
+        for app in (open_app, closed_app):
+            apps.create([{"name": "List", "parent_id": app.id, "action": f"ir.actions.act_window,{action.ids[0]}"}])
+        closed_app.group_ids = self.env.ref("base.group_system")
+        seen: dict[str, Person] = {}
+        for login, groups in (("staff", "base.group_user"), ("boss", "base.group_user,base.group_system")):
+            user = cast(models.BaseModel, new_test_user(self.env, login=login, groups=groups))
+            person = self._person(self._say(self.chat, user["partner_id"]))
+            seen[login] = cast(Person, person)
+        self.assertEqual((seen["staff"].is_administrator, seen["boss"].is_administrator), (False, True))
+        self.assertEqual({"Open to all", "For managers"} & set(seen["staff"].apps), {"Open to all"})
+        self.assertLessEqual({"Open to all", "For managers"}, set(seen["boss"].apps))
+        self.assertIsNone(self._person(self._say(self.chat, self.people[0])), "Pat has no login.")
+        new_test_user(self.env, login="boss-too", groups="base.group_user", partner_id=user["partner_id"].id)
+        self.assertIsNone(self._person(self._say(self.chat, user["partner_id"])), "Either login may have written it.")
+        with cast(TestCase, self).assertRaises(SystemExit):
+            self._person(self._say(self.chat, self.people[0]), "prod")
+
+    def test_a_site_that_does_not_say_who_it_is_leaves_the_person_unknown(self) -> None:
+        good = 'PERSON {"apps": ["Sales"], "is_administrator": false}'
+        host: Any = Mock()
+        for answer in (
+            CommandResult(124, good),
+            CommandResult(0, ""),
+            CommandResult(0, "PERSON {}"),
+            CommandResult(0, f"{good}\n{good}"),
+        ):
+            host.run_in.return_value = answer
+            self.assertIsNone(read_person(host, "web", "odoo shell", 4))
+        host.run_in.side_effect = ContainerHostError("No answer.")
+        self.assertIsNone(read_person(host, "web", "odoo shell", 4))
 
     def test_a_live_site_refuses_an_answer(self) -> None:
         read = self._say(self.chat, self.people[0])
