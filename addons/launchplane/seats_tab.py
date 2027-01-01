@@ -5,18 +5,28 @@ from odoo.addons.mail.controllers.discuss.messaging_menu import DiscussMessaging
 from odoo.fields import Domain
 
 from .decisions import DIRECTOR
-from .people import has_group, production_id, seat_scope
+from .people import OWN_SESSIONS, has_group, production_id, seat_scope
 from .requests import records
 from .session_line import SessionLine
 
 SEATS = "launchplane_seats"
 
 
+def _reads_the_chats(env: api.Environment) -> bool:
+    return env.uid == production_id(env, "admin") and has_group(env, DIRECTOR)
+
+
 def _lines_read_by(env: api.Environment) -> SessionLine:
     lines = records(env, SessionLine).sudo()
-    if env.uid != production_id(env, "admin") or not has_group(env, DIRECTOR):
-        return lines.browse()
-    return lines.search([("scope", "=", seat_scope())])
+    return lines.search([("scope", "=", seat_scope())]) if _reads_the_chats(env) else lines.browse()
+
+
+# A page learns this once, so it also names the account whose first session may start while the page is open.
+def accounts_with_a_chat(env: api.Environment) -> list[int]:
+    if not _reads_the_chats(env):
+        return []
+    own = env.ref(OWN_SESSIONS).sudo()["user_ids"].filtered("active")
+    return (_lines_read_by(env)["seat_id"] | own).ids
 
 
 class SeatReader(models.Model):
@@ -25,7 +35,7 @@ class SeatReader(models.Model):
     def _store_init_global_fields(self, res: Any) -> None:  # noqa: ANN401
         parent: Any = super()
         parent._store_init_global_fields(res)
-        res.attr("seats_with_a_chat", _lines_read_by(self.env)["seat_id"].ids)
+        res.attr("seats_with_a_chat", accounts_with_a_chat(self.env))
 
 
 class SeatsTab(DiscussMessagingMenuController):

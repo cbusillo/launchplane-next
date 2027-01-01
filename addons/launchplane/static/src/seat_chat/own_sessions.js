@@ -8,6 +8,10 @@ patch(DiscussChannel.prototype, {
     get hasMemberList() {
         return super.hasMemberList && !this.is_own_session;
     },
+    // Who leaves a group loses it for good. Hiding the chat is enough.
+    get isAllowedToLeave() {
+        return super.isAllowedToLeave && !this.is_own_session;
+    },
 });
 
 patch(threadActionsRegistry.get("invite-people"), {

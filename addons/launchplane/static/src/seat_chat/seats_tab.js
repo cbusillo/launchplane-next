@@ -52,7 +52,7 @@ patch(DiscussChannel.prototype, {
         this.messagingMenuTabs = fields.Many("MessagingMenuTab", {
             inverse: "channels",
             compute() {
-                const isHere = this.is_own_session || this.store.seats_with_a_chat?.includes(this.session_seat);
+                const isHere = this.store.seats_with_a_chat?.includes(this.session_seat);
                 const isElsewhere = (tab) => isHere && tab.id === MENU_TABS.CHAT;
                 return [...this.store.MessagingMenuTab.records.values()].filter((tab) => tab.includesChannel(this) && !isElsewhere(tab));
             },

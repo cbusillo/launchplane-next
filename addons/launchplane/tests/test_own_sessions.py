@@ -11,7 +11,7 @@ from odoo import http, models
 from odoo.exceptions import AccessDenied
 from odoo.tests import HttpCase
 
-from .. import own_sessions, session_line, signin
+from .. import own_sessions, seats_tab, session_line, signin
 from ..cli import launchplane_seat
 from ..decisions import Question
 from ..requests import records
@@ -87,6 +87,14 @@ class TestOwnSessions(OwnSessionCase):
         self.assertIn("Done.", str(self._shown()))
         begun(self.own, "first", session_epoch="two")
         self.assertIn(chat, self._listed())
+
+    def test_the_tab_is_there_before_the_first_session_starts(self) -> None:
+        (self.line | self.seats_line).unlink()
+
+        def told(reader: models.BaseModel) -> list[int]:
+            return seats_tab.accounts_with_a_chat(self.env(user=reader.ids[0], su=False))
+
+        self.assertEqual((told(self.director), told(self.seat)), (self.own.ids, []))
 
     def test_a_session_that_vanished_leaves_after_a_day_and_a_seat_never_does(self) -> None:
         long_ago = session_line.now() - own_sessions.GONE_AFTER - timedelta(hours=1)

@@ -34,7 +34,7 @@ async function openWith({ readsSeats, pyEnv }) {
     const store = getService("mail.store");
     await store.fetchStoreData("/mail/messaging_menu/discuss.channel/load_more", { tab_id: "all", limit: 20 });
     ids.slice(0, 2).forEach((id, index) => (store["discuss.channel"].insert(id).session_seat = index + 6));
-    store.seats_with_a_chat = readsSeats ? [6, 7] : [];
+    store.seats_with_a_chat = readsSeats ? [6, 7, 9] : [];
 }
 
 test("seats have their own tab in a fixed order, with the questions that wait, and leave the chats with people", async () => {
@@ -72,7 +72,8 @@ test("the Director's own sessions stand below the seats, the newest first, and l
     for (const id of own) {
         Object.assign(store["discuss.channel"].insert(id), { session_seat: 9, is_own_session: true });
     }
-    expect(own.map((id) => store["discuss.channel"].get(id).hasMemberList)).toEqual([false, false]);
+    const chat = store["discuss.channel"].get(own[0]);
+    expect([chat.hasMemberList, chat.isAllowedToLeave, chat.canHide]).toEqual([false, false, true]);
     await click(SEATS);
     await contains(".o-mail-MessagingMenu-sectionTitle:eq(0):text(Seats)");
     await contains(".o-mail-MessagingMenu-sectionTitle:eq(1):text(Your sessions)");
