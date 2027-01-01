@@ -14,7 +14,12 @@ const WAITING = { state: "waiting", note: "", by: "", at: "" };
 let stands;
 
 // A press alone. The helper for a click would first scroll to the button, and a card that moves takes no press.
-const press = (button) => queryFirst(button).click();
+async function press(button, ready) {
+    await advanceTime(1200);
+    await contains(`${button}:enabled`, { count: ready });
+    await advanceTime(1200);
+    queryFirst(button).click();
+}
 
 async function openWith(...prompts) {
     const pyEnv = await startServer();
@@ -42,12 +47,12 @@ test("a press counts once the card has stood still, and sends the words that sta
     await contains(`${ALLOW}:disabled`, { count: 2 });
     await advanceTime(1200);
     await contains(`${ALLOW}:enabled`, { count: 2 });
-    press(ALLOW);
+    await press(ALLOW, 2);
     await expect.waitForSteps([[0, true, COMMAND]]);
     await contains(".lp_prompt_answer:eq(0):text(Sending…)");
     await contains(ALLOW, { count: 1 });
     await advanceTime(1200);
-    press(".lp_prompt_answer .btn-secondary");
+    await press(".lp_prompt_answer .btn-secondary", 1);
     await expect.waitForSteps([[1, false, "rm -r build"]]);
 });
 
@@ -63,7 +68,7 @@ test("a card that has just moved takes no press, also between two looks", async 
     expect.verifySteps([]);
     await advanceTime(1200);
     await contains(`${ALLOW}:enabled`);
-    press(ALLOW);
+    await press(ALLOW, 1);
     await expect.waitForSteps([[0, true, "ls"]]);
 });
 
