@@ -68,7 +68,7 @@ def reader_directory() -> Path:
 
 
 MERGE_CREDENTIAL: Final = Path("/run/launchplane/merge")
-type Access = Literal["identity", "build", "events", "comment", "inspect", "merge"]
+type Access = Literal["identity", "build", "events", "issues", "comment", "inspect", "merge"]
 
 
 def app_client(repository: str | None, access: Access) -> GitHub[AppInstallationAuthStrategy]:
@@ -77,6 +77,7 @@ def app_client(repository: str | None, access: Access) -> GitHub[AppInstallation
         "identity": {"metadata": "read"},
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
+        "issues": {"issues": "read"},
         "comment": {"pull_requests": "write"},
         "inspect": {
             "contents": "read",

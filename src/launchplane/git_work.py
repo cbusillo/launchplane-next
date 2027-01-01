@@ -15,7 +15,7 @@ from githubkit.exception import GitHubException, GraphQLFailed, RateLimitExceede
 from markdown_it import MarkdownIt
 from pydantic import AliasChoices, AliasPath, AwareDatetime, BaseModel, Field, ValidationError
 
-from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, reader
+from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError, app_client, reader, refused_token
 
 PAGE_LIMIT: Final = 6
 EDIT_DOCUMENT_LIMIT: Final = 50
@@ -568,12 +568,13 @@ def finished_changes(client: GitHub[Any], repository: str, total: int, stopped: 
 def access_refused(error: Exception) -> bool:
     if isinstance(error, GraphQLFailed):
         return any(entry.type in {"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND"} for entry in error.response.errors or ())
-    if not isinstance(error, RequestFailed):
-        return False
-    status = error.response.status_code
-    if status == HTTPStatus.UNPROCESSABLE_ENTITY and error.request.url.path.endswith("/access_tokens"):
+    if isinstance(error, GitHubException) and refused_token(error):
         return True
-    return status in {HTTPStatus.FORBIDDEN, HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND}
+    return isinstance(error, RequestFailed) and error.response.status_code in {
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.NOT_FOUND,
+    }
 
 
 def read_problem(repository: str, section: str, error: Exception, answer: WorkCounts) -> None:
@@ -750,8 +751,14 @@ def read_work(
                     answer.finished = finished_changes(client, repository, answer.changes, stopped, sources)
                 except READ_ERRORS as error:
                     read_problem(repository, "finished changes", error, answer)
-            if not (stopped.is_set() or answer.repository_denied or answer.retry_after is not None):
-                return issue_counts(client, repository, answer, stopped)
     except READ_ERRORS as error:
         read_problem(repository, "changes", error, answer)
+        return answer
+    if stopped.is_set() or answer.repository_denied or answer.retry_after is not None:
+        return answer
+    try:
+        with app_client(repository, "issues") as client:
+            return issue_counts(client, repository, answer, stopped)
+    except READ_ERRORS as error:
+        read_problem(repository, "issues", error, answer)
     return answer

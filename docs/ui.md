@@ -135,8 +135,9 @@ merge server appears beside that count. Zero counts and empty lines disappear.
 
 The worker reads GitHub every five minutes and holds a recent answer for up
 to 20 minutes. When a read fails and a recent answer is still visible, its age
-appears once. A number that cannot be read remains unavailable. The existing
-App may read pull requests while private issues are unavailable. Home omits
+appears once. A number that cannot be read remains unavailable. The worker
+asks the existing App for a separate token limited to the repository’s Issues
+read permission. Pull request counts use their own read token. Home omits
 the issue count when the App lacks issue access, and the site page explains
 why. Other issue read failures remain visible on Home.
 
