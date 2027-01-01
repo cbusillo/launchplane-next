@@ -37,6 +37,7 @@ services:
     network_mode: host
     volumes:
       - ./private/production-door.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./private/door:/etc/nginx/launchplane:ro
       - ./production/session-headers.conf:/etc/nginx/launchplane-session-headers.conf:ro
       - ./private/release-status:/run/launchplane-release:ro
     healthcheck:
