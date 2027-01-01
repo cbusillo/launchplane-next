@@ -101,7 +101,10 @@ class TestAssistantRings(AssistantCase):
         self.assertFalse(self._ring(TESTING)["listening"])
         line = self._connects(self.seat)
         self.assertTrue(self._ring(TESTING)["listening"])
-        for changed in ({"takes_messages": False}, {"session": False}, {"heard_at": LOOKED}):
+        now = datetime.now(UTC).replace(tzinfo=None)
+        line["heard_at"] = now - timedelta(seconds=110)
+        self.assertTrue(self._ring(TESTING)["listening"], "A short silence is no goodbye.")
+        for changed in ({"takes_messages": False}, {"session": False}, {"heard_at": now - timedelta(seconds=130)}):
             with self.subTest(changed=changed):
                 line.write(changed)
                 self.assertFalse(self._ring(TESTING)["listening"])
@@ -116,10 +119,15 @@ class TestAssistantRings(AssistantCase):
     def test_home_hears_at_once_that_a_seat_came_or_went_and_not_of_every_heartbeat(self) -> None:
         director(self.env)
 
-        def refreshes(act: Callable[[], object]) -> int:
+        people = self.env.ref("base.group_system")
+        ring = records(self.env, AssistantRing).create([{"lane_id": self.testing.id, "rung_at": LOOKED}])
+        ring._keep([waiting(4, 40)], LOOKED)  # pyright: ignore[reportPrivateUsage]
+
+        def refreshes(act: Callable[[], object], *, heard: bool) -> int:
             with patch.object(type(self.env["bus.bus"]), "_sendone") as told:
                 act()
-            return sum(call.args[1] == "launchplane.progress" for call in told.call_args_list)
+            self.assertEqual(product_waits(self.bikes)[self.bikes.ids[0]]["heard"], heard)
+            return sum(call.args[:2] == (people, "launchplane.progress") for call in told.call_args_list)
 
         line = self._connects(self.seat)
         said = {"session_id": "first", "session_epoch": "one"}
@@ -127,12 +135,12 @@ class TestAssistantRings(AssistantCase):
         def says(kind: str) -> Callable[[], object]:
             return lambda: line._hear(SessionEvent.model_validate({"type": kind, **said}), "now")
 
-        self.assertEqual(refreshes(says("heartbeat")), 0)
+        self.assertEqual(refreshes(says("heartbeat"), heard=True), 0)
         line["heard_at"] = LOOKED
-        self.assertEqual(refreshes(says("heartbeat")), 1, "It was away.")
-        self.assertEqual(refreshes(says("session_end")), 1)
-        self.assertEqual(refreshes(lambda: self._connects(self.seat)), 1)
-        self.assertEqual(refreshes(lambda: self._connects(self.seat)), 0, "A reconnect changes nothing.")
+        self.assertEqual(refreshes(says("heartbeat"), heard=True), 1, "It was away.")
+        self.assertEqual(refreshes(says("session_end"), heard=False), 1)
+        self.assertEqual(refreshes(lambda: self._connects(self.seat), heard=True), 1)
+        self.assertEqual(refreshes(lambda: self._connects(self.seat), heard=True), 0, "A reconnect changes nothing.")
 
     def test_a_wait_stays_until_answered_and_shows_whether_anyone_listens(self) -> None:
         ring = records(self.env, AssistantRing).create([{"lane_id": self.preview.id, "rung_at": LOOKED - timedelta(minutes=1)}])
