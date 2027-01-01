@@ -497,6 +497,24 @@ This opens one private chat between the Director and the seat. Point the client'
 
 Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
+### The Director's own sessions
+
+The sessions the Director starts himself talk with him in Launchplane too, each in its own chat. They all share one account and one key:
+
+```sh
+odoo launchplane_seat create own-sessions "Session" --own-sessions --key-file /private/keys/own-sessions.key
+```
+
+Point the client's `server_url` and `token_file` at the same address and at this key. `disable` closes all of these chats to the sessions, and `rotate` replaces the key.
+
+- Any agent on that computer could use the key, so it can only hold these conversations. It reads no record and files or settles no question, and every other address refuses it.
+- The launcher says who started a session with `DISCORD_BLUE_SESSION_KIND=director`. Any other label, or none, is refused and makes no chat. This tells sessions apart; it doesn't stop an agent that lies.
+- A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
+- These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
+- A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
+- Turns, updates, Markdown, pictures and waiting messages work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
+- A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
+
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
 ```sh
@@ -543,13 +561,13 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | Call | What it does |
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
-| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
+| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. One of the Director's own sessions gets a longer name. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
 | `GET /lanes` | The products the seat holds. |
 | `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
 | `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. A number that is no pull request gets a 404. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
-| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
+| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on, or of one of [the Director's own sessions](#the-directors-own-sessions). |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, or its answer with the Director's own `words`, and `read` or `search_read` every answer. |

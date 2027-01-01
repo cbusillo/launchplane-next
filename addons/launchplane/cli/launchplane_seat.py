@@ -32,7 +32,10 @@ def seat_parameters() -> argparse.ArgumentParser:
     create = operations.add_parser("create", help="Create a Seat with its own key and a test key.")
     create.add_argument("login")
     create.add_argument("name")
-    create.add_argument("--product", action="append", default=[])
+    holds = create.add_mutually_exclusive_group()
+    holds.add_argument("--product", action="append", default=[])
+    own = "One account for all sessions the Director starts himself. Its key can hold their conversations and nothing else."
+    holds.add_argument("--own-sessions", action="store_true", help=own)
     replace = operations.add_parser("rotate", help="Replace a Seat's own key. Its test key keeps working.")
     replace.add_argument("login")
     test = operations.add_parser("test-key", help="Make or replace a Seat's test key, which only Testing and previews take.")
@@ -78,13 +81,13 @@ def write_keys(keys: list[tuple[Path, str]]) -> None:
 
 def managed_seat(env: api.Environment, options: argparse.Namespace) -> models.BaseModel:
     if TYPE_CHECKING:
-        from ..people import SEAT
+        from ..people import OWN_SESSIONS, SEAT
     else:
-        from odoo.addons.launchplane.people import SEAT
+        from odoo.addons.launchplane.people import OWN_SESSIONS, SEAT
 
     users = env["res.users"].with_context({"active_test": False, "no_reset_password": True})  # pyright: ignore[reportUnknownMemberType]
     seat = users.search([("login", "=", options.login)], limit=1)
-    group = env.ref(SEAT)
+    group = env.ref(OWN_SESSIONS if options.operation == "create" and options.own_sessions else SEAT)
     if options.operation == "create":
         if seat:
             raise ValueError("That login is already in use.")
@@ -105,6 +108,8 @@ def managed_seat(env: api.Environment, options: argparse.Namespace) -> models.Ba
     env.cr.execute("SELECT id FROM res_users WHERE id = %s FOR UPDATE", [seat.id])  # pyright: ignore[reportUnknownMemberType]
     seat.invalidate_recordset(["all_group_ids", "active"])
     groups = seat["all_group_ids"]
+    if options.operation != "chat" and env.ref(OWN_SESSIONS) in groups:
+        group = env.ref(OWN_SESSIONS)
     if group not in groups:
         raise ValueError("Choose a Seat account.")
     if options.operation != "disable" and (not seat["active"] or groups != group["all_implied_ids"]):

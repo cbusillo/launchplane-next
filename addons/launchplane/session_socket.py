@@ -20,7 +20,7 @@ from odoo.tools import config
 from pydantic import ValidationError
 
 from .controllers import bearer_get, bearer_post, current, json_response
-from .people import is_seat, seat_scope
+from .people import has_only_a_key, is_for_own_sessions, is_seat, seat_scope
 from .requests import records
 from .session_line import ANSWERS, RECEIPTS, TRANSCRIPT, Event, SessionLine, needs_a_persons_label
 
@@ -43,6 +43,7 @@ class SessionSocket(Websocket):
         self.told: set[str] = set()
         self.one_at_a_time = Lock()
         self.is_called = False
+        self.session_id = ""
         self.identity: dict[str, object] = {}
 
     # Odoo's bus calls this when the Director has written something. The same thread serves every open page.
@@ -59,17 +60,16 @@ class SessionSocket(Websocket):
     def hang_up(self, code: CloseCode, why: str) -> None:
         self.close(code, why)  # pyright: ignore[reportUnknownMemberType]
 
-    def with_line(self, act: Callable[[Any], Any]) -> Any:  # noqa: ANN401
+    def with_line(self, act: Callable[[Any], Any], hello: Event | None = None) -> Any:  # noqa: ANN401
         with acquire_cursor(self._db) as cursor:
             env = api.Environment(cursor, self.seat, {})
-            return retrying(partial(self._act_on_line, env, act), env)
+            return retrying(partial(self._act_on_line, env, act, hello), env)
 
-    def _act_on_line(self, env: api.Environment, act: Callable[[Any], Any]) -> Any:  # noqa: ANN401
+    def _act_on_line(self, env: api.Environment, act: Callable[[Any], Any], hello: Event | None = None) -> Any:  # noqa: ANN401
         keys: Any = env["res.users.apikeys"].sudo()
         # noinspection PyProtectedMember
-        line = records(env, SessionLine)._of_seat(self.seat)  # pyright: ignore[reportPrivateUsage]
-        # noinspection PyProtectedMember
-        if not line or not is_seat(env) or keys._check_credentials(scope=seat_scope(), key=self.key) != self.seat:
+        works = has_only_a_key(env) and keys._check_credentials(scope=seat_scope(), key=self.key) == self.seat
+        if not works or not (line := line_of(env, self.session_id, hello)):
             self.hang_up(CloseCode.MESSAGE_VIOLATING_POLICY, "This key no longer opens a conversation.")
             return None
         return act(line)
@@ -84,16 +84,20 @@ class SessionSocket(Websocket):
                 self.say(message)
 
     def begin(self, hello: Event) -> None:
-        chat = self.with_line(lambda line: line._begin(hello, self.name) and line.chat_id.id)
+        if needs_a_persons_label(hello):
+            self.hang_up(CloseCode.TRY_LATER, "The launcher has to say that the Director started this session.")
+            return
+        self.session_id = hello.session_id
+        chat = self.with_line(lambda line: line._begin(hello, self.name) and line.chat_id.id, hello)
         if not chat:
-            no_label = "The launcher has to say that the Director started this session."
-            held = "Another session holds this conversation."
-            self.hang_up(CloseCode.TRY_LATER, no_label if needs_a_persons_label(hello) else held)
+            self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
             return
         self.identity = {"session_id": hello.session_id, "session_epoch": hello.session_epoch}
         self.say({"type": "hello_ack", "thread_id": chat, "features": [RECEIPTS] if hello.wants_receipts() else []})
         self.with_line(self.listen)
         self.hand_over()
+        if hello.title:
+            self.copy(hello.model_copy(update={"type": "title_changed", "event_seq": None}))
 
     # Checking a line for secrets starts a program, which this process can't do without disturbing the others it serves.
     def copy(self, event: Event) -> bool:
@@ -137,10 +141,13 @@ class SessionSocket(Websocket):
             self.hand_over()
 
 
-def line_of_the_key() -> SessionLine | None:
-    env = current.env
+def line_of(env: api.Environment, session: str, hello: Event | None = None) -> SessionLine | None:
+    lines: Any = records(env, SessionLine)
+    if is_for_own_sessions(env):
+        # noinspection PyProtectedMember
+        return lines._open_for_own_session(env.user, hello) if hello else lines._of_own_session(env.uid, session)
     # noinspection PyProtectedMember
-    return records(env, SessionLine)._of_seat(env.uid) if is_seat(env) else None  # pyright: ignore[reportPrivateUsage]
+    return lines._of_seat(env.uid) if is_seat(env) else None  # pyright: ignore[reportPrivateUsage]
 
 
 class SessionHandler(WebsocketConnectionHandler):
@@ -172,14 +179,15 @@ class SessionHandler(WebsocketConnectionHandler):
 class SessionController(http.Controller):
     @bearer_get("/agent-session/connect", websocket=True)  # pyright: ignore[reportCallIssue, reportUntypedFunctionDecorator]
     def connect(self) -> http.Response:
-        if not line_of_the_key():
+        if not is_for_own_sessions(current.env) and not line_of(current.env, ""):
             return http.Response(NO_CONVERSATION, status=HTTPStatus.FORBIDDEN)
         return SessionHandler.open(http.request, current.httprequest.headers["Authorization"].split(None, 1)[1])
 
     @bearer_post(COPY)
     def copy(self, connection: str, event: dict[str, object]) -> http.Response:
-        if not (line := line_of_the_key()):
+        heard = Event.model_validate(event)
+        if not (line := line_of(current.env, heard.session_id)):
             return json_response({"error": NO_CONVERSATION}, HTTPStatus.FORBIDDEN)
         # noinspection PyProtectedMember
-        copied = line._hear(Event.model_validate(event), connection)  # pyright: ignore[reportPrivateUsage]
+        copied = line._hear(heard, connection)  # pyright: ignore[reportPrivateUsage]
         return json_response({"copied": copied})
