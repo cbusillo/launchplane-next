@@ -369,6 +369,7 @@ def test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones
         assert give_rules("first")
         assert rules() == "first"
         assert not give_rules("broken", "nonsense;")
+        assert rules() == "first"
         assert give_rules("second")
     assert [answer for answer, _ in seen] == ["200"]
 
@@ -381,7 +382,7 @@ def test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones
 # The server stopped in the last step of an update, after the new rules were in place and before anything had looked at them.
 @pytest.mark.isolated_bed(shared_as="own_door")
 def test_a_server_that_stopped_during_the_change_starts_with_whole_rules_and_finishes_by_itself() -> None:
-    private, revision, standing = f"{DEPLOY}/private", serving(), rules()
+    private, revision = f"{DEPLOY}/private", serving()
     aside, line = f"{private}/control-release-files", "absolute_redirect off;"
     unpack = f"tar -x -C {aside}/files --strip-components"
     on_control(
@@ -394,7 +395,7 @@ sed -i 's|{line}|{line} add_header X-Rules third always;|' {aside}/files/product
 echo {revision} > {aside}/revision
 cd {private}
 cp door/rules.conf door.before
-sed 's|X-Rules {standing} |X-Rules halfway |' door.before > door/rules.conf.new
+sed 's|{line}|{line} add_header X-Rules halfway always;|' door.before > door/rules.conf.new
 mv door/rules.conf.new door/rules.conf
 head -c 3000 door.before > door/rules.conf.new
 systemctl restart docker

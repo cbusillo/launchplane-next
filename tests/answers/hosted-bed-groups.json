@@ -293,6 +293,6 @@
   "production-release-door": [
     "tests/test_bed_self_release.py::test_an_update_never_leaves_the_door_without_an_answer",
     "tests/test_bed_self_release.py::test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones_when_they_fail",
-    "tests/test_bed_self_release.py::test_the_service_that_runs_at_every_start_repairs_half_written_rules_by_itself"
+    "tests/test_bed_self_release.py::test_a_server_that_stopped_during_the_change_starts_with_whole_rules_and_finishes_by_itself"
   ]
 }

@@ -66,10 +66,8 @@ door_answers_for() {
 refresh_door() {
     render_control_door "$PWD" > private/door.next || return
     if [[ ! -e private/door.before ]]; then
-        if cmp -s private/door.next "$(current_rules)" && docker compose up -d --no-deps --wait door && door_sees_its_files; then
-            door_answers_for "$1"
-            return
-        fi
+        if cmp -s private/door.next "$(current_rules)" && docker compose up -d --no-deps --wait door && door_sees_its_files &&
+            door_answers_for "$1"; then return; fi
         cp "$(current_rules)" private/door.before.new && mv private/door.before.new private/door.before || return
     fi
     if use_door private/door.next && door_answers_for "$1"; then
