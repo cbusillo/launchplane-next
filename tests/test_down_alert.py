@@ -110,17 +110,36 @@ def test_a_stuck_update_is_told_after_ten_minutes_even_if_looks_were_missed(tmp_
 
 
 def test_the_history_says_what_visitors_got_and_launchplane_reads_it(tmp_path: Path) -> None:
-    state, file = tmp_path / "state.json", tmp_path / "history.json"
-    looks(state, [Door.ANSWERING, Door.RELEASE, Door.FAILED, Door.CHECKS_STOPPED, Door.NEEDS_PERSON, Door.ANSWERING, Door.FAILED])
-    words = ["up", "updating", "down", "up", "down", "up", "down"]
-    written = {"looked": 1180, "seen": [[1000 + 30 * number, word] for number, word in enumerate(words)]}
-    assert json.loads(file.read_text()) == written
+    file = tmp_path / "history.json"
+    looks(tmp_path / "state.json", [Door.ANSWERING, Door.CHECKS_STOPPED, Door.RELEASE, Door.FAILED, Door.NEEDS_PERSON, Door.FAILED])
+    words = [(0, "up"), (60, "updating"), (90, "down"), (120, "unknown"), (150, "down")]
+    assert json.loads(file.read_text()) == {"looked": 1150, "seen": [[1000 + after, word] for after, word in words]}
     # The watcher stopped right after that change, and came back much later.
     keep_history(file, "down", 9000)
     watch = OutsideWatch.model_validate_json(file.read_bytes())
-    assert watch.seen[-3:] == ((1180, "down"), (1180, "unknown"), (9000, "down"))
-    spans = [(up, (end - start).seconds) for up, start, end in watch.spans(utc(1100)) if end > start]
-    assert spans == [(True, 20), (False, 30), (True, 30)]
+    assert watch.seen[-3:] == ((1150, "down"), (1150, "unknown"), (9000, "down"))
+    spans = [(up, (end - start).seconds) for up, start, end in watch.spans(utc(1010)) if end > start]
+    assert spans == [(True, 50), (False, 30)]
+
+
+def test_an_update_that_takes_too_long_alerts_and_is_still_no_outage_in_the_history(tmp_path: Path) -> None:
+    assert looks(tmp_path / "state.json", [Door.RELEASE] * (RELEASE_GRACE // 30 + 5)) == [Outcome.DOWN]
+    assert [word for _, word in json.loads((tmp_path / "history.json").read_text())["seen"]] == ["updating"]
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_a_history_that_fails_in_any_way_comes_after_the_notice(tmp_path: Path, delivered: bool) -> None:
+    state = tmp_path / "state.json"
+    with (
+        patch("launchplane.down_alert.read_door", return_value=Door.NEEDS_PERSON),
+        patch("launchplane.down_alert.post_notice", return_value=delivered) as post,
+        patch("launchplane.down_alert.keep_history", side_effect=MemoryError) as keep,
+    ):
+        for _ in range(2):
+            with pytest.raises(MemoryError):
+                watch_once(ADDRESS, state, WEBHOOK)
+    assert post.call_count == (1 if delivered else 2), "A delivered notice is remembered, and another one is sent again."
+    assert keep.call_count == 2
 
 
 def test_the_history_keeps_eight_days_and_stays_small_when_everything_flaps(tmp_path: Path) -> None:
@@ -147,6 +166,8 @@ def test_the_history_keeps_eight_days_and_stays_small_when_everything_flaps(tmp_
         '{"looked": "x", "seen": []}',
         '{"looked": 1, "seen": {"a": 1}}',
         '{"looked": 1, "seen": [1]}',
+        '{"looked": 1, "seen": [[1e999, "up"]]}',
+        "[" * 100_000,
         None,
     ],
 )

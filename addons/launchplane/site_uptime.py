@@ -8,7 +8,7 @@ from odoo.http import request
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import Outcome
-from launchplane.outside_watch import FRESH, read_watch
+from launchplane.outside_watch import read_watch
 
 from .controllers import current
 from .home import CHECK_FRESHNESS, JOBS_OFF, PublicCheck, copied_at
@@ -149,16 +149,18 @@ class SiteUptime(models.Model):
             return shown
         now = (copied_at(self.env) or datetime.now(UTC)).replace(tzinfo=None)
         live = records(self.env, Product).search([("production_use", "=", LIVE)])
-        spans = week_spans(self.env, live.ids, now - WEEK)
-        notes = watched_since(self.env, live.ids, now - WEEK)
-        # Launchplane can't see itself being down, so its own line comes from the check outside.
+        # Launchplane can't see itself being down, so its own line only ever comes from the check outside.
         own = live.filtered(lambda product: product.name == CONTROL_PRODUCT).ids
+        others = [number for number in live.ids if number not in own]
+        spans = week_spans(self.env, others, now - WEEK)
+        notes = watched_since(self.env, others, now - WEEK)
         watch = read_watch(now) if own else None
-        late = bool(watch and now - watch.last_look > FRESH)
         if watch:
             spans[own[0]] = watch.spans(now - WEEK)
             first = since_day(watch.first_look) if watch.first_look > now - WEEK else ""
-            notes[own[0]] = ". ".join(filter(None, [first, f"Last checked {eastern(watch.last_look)}" if late else ""]))
+            notes[own[0]] = ". ".join(
+                filter(None, [first, f"Last checked {eastern(watch.last_look)}" if watch.is_late(now) else ""])
+            )
         for row in shown["rows"]:
             if row["id"] in live.ids:
                 line, breaks = week_lines(seen := spans.get(row["id"], []), now - WEEK)
@@ -168,6 +170,6 @@ class SiteUptime(models.Model):
                     "line": line,
                     "breaks": breaks,
                     "label": ". ".join(filter(None, [said, notes.get(row["id"])])),
-                    "old": late and row["id"] in own,
+                    "unsure": row["id"] in own and not (watch and watch.says_up(now)),
                 }
         return shown | {"week": percent([span for site in spans.values() for span in site], now)}

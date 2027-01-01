@@ -10,13 +10,15 @@ from launchplane.down_alert import MOST_CHANGES
 HISTORY: Final = "launchplane-watch.json"
 LARGEST: Final = 64 * 1024
 FRESH: Final = timedelta(minutes=3)
+# Anything else is no time this check can have written, and not every number is a date.
+type Seconds = Annotated[int, Field(gt=0, lt=2**32)]
 
 
 # What the address check outside Launchplane saw of it. The check goes on while Launchplane is down.
 class OutsideWatch(BaseModel, frozen=True):
-    looked: int
+    looked: Seconds
     seen: Annotated[
-        tuple[tuple[int, Literal["up", "down", "updating", "unknown"]], ...], Field(min_length=1, max_length=MOST_CHANGES)
+        tuple[tuple[Seconds, Literal["up", "down", "updating", "unknown"]], ...], Field(min_length=1, max_length=MOST_CHANGES)
     ]
 
     @model_validator(mode="after")
@@ -34,6 +36,12 @@ class OutsideWatch(BaseModel, frozen=True):
     @property
     def first_look(self) -> datetime:
         return utc(self.seen[0][0])
+
+    def is_late(self, now: datetime) -> bool:
+        return now - self.last_look > FRESH
+
+    def says_up(self, now: datetime) -> bool:
+        return not self.is_late(now) and self.seen[-1][1] == "up"
 
     def spans(self, since: datetime) -> list[tuple[bool, datetime, datetime]]:
         changes = [(utc(at), word) for at, word in self.seen]
@@ -54,5 +62,5 @@ def read_watch(now: datetime) -> OutsideWatch | None:
             content = file.read(LARGEST + 1)
         watch = OutsideWatch.model_validate_json(content) if len(content) <= LARGEST else None
         return watch if watch and watch.last_look <= now + FRESH else None
-    except OSError, OverflowError, ValidationError:
+    except OSError, ValidationError:
         return None

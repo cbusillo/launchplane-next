@@ -19,7 +19,7 @@ NOTICE_TITLE_LIMIT: Final = 160
 TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
 HISTORY_KEPT: Final = 8 * 24 * 60 * 60
-MISSED_LOOKS: Final = 2 * 60
+MISSED_LOOKS: Final = 90
 MOST_CHANGES: Final = 2000
 # After an update or restart the worker needs a moment for its first checks.
 CHECKS_GRACE: Final = 4 * 60
@@ -31,7 +31,7 @@ BACK_SOON_TITLE: Final = "<title>Back soon</title>"
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
 CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
 REQUEST_ERRORS = (OSError, HTTPException, ValueError)
-BROKEN_HISTORY = (FileNotFoundError, AttributeError, LookupError, TypeError, ValueError)
+BROKEN_HISTORY: Final = (FileNotFoundError, ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError)
 
 
 class Outcome(StrEnum):
@@ -205,11 +205,14 @@ def save_watch(path: Path, watch: Watch) -> None:
     pending.replace(path)
 
 
-# What a visitor got, for the line Launchplane draws of itself. Stopped checks are no outage of the address.
-def seen_by_visitors(door: Door, sample: Outcome) -> str:
-    if door in (Door.ANSWERING, Door.CHECKS_STOPPED):
-        return "up"
-    return "updating" if sample is Outcome.STUCK else "down"
+# What a visitor got, for the line Launchplane draws of itself. An update that takes too long alerts, and is still an update.
+SEEN_BY_VISITORS: Final = {
+    Door.ANSWERING: "up",
+    Door.CHECKS_STOPPED: "up",
+    Door.RELEASE: "updating",
+    Door.NEEDS_PERSON: "unknown",
+    Door.FAILED: "down",
+}
 
 
 def add_look(history: dict[str, Any], word: str, now: int) -> dict[str, Any]:
@@ -222,7 +225,7 @@ def add_look(history: dict[str, Any], word: str, now: int) -> dict[str, Any]:
     return {"looked": now, "seen": kept[-MOST_CHANGES:]}
 
 
-# The history only draws a line. Whatever is wrong with it, the alert goes on.
+# The history only draws a line, so a broken one starts afresh.
 def keep_history(path: Path, word: str, now: int) -> None:
     try:
         try:
@@ -247,14 +250,17 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
         door, now = read_door(address), time()
         watch, sample = saved.observe(door, now)
         save_watch(state_path, watch)
-        keep_history(state_path.with_name("history.json"), seen_by_visitors(door, sample), int(now))
-        if watch.confirmed == sample and watch.confirmed != watch.notified:
-            message = STOPPED_NOTICE if door is Door.CHECKS_STOPPED else ""
-            link = urljoin(address, CONTROL_PRODUCT_PAGE)
-            if not post_notice(webhook, "Launchplane", watch.confirmed, link=link, message=message):
-                return False
-            save_watch(state_path, replace(watch, notified=watch.confirmed))
-        return True
+        try:
+            if watch.confirmed == sample and watch.confirmed != watch.notified:
+                message = STOPPED_NOTICE if door is Door.CHECKS_STOPPED else ""
+                link = urljoin(address, CONTROL_PRODUCT_PAGE)
+                if not post_notice(webhook, "Launchplane", watch.confirmed, link=link, message=message):
+                    return False
+                save_watch(state_path, replace(watch, notified=watch.confirmed))
+            return True
+        finally:
+            # Last, so nothing about the history can hold up a notice.
+            keep_history(state_path.with_name("history.json"), SEEN_BY_VISITORS[door], int(now))
 
 
 if __name__ == "__main__":

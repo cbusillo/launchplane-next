@@ -169,6 +169,8 @@ class TestSiteUptime(TransactionCase):
 
     def test_launchplanes_own_week_comes_from_outside_and_a_missing_or_broken_history_is_no_line(self) -> None:
         self.env["launchplane.product"].search([("name", "=", CONTROL_PRODUCT)]).write({"name": "another"})
+        # What was recorded before it had this name is no look from outside.
+        self._checks(0, 10, Outcome.HEALTHY)
         self.site.write({"name": CONTROL_PRODUCT, "production_use": LIVE})
         began = int(self.start.timestamp())
         seen = [[began, "up"], [began + 86400, "updating"], [began + 90000, "up"], [began + 129600, "down"], [began + 130200, "up"]]
@@ -178,15 +180,18 @@ class TestSiteUptime(TransactionCase):
             for age, late in ((179, False), (181, True)):
                 file.write_text(json.dumps({"looked": began + 172800 - age, "seen": seen}))
                 every, week = self._week(172800)
-                self.assertEqual((week["old"], "Last checked" in week["label"]), (late, late))
+                self.assertEqual((week["unsure"], "Last checked" in week["label"]), (late, late))
                 self.assertIn(f"{every} up in the last 7 days. {watched}", week["label"])
                 self.assertRegex(every, r"^99\.\d+%$", "Ten minutes down count, and the hour of an update doesn't.")
                 self.assertGreater(max(map(float, re.findall(r",([\d.]+)", week["line"]))), 13)
+            file.write_text(json.dumps({"looked": began + 172800, "seen": [*seen, [began + 172700, "down"]]}))
+            self.assertTrue(self._week(172800)[1]["unsure"], "It must not be green when the last word from outside is down.")
             ahead, behind = {"looked": began + 999999, "seen": seen}, {"looked": began, "seen": seen}
-            for content in ("", "[]", "{}", json.dumps(ahead), json.dumps(behind), " " * (outside_watch.LARGEST + 1), None):
+            early, in_milliseconds = {"looked": began, "seen": [[-(10**15), "up"]]}, {"looked": began * 1000, "seen": seen}
+            odd = [json.dumps(each) for each in (ahead, behind, early, in_milliseconds)]
+            for content in ("", "[]", "{}", *odd, " " * (outside_watch.LARGEST + 1), None):
                 file.write_text(content) if content is not None else file.unlink()
                 self.assertEqual(self._week(172800)[1]["line"], "")
-            self.assertFalse(self.site.site_uptime, "Nothing of it is kept, so no alarm or count can see it.")
 
     def test_an_administrator_reads_the_history_and_nobody_changes_it(self) -> None:
         self._check(0, Outcome.HEALTHY)
