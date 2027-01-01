@@ -1,16 +1,19 @@
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from functools import partial
+from http import HTTPStatus
 from importlib.resources import files
 from pathlib import PurePosixPath
 from typing import Final
 
-from docker.errors import NotFound
+from docker.errors import APIError, NotFound
+from docker.models.containers import Container
 from docker.types import Mount
 
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import DATA_PATH, DATABASE_NAME, PSQL, SET_UP_COMPLETE, set_up_app
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, asked_until_answered, attempting
 from launchplane.storage import OVERLAY_IMAGE, STORAGE_PATHS
 
 LEGACY_LOAD: Final = "launchplane.legacy-pair-load"
@@ -192,6 +195,25 @@ def legacy_mount(path: PurePosixPath, destination: str) -> Mount:
     return Mount(destination, str(path), type="bind", read_only=True)
 
 
+# A start whose answer was late may have worked, and a stage that has run must not run again.
+def start_once(container: Container) -> None:
+    container.reload()
+    if container.status == "created":
+        container.start()
+
+
+def remove_loader(container: Container) -> None:
+    try:
+        container.remove(force=True, v=True)
+    except NotFound:
+        return
+    except APIError as error:
+        if error.status_code != HTTPStatus.CONFLICT:
+            raise
+        going = "The loader is still being removed."
+        raise TimeoutError(going) from error
+
+
 def run_loader(
     host: ContainerHost, image: str, command: list[str], mounts: list[Mount], work: PurePosixPath, *, network: str = "none"
 ) -> None:
@@ -204,11 +226,11 @@ def run_loader(
             labels={STORAGE_PATHS: str(work), LEGACY_LOAD: str(work)},
         )
         try:
-            container.start()
+            asked_until_answered(partial(start_once, container), host.sleep, host.clock)
             while container.status not in ("exited", "dead"):
                 host.sleep(1)
-                container.reload()
-            status = container.wait()["StatusCode"]
+                asked_until_answered(container.reload, host.sleep, host.clock)
+            status = container.attrs["State"]["ExitCode"]
             if status == NO_ROOM:
                 missing = container.logs(tail=1).decode().strip()
                 room = f"The practice needs {missing} MB more free room on the site's server. Nothing was copied."
@@ -224,8 +246,7 @@ def run_loader(
                 }.get(status, "The isolated loader could not verify the legacy database and paired files.")
                 raise ContainerHostRefused(reason)
         finally:
-            with suppress(NotFound):
-                container.remove(force=True, v=True)
+            asked_until_answered(partial(remove_loader, container), host.sleep, host.clock)
 
 
 def fence_loader(host: ContainerHost, work: PurePosixPath) -> None:
