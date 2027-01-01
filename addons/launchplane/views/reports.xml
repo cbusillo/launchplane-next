@@ -114,7 +114,7 @@
                         <field name="site_details" invisible="1"/>
                     </div>
                     <div name="site_issue_counts" groups="launchplane.group_director" class="lp_product_work mb-2 text-muted" invisible="not site_issue_waits">
-                        <field name="site_issue_waits" widget="html" readonly="1"/>
+                        <field name="site_issue_waits" widget="launchplane_issue_waits" readonly="1"/>
                     </div>
                     <notebook>
                         <page class="px-1 px-md-3 text-wrap" string="Activity" name="activity">

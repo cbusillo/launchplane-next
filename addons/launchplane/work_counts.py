@@ -325,7 +325,8 @@ def issue_group(_: Callable[..., str], shown: dict[str, Any], person: PersonWait
     now = datetime.now(UTC)
     visible = issue_rows(_, shown["repository"], issues[:limit], now)
     if remaining := issues[limit:]:
-        visible += Markup("<details><summary>%s</summary>%s</details>") % (
+        visible += Markup('<details class="lp_wait_%s"><summary>%s</summary>%s</details>') % (
+            person,
             _("and %(count)s more", count=len(remaining)),
             issue_rows(_, shown["repository"], remaining, now),
         )

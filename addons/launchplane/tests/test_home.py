@@ -146,7 +146,7 @@ class TestHome(TransactionCase):
         self.assertIn("&lt;img", breakdown)
         self.assertNotIn("<img", breakdown)
         self.assertEqual(breakdown.count('class="lp_issue_age"'), 1)
-        visible, expanded = breakdown.split("<details>")
+        visible, expanded = breakdown.split("<details", 1)
         self.assertEqual(visible.count("/issues/"), 4)
         hidden, footer = expanded.split("</details>")
         self.assertEqual(hidden.count("/issues/"), 3)

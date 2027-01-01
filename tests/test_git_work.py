@@ -1,10 +1,11 @@
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from githubkit import GitHub
+from githubkit.exception import GraphQLFailed
+from githubkit.graphql import GraphQLResponse
 
 from launchplane import git_work
 from launchplane.git_host import MERGER_UNAVAILABLE, GitHostError
@@ -113,7 +114,7 @@ def test_the_current_wait_starts_after_the_last_actor_change() -> None:
     assert details.since == CREATED + timedelta(days=2)
 
 
-def test_edited_waits_use_github_and_sort_older_verified_dates_first() -> None:
+def test_edited_waits_use_github_and_sort_older_verified_dates_first(monkeypatch: pytest.MonkeyPatch) -> None:
     first = "## Current Status\nNext actor: agent:builder"
     waiting = "## Current Status\nNext actor: person:client"
     body = "## Current Status\nNext actor: client:repair-shop\nNext action: Try the preview."
@@ -130,10 +131,17 @@ def test_edited_waits_use_github_and_sort_older_verified_dates_first() -> None:
         {"editedAt": CREATED + timedelta(days=1), "diff": first, "deletedAt": None},
     ]
 
-    def graphql(query: str, values: dict[str, object]) -> dict[str, object]:
+    def graphql(_client: GitHub[Any], query: str, values: dict[str, object]) -> dict[str, object]:
         if query == git_work.STATUS_EDITS:
             assert set(cast(list[str], values["ids"])) == {"I_older", "I_no_date"}
-            return {"nodes": [{"id": "I_older", "userContentEdits": {"totalCount": 9, "nodes": recent}}, None]}
+            raise GraphQLFailed(
+                GraphQLResponse.model_validate(
+                    {
+                        "data": {"nodes": [{"id": "I_older", "userContentEdits": {"totalCount": 9, "nodes": recent}}, None]},
+                        "errors": [{"message": "The second issue was removed", "path": ["nodes", 1]}],
+                    }
+                )
+            )
         nodes: list[dict[str, Any]] = (
             [
                 {"title": f"Work {row['number']}", "author": None, "comments": {"nodes": [], "pageInfo": {"hasPreviousPage": False}}}
@@ -150,10 +158,31 @@ def test_edited_waits_use_github_and_sort_older_verified_dates_first() -> None:
             }
         }
 
-    client = cast(GitHub[Any], SimpleNamespace(graphql=graphql))
-    answer = git_work.issue_counts(client, "example/shop", git_work.WorkCounts(at=edit), Event())
-    assert answer.issues == 3
+    monkeypatch.setattr(GitHub, "graphql", graphql)
+    with GitHub() as client:
+        answer = git_work.issue_counts(client, "example/shop", git_work.WorkCounts(at=edit), Event())
+    assert answer.issues == len(documents)
     assert [(row.number, row.since) for row in answer.waiting_issues] == [(2, start), (1, documents[0]["createdAt"]), (3, None)]
+
+
+def test_a_status_comment_can_win_an_issue_body_edit_from_the_same_second() -> None:
+    at = CREATED + timedelta(days=1)
+    row = issue(
+        "## Current Status\nNext actor: agent:builder",
+        [
+            {
+                "id": "C_new",
+                "fullDatabaseId": 10,
+                "createdAt": CREATED,
+                "lastEditedAt": at,
+                "body": "## Current Status\nNext actor: person:owner",
+                "author": {"login": "shiny-code-app"},
+            }
+        ],
+    )
+    row.id, row.edited = "I_same", at
+    assert git_work.issue_wait(row)[0] == "you"
+    assert set(git_work.wait_edit_ids(row, "you")) == {"I_same", "C_new"}
 
 
 def test_an_unread_discussion_does_not_hide_other_issues() -> None:

@@ -318,10 +318,14 @@ def document_role(document: OpenIssue | Comment, body: str) -> str:
     return status_role(actor_line(body, needs_status=isinstance(document, Comment)))
 
 
+def status_time(source: OpenIssue | Comment) -> datetime:
+    return source.edited or source.created
+
+
 def document_versions(
     document: OpenIssue | Comment, history: StatusHistory | None
 ) -> tuple[list[tuple[datetime, str]], datetime | None]:
-    current = (document.edited or document.created, document_role(document, document.body))
+    current = (status_time(document), document_role(document, document.body))
     if document.edited is None:
         return [current], None
     if history is None or not history.versions:
@@ -353,7 +357,7 @@ def wait_start(issue: OpenIssue, histories: Mapping[str, StatusHistory]) -> tupl
         timeline.extend((at, index, role) for at, role in versions)
     visible: dict[int, tuple[int, str]] = {}
     current = ""
-    since = None
+    since: datetime | None = None
     order = 0
     for at, versions in groupby(sorted(timeline, key=lambda event: event[:2]), key=lambda event: event[0]):
         for _, index, role in versions:
@@ -362,9 +366,10 @@ def wait_start(issue: OpenIssue, histories: Mapping[str, StatusHistory]) -> tupl
                 visible[index] = (order, role)
             else:
                 visible.pop(index, None)
-        latest = max(visible.values(), default=(-1, ""))[1]
-        if latest != current:
-            current, since = latest, at
+        latest = max(visible.values(), default=None)
+        actor = latest[1] if latest else ""
+        if actor != current:
+            current, since = actor, at
     return current, since if since is not None and since > unknown_before else None
 
 
@@ -633,12 +638,14 @@ def read_waits(client: GitHub[Any], repository: str, issues: list[OpenIssue], st
 
 
 def wait_edit_ids(issue: OpenIssue, person: PersonWaiting) -> Iterator[str]:
-    documents = sorted(status_documents(issue), key=lambda document: document.edited or document.created, reverse=True)
-    for document in documents:
-        if (role := document_role(document, document.body)) and role != person:
+    documents = sorted(status_documents(issue), key=status_time)
+    for _, group in groupby(reversed(documents), key=status_time):
+        versions = list(group)
+        roles = (document_role(document, document.body) for document in versions)
+        role = next((role for role in roles if role), "")
+        if role and role != person:
             break
-        if document.edited and document.id:
-            yield document.id
+        yield from (document.id for document in versions if document.edited and document.id)
 
 
 def edit_nodes(client: GitHub[Any], ids: list[str]) -> list[object]:
@@ -661,6 +668,8 @@ def read_wait_dates(client: GitHub[Any], repository: str, answer: WorkCounts, is
     )
     if not ids:
         return
+    if len(ids) > EDIT_DOCUMENT_LIMIT:
+        _logger.info("Wait-date read for %s left out %s edited documents.", repository, len(ids) - EDIT_DOCUMENT_LIMIT)
     try:
         nodes = edit_nodes(client, ids[:EDIT_DOCUMENT_LIMIT])
     except READ_ERRORS as error:
@@ -681,7 +690,8 @@ def read_wait_dates(client: GitHub[Any], repository: str, answer: WorkCounts, is
         if issue := candidates.get(waiting.number):
             role, since = wait_start(issue, histories)
             if role == waiting.person and since is not None:
-                waiting = waiting.model_copy(update={"since": since})
+                updated.append(waiting.model_copy(update={"since": since}))
+                continue
         updated.append(waiting)
     answer.waiting_issues = sort_waiting_issues(updated)
 
