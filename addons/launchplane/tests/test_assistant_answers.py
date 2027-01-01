@@ -1,4 +1,5 @@
 import json
+from base64 import b64encode
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime
@@ -8,15 +9,16 @@ from typing import Any, LiteralString, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from odoo import models
+from odoo import fields, models
 from requests import Response
 
-from launchplane.assistant import ANSWER, CHAT, Answered, ChatMessage
+from launchplane.assistant import ANSWER, CHAT, FILE, Answered, ChatFile, ChatMessage
 from launchplane.instance import SITE_LANE_VARIABLE
 
 from .. import assistant_answers
 from ..assistant_waits import AssistantRing, AssistantWait, OpenSite, SiteAsleep
 from ..requests import records
+from ..seat_files import LARGEST
 from .test_assistant_waits import LOOKED, AssistantCase, ChatCase, waiting
 from .test_seats import TestSeats, api_key
 
@@ -33,7 +35,11 @@ class TestAssistantAnswers(AssistantCase):
             self.waits[seat.ids[0]] = records(self.env, AssistantWait).search([("ring_id", "=", ring.id)])
         asked = datetime(2026, 12, 27, 20, 30, tzinfo=UTC)
         self.opened: list[str] = []
-        said = [ChatMessage(id=40, who="Pat Example", answers=False, at=asked, body=WORDS, files=1)]
+        said = [
+            ChatMessage(
+                id=40, who="Pat Example", answers=False, at=asked, body=WORDS, files=[ChatFile(id=7, type="image/png", size=9)]
+            )
+        ]
         cast(TestCase, self).addCleanup(patch.stopall)
         patch.object(assistant_answers, "open_site", self._open).start()
         patch.object(assistant_answers, "read_chat", return_value=said).start()
@@ -61,12 +67,36 @@ class TestAssistantAnswers(AssistantCase):
         chat = read.json()
         self.assertEqual((chat["place"], chat["read"]), ("PR #12", 40))
         [message] = chat["messages"]
-        self.assertEqual((message["who"], message["assistant"], message["files"]), ("Pat Example", False, 1))
+        self.assertEqual((message["who"], message["assistant"]), ("Pat Example", False))
         answered = self._call(self.seat, "answer", wait, read=chat["read"], text=" It is on the Parts page. ")
         self.assertEqual((answered.status_code, answered.json()), (HTTPStatus.OK, {"answered": True, "posted": True}))
         _, web, _, *sent = self.post.call_args.args
         self.assertEqual((web, *sent), ("web", 4, 40, "It is on the Parts page."))
         self.look.assert_called_once()
+
+    def _fetch(self, seat: models.BaseModel, name: str) -> Response:
+        return self.url_open(f"/seat-files/{name}", headers={"Authorization": f"Bearer {api_key(seat)}"})  # pyright: ignore[reportUnknownMemberType]
+
+    def test_a_seat_opens_a_picture_by_the_name_the_chat_gives_it_and_no_other_seat_does(self) -> None:
+        wait = self.waits[self.seat.ids[0]]
+        [file] = self._call(self.seat, "read_chat", wait).json()["messages"][0]["files"]
+        picture = b"\x89PNG\r\n\x1a\n" + bytes(9)
+        with patch.object(assistant_answers, "read_chat_file", return_value=b64encode(picture).decode()) as read:
+            opened = self._fetch(self.seat, file["name"])
+            self.assertEqual((opened.status_code, opened.content), (HTTPStatus.OK, picture))
+            (_host, web, database), *asked = read.call_args.args
+            self.assertEqual((web, database, *asked), ("web", "database", 4, 7, LARGEST + 1))
+            read.reset_mock()
+            refused = [self._fetch(self.boats_seat, file["name"])]
+            refused += [
+                self._fetch(self.seat, f"person-{rest}") for rest in (f"{wait.id}", f"{wait.id}-0", f"{wait.id}-7-1", "999999-7")
+            ]
+            read.assert_not_called()
+            read.return_value = ""
+            refused.append(self._fetch(self.seat, f"person-{wait.id}-8"))
+            wait.unlink()
+            refused.append(self._fetch(self.seat, file["name"]))
+        self.assertEqual({(each.status_code, each.text) for each in refused}, {(HTTPStatus.NOT_FOUND, refused[0].text)})
 
     def test_a_seat_never_reaches_the_chats_of_a_product_it_does_not_hold(self) -> None:
         wait = self.waits[self.boats_seat.ids[0]]
@@ -123,6 +153,27 @@ class TestAnswerInOdoo(ChatCase):
         self.assertEqual([message["answers"] for message in messages], [False, False, True])
         self.assertIn("&lt;b&gt;Parts&lt;/b&gt;", messages[-1]["body"])
         self.assertFalse(self._waiting())
+
+    def test_a_file_is_found_only_in_the_chat_it_was_sent_in(self) -> None:
+        def sent_in(chat: models.BaseModel, content: bytes, *, kind: str = "comment") -> models.BaseModel:
+            file = self.env["ir.attachment"].create([{"name": "Screen", "raw": content}])
+            message = self.env["mail.message"].browse(self._say(chat, self.people[0], kind))
+            message.write({"attachment_ids": [fields.Command.link(file.ids[0])]})
+            return file
+
+        def stored(file: models.BaseModel) -> str:
+            self.env.flush_all()
+            query = FILE.replace(":'chat'", str(self.chat.ids[0])).replace(":'file'", str(file.ids[0]))
+            self.env.cr.execute(cast(LiteralString, query))  # pyright: ignore[reportUnknownMemberType]
+            return self.env.cr.fetchall()[0][0]
+
+        picture = sent_in(self.chat, b"\x89PNG\r\n\x1a\n")
+        elsewhere = sent_in(self._chat(self.helper, self.people[1]), b"Sam's")
+        unsent = self.env["ir.attachment"].create([{"name": "Payroll", "raw": b"private"}])
+        note = sent_in(self.chat, b"note", kind="notification")
+        self.assertEqual(stored(picture), picture["store_fname"])
+        self.assertEqual([stored(file) for file in (elsewhere, unsent, note)], ["", "", ""])
+        self.assertEqual([file["id"] for message in self._read() for file in message["files"]], picture.ids)
 
     def test_a_live_site_refuses_an_answer(self) -> None:
         read = self._say(self.chat, self.people[0])

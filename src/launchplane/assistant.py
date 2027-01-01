@@ -10,6 +10,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.data_set import Ask, psql_command
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import SITE_LANE_VARIABLE
+from launchplane.odoo import FILES_PATH
 
 ANSWER_SECONDS: Final = 50
 
@@ -53,7 +54,10 @@ def read_waits(host: ContainerHost, database: str, written_from: datetime) -> li
 CHAT: Final = """SELECT coalesce(json_agg(newest ORDER BY id), '[]')
   FROM (SELECT m.id, coalesce(p.name, 'Someone') AS who, m.author_id = a.res_id AS answers, coalesce(m.body, '') AS body,
                to_char(m.create_date, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS at,
-               (SELECT count(*) FROM message_attachment_rel file WHERE file.message_id = m.id) AS files
+               (SELECT coalesce(json_agg(json_build_object('id', file.id, 'type', coalesce(file.mimetype, ''),
+                                                           'size', coalesce(file.file_size, 0)) ORDER BY file.id), '[]')
+                  FROM message_attachment_rel sent JOIN ir_attachment file ON file.id = sent.attachment_id
+                 WHERE sent.message_id = m.id) AS files
           FROM ir_model_data a
           JOIN discuss_channel_member member ON member.partner_id = a.res_id
           JOIN discuss_channel c ON c.id = member.channel_id AND c.channel_type = 'chat'
@@ -89,13 +93,35 @@ else:
 """
 
 
+# A file counts only when someone sent it in this very chat.
+FILE: Final = """SELECT coalesce((
+  SELECT file.store_fname
+    FROM ir_model_data a
+    JOIN discuss_channel_member member ON member.partner_id = a.res_id
+    JOIN discuss_channel c ON c.id = member.channel_id AND c.channel_type = 'chat'
+    JOIN mail_message m ON m.model = 'discuss.channel' AND m.res_id = c.id AND m.message_type = 'comment'
+    JOIN message_attachment_rel sent ON sent.message_id = m.id
+    JOIN ir_attachment file ON file.id = sent.attachment_id
+   WHERE a.module = 'house_standard' AND a.name = 'partner_house_assistant' AND a.model = 'res.partner'
+     AND c.id = :'chat'::int AND file.id = :'file'::int LIMIT 1), '');"""
+FIND_FILE: Final = Ask(f"BEGIN READ ONLY; SET LOCAL statement_timeout = '5s';\n{FILE}\nROLLBACK;")
+STORED_FILE: Final = re.compile(r"[0-9a-f]{2}/[0-9a-f]{40}")
+FILE_START: Final = 'head -c "$1" -- "$2" 2>/dev/null | base64'
+
+
+class ChatFile(BaseModel, frozen=True):
+    id: int
+    type: str
+    size: int
+
+
 class ChatMessage(BaseModel, frozen=True):
     id: int
     who: str
     answers: bool
     at: datetime
     body: str
-    files: int
+    files: list[ChatFile]
 
 
 class Answered(StrEnum):
@@ -111,6 +137,21 @@ def read_chat(host: ContainerHost, database: str, chat: int) -> list[ChatMessage
         reason = "Launchplane could not read this chat."
         raise ContainerHostError(reason)
     return TypeAdapter(list[ChatMessage]).validate_json(result.output)
+
+
+# The start of a file in base64, no longer than `most` bytes of it, or nothing when this chat has no such file.
+def read_chat_file(site: tuple[ContainerHost, str, str], chat: int, file: int, most: int) -> str:
+    host, web, database = site
+    found = host.run_in(database, psql_command(FIND_FILE, chat=str(chat), file=str(file)))
+    stored = found.output.strip()
+    if found.succeeded and not STORED_FILE.fullmatch(stored):
+        return ""
+    path = f"{FILES_PATH}/filestore/{FIND_FILE.database}/{stored}"
+    read = host.run_in(web, ["sh", "-c", FILE_START, "sh", str(most), path]) if found.succeeded else found
+    if not read.succeeded:
+        reason = "Launchplane could not read this file."
+        raise ContainerHostError(reason)
+    return read.output.strip()
 
 
 def answer_chat(host: ContainerHost, web: str, shell: str, chat: int, read: int, text: str) -> Answered:
