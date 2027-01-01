@@ -39,7 +39,7 @@ class TestPicturesInTheChat(SessionLineCase):
         self.assertEqual(self._next(), told)
         self._answers()
         sends(self.line, self.director, "", uploaded(self.director))
-        self.assertTrue(str(self._next()).startswith("[A picture in Launchplane's chat."))
+        self.assertTrue(str(self._next()).startswith("[A picture in Launchplane's chat: chat-"))
 
     def test_what_is_no_picture_too_large_or_somebody_elses_is_refused(self) -> None:
         with patch.object(seat_files, "LARGEST", len(PNG)), patch.object(session_line, "LARGEST", len(PNG)):
@@ -54,14 +54,30 @@ class TestPicturesInTheChat(SessionLineCase):
                     sends(self.line, self.director, "Look", file)
         self.assertIsNone(self._next())
 
-    def test_old_pictures_go_and_their_words_stay(self) -> None:
-        old, new = uploaded(self.director), uploaded(self.director)
-        first = sends(self.line, self.director, "Long ago", old)
-        sends(self.line, self.director, "Just now", new)
-        first["date"] = session_line.now() - seat_pictures.KEPT_FOR - timedelta(hours=1)
+    def _ago(self, message: Any) -> None:  # noqa: ANN401
+        message["date"] = session_line.now() - seat_pictures.KEPT_FOR - timedelta(hours=1)
+
+    def test_old_pictures_go_and_their_words_stay_also_once_the_chat_is_off(self) -> None:
+        old, new, shared = (uploaded(self.director) for _ in range(3))
+        self._ago(sends(self.line, self.director, "Long ago", old))
+        self._ago(sends(self.line, self.director, "Also long ago", shared))
+        sends(self.line, self.director, "Just now", new)["attachment_ids"] |= shared
+        chat, lines = self.line.chat_id, records(self.env, SessionLine)
+        self.line.unlink()
+        lines._delete_old_pictures()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertEqual((old | new | shared).exists(), new | shared)
+        self.assertIn("Long ago", str([message.body for message in chat.message_ids]))
+
+    def test_files_that_never_went_to_a_seat_are_never_deleted(self) -> None:
+        chat = self.line.chat_id
+        self.line.unlink()
+        file = uploaded(self.director, b"%PDF-1.7 invented", "paper.pdf")
+        self._ago(chat.with_user(self.director).message_post(body="Before", message_type="comment", attachment_ids=file.ids))
+        self.line = records(self.env, SessionLine)._open_for(self.seat)  # pyright: ignore[reportPrivateUsage]
         self.line._delete_old_pictures()
-        self.assertEqual((old | new).exists(), new)
-        self.assertIn("Long ago", str([text for _who, text in self._shown()]))
+        self.assertTrue(file.exists())
+        with TestCase.assertRaises(self, UserError):
+            sends(self.line, self.director, "Again", file)
 
 
 class TestSeatFiles(HttpCase):
@@ -85,6 +101,10 @@ class TestSeatFiles(HttpCase):
         self.assertEqual((found.status_code, found.content, found.headers["Content-Type"]), (200, PNG, "image/png"))
         self.assertTrue(found.headers["Content-Disposition"].startswith("attachment;"))
         self.assertEqual((found.headers["X-Content-Type-Options"], found.headers["Cache-Control"]), ("nosniff", "no-store"))
+        sent = self.lines[0].chat_id.message_ids[0]
+        sent["date"] -= seat_pictures.KEPT_FOR + timedelta(hours=1)
+        self.assertEqual(self._asks(f"chat-{picture.id}").status_code, 404)
+        sent["date"] += seat_pictures.KEPT_FOR + timedelta(hours=1)
         refused, missing = self._asks(f"chat-{picture.id}", key=1), self._asks("chat-999999999")
         self.assertEqual((refused.status_code, refused.content), (404, missing.content))
 

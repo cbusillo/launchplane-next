@@ -29,7 +29,7 @@ _logger = logging.getLogger(__name__)
 AWAY_AFTER = timedelta(minutes=2)
 LONGEST_REPLY = 16_000
 # A session gets only words. The seat fetches the picture itself, with its own key.
-PICTURE = "[A picture in Launchplane's chat. Fetch it with your key: GET /seat-files/chat-{}]"
+PICTURE = "[A picture in Launchplane's chat: chat-{0}. To see it: picture.py chat-{0}, or GET /seat-files/chat-{0} with your key]"
 
 
 NOTHING = Markup("")
@@ -529,12 +529,14 @@ class SessionChat(models.Model):
         line._settle_what_was_written(text, message)  # pyright: ignore[reportPrivateUsage]
         return message
 
+    # Only what he has just uploaded for this message, so nothing that also stands elsewhere.
     def _pictures_in(self, post: dict[str, object]) -> list[int]:
         env = self.sudo(False).env
         sent = cast(list[int], post.get("attachment_ids") or [])
         found: Any = env["ir.attachment"].sudo().browse(sent).exists()
         are_his = all(
-            each.create_uid.id == env.uid and each.file_size <= LARGEST and is_a_picture(bytes(each.raw)) for each in found
+            each.create_uid.id == env.uid and not each.res_id and each.file_size <= LARGEST and is_a_picture(bytes(each.raw))
+            for each in found
         )
         if post.get("attachments") or len(found) != len(sent) or not are_his:
             # noinspection PyProtectedMember
