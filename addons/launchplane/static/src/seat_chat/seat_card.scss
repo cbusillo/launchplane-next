@@ -21,6 +21,12 @@
     }
 }
 
+// Odoo's own white is black in the dark design.
+.lp_seat_unseen {
+    color: #fff;
+    background-color: var(--primary, #{$primary});
+}
+
 .lp_seat_update + .lp_seat_update {
     border-top: 1px solid var(--border-color, #{$border-color});
 }
