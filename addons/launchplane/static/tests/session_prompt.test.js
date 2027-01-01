@@ -42,6 +42,8 @@ async function openWith(...prompts) {
     return ids;
 }
 
+// On a phone two cards make the chat scroll by itself, and a card that moves takes no press.
+test.tags("desktop");
 test("a press counts once the card has stood still, and sends the words that stand there", async () => {
     await openWith({ words: COMMAND }, { words: "rm -r build" });
     await contains(`${ALLOW}:disabled`, { count: 2 });
