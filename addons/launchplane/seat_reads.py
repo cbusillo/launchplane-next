@@ -60,8 +60,8 @@ FAILED: Final = {
 
 
 # The page says "You" to the Director. A seat reads who that is.
-def acts_next(actor: str | bool | None) -> str:
-    if not isinstance(actor, str) or not actor:
+def acts_next(actor: str | None) -> str:
+    if not actor:
         return ""
     who = who_acts("Director" if actor == "Administrator" else actor)
     return {"agent": "An agent", "": "Launchplane"}.get(who, who)
@@ -103,7 +103,7 @@ def describe_request(row: MoveRequest) -> dict[str, JsonValue]:
         "asked_at": iso(row["create_date"]),
         "run": str(row.run or ""),
         "waits_for": waits_for,
-        "next": acts_next(actor) or ("An agent" if failed else ""),
+        "next": acts_next(actor or None) or ("An agent" if failed else ""),
         "since": iso(kept.wait_since),
         "expected_by": iso(kept.expected_by),
         "late": bool(kept.overdue),
@@ -133,13 +133,14 @@ def describe_version(product: Product, lane: str, build: str, generation: str) -
         )
         moved = requests.search(same_build, order="id desc", limit=1)
     source, run = RequestStore.description(product).publishing_source, str(moved.run or "")
-    return {
+    version: dict[str, JsonValue] = {
         "build": build.partition("@")[2] or build,
         "run": run or UNKNOWN,
         "run_url": f"https://github.com/{source.repository}/actions/runs/{run}" if source and run else "",
         "started_by_request": put_here.ids[0] if put_here else UNKNOWN,
         "update_ended_at": iso(put_here.ended_at) or UNKNOWN,
     }
+    return version
 
 
 # Home judges a lane with more rights than a seat has, and then a request's text isn't checked. So only its number is used.
@@ -177,7 +178,7 @@ def describe_product(product: Product) -> dict[str, JsonValue]:
             if snapshot and check.active and owner == product.id:
                 served[lane] = snapshot.serving_builds.get((name, lane), ""), own_generation(check.active)
     lanes = [describe_lane(product, card, served.get(lane, ("", ""))) for lane, card in cards.items()]
-    here = [("product_id", "=", product.id), ("name", "=", "production")]
+    here = fields.Domain([("product_id", "=", product.id), ("name", "=", "production")])
     return {
         "product": name,
         "live_site_runs_here": bool(product.env["launchplane.lane.registration"].search_count(here)),
@@ -255,8 +256,8 @@ class SeatReads(http.Controller):
             return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
         products = records(current.env, Product).search([], order="name")
         waiting = {row["product_id"].id for row in unfinished_requests(products) if describe_request(row)["next"] == "An agent"}
-        listed: list[JsonValue] = [{"product": str(each.name), "waits_for_agent": each.id in waiting} for each in products]
-        return answer({"products": listed})
+        listed = [{"product": str(each.name), "waits_for_agent": each.id in waiting} for each in products]
+        return answer({"products": cast(JsonValue, listed)})
 
     @bearer_get("/lanes/<product>")
     def read_product(self, product: str) -> http.Response:
