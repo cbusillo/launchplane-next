@@ -112,7 +112,9 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, self.headers.get("X-Forwarded-For", "") if self.path == "/visitor" else BUILD)
+        # As a web server that takes an underscore for a hyphen.
+        said = [value for name, value in self.headers.items() if name.replace("_", "-").lower() == "x-forwarded-for"]
+        self.answer(200, ", ".join(said) if self.path == "/visitor" else BUILD)
 
     def do_POST(self):
         message = self.rfile.read(int(self.headers["Content-Length"]))
@@ -376,7 +378,8 @@ CALL = """
 import http.client, ssl, sys
 link = http.client.HTTPSConnection(sys.argv[1], timeout=5, context=ssl._create_unverified_context())
 try:
-    link.request("GET", "/visitor", headers={"Host": sys.argv[2], "X-Forwarded-For": sys.argv[3]})
+    claims = {"X-Forwarded-For": sys.argv[3], "X_Forwarded_For": "198.51.100.78"}
+    link.request("GET", "/visitor", headers={"Host": sys.argv[2], **claims})
     answer = link.getresponse()
     print(answer.status, answer.read().decode())
 except OSError:
