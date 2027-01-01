@@ -592,15 +592,19 @@ def test_a_live_site_an_unknown_error_left_closed_is_tried_once_more_at_once() -
     assert record.end.call_args.args[1] is Stands.FAILED
 
 
-@pytest.mark.parametrize("unread", [False, True], ids=["closed", "could not be read"])
-def test_a_live_site_still_closed_after_the_second_try_frees_its_lane_for_a_fix(unread: bool) -> None:
+def test_a_live_site_still_closed_after_the_second_try_frees_its_lane_for_a_fix() -> None:
     lanes = closed_lanes(KeyError("first"), KeyError("second"))
-    if unread:
-        lanes.is_closed.side_effect = KeyError("the same again")
     record = tried(lanes)
     record.leave_open.assert_not_called()
     lanes.clean_up.assert_called_once()
     assert (record.end.call_args.args[1], lanes.move.call_count) == (Stands.FAILED, 2)
+
+
+def test_a_site_that_cannot_be_read_gets_no_second_try() -> None:
+    lanes = closed_lanes(KeyError("first"))
+    lanes.is_closed.side_effect = KeyError("the same again")
+    tried(lanes).end.assert_called_once()
+    lanes.move.assert_called_once()
 
 
 def test_a_switched_release_gets_no_third_try() -> None:

@@ -470,7 +470,7 @@ class Worker:
             ended = replace(failed, error=f"{why} What it made is left: {error}")
         return ending if lane == "production" and ended != failed else ended
 
-    # The next try usually brings a version back. Where the site can't be read, one more try costs less than a closed site.
+    # Where that can't be read, the release ends as any other.
     def leaves_a_live_site_closed(self, request: Request) -> bool:
         if request.lane != "production" or not request.work.switches_route:
             return False
@@ -478,7 +478,7 @@ class Worker:
         try:
             return self.lanes.is_closed(request.product, request.lane, request.generation)
         except Exception:  # noqa: BLE001
-            return True
+            return False
 
     def tried_again(self, request: Request, attempt: int, witness: Witness) -> Ending:
         witness.hold()

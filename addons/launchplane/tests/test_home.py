@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from runpy import run_path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
@@ -1380,18 +1381,35 @@ class TestHome(TransactionCase):
             r"^shop's release failed\. The site has been closed since .*3:41 PM ET\. Needs an agent\.\nhttps://launchplane\.",
         )
 
-    def test_a_failed_key_change_is_told_and_one_from_before_stays_quiet(self) -> None:
+    def test_a_failed_key_change_is_told_and_those_from_before_this_version_stay_quiet(self) -> None:
         now = datetime.now(UTC)
         product = self._product("Keys site")
         source = self._move(product)
-        failed: dict[str, Any] = {"stands": "failed", "release_verdict": Verdict.NONE, "settings_source_id": source.id}
-        at = now.replace(tzinfo=None)
-        old = self._move(product, **failed, ended_at=at - timedelta(days=2))
-        new = self._move(product, **failed, ended_at=at - timedelta(minutes=1))
-        self.assertEqual(failed_releases.unreported_failures(self.env, now) & (old | new), new)
-        up = cast(home.PublicCheck, SimpleNamespace(observed=at, outcome=Outcome.HEALTHY, reason=""))
-        said = failed_releases.what_happened(new), failed_releases.what_runs(new, up, now)
+        at = now.replace(tzinfo=None) - timedelta(minutes=1)
+        failed = self._move(product, stands="failed", ended_at=at, release_verdict=Verdict.NONE)
+        failed["settings_source_id"] = source
+        up = cast(home.PublicCheck, SimpleNamespace(observed=now.replace(tzinfo=None), outcome=Outcome.HEALTHY, reason=""))
+        said = failed_releases.what_happened(failed), failed_releases.what_runs(failed, up, now)
         self.assertEqual(said, ("'s key change failed.", failed_releases.EARLIER))
+        self.assertIn(failed, failed_releases.unreported_failures(self.env))
+        path = Path(__file__).parents[1] / "upgrades/20.0.1.39.0/post-old-key-changes.py"
+        self.env.flush_all()
+        run_path(str(path))["migrate"](self.env.cr, "20.0.1.38.0")
+        self.env.invalidate_all()
+        self.assertNotIn(failed, failed_releases.unreported_failures(self.env))
+
+    def test_only_a_site_the_release_closed_itself_is_told_as_closed(self) -> None:
+        now = datetime.now(UTC)
+        at = now.replace(tzinfo=None)
+        move = self._move(self._product("Paused"), stands="failed", ended_at=at - timedelta(minutes=4), release_verdict=Verdict.NONE)
+        seen = cast(home.PublicCheck, SimpleNamespace(observed=at, outcome=Outcome.STUCK, reason=home.PAUSED_CHECK))
+        self.assertEqual(
+            failed_releases.what_runs(move, seen, now), failed_releases.UNKNOWN, "Someone may have closed it on purpose."
+        )
+        move.release_pause_observed_at = at - timedelta(minutes=5)
+        for check in (seen, None):
+            with self.subTest(checked=bool(check)):
+                self.assertIn("has been closed since", failed_releases.what_runs(move, check, now) or "")
 
     def test_a_failed_release_waits_for_the_next_try_only_while_that_may_settle_what_runs(self) -> None:
         now = datetime.now(UTC).replace(microsecond=0)

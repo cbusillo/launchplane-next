@@ -35,7 +35,6 @@ from .requests import LATE, MoveRequest, records, was_set_aside, why_not_started
 # The site's own check runs every 30 seconds and asks twice before it calls a site down.
 CHECK_GRACE = timedelta(minutes=3)
 RELEASE_GRACE = timedelta(minutes=15)
-KEY_CHANGE_IS_NEWS = timedelta(days=1)
 EARLIER = "The earlier version is still running."
 LATER = "Another version has gone live since."
 JOBS_OFF = "The new version is running, but its scheduled jobs are off."
@@ -46,12 +45,7 @@ OWN_UPDATE = "Launchplane is updated and working, but the update couldn't finish
 _logger = logging.getLogger(__name__)
 
 
-# Key changes that failed before they had a message stay quiet.
-def is_an_old_key_change(row: MoveRequest, now: datetime) -> bool:
-    return bool(row["settings_source_id"]) and now.replace(tzinfo=None) - stopped_at(row) > KEY_CHANGE_IS_NEWS
-
-
-def unreported_failures(env: api.Environment, now: datetime) -> MoveRequest:
+def unreported_failures(env: api.Environment) -> MoveRequest:
     rows = records(env, MoveRequest).search(
         [
             ("lane", "=", "production"),
@@ -64,8 +58,7 @@ def unreported_failures(env: api.Environment, now: datetime) -> MoveRequest:
     )
     late = [("lane", "=", "production"), ("stands", "=", Stands.WAITING), ("failure_notified", "=", False)]
     unstarted = records(env, MoveRequest).search([*late, ("product_id.name", "!=", CONTROL_PRODUCT)], order="id")
-    news = rows.filtered(lambda row: not goes_on_by_itself(row) and not is_an_old_key_change(row, now))
-    return news | unstarted.filtered(was_set_aside)
+    return rows.filtered(lambda row: not goes_on_by_itself(row)) | unstarted.filtered(was_set_aside)
 
 
 # Nobody else would say it: the site works, so the check from the other server finds nothing wrong.
@@ -139,6 +132,7 @@ def is_about_to_settle(later: MoveRequest, now: datetime) -> bool:
     return bool(began and not waits and now.replace(tzinfo=None) - began < RELEASE_GRACE)
 
 
+# A release that closed the site keeps since when, until the site is seen open. A planned pause is no failure of the release.
 # None while the site's next check or its next try may still settle it, or while a Down message is on its way instead.
 def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
     if went_live_since(row):
@@ -151,16 +145,16 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
     outcome = check.outcome if check and observed and observed > ended and fresh_observation(observed, now) else None
     if outcome == Outcome.DOWN:
         return None
+    closed = closed_since(row["release_review_id"], row)
+    left_closed = f"The site has been closed since {eastern_time(closed.replace(tzinfo=UTC), now)}. {NEEDS_AGENT}" if closed else ""
+    if left_closed and check and outcome == Outcome.STUCK and check.reason in (PAUSED_CHECK, SHOWS_BACK_SOON):
+        return left_closed
     if jobs_are_off(row):
         return JOBS_OFF
-    if check and outcome == Outcome.STUCK and check.reason in (PAUSED_CHECK, SHOWS_BACK_SOON):
-        closed = closed_since(row["release_review_id"], row)
-        since = f"has been closed since {eastern_time(closed.replace(tzinfo=UTC), now)}" if closed else "is closed"
-        return f"The site {since}. {NEEDS_AGENT}"
     kept = was_set_aside(row) or not row["attempt_ids"] or kept_the_old_version(row["release_review_id"], row)
     if outcome == Outcome.HEALTHY:
         return EARLIER if kept and not next_try.release_switch_sent else UNKNOWN
-    return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else UNKNOWN
+    return None if now.replace(tzinfo=None) - ended < CHECK_GRACE else left_closed or UNKNOWN
 
 
 def told_down(row: MoveRequest, check: PublicCheck | None) -> bool:
@@ -193,7 +187,7 @@ def report_failed_releases(registry: Registry, stopped: Event, now: datetime) ->
             if own.failure_notified:
                 return
             _logger.warning("Could not deliver the notice about Launchplane's own update. Housekeeping will retry.")
-        failures = unreported_failures(env, now)
+        failures = unreported_failures(env)
         checks = latest_public_checks(env, failures["product_id"].ids)
         for row in failures:
             if stopped.is_set():
