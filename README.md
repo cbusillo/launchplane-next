@@ -564,6 +564,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. One of the Director's own sessions gets a longer name. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
 | `GET /lanes` | The products the seat holds. |
 | `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
+| `GET /lanes/<product>/release` | Whether a release is offered now, and if not, why. |
 | `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. A number that is no pull request gets a 404. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
@@ -605,6 +606,7 @@ seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/c
 
 - **All of the seat's products:** `GET /lanes` lists each with `waits_for_agent`, true when one of its requests waits for an agent. It asks no server, so a site that is down doesn't show here.
 - **A product:** each lane with its `state` as Home shows it, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run, and that run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its state is then only what its public address says.
+- **A release:** `can_release` is true only when the product's page offers **Release**, or **Try again** after one that failed. It is null when Launchplane can't tell, for example because GitHub doesn't answer. `why` says what stands in the way, `next` whose move it is, or nothing when nobody has to act or Launchplane can't tell, and `request` is the number of the request it is about. `live` and `testing` each name their `run` and `commit`, and `live` is null before the first release. `testing_commits_ahead` counts the commits on Testing that live doesn't have, or is null. It asks GitHub and the servers, so it takes a few seconds. Asked again within 30 seconds, it may give the last answer, and `read_at` is the time of that one. Only the Director or the Client can release.
 - **A change:** `preview` is `Running`, `Asleep`, `Not seen running` or `Unknown`. `why` says what the last request for it did, in the words of the site's page where it has some. `next` says whose move it is, and `solve` what would help. When no preview runs and no request is under way, Launchplane asks GitHub whether the pull request is open, merged or closed. It doesn't say whether the pull request's build passed.
 - **A request:** `stands`, what it `waits_for`, who is `next`, and when it failed, `failed` and `solve`. `page` is its page in Launchplane, which only people can open.
 

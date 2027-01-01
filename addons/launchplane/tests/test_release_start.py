@@ -1,19 +1,23 @@
+import ast
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from lxml import etree
 from odoo import api, fields, http, models
 from odoo.tests import HttpCase, new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools.safe_eval import safe_eval  # pyright: ignore[reportUnknownVariableType]
 
 import launchplane.git_host as git_host
 from launchplane.act import Status
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.git_host import GitHostError, MergedChange, NotABuild, Update
+from launchplane.git_host import GitHostError, MergedChange, NotABuild, PublishedCommits, Update
 from launchplane.guest_backup import OTHER_BACKUP
 from launchplane.instance import (
     InstanceState,
@@ -31,18 +35,21 @@ from launchplane.record import Gate, Stands
 from launchplane.running import LaneAnswer, running_answer
 from launchplane.steps import Outcome
 
-from .. import boundary, home, inventory, moves, release_reviews, release_start, requests, sites, store
+from .. import boundary, home, inventory, moves, release_reviews, release_start, requests, seat_reads, sites, store
 from ..backups import Backup, receipt
 from ..boundary import process_secrets
 from ..home import Observed
 from ..inventory import InventoryUnavailable
+from ..people import SEAT
 from ..recovery import eastern, version
 from ..release_reviews import CHECKING_REVIEW
 from ..release_state import minutes_and_seconds
 from ..reports import Product
 from ..requests import MoveRequest, records
+from ..reviews import ReleaseReview
 from ..store import EVENT_ACTOR, RequestStore, build_due_for_check
 from .test_release_reviews import BASELINE, BUILD, COMMIT, ODOO_DESCRIPTION, transaction
+from .test_seats import api_key
 
 BOT_DESCRIPTION = {
     "publisher": {"repository": "owner/bot", "workflow": ".github/workflows/build.yml", "image": "fixture"},
@@ -84,6 +91,7 @@ class TestReleaseStart(HttpCase):
                 ("admin", "base.group_system"),
                 ("staff", "launchplane.group_staff"),
                 ("client", "launchplane.group_client"),
+                ("seat", SEAT),
             )
         }
         settings = cls.env["ir.config_parameter"]
@@ -365,6 +373,117 @@ class TestReleaseStart(HttpCase):
             self.assertNotIn(current["site_update"], unknown["site_update"])
             self.assertFalse(current["site_update_seen"] or unknown["site_update_seen"])
 
+    def _seat_reads(self, product: Product) -> dict[str, Any]:
+        self.people["seat"].write({"launchplane_seat_product_ids": [fields.Command.set(product.ids)]})
+        seat_reads.recent_releases.clear()
+        return self._ask_again(product)
+
+    def _ask_again(self, product: Product) -> dict[str, Any]:
+        cast(HttpCase, self).authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
+        with patch.object(requests, "executor_running", return_value=True):
+            headers = {"Authorization": f"Bearer {api_key(self.people['seat'])}"}
+            answer = self.url_open(f"/lanes/{product.name}/release", headers=headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(answer.status_code, HTTPStatus.OK, answer.text)
+        return answer.json()
+
+    # Whether the Director's own page shows one of its buttons that start a release.
+    def _page_offers(self, product: Product) -> bool:
+        self.env.flush_all()
+        self.env.invalidate_all()
+        self._sign_in("admin")
+        products = cast(Any, self.env["launchplane.product"].with_user(self.people["admin"]))
+        form: dict[str, str] = products.get_view(self.env.ref("launchplane.product_form").id)
+        buttons = etree.fromstring(form["arch"]).xpath("//button[@name='action_release_update']")
+        hidden_by = [[node.get("invisible") for node in (each, *each.iterancestors()) if node.get("invisible")] for each in buttons]
+        words = {
+            word.id for rules in hidden_by for rule in rules for word in ast.walk(ast.parse(rule)) if isinstance(word, ast.Name)
+        }
+        context = {"site_update_reading": product.ids[0]}
+        with patch.object(requests, "executor_running", return_value=True):
+            answer = self._call("launchplane.product", "read", product.ids[0], fields=sorted(words), context=context)
+        self.assertIn("result", answer, answer)
+        [page] = answer["result"]
+        return any(not any(safe_eval(rule, dict(page)) for rule in rules) for rules in hidden_by)
+
+    def _seat_agrees_with_the_page(self, product: Product) -> dict[str, Any]:
+        offers = self._page_offers(product)
+        told = self._seat_reads(product)
+        self.assertEqual(bool(told["can_release"]), offers, told)
+        return told
+
+    def test_a_seat_reads_a_release_as_offered_only_when_the_page_offers_it(self) -> None:
+        commits = PublishedCommits("live-commit", "tested-commit", 3)
+        with self._live(self.bot) as newest, patch.object(seat_reads, "published_commits", return_value=commits):
+            before = records(self.env, MoveRequest).search_count([]), records(self.env, ReleaseReview).search_count([])
+            offered = self._seat_agrees_with_the_page(self.bot)
+            self.assertEqual((offered["can_release"], offered["why"], offered["next"]), (True, "", "Director"))
+            self.assertEqual((offered["live"]["commit"], offered["testing"]["commit"]), ("live-commit", "tested-commit"))
+            self.assertEqual(offered["testing_commits_ahead"], 3)
+            self.bot.releases_held = True
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "Director")
+            self.bot.releases_held = False
+            newest.return_value = replace(UPDATE, newer=False)
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["can_release"], False)
+            newest.side_effect = GitHostError("owner/secret is not shared with the App.")
+            unknown = self._seat_agrees_with_the_page(self.bot)
+            self.assertIsNone(unknown["can_release"])
+            self.assertNotIn("secret", str(unknown))
+            newest.side_effect, newest.return_value = None, UPDATE
+            with patch.object(seat_reads, "published_commits", side_effect=GitHostError("No.")):
+                self.assertIsNone(self._seat_reads(self.bot)["can_release"], "GitHub stopped answering halfway.")
+            with patch.object(release_start, "read_from_host", side_effect=InventoryUnavailable("secret.example did not answer.")):
+                unread = self._seat_agrees_with_the_page(self.bot)
+            self.assertIsNone(unread["can_release"])
+            self.assertNotIn("secret", str(unread))
+            after = records(self.env, MoveRequest).search_count([]), records(self.env, ReleaseReview).search_count([])
+            self.assertEqual(after, before, "Reading started something.")
+
+    def test_a_release_under_way_is_not_offered_to_a_seat_either_and_a_stuck_one_names_who_is_needed(self) -> None:
+        with self._live(self.bot), patch.object(seat_reads, "published_commits", return_value=PublishedCommits()):
+            self._press(self._open(self.bot))
+            release = self._releases(self.bot)
+            going = self._seat_agrees_with_the_page(self.bot)
+            self.assertEqual((going["can_release"], going["next"], going["request"]), (False, "Launchplane", release.id))
+            self.bot.releases_held = True
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "Director", "Only they can resume.")
+            self.bot.releases_held = False
+            release.write({"stands": Stands.WORKING, "saved_error": "Help.", "waiting_for": "Control administrator"})
+            self.assertEqual(self._seat_agrees_with_the_page(self.bot)["next"], "An agent")
+
+    def test_a_question_that_could_not_be_asked_yet_keeps_the_release_back_for_a_seat_too(self) -> None:
+        with self._live(self.site), patch.object(seat_reads, "published_commits", return_value=PublishedCommits()):
+            self.assertTrue(self._seat_agrees_with_the_page(self.site)["can_release"])
+            later = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
+            asked = {"saved_release_changes": "Shipping totals", "retry_at": later}
+            question = self._request(self.site, "testing", build=BUILD, **asked)
+            told = self._seat_agrees_with_the_page(self.site)
+            self.assertEqual((told["can_release"], told["request"]), (False, question.id))
+
+    def test_a_seat_that_asks_again_at_once_gets_the_last_answer_with_its_time(self) -> None:
+        with self._live(self.bot) as newest, patch.object(seat_reads, "published_commits", return_value=PublishedCommits()):
+            first = self._seat_reads(self.bot)
+            asked = newest.call_count
+            self.assertEqual((self._ask_again(self.bot), newest.call_count), (first, asked))
+            with patch.object(seat_reads, "ASK_AGAIN_AFTER", timedelta(0)):
+                self._ask_again(self.bot)
+            self.assertGreater(newest.call_count, asked)
+
+    def test_a_seat_hears_that_the_client_said_no_but_not_their_words(self) -> None:
+        with self._live(self.site), patch.object(seat_reads, "published_commits", side_effect=GitHostError("No.")):
+            self._request(self.site, "testing", build=BUILD, saved_release_changes="Shipping totals")
+            review = self._review()
+            asked = self._seat_reads(self.site)
+            self.assertEqual((asked["can_release"], asked["next"]), (False, "Client"))
+            review.write({"decision": "reject", "reason": "The prices are wrong."})
+            rejected = self._seat_reads(self.site)
+            self.assertEqual((rejected["can_release"], rejected["next"]), (False, "An agent"))
+            self.assertEqual((rejected["testing"]["commit"], rejected["testing_commits_ahead"]), (seat_reads.UNKNOWN, None))
+            for private in ("The prices are wrong.", self.site["client_id"].display_name):
+                self.assertNotIn(private, str(asked) + str(rejected))
+
+    def test_every_reason_says_who_acts_next(self) -> None:
+        self.assertEqual(set(seat_reads.RELEASE_NEXT), set(release_start.Why))
+
     def test_an_unknown_running_version_never_reads_as_an_update_that_is_ready(self) -> None:
         with self._live(self.bot):
             ready = self._top_line(self.bot)["site_update"]
@@ -632,7 +751,7 @@ class TestReleaseStart(HttpCase):
         self.site.sudo().description = {"database": {"image": "postgres:18"}, "publisher": BOT_DESCRIPTION["publisher"]}
         with self._live(self.site):
             line = self._not_ready(self.site)
-            self.assertEqual((line["site_update"], line["site_update_check"]), (release_start.CANNOT_TEST, False))
+            self.assertEqual((line["site_update"], line["site_update_check"]), (release_start.Why.CANNOT_TEST, False))
 
     def test_each_new_version_of_a_website_that_cleans_its_copies_is_due_a_check_and_no_other_website_is(self) -> None:
         cleaned = {"database": {"image": "postgres:18", "testing": {"clean": ["clean"], "check": ["check"]}}}

@@ -32,11 +32,13 @@ from launchplane.git_host import (
     GitHostError,
     NotABuild,
     ProductionBuild,
+    PublishedCommits,
     VerifiedBuild,
     main_build,
     newest_update,
     publish_preview_comment,
     published_build,
+    published_commits,
     reader,
     verified_manifest,
     verify_run,
@@ -592,6 +594,28 @@ def test_an_update_is_the_newest_published_run_and_what_merged_since_the_live_on
     commits.clear()
     current = newest_update(PUBLISHER, live.id)
     assert current is not None and not current.newer
+
+
+def test_a_run_that_is_gone_leaves_its_commit_and_the_count_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    client = MagicMock()
+    monkeypatch.setattr(git_host, "public_reader", MagicMock(return_value=nullcontext(client)))
+    heads = {3: "live", 8: "tested"}
+
+    def run_of(_owner: str, _name: str, run: int) -> SimpleNamespace:
+        if run not in heads:
+            raise RequestFailed(MagicMock(status_code=404))
+        return SimpleNamespace(parsed_data=SimpleNamespace(head_sha=heads[run]))
+
+    client.rest.actions.get_workflow_run.side_effect = run_of
+    client.rest.repos.compare_commits.return_value.parsed_data.ahead_by = 4
+    assert published_commits(PUBLISHER, 3, 8) == PublishedCommits("live", "tested", 4)
+    assert client.rest.repos.compare_commits.call_args.args[2] == "live...tested"
+    assert published_commits(PUBLISHER, 2, 8) == PublishedCommits("", "tested")
+    assert published_commits(PUBLISHER, None, None) == PublishedCommits()
+    client.rest.repos.compare_commits.side_effect = RequestFailed(MagicMock(status_code=502))
+    with pytest.raises(GitHostError):
+        published_commits(PUBLISHER, 3, 8)
 
 
 def test_a_refused_read_names_what_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
