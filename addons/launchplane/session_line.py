@@ -56,7 +56,7 @@ RECEIPTS = "event_receipts"
 WORDED_FIELDS = {"question_id", "reading", "words", "replaces"}
 ANSWERS = {"command_ack", "command_reject"}
 # A title is often taken from the first thing that was typed, so it is checked for secrets like a line.
-TRANSCRIPT = {"user_message", "turn_complete", "notice", "error", "title_changed"}
+TRANSCRIPT = {"user_message", "turn_complete", "notice", "error", "title_changed", "approval_request", "request_user_input"}
 
 
 def now() -> datetime:
@@ -77,6 +77,11 @@ class Event(BaseModel):
     typed_by: str | None = None
     assistant_message: str | None = None
     command_id: str | None = None
+    approval_id: str | None = Field(default=None, pattern=NAME)
+    approval_kind: str | None = None
+    call_id: str | None = None
+    command_text: str | None = None
+    content_text: str | None = None
     reason: str | None = None
     delivery_unconfirmed: bool = False
     capabilities: list[str] = []
@@ -86,6 +91,11 @@ class Event(BaseModel):
 
     def wants_receipts(self) -> bool:
         return RECEIPTS in self.client_features and self.event_stream is not None
+
+
+def _has_whole(text: str, words: str) -> bool:
+    said = " ".join(words.split())
+    return bool(said) and bool(re.search(rf"(?<!\w){re.escape(said)}(?!\w)", " ".join(text.split())))
 
 
 def words_typed_in(body: object) -> str:
@@ -185,6 +195,7 @@ class SessionLine(models.Model):
         if self._is_held_by_another(hello.session_id) or needs_a_persons_label(hello):
             return False
         is_the_same = (self.session, self.epoch) == (hello.session_id, hello.session_epoch)
+        self._say_who_goes_on(hello)
         self._keep_back_what_was_meant_for_another(hello.session_id)
         self._keep(
             {
@@ -199,6 +210,12 @@ class SessionLine(models.Model):
             | ({} if hello.event_stream == self.stream else {"stream": hello.event_stream, "last_stored": 0})
         )
         return True
+
+    # Nobody takes over a conversation unseen. A run that ended said goodbye, so there is nothing to say then.
+    def _say_who_goes_on(self, hello: Event) -> None:
+        if self.session and (self.session, self.stream or None) != (hello.session_id, hello.event_stream):
+            took_over, goes_on = "Another run took over this conversation.", "A new run goes on with this conversation."
+            self._show(took_over if self._session_here() else goes_on, is_new=False)
 
     # What he wrote while nobody was there belongs to the first session that comes.
     def _keep_back_what_was_meant_for_another(self, session: str) -> None:
@@ -357,8 +374,6 @@ class SessionLine(models.Model):
 
     # A retracted answer, or anything he wrote on the question since, makes an earlier line too old to settle it.
     def _line_with(self, words: str, question: Question) -> models.BaseModel:
-        said = " ".join(words.split())
-        whole = re.compile(rf"(?<!\w){re.escape(said)}(?!\w)")
         # noinspection PyProtectedMember
         since = question._turns(question.ids)[question.ids[0]].floor  # pyright: ignore[reportPrivateUsage]
         his = [
@@ -369,11 +384,21 @@ class SessionLine(models.Model):
             ("body", "=like", '<span class="lp_typed"%'),
             ("body", "=like", '<div class="lp_written"%'),
         ]
-        for line in self.env["mail.message"].sudo().search(cast(Any, his), order="id desc") if said else ():
+        for line in self.env["mail.message"].sudo().search(cast(Any, his), order="id desc"):
             text = words_typed_in(line["body"]).strip()
-            if text not in (LEFT_OUT, UNCHECKED) and whole.search(" ".join(text.split())):
+            if text not in (LEFT_OUT, UNCHECKED) and _has_whole(text, words):
                 return line
         return self.env["mail.message"]
+
+    # What he wrote on the question, signed in, is kept as a turn of his. What a seat says that he said never is.
+    def _turn_on(self, question: Question, words: str) -> Turn:
+        # noinspection PyProtectedMember
+        newest = question._turns(question.ids)[question.ids[0]].floor  # pyright: ignore[reportPrivateUsage]
+        source = [("harness", "=", "launchplane"), ("question_id", "=", question.ids[0]), ("entry", "=", str(newest))]
+        turn = records(self.env, Turn).sudo().search([*source, ("author_id", "=", self._director().ids[0])])
+        # noinspection PyProtectedMember
+        is_his = bool(turn) and turn.text != question._not_quite()  # pyright: ignore[reportPrivateUsage]
+        return turn if is_his and _has_whole(str(turn.text), words) else turn.browse()
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
         chat = [("model", "=", "discuss.channel"), ("res_id", "in", self["chat_id"].ids)]
@@ -414,14 +439,14 @@ class SessionLine(models.Model):
         if why := self._why_closed(question.sudo()):
             # noinspection PyProtectedMember
             raise UserError(self.env._("Nothing counted: %s", why))  # pyright: ignore[reportUnknownMemberType]
-        if not (line := self._line_with(words, question.sudo())):
+        line = self._line_with(words, question.sudo())
+        if not (turn := self._keep_line_as_a_turn(line) if line else self._turn_on(question.sudo(), words)):
             # noinspection PyProtectedMember
             refusal = self.env._(  # pyright: ignore[reportUnknownMemberType]
-                "Nothing counted: the Director wrote no line with these words in your chat since the question last changed. "
-                "Copy the words exactly."
+                "Nothing counted: the Director wrote no line with these words in your chat or on this question "
+                "since it last changed. Copy the words exactly."
             )
             raise UserError(refusal)
-        turn = self._keep_line_as_a_turn(line)
         # noinspection PyProtectedMember
         decision = records(question.env, Decision)._decide(  # pyright: ignore[reportPrivateUsage]
             question, reading, replaces=replaces, typed=turn, in_the_seats_words=True
@@ -617,7 +642,7 @@ class SessionChat(models.Model):
             parent._notify_thread_by_web_push(message, recipients_data, **kwargs)
 
     # Odoo marks a chat as read for whoever posts, so neither of the two posts these lines.
-    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool, kind: str = "comment") -> None:
+    def _post_from_session(self, seat: models.BaseModel, body: Markup, *, is_new: bool, kind: str = "comment") -> models.BaseModel:
         parent: Any = super(SessionChat, self.with_user(api.SUPERUSER_ID))
         # noinspection PyProtectedMember
         director = [("channel_id", "=", self.id), ("partner_id", "=", self._line()._director()["partner_id"].id)]  # pyright: ignore[reportPrivateUsage]
@@ -626,6 +651,7 @@ class SessionChat(models.Model):
         message = parent.message_post(body=body, author_id=seat["partner_id"].id, message_type=kind, subtype_xmlid="mail.mt_comment")
         if has_read_all and not is_new:
             reader._mark_as_read(message.id)
+        return message
 
     # He had the terminal in front of him, so he has read what stands above, and his line is with the session already.
     def _post_what_was_typed(self, line: SessionLine, text: str) -> None:

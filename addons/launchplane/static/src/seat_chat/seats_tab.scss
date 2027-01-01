@@ -2,7 +2,7 @@
 .lp_waiting_questions {
     gap: 0.125rem;
     margin-left: 0.375rem;
-    color: $o-white;
+    color: #fff;
     background-color: var(--primary, #{$primary});
 
     .o-mail-MessagingMenu-tab & {

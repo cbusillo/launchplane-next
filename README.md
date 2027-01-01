@@ -466,14 +466,14 @@ Every question that waits for him is also an activity of his, so Odoo's clock co
 
 The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. A seat with a live conversation hears it there as `Q2001, not an answer yet: …`, or `not a new answer` once the question has one. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one. **Retract answer** puts nothing in its place: the question waits for him again, and his answer stays on record as retracted. It works however late, and a seat with a live conversation hears of it there. If the answer had replaced an older decision, that one is in force again. It can't undo what a seat already did.
 
-When he answers in his own words in the seat's chat, typed in its terminal or written there, the seat closes the question with them. It creates a `launchplane.decision` with `question_id`, `reading` (the answer as one plain sentence that stands without the question) and `words` (his words, copied exactly; a part of his line is enough). It counts at once.
+When he answers in his own words, in the seat's chat, typed in its terminal or written on the question itself, the seat closes the question with them. It creates a `launchplane.decision` with `question_id`, `reading` (the answer as one plain sentence that stands without the question) and `words` (his words, copied exactly; a part of his line is enough). It counts at once.
 
-- Launchplane looks for the words in a line of his in that seat's own chat, written after the question was asked and after the last thing he did on it. Without such a line nothing counts, and the refusal says so.
+- Launchplane looks for the words in a line of his in that seat's own chat, written after the question was asked and after the last thing he did on it, or else in the newest thing he wrote on the question, signed in. Without such a line nothing counts, and the refusal says so. What a seat reports that he said is the seat's line and never counts here.
 - The page shows the sentence, his whole line, and what the seat had said before it. The chat says what was answered, with a link to change or retract it.
 - It works only on the seat's own question, and only while that has no answer. A line from a session that an agent started never counts.
 - Launchplane can't judge whether the sentence says what he meant.
 
-If a message he wrote on the question itself seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
+If a message he wrote on the question only seemed to decide something, the seat asks him with a reading instead: it creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
 
 The question page shows him what his answer would replace: the older answer, its date, his words then, and what changed. Only his answer links the two, and only a choice or reading that replaces. An older question whose answer was replaced points to the newer one and is changed there. An answer that keeps the older decision decides nothing of its own, so `/decisions` lists only the older one. When his words keep part of it and change part, send a reading with the whole result and `replaces` true. If he changes the newer answer to one that keeps the older decision, that one is in force again. A seat can only name a decision in force, on a product it holds or on no product.
 
@@ -511,11 +511,27 @@ This opens one private chat between the Director and the seat. Point the client'
 - Only the Director, signed in, can write there. A message waits while the session is away and gets Odoo's two ticks once the client has it. When a different session takes over the chat, what waited for the one before isn't handed to it, and the chat says so. What he writes while no session is there goes to the next one. Files other than pictures, messages over 16,000 characters and anything that looks secret are refused, and a sent message can't be changed. When the client refuses a message, the chat says so. Odoo's ticks can't skip one message, so they show on it too once a later one arrives.
 - A session that an agent started is refused, and so is one without a label. A copy of Launchplane lets it in, so an agent can try this there. A copy starts switched off.
 - One session holds the conversation. Another one with the same key gets it once the first ends, or after two silent minutes. A replaced key is cut off within 30 seconds.
-- Permission prompts stay in the terminal, and the chat says that the session waits there.
+- A session's permission prompt shows [in the chat too](#allow-what-a-session-asks). When it uses Claude Code's own question window, the chat says that it waits in the terminal.
+- When another run of the client takes over a conversation that hadn't ended, the chat says so.
 - The session also hears when [someone waits for the House Assistant](docs/odoo.md#hear-people-who-write-to-the-house-assistant) on a product the seat holds. That line says it isn't from the Director and doesn't show in the chat.
 - Each session hears once about each request on those products that has been at work for 30 minutes: its number, what it is and since when. Time spent waiting in line, for a planned hour or for a person doesn't count. Nothing is stopped, and that line doesn't show in the chat either.
 
 Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
+
+### Allow what a session asks
+
+When a seat's session or one of the Director's own asks for permission, its chat shows the session, the folder and the whole command, with **Don't allow** and **Allow once**. The prompt stands in the terminal at the same time, and the first answer counts. So nothing waits for Launchplane.
+
+- One press answers that one prompt, for exactly the words on the page. There is no "always allow". Several prompts each have their own buttons.
+- Only the Director can press, signed in on the live site. No key can, and words written in the chat or typed in the terminal never count. Testing and previews don't offer prompts.
+- The buttons take a press once the card has stood still for a second.
+- A prompt is left to the terminal when it is too long to show whole, may have a secret in it, or would change how the session goes on, such as leaving plan mode. So is an edit of several lines, which is hard to read here. So is one with characters that could mislead: only plain ones and accented letters can be allowed here. The chat then says so and why.
+- Nothing is allowed by waiting. A press goes to the session once, within 30 seconds or not at all. If the connection breaks, the session offers again what it got no answer to, and the buttons come back. If it got the answer and only its confirmation was lost, the chat says that it doesn't know, and the terminal does.
+- A prompt that comes back with other words under the same number is closed.
+- The card stays, with who answered and when.
+- A prompt that has waited 20 seconds rings once on the Director's devices, without saying what it is about, also when the chat is muted. An alert stays on the device after the prompt was answered elsewhere.
+
+What it can't prevent: whoever holds the Director's unlocked phone, or can use his signed-in browser, can press. And Launchplane shows what the client says that Claude Code will run.
 
 ### The Director's own sessions
 
@@ -532,7 +548,7 @@ Point the client's `server_url` and `token_file` at the same address and at this
 - A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
 - These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
 - A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
-- Turns, updates, Markdown, pictures and waiting messages work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
+- Turns, updates, Markdown, pictures, waiting messages and permission prompts work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
 - A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
 
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
