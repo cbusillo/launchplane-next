@@ -539,6 +539,10 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
 | `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
+| `GET /lanes` | The products the seat holds. |
+| `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
+| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. |
+| `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
 | `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
@@ -566,6 +570,22 @@ What a seat may read, it may search, and the Director's own seats read each othe
 The Seat role is only for the Director's own agents. A Client's agents must get a role of their own, with its own rows in `addons/launchplane/security/decisions/ir.access.csv` that name only their products. `/decisions` refuses every other role until then.
 
 The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
+
+### Read the state of a product
+
+A seat reads the state of the products it holds ([Chris, December 31, 2026](https://github.com/cbusillo/launchplane-next/issues/1108): "Yes, read only"). These calls change nothing. A product that the seat doesn't hold gets the same refusal as one that doesn't exist.
+
+```sh
+seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop
+seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/changes/12
+```
+
+- **All of the seat's products:** `GET /lanes` lists each with `waits_for_agent`, true when one of its requests waits for an agent. It asks no server, so a site that is down doesn't show here.
+- **A product:** each lane with its `state` as Home shows it, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run, and that run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its state is then only what its public address says.
+- **A change:** `preview` is `Running`, `Asleep`, `Not seen running` or `Unknown`. `why` says what the last request for it did, in the words of the site's page where it has some. `next` says whose move it is, and `solve` what would help. Launchplane doesn't look at GitHub for this, so it can't say whether the pull request's build passed.
+- **A request:** `stands`, what it `waits_for`, who is `next`, and when it failed, `failed` and `solve`. `page` is its page in Launchplane, which only people can open.
+
+`read_at` is when Launchplane answered. What it could not read says `Unknown`, and `unread_servers` counts the servers that didn't answer. Waits and failures come only in Launchplane's fixed sentences. The full text can hold a setting's name, a line from the site's log or another product's address, so it stays on the page, and the answer says that Launchplane can't tell it here. These calls cover requests only. A release that waits for the Client's answer doesn't show, so an empty list doesn't mean that nothing waits for the Client.
 
 ### Look a person up
 

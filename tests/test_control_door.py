@@ -151,6 +151,7 @@ OPEN_CALLS = [
     ("POST", "/people"),
     ("GET", "/agent-session/connect"),
     *(("GET", f"/seat-files/{name}") for name in ("chat-12", "person-5-12")),
+    *(("GET", f"/lanes{rest}") for rest in ("", "/sample", "/3d-shop", "/sample/changes/12", "/sample/requests/345")),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
@@ -163,6 +164,11 @@ CLOSED_CALLS = [
     ),
     *(("GET", path) for path in ("/decisions?all=1", "/decisions/", "/people/../decisions", "//decisions")),
     *(("POST", f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
+    *(
+        ("POST", f"/lanes/sample{rest}")
+        for rest in ("", "/changes/12", "/changes/12/ready", "/requests/345", "/requests/345/cancel")
+    ),
+    *(("GET", f"/lanes/sample/{rest}") for rest in ("testing", "changes/12/ready", "changes/0", "requests/345?all=1", "changes/")),
     *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
     *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
     *(("POST", f"{WAIT}/{call}") for call in ("listen", "read", "unlink")),
