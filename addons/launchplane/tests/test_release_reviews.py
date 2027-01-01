@@ -6719,6 +6719,17 @@ class TestReleaseReviews(HttpCase):
             release_reviews.retry_due_opening(self.store)
             check = records(self.env, MoveRequest).browse(intent["saved_answer"]["release_review"]["check"])
             self.assertEqual((check.work, check.build), (Work.CHECK, BUILD))
+            self.assertIn(release_reviews.ASKED_AGAIN, self._record(review.ids[0])["details"])
+            with self.env.cr.savepoint() as point:
+                check.record_end(Stands.FAILED)
+                failed = self._record(review.ids[0])
+                self.assertIn(release_reviews.CHECK_FAILED, failed["details"])
+                self.assertTrue(failed["can_agree"], "They can ask for it once more.")
+                point.rollback()
+            # Another version can be asked about meanwhile. It must not keep this one rejected.
+            other = review.copy({"build": f"fixture@sha256:{'d' * 64}", "decision": False, "decided_by_id": False})
+            self.assertEqual(current_review(review, self.product, self.client["partner_id"]), other)
+            other.unlink()
         fresh = replace(self.snapshot, name="production@again", created=datetime.now(UTC).replace(microsecond=0))
         self._passed(records(self.env, Backup).create(receipt(self.product.ids[0], fresh)))
         proof = replace(self.proof, snapshot=fresh, invited_at=datetime.now(UTC))

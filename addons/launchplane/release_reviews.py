@@ -133,6 +133,7 @@ DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this revie
 AFTER_ALL = "accept_after_all"
 CANNOT_GO_LIVE = "This version can't go live anymore."
 ASKED_AGAIN = "We need to check this version again first. It takes a few minutes, and then we ask you once more."
+CHECK_FAILED = "This version didn't pass its new check."
 REASON_NOT_SAVED = "Stopped while the server was away. The reason wasn't saved."
 REJECTION_OUTAGE_MESSAGE = "We can't reach your site and we've been alerted. Your answer was not saved."
 RELEASE_INPUT = "Choose Accept or Reject. Enter a reason for Reject."
@@ -216,6 +217,9 @@ def observe(
         if storage is None:
             raise Refused("Production needs a separate backup source.")
         testing_generation, testing_settings = serving_testing(lanes, serving, check_parts=check_parts)
+        # Who may call a bot directly is part of the release, but not of its settings.
+        if description.bridge:
+            testing_settings = ""
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")
@@ -529,8 +533,8 @@ def publish_review(
             "invited_at": values["invited_at"],
         }
     )
-    if pending.asks_again and pending.build == review.build:
-        pending.write({"reopened_review_id": review.id, "asks_again": False})
+    wanted = [("product_id", "=", product.id), ("client_id", "=", review["client_id"].id), ("build", "=", review.build)]
+    reviews.search([*wanted, ("asks_again", "=", True)]).write({"reopened_review_id": review.id, "asks_again": False})
     return review
 
 
@@ -1922,6 +1926,13 @@ def hotfix_without_fallback(review: ReleaseReview) -> bool:
         return False
 
 
+def is_being_checked(review: ReleaseReview) -> bool:
+    ours = fields.Domain([("product_id", "=", review["product_id"].id), ("lane", "=", "testing"), ("build", "=", review.build)])
+    queued = fields.Domain([("saved_release_changes", "!=", False), ("retry_at", "!=", False)])
+    running = fields.Domain([("work", "=", Work.CHECK), ("stands", "in", [Stands.WAITING, Stands.WORKING])])
+    return bool(records(review.env(su=True), MoveRequest).search_count(ours & (queued | running), limit=1))
+
+
 # What the signed-in Client can still say about one release, and why not.
 @dataclass(frozen=True)
 class OpenAnswers:
@@ -1934,8 +1945,9 @@ def open_answers(review: ReleaseReview) -> OpenAnswers:
     env = review.env(su=False)
     if review.decision == "reject" and not review.temporary_hotfix:
         accepts = can_accept_after_all(review, env.uid)
-        alert = ASKED_AGAIN if review.asks_again else CANNOT_GO_LIVE
-        return OpenAnswers(accepts, False, "" if review["reopened_review_id"] or (accepts and not review.asks_again) else alert)
+        if review.asks_again and accepts:
+            return OpenAnswers(accepts, False, ASKED_AGAIN if is_being_checked(review) else CHECK_FAILED)
+        return OpenAnswers(accepts, False, "" if accepts or review["reopened_review_id"] else CANNOT_GO_LIVE)
     if review.decision:
         takes_back = takes_back_acceptance(review, env.uid, "reject")
         refusal = decision_refusal(review, env.uid, "reject") if takes_back else None
