@@ -148,8 +148,9 @@ class SiteUptime(models.Model):
         spans = week_spans(self.env, live.ids, now - WEEK)
         new = watched_since(self.env, live.ids, now - WEEK)
         for row in shown["rows"]:
-            if share := percent(seen := spans.get(row["id"], []), now):
-                line, breaks = week_lines(seen, now - WEEK)
-                label = ". ".join(filter(None, [f"{share} up in the last 7 days", new.get(row["id"])]))
-                row["week"] = {"line": line, "breaks": breaks, "label": label}
+            if row["id"] in live.ids:
+                line, breaks = week_lines(seen := spans.get(row["id"], []), now - WEEK)
+                share = percent(seen, now)
+                said = f"{share} up in the last 7 days" if share else "Not checked in the last 7 days"
+                row["week"] = {"line": line, "breaks": breaks, "label": ". ".join(filter(None, [said, new.get(row["id"])]))}
         return shown | {"week": percent([span for site in spans.values() for span in site], now)}

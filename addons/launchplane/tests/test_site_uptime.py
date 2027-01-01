@@ -150,6 +150,9 @@ class TestSiteUptime(TransactionCase):
 
     def test_a_site_says_since_when_it_is_watched_only_during_its_first_week(self) -> None:
         self.site.production_use = LIVE
+        never = self._week(0)[1]
+        self.assertEqual((never["line"], never["breaks"].count("L")), ("", site_uptime.HALF_DAYS - 1), "All of it is dotted.")
+        self.assertEqual(never["label"], "Not checked in the last 7 days")
         self._checks(0, 10, Outcome.STUCK, home.HOST_UNREAD)
         self._checks(10, 10, Outcome.HEALTHY)
         started = eastern(self.start, show_date=True).partition(" at ")[0]
