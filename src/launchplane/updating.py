@@ -17,16 +17,13 @@ from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 from launchplane.telling import PREVIOUS_RESTART_FAILED
 
 MOST_REFUSALS_OF_A_PART: Final = 3
-KEPT: Final = (
-    "Nothing was switched, and the lane serves from its own data again. What was copied is kept offline, and asking "
-    "again makes a new copy."
-)
+NOT_SWITCHED: Final = "Nothing was switched, and the lane serves from its own data again. Asking again makes a new copy."
 COPY_REFUSED: Final = "The server refused a part of the new copy."
 NOT_FINISHED: Final = (
     "An earlier attempt of this request put the site in maintenance and did not finish, so whether its update "
     "ran is not known and its copy is not used."
 )
-# How often one release asks for one old copy to be deleted. One still refused then is left to the next that switches.
+# How often one release asks for one old copy to be deleted. One still refused then is left to the next release.
 MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 MODULE_UPDATE_SUFFIX: Final = "-update"
@@ -389,7 +386,7 @@ def check_testing_update(
 
 
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release
-# has switched. Nothing is known to go while no instance receives visitors on a data set of the lane.
+# has ended. Nothing is known to go while no instance receives visitors on a data set of the lane.
 def why_kept(lane: LaneReading, found: DataSet) -> str | None:
     if lane.keeps_data(found):
         return "Set aside. Its data is kept."
@@ -440,7 +437,14 @@ def unmerged_copy_in_use(move: Move) -> str | None:
     return serving.data_set if serving and serving.overlay_state in ("mounted", "sealed") else None
 
 
-# Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
+# A live site's old copies go only once its new version serves.
+def may_clear_old_copies(move: Move, step: Done[MoveResult] | Done[steps.PutBack]) -> bool:
+    if move.target.lane != "production":
+        return True
+    went_back = isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED
+    return move.gate.verdict is Verdict.COMMITTED and not went_back
+
+
 def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     route = move.lane.route
     protected = move.target.lane == "production" and move.backup_registration is not None
@@ -480,8 +484,7 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
                 bridge=move.product.bridge_sources,
                 public_host=move.public_host if move.placed_data else move.previous_public_host,
             )
-        return step
-    return (old_copy_step(move) or step) if isinstance(step, Done) else step
+    return step
 
 
 def finish_release_rollback(move: Move) -> Decided:
@@ -703,7 +706,7 @@ def resume_original_jobs(move: Move) -> steps.Action | Stop | None:
 
 def not_updated(move: Move, why: str) -> Done[MoveResult]:
     what, line_end, log = why.partition("\n")
-    return Done(move.answer(outcome=Outcome.NOT_UPDATED, error=f"{what} {KEPT}{line_end}{log}"))
+    return Done(move.answer(outcome=Outcome.NOT_UPDATED, error=f"{what} {NOT_SWITCHED}{line_end}{log}"))
 
 
 def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
@@ -783,6 +786,12 @@ def winner_refusal(move: Move, inspect: Callable[[DataSet], DataSet]) -> steps.O
 
 
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
+    step = release_step(move, cancel, inspect)
+    # Old copies go last, once a release has nothing else left to do, and never keep it from its answer.
+    return (old_copy_step(move) or step) if isinstance(step, Done) and may_clear_old_copies(move, step) else step
+
+
+def release_step(move: Move, cancel: steps.Cancel | None, inspect: Callable[[DataSet], DataSet]) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         if move.placed_data and (refusal := winner_refusal(move, inspect)):
