@@ -190,8 +190,14 @@ class TestSeats(HttpCase):
         question, product = (f"/json/2/launchplane.{name}/search_read" for name in ("question", "product"))
         opened = [("/decisions", "GET"), ("/lanes", "GET"), (question, "POST")]
         refresh = "/lanes/sample-one/testing/refresh"
-        read = ("/running", "/requests", "/decisions?all=1", "/launchplane/seat")
-        closed = [*((path, "GET") for path in read), (product, "POST"), (refresh, "POST")]
+        read = ("/running", "/requests", "/requests/missing", "/no-such-page", "/web", "/decisions?all=1", "/launchplane/seat")
+        closed = [
+            *((path, "GET") for path in read),
+            (product, "POST"),
+            (refresh, "POST"),
+            ("/decisions", "POST"),
+            ("/release-reviews/1/decision", "POST"),
+        ]
         for lane in ("testing", "preview"):
             self.assertEqual({answer(path, method, lane)[0] for path, method in opened}, {HTTPStatus.OK})
             said = {answer(path, method, lane) for path, method in closed}
@@ -199,6 +205,8 @@ class TestSeats(HttpCase):
         with patch("launchplane.seat_door.DOOR", Path("/no/such/door")):
             self.assertEqual({answer(path, method)[0] for path, method in opened}, {HTTPStatus.NOT_FOUND}, "No door, nothing open.")
         with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
+            nobody = {"Authorization": "Bearer " + "0" * 40}
+            self.assertEqual(self.url_open("/running", headers=nobody | outside).status_code, HTTPStatus.UNAUTHORIZED)  # pyright: ignore[reportUnknownMemberType]
             inside = self.url_open("/running", headers=test)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(inside.status_code, HTTPStatus.OK, "Launchplane's own calls pass no door.")
 

@@ -19,6 +19,14 @@ def test_a_copy_opens_and_closes_exactly_what_the_live_door_does() -> None:
     assert [call for call in CLOSED_CALLS if seat_door.is_open_to_seats(*call)] == []
 
 
+def test_a_copy_refuses_in_the_doors_own_words(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    door = tmp_path / "door.conf"
+    door.write_text(DOOR.read_text().replace("Seats cannot do that here.", "Ask somewhere else."))
+    monkeypatch.setattr(seat_door, "DOOR", door)
+
+    assert seat_door.seat_refusal() == {"error": "Ask somewhere else."}
+
+
 @pytest.mark.parametrize("content", [None, "", "map $uri $other {\n}"])
 def test_without_a_readable_list_nothing_is_open_and_the_refusal_still_says_something(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None

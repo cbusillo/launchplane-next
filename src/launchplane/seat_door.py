@@ -31,4 +31,4 @@ def seat_refusal() -> dict[str, str]:
         said = REFUSAL.search(DOOR.read_text())
     except OSError:
         said = None
-    return json.loads(said[1]) if said else {"error": "Seats cannot do that here."}
+    return json.loads(said[1]) if said else {"error": "This copy of Launchplane can't read what seats may do here."}
