@@ -32,7 +32,7 @@ from tests.bed import (
 )
 from tests.bed_old_database import has_file_room, make_old_server, server_id
 from tests.bed_setup import prepare_paired_host
-from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, bed_file, in_a_moment, in_worker
+from tests.test_bed_planned_release import NEW, OLD, SAYS, SEED, Site, bed_file, in_worker
 
 SECOND = os.getenv("LAUNCHPLANE_SECOND_SHELL", "")
 pytestmark = [
@@ -253,12 +253,15 @@ def test_a_release_that_takes_long_sends_no_alert(site: Site, browser: Browser) 
         assert not alerts(notices)
 
 
-def test_a_release_replaces_only_an_old_database_server_and_only_after_its_merge(site: Site) -> None:
-    database = database_of(site)
+@pytest.mark.isolated_bed(shared_as="old_database_server")
+def test_a_release_replaces_only_an_old_database_server_and_only_after_its_merge(site: Site, browser: Browser) -> None:
+    pages, database = SitePage(browser, site), database_of(site)
     in_database(database, "CREATE TABLE carried (word text); INSERT INTO carried VALUES ('before')")
 
     def release() -> int:
-        return site.accept(site.offer(site.other_build), in_a_moment(5))
+        status, tested = move_lane(site.name, "testing", site.other_build)
+        assert status == 200, tested
+        return start_hotfix(site, pages)
 
     def ended_with(number: int, stands: str) -> None:
         ended = request_ended(number, seconds=600)

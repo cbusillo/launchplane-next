@@ -241,11 +241,13 @@
   ],
   "isolated-6": [
     "tests/test_bed_stuck_site.py::test_a_site_stuck_on_back_soon_takes_its_own_update_again_from_its_page",
-    "tests/test_bed_stuck_site.py::test_a_release_that_takes_long_sends_no_alert",
-    "tests/test_bed_stuck_site.py::test_a_release_replaces_only_an_old_database_server_and_only_after_its_merge"
+    "tests/test_bed_stuck_site.py::test_a_release_that_takes_long_sends_no_alert"
   ],
   "isolated-7": [
     "tests/test_bed_home.py::test_go_back_from_home_returns_the_earlier_version_with_todays_data"
+  ],
+  "isolated-8": [
+    "tests/test_bed_stuck_site.py::test_a_release_replaces_only_an_old_database_server_and_only_after_its_merge"
   ],
   "public-odoo-start-1": [
     "tests/test_bed_odoo.py::test_first_start_recovers_from_the_committed_row[before-launchplane]",
