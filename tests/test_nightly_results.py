@@ -14,6 +14,7 @@ import pytest
 from launchplane.git_host import ProductionBuild
 from tests import nightly_beds
 from tests.backup_fixture import MANAGED_BED
+from tests.hosted_bed_plan import hosted_plan_file
 from tests.nightly_results import case_start_file, nightly_receipt, shard_report_args, shard_results
 from tests.release_evidence import DNS_MODULE, GitHubHalf
 
@@ -115,7 +116,9 @@ def test_qualification_needs_both_halves_and_only_runs_the_remaining_groups(
         pool=tmp_path / "pool.json",
         identity=tmp_path / "identity",
         output=output,
+        collection=tmp_path / "collection.json",
     )
+    hosted_plan_file(arguments.collection).write_text(json.dumps({"ordinary-1": [hosted]}))
     groups = [nightly_beds.Group(module, [studio, hosted]), nightly_beds.Group(DNS_MODULE, [dns])]
 
     def run_remaining(

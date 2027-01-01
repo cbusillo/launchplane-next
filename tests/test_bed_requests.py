@@ -308,6 +308,7 @@ def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_i
         assert ask(f"{location}/give-up", {})[0] == 409
 
 
+@pytest.mark.studio_only
 @optional_bed_fixture(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
 @pytest.mark.isolated_bed
 def test_the_offline_upgrade_retires_the_prototype_and_preserves_existing_request_and_ticket() -> None:

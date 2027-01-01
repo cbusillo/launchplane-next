@@ -113,6 +113,7 @@ def retire_host_fixture(path: str) -> None:
     assert ask_and_wait(f"{path}/retire", {})[0] == 200
 
 
+@pytest.mark.studio_only
 @optional_bed_fixture(not os.getenv("LAUNCHPLANE_FRESH_ATTACH_PROOF"), reason="requires a fresh host attachment")
 def test_fresh_attachment_reports_the_executor_failure_and_recovers(renewal_card: Callable[[int], dict[str, str]]) -> None:
     host = int(
@@ -137,6 +138,7 @@ print(row.id)
     assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"
 
 
+@pytest.mark.studio_only
 @optional_bed_fixture(PEER_ADDRESS == SCRATCH_ADDRESS, reason="requires a second physical scratch guest")
 def test_hosts_share_no_client_products_and_one_host_can_wait_while_the_other_moves() -> None:
     host = attach()
@@ -781,6 +783,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
         assert all(loop.answers and not loop.failures for loop in loops), [(len(loop.answers), loop.failures) for loop in loops]
 
 
+@pytest.mark.studio_only
 @optional_bed_fixture(os.getenv("LAUNCHPLANE_DOCKER_RESTART_PROOF") != "1", reason="requires the assigned scratch restart watch")
 @pytest.mark.isolated_bed
 def test_measure_visitor_interruption_during_a_standalone_docker_daemon_restart() -> None:
@@ -853,6 +856,7 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     wait_for(inventory_recovers, 30)
 
 
+@pytest.mark.studio_only
 @optional_bed_fixture(
     os.getenv("LAUNCHPLANE_HOST_REBOOT_PROOF") != "1" or not os.getenv("LAUNCHPLANE_SCRATCH_REBOOT_SHELL"),
     reason="requires the seat's Proxmox reboot command for the assigned scratch",

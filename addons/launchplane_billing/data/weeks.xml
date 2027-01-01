@@ -2,4 +2,9 @@
     <record id="uom_weeks" model="uom.uom">
         <field name="name">Week(s)</field>
     </record>
+    <record id="send_invoice" model="mail.activity.type">
+        <field name="name">Send invoice</field>
+        <field name="icon">send</field>
+        <field name="res_model">account.move</field>
+    </record>
 </odoo>

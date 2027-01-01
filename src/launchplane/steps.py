@@ -571,6 +571,10 @@ class ReadPageAgain(Wait):
         return (self,) if self.once else ()
 
 
+class ReadLoginsAgain(Wait):
+    pass
+
+
 class OperatorWait(Wait):
     pass
 
@@ -638,7 +642,7 @@ type Action = (
     | StartStopped
     | ReadLog
 )
-type Event = Action | Refused | LogRead | Switched | Discarded | Command | ReadPageAgain
+type Event = Action | Refused | LogRead | Switched | Discarded | Command | ReadPageAgain | ReadLoginsAgain
 
 
 def completed_updates(events: tuple[Event, ...]) -> tuple[Update, ...]:

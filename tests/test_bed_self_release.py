@@ -304,3 +304,117 @@ def test_an_update_leaves_the_version_that_serves_and_the_one_before_it() -> Non
     print(on_control(f"journalctl -u {SERVICE} -o short-iso --no-pager | grep -E 'request|images'"))  # noqa: T201 how long it took
     assert {repaired, last} <= left
     assert not {steady, failed} & left
+
+
+# Asks about thirty times a second through the outside HTTPS proxy, which answers 502 when nobody is at the door.
+ASKER = f"""
+import http.client, ssl, time
+context = ssl.create_default_context(cafile="{FIXTURE}/ca.pem")
+with open("{FIXTURE}/asked", "w", buffering=1) as said:
+    while True:
+        try:
+            door = http.client.HTTPSConnection("release-proof.invalid", context=context, timeout=4)
+            door.request("GET", "/launchplane/release-status?revision=1")
+            said.write(f"{{door.getresponse().status}}\\n")
+            door.close()
+        except OSError as error:
+            said.write(type(error).__name__ + "\\n")
+        time.sleep(0.03)
+"""
+
+
+@contextmanager
+def constant_requests() -> Generator[list[tuple[str, int]]]:
+    """Fill the list, at the end, with each answer and how often it came in a row."""
+    seen: list[tuple[str, int]] = []
+    on_control(f"cat > {FIXTURE}/ask.py", given=ASKER)
+    on_control(f"rm -f {FIXTURE}/asked; systemd-run --unit=drill-asker python3 {FIXTURE}/ask.py")
+    try:
+        yield seen
+        seen += [(answer, len(list(times))) for answer, times in groupby(on_control(f"cat {FIXTURE}/asked").split())]
+        print(seen)  # noqa: T201 the practice's record
+    finally:
+        on_control("systemctl stop drill-asker")
+
+
+def door() -> str:
+    return on_control("docker inspect --format '{{.Id}}' launchplane-odoo-door-1").strip()
+
+
+def give_rules(words: str, more: str = "", *, revision: str = "") -> bool:
+    """Put other rules in place as the last step of an update does. They say `words` in every answer."""
+    line = f"absolute_redirect off; add_header X-Rules {words} always; {more}"
+    on_control(
+        f"cd {DEPLOY}; test -e {FIXTURE}/door.conf || cp production/door.conf {FIXTURE}/door.conf; "
+        f"sed 's|absolute_redirect off;|{line}|' {FIXTURE}/door.conf > production/door.conf"
+    )
+    asked = f"source production/door.sh; refresh_door {revision or serving()} && echo took || echo kept"
+    return on_control(f"cd {DEPLOY}; bash -c 'set -euo pipefail; umask 077; {asked}' | tail -1").strip() == "took"
+
+
+def rules() -> str:
+    said = on_control(f"curl -s -o /dev/null -D - --max-time 10 --cacert {FIXTURE}/ca.pem {SITE}/ || true")
+    return next((line.partition(": ")[2] for line in said.splitlines() if line.lower().startswith("x-rules: ")), "")
+
+
+@pytest.mark.isolated_bed(shared_as="own_door")
+def test_an_update_never_leaves_the_door_without_an_answer() -> None:
+    standing = door()
+    for name, new_rules in (("steady", ""), ("repaired", "repaired")):
+        with constant_requests() as seen:
+            release(name)
+            ends_by_itself()
+        assert [answer for answer, _ in seen] == ["200", "503", "200"]
+        assert (rules(), door()) == (new_rules, standing)
+
+
+@pytest.mark.isolated_bed(shared_as="own_door")
+def test_the_door_takes_new_rules_while_people_use_it_and_keeps_the_earlier_ones_when_they_fail() -> None:
+    standing = door()
+    with constant_requests() as seen:
+        assert give_rules("first")
+        assert rules() == "first"
+        assert not give_rules("broken", "nonsense;")
+        assert rules() == "first"
+        assert give_rules("second")
+    assert [answer for answer, _ in seen] == ["200"]
+
+    with constant_requests() as seen:
+        assert not give_rules("silent", "if ($arg_revision) { return 404; }")
+    assert {answer for answer, _ in seen} == {"200", "404"}
+    assert (rules(), door()) == ("second", standing)
+
+
+# The server stopped in the last step of an update, after the new rules were in place and before anything had looked at them.
+@pytest.mark.isolated_bed(shared_as="own_door")
+def test_a_server_that_stopped_during_the_change_starts_with_whole_rules_and_finishes_by_itself() -> None:
+    private, revision = f"{DEPLOY}/private", serving()
+    aside, line = f"{private}/control-release-files", "absolute_redirect off;"
+    unpack = f"tar -x -C {aside}/files --strip-components"
+    on_control(
+        f"""
+install -d {aside}/files
+cd {FIXTURE}/source.git
+git archive {revision} deploy/odoo | {unpack}=2
+git archive {revision} src/launchplane/__init__.py src/launchplane/host_tls.py | {unpack}=1
+sed -i 's|{line}|{line} add_header X-Rules third always;|' {aside}/files/production/door.conf
+echo {revision} > {aside}/revision
+cd {private}
+cp door/rules.conf door.before
+sed 's|{line}|{line} add_header X-Rules halfway always;|' door.before > door/rules.conf.new
+mv door/rules.conf.new door/rules.conf
+head -c 3000 door.before > door/rules.conf.new
+systemctl restart docker
+# The stand-in for the outside proxy doesn't start by itself.
+docker start step43-edge
+""",
+        timeout=180,
+    )
+    wait_for(lambda: rules() == "halfway", 30)
+    assert on_control("systemctl is-enabled launchplane-control-move.service").strip() == "enabled"
+
+    on_control(f"systemctl start --no-block {SERVICE}")
+    ends_by_itself()
+
+    assert (serving(), rules()) == (revision, "third")
+    assert not {"door.before", "control-release-files"} & set(on_control(f"ls {private}").split())

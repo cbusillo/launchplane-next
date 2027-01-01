@@ -10,6 +10,7 @@ import pytest
 
 from deploy.odoo.production.bed_pass import BedPass, bed_modules, check_pass, unique_fields
 from tests.backup_fixture import MANAGED_BED
+from tests.hosted_bed_plan import hosted_groups, hosted_plan_file
 
 PASS = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
 SKIPS = [
@@ -53,6 +54,7 @@ def read_group_plan(collection: dict[str, list[str]], path: Path) -> dict[str, l
 class FullCollection:
     cases: dict[str, list[str]]
     groups: dict[str, list[str]]
+    hosted: dict[str, list[str]]
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self.cases = {
@@ -71,6 +73,8 @@ class FullCollection:
             shared = isolated and isolated.kwargs.get("shared_as")
             name = f"{module}::{shared}" if shared else node.partition("[")[0] if isolated else module
             self.groups.setdefault(name, []).append(node)
+        on_studio = {item.nodeid for item in session.items if item.get_closest_marker("studio_only")}
+        self.hosted = hosted_groups(self.groups, on_studio)
 
 
 def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], source: str) -> str | None:
@@ -180,6 +184,7 @@ def main() -> None:
     path = Path(filename)
     path.write_text(json.dumps(collection.cases))
     group_plan_file(path).write_text(json.dumps(collection.groups))
+    hosted_plan_file(path).write_text(json.dumps(collection.hosted))
 
 
 if __name__ == "__main__":
