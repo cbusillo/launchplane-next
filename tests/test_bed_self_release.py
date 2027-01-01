@@ -51,6 +51,7 @@ def ends_by_itself() -> None:
     assert left in ([], allowed), f"{left}\n{on_control(f'journalctl -u {SERVICE} -n 60 -o cat')}"
 
 
+# An update that is cut off follows one that failed on the same server, so these cases stay together.
 @pytest.mark.isolated_bed(shared_as="self_release")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
     release("steady")
@@ -136,7 +137,7 @@ def proxies() -> dict[str, bool]:
 
 
 # Each proxy with whether it is the aged one.
-@pytest.mark.isolated_bed(shared_as="self_release")
+@pytest.mark.isolated_bed(shared_as="own_proxy")
 @pytest.mark.parametrize(
     ("name", "drill", "left"),
     [
@@ -232,7 +233,7 @@ def test_an_update_cut_off_right_after_the_site_opened_stays_open_and_cleans_up(
     assert read_today() == [f"{WORDS} {name}"] * 2
 
 
-@pytest.mark.isolated_bed(shared_as="self_release")
+@pytest.mark.isolated_bed(shared_as="own_proxy")
 def test_an_opened_site_whose_door_never_answers_stops_for_a_person_and_is_told_down_from_outside() -> None:
     name = "door-gone"
     write_today(f"{WORDS} {name}")

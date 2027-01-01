@@ -27,7 +27,7 @@ from tests.nightly_results import has_case_started, nightly_receipt, read_group_
 from tests.release_evidence import GitHubHalf
 
 PAIR_READY_SECONDS = 30
-SHARED_PAIRS = 3
+SHARED_PAIRS = 5
 BACKUP_MODULE = "tests/test_bed_backup.py"
 
 
