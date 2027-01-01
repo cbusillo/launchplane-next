@@ -46,13 +46,44 @@ class SeatQuestions {
     }
 }
 
+class WaitingCounts {
+    constructor(orm) {
+        Object.assign(this, { orm, loads: 0, state: proxy({ bySeat: {} }) });
+    }
+
+    async load() {
+        const load = ++this.loads;
+        let groups;
+        try {
+            groups = await this.orm.formattedReadGroup("launchplane.question", [["waiting_on", "=", "you"]], ["create_uid"], ["__count"]);
+        } catch (error) {
+            this.loads = 0;
+            throw error;
+        }
+        if (load === this.loads) {
+            this.state.bySeat = Object.fromEntries(groups.map((group) => [group.create_uid[0], group.__count]));
+        }
+    }
+
+    from(seats) {
+        this.loads || this.load();
+        return seats.reduce((sum, seat) => sum + (this.state.bySeat[seat] || 0), 0);
+    }
+}
+
 const seats = new Map();
 registry.category("services").add("launchplane.seat_questions", {
     dependencies: ["bus_service", "orm"],
     start(env, { bus_service: bus, orm }) {
         seats.clear();
-        bus.subscribe("launchplane.questions", ({ seat }) => seats.get(seat)?.load());
+        const counts = new WaitingCounts(orm.silent);
+        bus.subscribe("launchplane.questions", ({ seat }) => {
+            seats.get(seat)?.load();
+            counts.loads && counts.load();
+        });
+        bus.addEventListener("BUS:RECONNECT", () => counts.loads && counts.load());
         return {
+            waitingFrom: (seats) => counts.from(seats),
             of(seat) {
                 if (!seats.has(seat)) {
                     seats.set(seat, new SeatQuestions(orm.silent, seat));
