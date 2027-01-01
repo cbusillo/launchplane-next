@@ -137,7 +137,8 @@ def is_about_to_settle(later: MoveRequest, now: datetime) -> bool:
 def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str | None:
     if went_live_since(row):
         return LATER
-    next_try = later_releases(row).filtered(lambda later: later.stands == Stands.WORKING)[:1]
+    going_on = later_releases(row).filtered(lambda later: later.stands in (Stands.WAITING, Stands.WORKING))
+    next_try = going_on.filtered(lambda later: later.stands == Stands.WORKING)[:1]
     if is_about_to_settle(next_try, now):
         return None
     ended = stopped_at(row)
@@ -147,7 +148,9 @@ def what_runs(row: MoveRequest, check: PublicCheck | None, now: datetime) -> str
         return None
     closed = closed_since(row["release_review_id"], row)
     left_closed = f"The site has been closed since {eastern_time(closed.replace(tzinfo=UTC), now)}. {NEEDS_AGENT}" if closed else ""
-    if left_closed and check and outcome == Outcome.STUCK and check.reason in (PAUSED_CHECK, SHOWS_BACK_SOON):
+    seen_closed = check and outcome == Outcome.STUCK and check.reason in (PAUSED_CHECK, SHOWS_BACK_SOON)
+    # Whoever started another release knows.
+    if left_closed and seen_closed and not going_on:
         return left_closed
     if jobs_are_off(row):
         return JOBS_OFF
