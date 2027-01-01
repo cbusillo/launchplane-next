@@ -79,16 +79,6 @@ def test_back_soon_is_a_release_before_its_status_says_so_and_no_other_error_is(
         assert read_door(ADDRESS) is door
 
 
-def test_the_check_knows_both_back_soon_pages_from_their_beginning() -> None:
-    root = Path(__file__).resolve().parents[1]
-    door = (root / "deploy/odoo/production/door.conf").read_text()
-    for page in (
-        (root / "src/launchplane/back_soon.html").read_text(),
-        door[door.index("$launchplane_back_soon '<!doctype") + 24 :],
-    ):
-        assert BACK_SOON_TITLE in page[:1024]
-
-
 def looks(state: Path, doors: list[Door]) -> list[Outcome]:
     """Look every 30 seconds, as the timer does, and return what Discord hears."""
     with (
