@@ -1,7 +1,0 @@
-<templates xml:space="preserve">
-    <t t-name="launchplane.ClientChatter" t-inherit="mail.Chatter" t-inherit-mode="extension">
-        <xpath expr="//button[hasclass('o-mail-Chatter-sendMessage')]" position="replace" mode="inner">
-            <span class="lp_staff_words">External</span><span class="lp_client_words">Send message</span>
-        </xpath>
-    </t>
-</templates>
