@@ -198,6 +198,7 @@ from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
 BASELINE = f"fixture@sha256:{'b' * 64}"
+COMMIT = "c" * 40
 ATTACHMENT = b"First testing attachment"
 ODOO_DESCRIPTION = {
     "database": {"image": "postgres:18"},
@@ -1420,7 +1421,7 @@ class TestReleaseReviews(HttpCase):
         name = str(self.product.name)
         named: dict[str, Any] = {"run": 123} if self.store.description(self.product).publishing_source else {"build": BUILD}
         asked = Asked(product=name, lane="testing", work=Work.MOVE, release_changes="Next build", **named)
-        with patch.object(git_host, "published_build", return_value=BUILD):
+        with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(BUILD, COMMIT)):
             return records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, key, agent=True).id)
 
     def test_client_acceptance_survives_repeated_failures_before_switching(self) -> None:
@@ -4335,7 +4336,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
-            patch.object(git_host, "published_build", return_value=BUILD),
+            patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(BUILD, COMMIT)),
         ):
             yield agent, {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}"}
 
@@ -5416,7 +5417,7 @@ class TestReleaseReviews(HttpCase):
             initial = self._run_move(headers | {"Idempotency-Key": "ordinary-initial"})
             self.assertEqual(initial.status_code, 202, initial.text)
             self._finish_testing(model.browse(initial.json()["id"]), self.reading)
-            with patch.object(git_host, "published_build", return_value=BASELINE):
+            with patch.object(git_host, "published_build", return_value=git_host.VerifiedBuild(BASELINE, COMMIT)):
                 failed = self._run_move(headers | {"Idempotency-Key": "ordinary-missing-file"}, run=124)
                 self.assertEqual(failed.status_code, 202, failed.text)
                 stopped = model.browse(failed.json()["id"])

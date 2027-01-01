@@ -214,8 +214,15 @@ def verified_manifest(
     return manifest
 
 
-def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> str:
-    return f"{source.image}@{verified_manifest(client, source, run, preview=preview).digest}"
+@dataclass(frozen=True)
+class VerifiedBuild:
+    image: str
+    commit: str
+
+
+def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> VerifiedBuild:
+    manifest = verified_manifest(client, source, run, preview=preview)
+    return VerifiedBuild(f"{source.image}@{manifest.digest}", manifest.source_commit)
 
 
 def has_reader() -> bool:
@@ -225,7 +232,7 @@ def has_reader() -> bool:
         raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
 
 
-def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
+def published_build(source: Publisher, run: int, *, preview: int | None = None) -> VerifiedBuild:
     if preview is None and not has_reader():
         return public_build(source, run)
     with reader(source.repository) as client:
@@ -281,20 +288,19 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
     return production_build(client, source, commit, runs[0])
 
 
-def public_build(source: Publisher, number: int) -> str:
+def public_build(source: Publisher, number: int) -> VerifiedBuild:
     owner, name = source.repository.split("/")
     try:
         with public_reader() as client:
             run = client.rest.actions.get_workflow_run(owner, name, number).parsed_data
             if run.id != number:
                 raise NotABuild(f"The git host returned a different run for {number}.")
-            build = production_build(client, source, run.head_sha, run)
+            return VerifiedBuild(production_build(client, source, run.head_sha, run).image, run.head_sha)
     except (GitHubException, ValidationError) as error:
         reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
         raise GitHostError(
             f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
         ) from None
-    return build.image
 
 
 def is_main_push(run: WorkflowRun, repository: str, workflow: str, commit: str) -> bool:
@@ -334,6 +340,7 @@ class Update:
     build: str
     newer: bool = True
     changes: tuple[MergedChange, ...] = ()
+    commit: str | None = None
 
 
 def newest_update(source: Publisher, live_run: int | None) -> Update | None:
@@ -348,13 +355,11 @@ def newest_update(source: Publisher, live_run: int | None) -> Update | None:
             for run in runs:
                 try:
                     build = (
-                        verify_run(client, source, run.id)
-                        if signed_in
-                        else production_build(client, source, run.head_sha, run).image
-                    )
+                        verify_run(client, source, run.id) if signed_in else production_build(client, source, run.head_sha, run)
+                    ).image
                 except NotABuild:
                     continue
-                update = Update(run.id, build)
+                update = Update(run.id, build, commit=run.head_sha)
                 if live_run is None:
                     return update
                 try:
@@ -455,6 +460,7 @@ class Publication:
     run: int
     attempt: int
     build: str
+    commit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -529,7 +535,7 @@ class EventSource:
                 manifest = verified_manifest(self.client, self.source, run.id, expected=expected)
             except NotABuild:
                 continue
-            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
+            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}", manifest.source_commit)
         return None
 
 

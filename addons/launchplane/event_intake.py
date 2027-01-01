@@ -223,6 +223,7 @@ def admit_event(
             source,
             product_id,
             event=EventAdmission(publication, read_lane),
+            commit=publication.commit if publication else None,
         )
 
 

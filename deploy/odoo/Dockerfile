@@ -29,5 +29,9 @@ LABEL launchplane.run-id=$LAUNCHPLANE_RUN_ID
 LABEL launchplane.run-attempt=$LAUNCHPLANE_RUN_ATTEMPT
 USER ubuntu
 
+# Only a build made from a known commit says so.
+FROM production AS published
+ENV ODOO_RELEASE_COMMIT=$LAUNCHPLANE_REVISION
+
 FROM production AS bed
 COPY --from=shared /test_support /opt/extra_addons/test_support

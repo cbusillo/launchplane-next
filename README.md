@@ -699,6 +699,8 @@ Each kind supplies its update, its quiet and active checks, and the scrub and in
 
 Launchplane sets `PLATFORM_INSTANCE` on every site container, including jobs, first installs and updates. Production gets `prod`, testing gets `testing`, and every other lane gets `preview`. Product settings cannot override it. An update preparing production data gets `prod` even while isolated. A testing copy gets `testing` from its first cleanup step. A takeover practice runs only a database. Testing and preview containers also get `LAUNCHPLANE_ORIGIN`, Launchplane's own web address (`LAUNCHPLANE_NOTICE_ORIGIN` on the worker). The shared add-ons use it to show a Client's release bar on Testing, and to tell Launchplane that someone wrote to the House Assistant. The live site never gets it. A site that is already running gets it with its next version.
 
+Every site container also gets `ODOO_RELEASE_COMMIT`, the full commit that Launchplane verified for its build. The shared base image puts it in Odoo's version, so pages that were left open offer Refresh after a release. Product settings cannot override it. A build that names no publishing run has no verified commit, and its site gets no such variable. Launchplane's own published image carries its commit itself.
+
 Before switching, Launchplane reads the word back from the candidate's container. If it is missing or wrong, the switch stops. A site already serving before this check was introduced can still reopen. The word describes the lane the container was created for. Copying a server by hand would copy that word too.
 
 ## Who uses it
