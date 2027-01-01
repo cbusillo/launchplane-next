@@ -189,6 +189,9 @@
     }
 
     @include media-breakpoint-down(md) {
+        @at-root .o_web_client .lp_product_work .o_field_html { font-size: 11.5px; letter-spacing: -.03em; }
+        .lp_home_work { font-size: 12px; letter-spacing: -.02em; }
+
         --lp-side: 12px;
         --lp-line: 12px;
 
@@ -266,8 +269,3 @@
 
 .o_web_client .lp_product_work a,
 .o_web_client .lp_home_work a { color: var(--lp-link); }
-
-@include media-breakpoint-down(md) {
-    .o_web_client .lp_product_work .o_field_html { font-size: 11.5px; letter-spacing: -.03em; }
-    .o_web_client .lp_home_work { font-size: 12px; letter-spacing: -.02em; }
-}

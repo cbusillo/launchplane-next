@@ -37,15 +37,14 @@ class GitHostError(Exception):
     pass
 
 
-class GitHostUnresponsive(GitHostError):
+class GitHostUnresponsiveError(GitHostError):
     pass
 
 
 def failed_host_read(error: Exception, message: str) -> GitHostError:
-    if isinstance(error, RequestTimeout) or (
-        isinstance(error, RequestError) and isinstance(cast(RequestError[Exception], error).exc, TransportError)
-    ):
-        return GitHostUnresponsive(message)
+    cause = getattr(error, "exc", None)
+    if isinstance(error, RequestTimeout) or (isinstance(error, RequestError) and isinstance(cause, TransportError)):
+        return GitHostUnresponsiveError(message)
     return GitHostError(message)
 
 
@@ -1095,7 +1094,7 @@ class MergeHost:
             return original.keys() == updated.keys() and all(self.same_edit(edit, updated[name]) for name, edit in original.items())
         except (GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError) as error:
             if strict:
-                if isinstance(error, GitHostUnresponsive):
+                if isinstance(error, GitHostUnresponsiveError):
                     raise
                 raise failed_host_read(error, "Could not compare the two versions of this change.") from None
             return False
