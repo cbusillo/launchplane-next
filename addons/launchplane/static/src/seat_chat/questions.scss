@@ -10,3 +10,10 @@
     width: 100% !important;
     max-width: none;
 }
+
+// On a phone Odoo's notices cover the box and its Send button, where the refused words wait.
+@include media-breakpoint-down(md) {
+    .o_notification_manager:has(.lp_not_sent) {
+        inset: ($o-navbar-height * 2.25) $o-notification-margin auto;
+    }
+}

@@ -427,13 +427,13 @@ An archived site keeps its name and gives up its addresses. To bring it back, fi
 
 A Launchplane Seat is an Odoo user with API access. In Odoo Users, clear the Internal Users filter to find a Seat. Assign **Held products** on its **Access Rights** tab. Leave the list empty for a seat that only asks questions. The same scoped key works on the Launchplane bearer routes and JSON-2 at the control API address. Without a login on the control server, a seat calls [Launchplane's normal address](#reach-launchplane-as-a-seat). Seats own their questions and conversations, and their name appears on moves and release requests.
 
-On the control operator's Odoo environment, use the seat command with the control configuration and an existing private directory owned by the Odoo user.
+Run the seat command inside the control site's web container, which knows its own configuration. Its key files go to an existing private directory owned by the Odoo user.
 
 ```sh
-odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat -c /etc/odoo.conf
-odoo launchplane_seat rotate example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
-odoo launchplane_seat test-key example-seat --key-file /private/keys/example-seat-next -c /etc/odoo.conf
-odoo launchplane_seat disable example-seat -c /etc/odoo.conf
+odoo launchplane_seat create example-seat "Example seat" --product example-shop --key-file /private/keys/example-seat
+odoo launchplane_seat rotate example-seat --key-file /private/keys/example-seat-next
+odoo launchplane_seat test-key example-seat --key-file /private/keys/example-seat-next
+odoo launchplane_seat disable example-seat
 ```
 
 Supply one `--product` per initial assignment. Keys go to new owner-readable files and have no end date. `create` makes two: the seat's own key, and beside it a [test key](#one-key-for-launchplane-one-for-its-copies) in a file ending in `.test`. `rotate` replaces only the seat's own key. `test-key` makes or replaces only the test key. Each revokes the key it replaces. Disabling an account revokes both and preserves its attribution. The upgrade carries the shared account and its current products across. Disable it after its callers have moved to individual seats. Turn capture uses its own user and key. If the shared account also runs capture, move that caller to its own Turn Capture user before the upgrade.
@@ -444,7 +444,7 @@ A new question rings on each device where the Director allowed notifications, wi
 
 Every question that waits for him is also an activity of his, so Odoo's clock counts it on every page, and a press there opens it. It goes when he answers, when he writes back, and when the seat withdraws it. The app's icon shows the clock's number. A new question raises it while the app is closed. An answer on another device lowers it when the app is next opened. A question that didn't ring, because another had just rung, counts from the next ring or the next time the app is opened. Chat messages don't count.
 
-The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one.
+The Director finds it in **Needs you**. Each choice is a button, and `action_choose` records its label as his answer and tells the seat. It does no other work. Once a question has an answer, the page shows it with **Change answer**, and Launchplane refuses a choice that does not come from that change. The box under the conversation writes back instead. His message is kept exactly as written, never counts as a decision, and moves the question to **With a seat**. It returns to **Needs you** when the seat replies with `message_post`, sending only `body` and `message_type` `comment`. A settled question is marked **Answered** or **Withdrawn**. Once a question has an answer, his follow-up moves it to **With a seat** and the seat's reply returns it to **Answered**. Only a new reading brings it back to **Needs you**. A changed answer is a new decision that replaces the old one. **Retract answer** puts nothing in its place: the question waits for him again, and his answer stays on record as retracted. It works however late, and a seat with a live conversation hears of it there. If the answer had replaced an older decision, that one is in force again. It can't undo what a seat already did.
 
 If his message seemed to decide something, the seat creates a `launchplane.decision` with its `reading` and the `turn_id` that holds his words. A seat reads the turns he wrote on questions from `launchplane.turn`. The reading shows as a line in the conversation. **That's right** records the reading as his decision. **Not quite** sends it back to the seat. On a question that names an older decision, the reading also says with `replaces`, true or false, whether his words replace it.
 
@@ -459,13 +459,13 @@ A seat reads the result from the question: `waiting_on` (`you`, `seat`, `answere
 A seat's Claude Code session can talk with the Director in Launchplane's own chat, through [Discord Blue's Claude client](https://github.com/cbusillo/discord-blue). It is off until the seat is switched on:
 
 ```sh
-odoo launchplane_seat chat example-seat -c /etc/odoo.conf
-odoo launchplane_seat chat example-seat --off -c /etc/odoo.conf
+odoo launchplane_seat chat example-seat
+odoo launchplane_seat chat example-seat --off
 ```
 
 This opens one private chat between the Director and the seat. Point the client's `server_url` at `/agent-session/connect` on Launchplane, and its `token_file` at the seat's own key. From outside, the live site takes only a seat's own key there, and a copy only a test key.
 
-- What is typed in the terminal, and each finished answer, shows in the chat. A typed line comes from the seat and starts with "Typed in the terminal:", so the Director's name stands only on what they wrote signed in. A message from another session isn't shown.
+- What is typed in the terminal, and each finished answer, shows in the chat. A line that Claude Code's own record marks as written by a person stands under the Director's name, with the small word "terminal" below it. The client has to say so for each line. Anything else that starts a turn, such as a scheduled prompt, and everything from a client that doesn't say, comes from the seat and starts with "Typed in the terminal:". A line the client says nobody typed answers no question either. A message from another session isn't shown.
 - A finished answer shows its Markdown: headings, lists, tables, code and links. HTML in it stays plain words, and a picture becomes a link, so it can neither run nor load anything. A link to a file on the session's computer is plain words too. The rules for questions read the answer as the session wrote it.
 - The Director answers the seat's open questions in its terminal, and it counts at once. The choice alone is enough, such as `yes`, for the question the seat asked last, when that question starts with its Q number, such as `Q2001: Should it ship?` or `Q2001: Keep a month of backups.`. It stays asked through later answers that ask nothing, messages from other sessions and scheduled checks. It ends when the seat asks anything else, in the same answer or a later one, when the session waits for something in the terminal, or when the Director writes. Otherwise the line is nothing but numbers and choices, such as `Q2001 yes` or `2001 yes, 2002 keep 14 days`. A number below 100 needs its Q, because `5 yes` may answer a point in the seat's own list.
 - The question says it was answered in the terminal and quotes the words. The chat says what was settled and which older decision that replaced, and links to **Change answer**. When one answer in a line can't count, the others still do, and the chat and that question say why. When a numbered answer comes with other words, none of the line counts, and they say that too. Nothing typed in a session that an agent started answers a question.
