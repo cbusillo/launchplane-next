@@ -12,11 +12,14 @@ from unittest.mock import Mock, patch
 
 from odoo import fields, models
 from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import mute_logger
+from psycopg2.errors import ReadOnlySqlTransaction
 from requests import Response
 
 from launchplane.assistant import ANSWER, CHAT, PERSON, Answered, ChatFile, ChatMessage, Person, read_chat_file, read_person
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.instance import SITE_LANE_VARIABLE
+from launchplane.product import ProductError
 
 from .. import assistant_answers
 from ..assistant_waits import AssistantRing, AssistantWait, OpenSite, SiteAsleep
@@ -71,7 +74,12 @@ class TestAssistantAnswers(AssistantCase):
         chat = read.json()
         self.assertEqual((chat["place"], chat["read"]), ("PR #12", 40))
         self.assertEqual(chat["person"], {"apps": ["Parts"], "is_administrator": False})
-        self.assertEqual(self.person.call_args.args[-1], 40)
+        self.said.insert(0, self.said[0].model_copy(update={"id": 39}))
+        self._call(self.seat, "read_chat", wait)
+        self.assertEqual(self.person.call_args.args[-1], 40, "The newest message says who waits.")
+        self.said.pop(0)
+        with patch.object(assistant_answers.RequestStore, "description", side_effect=ProductError("Old.")):
+            self.assertIsNone(self._call(self.seat, "read_chat", wait).json()["person"])
         self.person.return_value = None
         self.assertIsNone(self._call(self.seat, "read_chat", wait).json()["person"])
         [message] = chat["messages"]
@@ -211,8 +219,11 @@ class TestAnswerInOdoo(ChatCase):
 
     def _run(self, script: str, lane: str = "testing") -> str:
         said = StringIO()
-        with redirect_stdout(said), patch.dict("os.environ", {SITE_LANE_VARIABLE: lane}):
+        # What makes the script read only ends with the savepoint.
+        with redirect_stdout(said), patch.dict("os.environ", {SITE_LANE_VARIABLE: lane}), self.env.cr.savepoint():
             exec(script, {"env": self.env})  # noqa: S102
+            with cast(TestCase, self).assertRaises(ReadOnlySqlTransaction), mute_logger("odoo.sql_db"), self.env.cr.savepoint():
+                self.env.cr.execute("UPDATE res_users SET active = active")  # pyright: ignore[reportUnknownMemberType]
         return said.getvalue()
 
     def _person(self, message: int, lane: str = "testing") -> Person | None:
@@ -242,6 +253,8 @@ class TestAnswerInOdoo(ChatCase):
         self.assertEqual({"Open to all", "For managers"} & set(seen["staff"].apps), {"Open to all"})
         self.assertLessEqual({"Open to all", "For managers"}, set(seen["boss"].apps))
         self.assertIsNone(self._person(self._say(self.chat, self.people[0])), "Pat has no login.")
+        new_test_user(self.env, login="boss-too", groups="base.group_user", partner_id=user["partner_id"].id)
+        self.assertIsNone(self._person(self._say(self.chat, user["partner_id"])), "Either login may have written it.")
         with cast(TestCase, self).assertRaises(SystemExit):
             self._person(self._say(self.chat, self.people[0]), "prod")
 

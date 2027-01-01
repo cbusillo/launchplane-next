@@ -1,7 +1,6 @@
 import json
 import re
 from base64 import b64decode
-from contextlib import suppress
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
@@ -101,18 +100,19 @@ FILE_SECONDS: Final = 50
 FILE_START: Final = 'timeout "$1" head -c "$2" -- "$3" 2>/dev/null | base64'
 
 
-# The menu that Odoo itself would show this person, in their own language. Nothing is written.
+# The menu that Odoo itself would show this person, in their own language. With two logins it isn't known which one wrote.
 PERSON: Final = """\
 import json, os
 if os.environ.get({lane_variable!r}) not in ("testing", "preview"):
     raise SystemExit("This is not a test site.")
-user = env["mail.message"].browse({message}).author_id.user_ids[:1]
-if user:
+env.cr.execute("SET TRANSACTION READ ONLY")
+user = env["mail.message"].browse({message}).author_id.user_ids
+if len(user) == 1:
     menu = env["ir.ui.menu"].with_user(user).with_context(lang=user.lang).load_menus(False)
     apps = [menu[app]["name"] for app in menu["root"]["children"]]
     print("PERSON " + json.dumps({{"apps": apps, "is_administrator": user._is_system()}}))
 """
-PERSON_SECONDS: Final = 20
+PERSON_SECONDS: Final = 10
 
 
 class Person(BaseModel, frozen=True):
@@ -169,11 +169,12 @@ def run_in_odoo(host: ContainerHost, web: str, shell: str, script: str, seconds:
 # A seat can answer without this, so whatever goes wrong here only leaves it unknown.
 def read_person(host: ContainerHost, web: str, shell: str, message: int) -> Person | None:
     script = PERSON.format(lane_variable=SITE_LANE_VARIABLE, message=message)
-    with suppress(ContainerHostError, ValidationError):
+    try:
         result = run_in_odoo(host, web, shell, script, PERSON_SECONDS)
         said = re.findall(r"^PERSON (.+)$", result.output, re.MULTILINE)
         return Person.model_validate_json(said[0]) if result.succeeded and len(said) == 1 else None
-    return None
+    except ContainerHostError, ValidationError:
+        return None
 
 
 def answer_chat(host: ContainerHost, web: str, shell: str, chat: int, read: int, text: str) -> Answered:
