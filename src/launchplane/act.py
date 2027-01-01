@@ -65,7 +65,6 @@ from launchplane.judge import (
     Work,
     is_loaded_as_written,
     judge,
-    subjects_of,
     web_addresses_judged,
 )
 from launchplane.product import DestinationChecks, Product, ProductError
@@ -540,15 +539,8 @@ def stopped_at(step: Stop, unread: list[str]) -> Stopped:
     return (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
 
 
-def unread_logins(judged: Judgement, step: updating.Decided) -> str:
-    if not isinstance(step, Done) or not isinstance(step.answer, MoveResult) or step.answer.error:
-        return ""
-    serving = subjects_of(judged.lane.data_set(step.answer.data_set))
-    return "; ".join(finding.sentence for finding in judged.about(serving) if finding.kind in plan.LOGINS_UNKNOWN)
-
-
-# No step of a release is decided from a storage of its own that did not answer. What an earlier release left, and who can
-# log in once everything is done, is asked a few times, and never keeps a site closed or a lane held.
+# No step of a release is decided from a storage of its own that did not answer. What an earlier release left is asked a few
+# times, and never keeps a site closed.
 def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[MoveResult]:
     asked_of_others = 0
 
@@ -559,13 +551,7 @@ def once_storage_is_read(decide: Decide[MoveResult], generation: str) -> Decide[
         if own is None and asked_of_others < MOST_READS_OF_LEFTOVERS:
             own = next(iter(unread), None)
             asked_of_others += own is not None
-        if own:
-            return steps.Reread(updating.storage_problem(own))
-        step = decide(judged, done, cancel)
-        if asked_of_others < MOST_READS_OF_LEFTOVERS and (logins := unread_logins(judged, step)):
-            asked_of_others += 1
-            return steps.Reread(logins)
-        return step
+        return steps.Reread(updating.storage_problem(own)) if own else decide(judged, done, cancel)
 
     return decided
 
@@ -621,7 +607,7 @@ def settle[Answer](
             witness.refuse_cancel(step.reason)
             cancel = Cancel(refused=True)
             continue
-        unread = [each.report for each in done if isinstance(each, steps.LoginsUnread)]
+        unread = list(plan.logins_unread(tuple(done)).values())
         if isinstance(step, Done):
             return finished_answer(step.answer, judged, unread)
         if isinstance(step, steps.ReadPageAgain):
@@ -630,6 +616,11 @@ def settle[Answer](
             time.sleep(POLL_SECONDS)
             rereads += 1
             done.extend(step.remembered())
+            continue
+        if isinstance(step, steps.ReadLoginsAgain):
+            witness.hold()
+            time.sleep(POLL_SECONDS)
+            done.append(step)
             continue
         if isinstance(step, Stop):
             raise stopped_at(step, unread)
