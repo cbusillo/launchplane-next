@@ -181,22 +181,17 @@ class TestSeats(HttpCase):
         outside = {"X-Forwarded-For": "203.0.113.9"}
         test = {"Authorization": f"Bearer {api_key(self.seat, TEST_KEY)}"}
 
-        def answer(path: str, method: str = "GET", lane: str = "testing", **more: str) -> tuple[int, str]:
+        def answer(path: str, method: str = "GET", copy: str = "testing") -> tuple[int, str]:
             body: dict[str, list[object]] | None = {"domain": []} if method == "POST" else None
-            with patch.dict(os.environ, {SITE_LANE_VARIABLE: lane}):
-                said = self.url_open(path, headers=test | outside | more, json=body, method=method)  # pyright: ignore[reportUnknownMemberType]
-            return said.status_code, said.text
+            with patch.dict(os.environ, {SITE_LANE_VARIABLE: copy}):
+                response = self.url_open(path, headers=test | outside, json=body, method=method)  # pyright: ignore[reportUnknownMemberType]
+            return response.status_code, response.text
 
         question, product = (f"/json/2/launchplane.{name}/search_read" for name in ("question", "product"))
         opened = [("/decisions", "GET"), ("/lanes", "GET"), (question, "POST")]
-        closed = [
-            ("/running", "GET"),
-            ("/requests", "GET"),
-            (product, "POST"),
-            ("/decisions?all=1", "GET"),
-            ("/launchplane/seat", "GET"),
-        ]
-        closed.append(("/lanes/sample-one/testing/refresh", "POST"))
+        refresh = "/lanes/sample-one/testing/refresh"
+        read = ("/running", "/requests", "/decisions?all=1", "/launchplane/seat")
+        closed = [*((path, "GET") for path in read), (product, "POST"), (refresh, "POST")]
         for lane in ("testing", "preview"):
             self.assertEqual({answer(path, method, lane)[0] for path, method in opened}, {HTTPStatus.OK})
             said = {answer(path, method, lane) for path, method in closed}
