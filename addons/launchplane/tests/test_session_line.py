@@ -482,6 +482,27 @@ class TestTypedAnswers(SessionLineCase):
         self._answers()
         self.assertIsNone(self._next())
 
+    def test_what_the_director_writes_on_a_question_reaches_the_seat_and_is_no_answer(self) -> None:
+        paint = self._asks("Paint it?")
+        question = records(self.env, Question).with_user(self.director).browse(paint)
+
+        def hears(words: str, action: str, *args: object) -> None:
+            with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+                getattr(question, action)(*args)
+            self.assertEqual(self._next(), words)
+            self._answers()
+
+        hears(f"Q{paint}, not an answer yet: Yes, but where?", "action_write_back", "Yes, but where?")
+        hears(f"Q{paint}, not an answer yet: Not quite.", "action_not_quite")
+        self.assertEqual(self._answers_to(paint), [None])
+        hears(f"Q{paint}: Yes", "action_choose", 0)
+        hears(f"Q{paint}, not a new answer: Thanks.", "action_write_back", "Thanks.")
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.action_write_back("word " * session_line.LONGEST_REPLY)
+        told = str(self._next())
+        self.assertEqual(len(told), session_line.LONGEST_REPLY)
+        self.assertTrue(told.endswith("The rest is on the question."))
+
     def test_a_pressed_answer_counts_even_when_the_session_cannot_be_told(self) -> None:
         def presses(name: str) -> None:
             question = self._asks("Paint it?")

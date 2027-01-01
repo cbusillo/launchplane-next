@@ -143,11 +143,20 @@ class TestDecisions(TransactionCase):
         self.questions.create(self._question_values())
         self.assertEqual(len(self._rings()), 2)
 
-    def test_nothing_but_a_new_question_rings(self) -> None:
+    def test_a_seat_rings_only_when_a_question_comes_back_to_the_director(self) -> None:
         self._device()
-        self.question.message_post(body="Here is more.", message_type="comment")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        self.question.withdraw("It settled itself.")
+        says: Any = self.question
+        says.message_post(body="Here is more.", message_type="comment")
         self.assertEqual(self._rings(), [])
+        self._press(self.question, "action_write_back", "Where would it appear?")
+        self.assertEqual(self._rings(), [])
+        says.message_post(body="On your phone.", message_type="comment")
+        says.message_post(body="And on the iPad.", message_type="comment")
+        self.assertEqual([ring["title"] for ring in self._rings()], ["decisions-test-agent wrote back"])
+        self._press(self.question, "action_choose", 0)
+        says.sudo().write({"rang_at": False})
+        says.message_post(body="Done.", message_type="comment")
+        self.assertEqual(len(self._rings()), 1)
 
     def _morning(self, at: str) -> list[dict[str, Any]]:
         self.env["mail.push"].search([]).unlink()

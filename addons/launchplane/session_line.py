@@ -454,23 +454,27 @@ class QuestionInChat(models.Model):
     _inherit = "launchplane.question"
 
     # The answer comes first. Whatever goes wrong here, it counts, and the seat still finds it on the question.
-    def _tell_the_session(self, answer: str) -> None:
+    def _tell_the_session(self, words: str, kind: str = "") -> None:
         # noinspection PyBroadException
         try:
             with self.env.cr.savepoint():
-                self._write_it_into_the_chat(answer)
+                self._write_it_into_the_chat(words, kind)
         except OperationalError:
             # Two writes met. Odoo repeats the whole press, the answer with it.
             raise
         except Exception:
-            _logger.exception("The seat's session could not be told of an answer")
+            _logger.exception("The seat's session could not be told what the Director did on a question")
 
-    def _write_it_into_the_chat(self, answer: str) -> None:
+    def _write_it_into_the_chat(self, words: str, kind: str) -> None:
         # noinspection PyProtectedMember
         line = records(self.env, SessionLine)._of_seat(self.sudo()["create_uid"].id)  # pyright: ignore[reportPrivateUsage]
         if line:
             chat: Any = line["chat_id"].with_env(self.env)
-            text = f"Q{self.ids[0]}: {answer}"
+            text = f"Q{self.ids[0]}{kind and f', {kind}'}: {words}"
+            if len(text) > LONGEST_REPLY:
+                # noinspection PyProtectedMember
+                rest = self.env._("… The rest is on the question.")  # pyright: ignore[reportUnknownMemberType]
+                text = text[: LONGEST_REPLY - len(rest)] + rest
             # noinspection PyProtectedMember
             chat._hand_to_session(line, text, {"body": text, "message_type": "comment", "subtype_xmlid": "mail.mt_comment"})
 

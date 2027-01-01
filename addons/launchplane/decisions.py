@@ -487,10 +487,16 @@ class Question(models.Model):
         questions = super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
         questions._match_activities()  # pyright: ignore[reportPrivateUsage]
         questions._refresh_the_chat()  # pyright: ignore[reportPrivateUsage]
-        questions._ring()  # pyright: ignore[reportPrivateUsage]
+        # noinspection PyProtectedMember
+        questions._ring(self.env._("%s asks"))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         return questions
 
-    def _ring(self) -> None:
+    def _ring_when_it_comes_back(self, waited_on: str) -> None:
+        if waited_on == "seat" and self["waiting_on"] == "you":
+            # noinspection PyProtectedMember
+            self._ring(self.env._("%s wrote back"))  # pyright: ignore[reportUnknownMemberType]
+
+    def _ring(self, title: str) -> None:
         now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
         asked: Any = self.sudo()
         if not self or asked.search_count([("rang_at", ">", now - ONE_RING_WITHIN)], limit=1):
@@ -504,7 +510,7 @@ class Question(models.Model):
         first = asked[0]
         first.rang_at = now
         asker = "Launchplane" if first.create_uid.id == api.SUPERUSER_ID else first.create_uid.name
-        devices.ring(self.env._("%s asks", asker), first.subject, first)  # pyright: ignore[reportUnknownMemberType]
+        devices.ring(title % asker, first.subject, first)
 
     # Every question that waits for the Director is an activity of his, so Odoo's clock counts it on every page.
     @api.model
@@ -565,10 +571,17 @@ class Question(models.Model):
             _director_session(self.sudo(False).env)
         refuse_secrets(self.env, text, body if isinstance(body, str) else "")
         if seat:
-            return self._post(kwargs)
+            waited_on = self["waiting_on"]
+            message = self._post(kwargs)
+            self._ring_when_it_comes_back(waited_on)
+            return message
         with self.env.cr.savepoint():
             message = self._post(kwargs)
             self._keep_words(message, text)
+        # A seat must not take "yes, but where?" for a yes.
+        # noinspection PyProtectedMember
+        kind = self.env._("not a new answer") if self["current_id"] else self.env._("not an answer yet")  # pyright: ignore[reportUnknownMemberType]
+        self._tell_the_session(text, kind)
         return message
 
     def _post(self, kwargs: dict[str, object]) -> models.BaseModel:
@@ -613,8 +626,8 @@ class Question(models.Model):
         self._refresh_the_chat()
         return logged
 
-    def _tell_the_session(self, answer: str) -> None:
-        """A seat with a live conversation hears a pressed answer there. Without one it reads the question."""
+    def _tell_the_session(self, words: str, kind: str = "") -> None:
+        """A seat with a live conversation hears there what the Director did. Without one it reads the question."""
 
     def _refresh_the_chat(self) -> None:
         """An open chat shows this question's buttons and has to know that it changed."""
@@ -767,10 +780,12 @@ class Decision(models.Model):
             refuse_secrets(self.env, reading)
             # noinspection PyProtectedMember
             line = self.env._("I took that as: %s", reading) + self._effect(older, replaces=values.get("replaces") is True)  # pyright: ignore[reportUnknownMemberType]
+            waited_on = question["waiting_on"]
             message = question._log(line)  # pyright: ignore[reportPrivateUsage]
             proposed = values | {"state": "proposed", "message_id": message}
             rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
             question._match_activities()  # pyright: ignore[reportPrivateUsage]
+            question._ring_when_it_comes_back(waited_on)  # pyright: ignore[reportPrivateUsage]
         return rows
 
     def _question_read(self, values: dict[str, Any]) -> Question:
