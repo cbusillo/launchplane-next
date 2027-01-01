@@ -35,7 +35,7 @@ from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, c
 from launchplane.worker import UNANSWERED
 
 from .operations import ApiKeys, OperationsUnavailable, call_operation
-from .people import SEAT_SCOPE, can_work_on, is_seat, seat_scope
+from .people import SEAT_SCOPE, can_work_on, has_only_a_key, is_for_own_sessions, is_seat, seat_scope
 
 if TYPE_CHECKING:
     from .controllers import RoutedRequest
@@ -495,6 +495,15 @@ def check_seat_rpc(env: api.Environment, params: dict[str, object]) -> None:
         raise AccessDenied()
 
 
+# The door asks here first whether it may pass a call on, and says which.
+def asked_through_the_door(incoming: Request) -> str:
+    return incoming.headers.get("X-Asked-For", "") if incoming.path == "/launchplane/seat" else incoming.path
+
+
+def opens_to_own_sessions(path: str) -> bool:
+    return path in {"/agent-session/connect", "/agent-session/line"} or path.startswith("/seat-files/chat-")
+
+
 # Launchplane calls itself too, and no door sees that. The proxy in front always says whom it asks for.
 def comes_from_outside(incoming: Request) -> bool:
     return "HTTP_X_FORWARDED_FOR" in incoming.environ or incoming.environ.get("REMOTE_ADDR") not in ("127.0.0.1", "::1")
@@ -509,7 +518,7 @@ def is_closed_to_this_seat(env: api.Environment, incoming: Request) -> bool:
         return False
     keys = cast(ApiKeys, cast(object, env["res.users.apikeys"].sudo()))  # pyright: ignore[reportUnknownMemberType]
     # noinspection PyProtectedMember
-    return is_seat(env(user=keys._check_credentials(scope=TEST_KEY, key=key) or 0))  # pyright: ignore[reportPrivateUsage]
+    return has_only_a_key(env(user=keys._check_credentials(scope=TEST_KEY, key=key) or 0))  # pyright: ignore[reportPrivateUsage]
 
 
 class IrHttp(models.AbstractModel):
@@ -528,7 +537,7 @@ class IrHttp(models.AbstractModel):
     @classmethod
     def _authenticate_explicit(cls, routing: dict[str, Any]) -> None:
         super()._authenticate_explicit(routing)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        if cast("RoutedRequest", cast(object, request)).session.uid and is_seat(request.env):
+        if cast("RoutedRequest", cast(object, request)).session.uid and has_only_a_key(request.env):
             raise AccessDenied()
 
     @classmethod
@@ -546,6 +555,8 @@ class IrHttp(models.AbstractModel):
             if not is_seat(request.env):
                 raise
         if is_seat(request.env) and not json2 and routing.get("bearer_scope") != SEAT_SCOPE:
+            raise AccessDenied()
+        if is_for_own_sessions(request.env) and not opens_to_own_sessions(asked_through_the_door(incoming)):
             raise AccessDenied()
 
     @classmethod

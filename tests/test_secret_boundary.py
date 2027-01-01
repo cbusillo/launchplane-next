@@ -79,7 +79,7 @@ def test_no_part_of_the_signed_link_a_manifest_is_downloaded_from_is_logged(capl
     try:
         with GitHub(base_url=f"http://127.0.0.1:{git_host.server_port}") as client:
             source = Publisher(REPOSITORY, WORKFLOW, IMAGE)
-            assert verify_run(client, source, RUN) == build_of(RUN)
+            assert verify_run(client, source, RUN).image == build_of(RUN)
     finally:
         git_host.shutdown()
         thread.join()

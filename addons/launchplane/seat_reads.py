@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import Any, Final, cast
 
@@ -8,6 +8,7 @@ from odoo import api, fields, http
 
 from launchplane.act import Work
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
+from launchplane.git_host import GitHostError, PublishedCommits, Standing, change_standing, published_commits
 from launchplane.instance import Verdict
 from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, Stands
@@ -23,6 +24,10 @@ from .hosts import host_connection
 from .merges import NEEDS_SERVER, PREVIEW_CANCELLED, read_preview
 from .people import can_operate, can_work_on, who_acts
 from .preview_idle import own_generation
+from .release_box import follow_release, followed_request, keeps_next_back
+from .release_start import UNSURE, LiveVersion, Why, read_release, see_lanes
+from .release_state import waits_for_resume
+from .release_time import planned_release
 from .reports import Product, product_named
 from .requests import BACKING_UP, KEEPS_CRASHING, OTHER_BACKUP, MoveRequest, records
 from .site_changes import REASONS
@@ -32,6 +37,12 @@ NOT_HELD: Final = "This seat doesn't hold that product."
 NO_SUCH_REQUEST: Final = "This product has no request with that number."
 UNKNOWN: Final = "Unknown"
 NOT_SEEN: Final = "Not seen running"
+NO_SUCH_CHANGE: Final = "GitHub has no pull request with that number here."
+# A change that is over needs no preview, whatever its last request says.
+OVER: Final = {
+    Standing.MERGED: ("It is merged, so it needs no preview.", "", "Nothing."),
+    Standing.CLOSED: ("Its pull request is closed.", "An agent", "Reopen the pull request only if it is still wanted."),
+}
 # Any other text may hold a setting's name, a line from a site's log or another product's address. So only these are told.
 CANT_TELL: Final = "Launchplane can't tell this here. It is on the request's page."
 WAITS: Final = {
@@ -57,6 +68,38 @@ FAILED: Final = {
     Outcome.NOT_UPDATED: ("Its data couldn't be updated to the new version.", "Run the update on a copy, then push a fix."),
     Outcome.BACKGROUND_SERVICE_FAILED: ("Its scheduled jobs didn't start.", "Run the jobs part of the version, then push a fix."),
 }
+
+
+RELEASE_NEXT: Final = {
+    Why.UNSURE: "",
+    Why.NO_WORKFLOW: "An agent",
+    Why.NO_BUILD: "An agent",
+    Why.UNKNOWN_LIVE: "",
+    Why.ITSELF: "Launchplane",
+    Why.UNDER_WAY: "Launchplane",
+    Why.CURRENT: "",
+    Why.PLANNED: "Launchplane",
+    Why.RELEASING: "Launchplane",
+    Why.REJECTED: "An agent",
+    Why.CLIENT: "Client",
+    Why.CLIENT_BUSY: "Client",
+    Why.FAILED: "An agent",
+    Why.NOT_RUNNING: "An agent",
+    Why.ON_HOLD: "Whoever holds Testing",
+    Why.NOT_YET: "Launchplane",
+    Why.REFUSED: "Director",
+    Why.NOT_WORKING: "An agent",
+    Why.BEING_TESTED: "Launchplane",
+    Why.CANNOT_TEST: "An agent",
+    Why.OLD_CHECK: "Director",
+    Why.FAILED_CHECK: "An agent",
+    Why.NO_CHECK: "Director",
+    Why.NO_NOTE: "An agent",
+    Why.PAUSED: "Director",
+}
+# Each answer asks GitHub several times, so a seat that asks again at once gets the last one with its time.
+ASK_AGAIN_AFTER: Final = timedelta(seconds=30)
+recent_releases: Final[dict[tuple[str, int, int], tuple[datetime, dict[str, JsonValue]]]] = {}
 
 
 # The page says "You" to the Director. A seat reads who that is.
@@ -203,8 +246,20 @@ def explain_last_request(row: MoveRequest, asked: dict[str, JsonValue]) -> tuple
     if row.stands == Stands.CANCELLED and row.work == Work.MOVE:
         return PREVIEW_CANCELLED, "An agent", "Push a new version, unless a newer run than this request's has finished."
     if row.work == Work.RETIRE and row.stands == Stands.DONE:
-        return "It was removed.", "An agent", "Reopen the pull request if it was closed."
+        return "It was removed.", "An agent", "Push a new version if the pull request is open."
     return "Launchplane couldn't confirm that it answers.", "An agent", "Open its address. Ask again in a minute."
+
+
+class NoSuchChange(Exception):
+    pass
+
+
+def read_standing(product: Product, number: int) -> Standing | None:
+    source = RequestStore.description(product).publishing_source
+    try:
+        return change_standing(source, number) if source else None
+    except GitHostError:
+        return None
 
 
 def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
@@ -215,16 +270,24 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     asked = describe_request(last) if last else None
     found: dict[str, JsonValue] = {"request": asked}
     reading = read_preview(product.env, product, number)
+    # A request that isn't over already says what happens next.
+    under_way = last.stands in (Stands.WAITING, Stands.WORKING)
+    standing = None if reading.build or reading.paused or under_way else read_standing(product, number)
+    if standing and (over := OVER.get(standing)):
+        return explain(UNKNOWN if reading.build is None and reading.has_server else NOT_SEEN, *over) | found
+    if standing == Standing.MISSING:
+        raise NoSuchChange
     if not reading.has_server:
         return explain(NOT_SEEN, NEEDS_SERVER, "Director", "The Director chooses a server on the product's page.") | found
     if reading.build is None:
         return explain(UNKNOWN, "Its server didn't answer.", "Launchplane", "Ask again in a minute.") | found
-    if reading.paused and last.stands not in (Stands.WAITING, Stands.WORKING):
+    if reading.paused and not under_way:
         return explain("Asleep", "Nobody used it for a while.", "Anyone", "Open it. That wakes it.") | found
     solve = (
         "Check that the pull request is open, comes from this repository, and that its build passed. A preview starts after that."
     )
-    never = "Launchplane has not been asked for one yet.", UNKNOWN, solve
+    unsure = "" if standing else " It can't tell whether the pull request is open."
+    never = f"Launchplane has not been asked for one yet.{unsure}", UNKNOWN, solve
     told = explain_last_request(last, asked) if asked else never
     if not reading.build:
         return explain(NOT_SEEN, *told) | found
@@ -233,13 +296,74 @@ def describe_change(product: Product, number: int) -> dict[str, JsonValue]:
     return explain("Running", *(("", "", "") if is_newest else told)) | found
 
 
+# Nothing when GitHub doesn't answer.
+def read_commits(product: Product, live: int | None, testing: int | None) -> PublishedCommits | None:
+    source = RequestStore.description(product).publishing_source
+    try:
+        return published_commits(source, live, testing) if source else PublishedCommits()
+    except GitHostError:
+        return None
+
+
+# Whether a release is offered is the product page's own judgment. Its text stays there, because it may quote the Client.
+def describe_release(product: Product) -> dict[str, JsonValue]:
+    site = product.sudo()
+    try:
+        seen = see_lanes(site)
+    except ContainerHostError, inventory.InventoryUnavailable:
+        seen = None
+    release, box = read_release(site, seen), follow_release(site)
+    why = cast(Why | None, release.get("why")) or (None if seen else Why.UNSURE)
+    row = records(site.env, MoveRequest).browse(release.get("request_id") or ())
+    if why is None and box and keeps_next_back(box):
+        why, row = Why.RELEASING, followed_request(site)
+    if why == Why.PLANNED:
+        row = planned_release(site)
+    # A release that waits for a person names them. The reason alone can't.
+    waits_for = str(describe_request(row)["next"]) if row and why in (Why.UNDER_WAY, Why.RELEASING, Why.PLANNED) else ""
+    live = seen.live if seen else LiveVersion(known=False)
+    testing = seen.testing.active if seen and seen.testing else None
+    version = describe_version(site, "testing", str(testing.build), own_generation(testing)) if testing else UNKNOWN
+    run = UNKNOWN if isinstance(version, str) else str(version["run"])
+    commits = read_commits(site, live.run, int(run) if run.isdecimal() else None)
+    if commits is None:
+        why, commits = why or Why.UNSURE, PublishedCommits()
+    # Only the Director ends a hold on releases, before the request itself says so, too.
+    if row and waits_for_resume(row):
+        waits_for = "Director"
+    return {
+        "can_release": None if why and why.startswith(UNSURE) else not why,
+        "why": str(why or ""),
+        "next": waits_for or (RELEASE_NEXT[why] if why else "Director"),
+        "request": row.ids[0] if row else None,
+        "live": None if live.known and not live.build else {"run": str(live.run or UNKNOWN), "commit": commits.live or UNKNOWN},
+        "testing": {"run": run, "commit": commits.testing or UNKNOWN},
+        "testing_commits_ahead": commits.ahead,
+    }
+
+
+def describe_release_once(product: Product) -> dict[str, JsonValue]:
+    asked, now = (product.env.cr.dbname, product.env.uid, product.ids[0]), datetime.now(UTC)
+    if (kept := recent_releases.get(asked)) and now - kept[0] < ASK_AGAIN_AFTER:
+        return kept[1]
+    told = {"read_at": told_at(now), **describe_release(product)}
+    recent_releases[asked] = now, told
+    return told
+
+
+def told_at(now: datetime) -> str:
+    return now.replace(microsecond=0).isoformat()
+
+
 def answer(body: dict[str, JsonValue]) -> http.Response:
-    return json_response({"read_at": datetime.now(UTC).replace(microsecond=0).isoformat(), **body})
+    return json_response({"read_at": told_at(datetime.now(UTC)), **body})
 
 
 def answer_about(product: Product, describe: Callable[[Product], dict[str, JsonValue]]) -> http.Response:
     try:
         return answer(describe(product))
+    except NoSuchChange:
+        return json_response({"error": NO_SUCH_CHANGE}, HTTPStatus.NOT_FOUND)
     except ProductError:
         return json_response({"error": "Unknown. This product's description could not be read."}, HTTPStatus.SERVICE_UNAVAILABLE)
 
@@ -263,6 +387,12 @@ class SeatReads(http.Controller):
         if not (held := self._held(current.env, product)):
             return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
         return answer_about(held, describe_product)
+
+    @bearer_get("/lanes/<product>/release")
+    def read_release(self, product: str) -> http.Response:
+        if not (held := self._held(current.env, product)):
+            return json_response({"error": NOT_HELD}, HTTPStatus.FORBIDDEN)
+        return answer_about(held, lambda row: {"product": product} | describe_release_once(row))
 
     @bearer_get("/lanes/<product>/changes/<int:number>")
     def read_change(self, product: str, number: int) -> http.Response:

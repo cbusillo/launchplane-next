@@ -18,7 +18,7 @@ from launchplane.instance import is_test_copy
 from .client import first_visitor, is_client
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP, client_home, current
-from .people import Configuration, is_seat, production_id
+from .people import Configuration, has_only_a_key, production_id
 from .reports import ARCHIVED_TOO
 
 HOME = "/odoo/launchplane-home"
@@ -101,7 +101,7 @@ class Users(models.Model):
         return "provision" if self.env.context.get("launchplane_client_sign_in") else None  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
     def _check_credentials(self, credential: dict[str, Any], env: Any) -> dict[str, Any]:  # noqa: ANN401
-        if is_seat(self.env(user=self, su=False)):
+        if has_only_a_key(self.env(user=self, su=False)):
             raise AccessDenied()
         return super()._check_credentials(credential, env)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
@@ -249,7 +249,7 @@ class Users(models.Model):
         return contact
 
     def _sync_authentik_groups(self, oauth_user: models.BaseModel, validation: dict[str, Any], provider_id: int) -> bool:
-        if is_seat(oauth_user.env(user=oauth_user, su=False)):
+        if has_only_a_key(oauth_user.env(user=oauth_user, su=False)):
             raise AccessDenied()
         previous_contact = oauth_user["partner_id"]
         if self._is_client_signup(provider_id, validation):

@@ -233,7 +233,7 @@ registerThreadAction(ACTION, {
     actionPanelOuterClass: "bg-inherit",
     badge: ({ channel }) => Boolean(seats.get(channel.session_seat)?.waiting),
     badgeText: ({ channel }) => seats.get(channel.session_seat)?.waiting || undefined,
-    condition: ({ channel, owner }) => channel?.session_seat && !owner.isDiscussSidebarChannelActions,
+    condition: ({ channel, owner }) => channel?.asksQuestions && !owner.isDiscussSidebarChannelActions,
     icon: "help",
     name: _t("Questions"),
     sequence: 5,
@@ -241,7 +241,7 @@ registerThreadAction(ACTION, {
 });
 
 registerThreadAction("launchplane-chat-list", {
-    condition: ({ channel, owner }) => channel?.session_seat && owner.isDiscussContent && !owner.ui.isSmall,
+    condition: ({ channel, owner }) => channel?.asksQuestions && owner.isDiscussContent && !owner.ui.isSmall,
     icon: ({ store }) => (store.discuss.showsChatList ? "left_panel_close" : "left_panel_open"),
     name: ({ store }) => (store.discuss.showsChatList ? _t("Hide chats") : _t("Show chats")),
     onSelected: ({ store }) => store.discuss.toggleChatList(),
@@ -258,7 +258,7 @@ patch(DiscussApp.prototype, {
         this.opensChatListAnyway = false;
     },
     get hasSeatChat() {
-        return Boolean(this.thread?.channel?.session_seat);
+        return Boolean(this.thread?.channel?.asksQuestions);
     },
     get fitsChatList() {
         return this.width - this.sidebarWidth >= CHAT_AND_QUESTIONS_WIDTH;
@@ -292,6 +292,10 @@ patch(Discuss.prototype, {
 });
 
 patch(DiscussChannel.prototype, {
+    // The Director's own sessions ask in their chat, not with questions.
+    get asksQuestions() {
+        return Boolean(this.session_seat && !this.is_own_session);
+    },
     get allowCalls() {
         return super.allowCalls && !this.session_seat;
     },
@@ -315,7 +319,7 @@ patch(DiscussContent.prototype, {
     setup() {
         super.setup(...arguments);
         useOnChange(
-            () => [this.thread?.channel?.session_seat && !this.ui.isSmall && this.thread.localId, this.store.discuss.fitsQuestions],
+            () => [this.thread?.channel?.asksQuestions && !this.ui.isSmall && this.thread.localId, this.store.discuss.fitsQuestions],
             (chat, fits) => chat && this.placeQuestions(fits)
         );
     },

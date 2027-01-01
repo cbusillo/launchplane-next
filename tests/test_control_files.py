@@ -168,7 +168,7 @@ def test_the_door_is_replaced_only_when_it_cannot_take_the_new_rules_while_it_ru
     assert ("--force-recreate door" in Path(os.environ["CALLS"]).read_text()) == bool(why)
 
 
-def test_saved_rules_come_back_even_when_new_ones_cannot_be_written_out(server: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_saved_rules_come_back_even_when_new_ones_cannot_be_written_out(server: Path) -> None:
     Path(os.environ["SERVING"]).write_text(NEW)
     (server / "private/door").mkdir()
     (server / "private/door/rules.conf").write_text("interrupted door\n")

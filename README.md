@@ -153,6 +153,8 @@ sudo ./production/control-move MAIN_COMMIT
 
 The command checks the publication, sets that commit's own scripts and settings aside, saves the Odoo request and starts `launchplane-control-move.service`. The new containers are made from those settings. Once the new build serves, its scripts and settings replace the ones in `deploy/odoo`, and the sign-in door and boot services are refreshed. If the release goes back or stops, the server's files were never touched. `private`, `tls`, `executor-tls` and `offline-backups` are never replaced, and `.env` doesn't change. A reboot resumes a saved request, and so does the same command. If the reboot comes while the copy is being updated or just after the switch, the release can end on the earlier build with today's data. Ask for the same commit again. Read the result with `journalctl -u launchplane-control-move.service`. A new version that fails after the switch goes back to the earlier build on today's data. If that can't be proved safe, the site stays on Back soon and the request names the control administrator.
 
+Each image adds its commit to Odoo's version, such as `20.0-c89d32220a1b`. So a page that was open during an update shows Odoo's own notice, "The page appears to be out of date", with a **Refresh** button, within about two minutes after it has connected again. An update that changes no page file shows nothing: the image dates each page file by its content, because Odoo compares dates. The update makes the page files at its end, which takes a second or two. If it can't, its log says so, and the notice waits until somebody opens the first fresh page. Testing and previews always wait for that page. Odoo keeps the message for 24 hours, so a page that slept longer doesn't get it.
+
 ### Put a good build back by hand
 
 Use this once the control site has moved, when Launchplane is down or a release is stuck and `control-move` can't finish it or go back. A person runs it on the control guest. Nothing starts it by itself. The recovery steps for the installed layout above no longer apply after the move.
@@ -198,7 +200,7 @@ Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-we
 
 The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`.
 
-The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. When the address answers but Launchplane has stopped checking Live sites for about five minutes, the same Down notice says so, and the usual one follows when checks return. The sign-in redirect carries this in its `X-Launchplane-Checks` header, so it doesn't need the worker. A pause, an update or a site whose jobs are off doesn't count as stopped. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
+The public address check reads the release status and expects the sign-in redirect. A release is quiet for up to ten minutes from the first observation, from Back soon until the site is open again, and one missed look in between changes nothing. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. When the address answers but Launchplane has stopped checking Live sites for about five minutes, the same Down notice says so, and the usual one follows when checks return. The sign-in redirect carries this in its `X-Launchplane-Checks` header, so it doesn't need the worker. A pause, an update or a site whose jobs are off doesn't count as stopped. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
 
 ## Odoo on bed 1
 
@@ -497,6 +499,24 @@ This opens one private chat between the Director and the seat. Point the client'
 
 Known limits of the client: it cuts a line at 32,000 characters. A client that offers `event_receipts` numbers its lines and keeps each one until Launchplane confirms it, so a broken connection or a restart loses none and shows none twice. It holds up to 256 in memory, so what waits is lost when the session itself ends first. An older client counts a line as delivered once it is sent, and lines sent into a connection that has just broken are lost from the chat. They stay in the terminal.
 
+### The Director's own sessions
+
+The sessions the Director starts himself talk with him in Launchplane too, each in its own chat. They all share one account and one key:
+
+```sh
+odoo launchplane_seat create own-sessions "Session" --own-sessions --key-file /private/keys/own-sessions.key
+```
+
+Point the client's `server_url` and `token_file` at the same address and at this key. `disable` closes all of these chats to the sessions, and `rotate` replaces the key.
+
+- Any agent on that computer could use the key, so it can only hold these conversations. It reads no record and files or settles no question, and every other address refuses it.
+- The launcher says who started a session with `DISCORD_BLUE_SESSION_KIND=director`. Any other label, or none, is refused and makes no chat. This tells sessions apart; it doesn't stop an agent that lies.
+- A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
+- These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
+- A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
+- Turns, updates, Markdown, pictures and waiting messages work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
+- A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
+
 To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
 
 ```sh
@@ -543,13 +563,14 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | Call | What it does |
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
-| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
+| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. One of the Director's own sessions gets a longer name. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
 | `GET /lanes` | The products the seat holds. |
 | `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
-| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. |
+| `GET /lanes/<product>/release` | Whether a release is offered now, and if not, why. |
+| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. A number that is no pull request gets a 404. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
-| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
+| `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on, or of one of [the Director's own sessions](#the-directors-own-sessions). |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |
 | `POST /json/2/launchplane.decision/…` | `create` a reading on the seat's own question, or its answer with the Director's own `words`, and `read` or `search_read` every answer. |
@@ -587,7 +608,8 @@ seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/c
 
 - **All of the seat's products:** `GET /lanes` lists each with `waits_for_agent`, true when one of its requests waits for an agent. It asks no server, so a site that is down doesn't show here.
 - **A product:** each lane with its `state` as Home shows it, `address`, `version` and when it was checked. Then the requests that wait or run, and who holds Testing or releases. `version` names the publishing run, and that run's page on GitHub names the commit. `live_site_runs_here` is false while another tool runs the live site. Its state is then only what its public address says.
-- **A change:** `preview` is `Running`, `Asleep`, `Not seen running` or `Unknown`. `why` says what the last request for it did, in the words of the site's page where it has some. `next` says whose move it is, and `solve` what would help. Launchplane doesn't look at GitHub for this, so it can't say whether the pull request's build passed.
+- **A release:** `can_release` is true only when the product's page offers **Release**, or **Try again** after one that failed. It is null when Launchplane can't tell, for example because GitHub doesn't answer. `why` says what stands in the way, `next` whose move it is, or nothing when nobody has to act or Launchplane can't tell, and `request` is the number of the request it is about. `live` and `testing` each name their `run` and `commit`, and `live` is null before the first release. `testing_commits_ahead` counts the commits on Testing that live doesn't have, or is null. It asks GitHub and the servers, so it takes a few seconds. Asked again within 30 seconds, it may give the last answer, and `read_at` is the time of that one. Only the Director or the Client can release.
+- **A change:** `preview` is `Running`, `Asleep`, `Not seen running` or `Unknown`. `why` says what the last request for it did, in the words of the site's page where it has some. `next` says whose move it is, and `solve` what would help. When no preview runs and no request is under way, Launchplane asks GitHub whether the pull request is open, merged or closed. It doesn't say whether the pull request's build passed.
 - **A request:** `stands`, what it `waits_for`, who is `next`, and when it failed, `failed` and `solve`. `page` is its page in Launchplane, which only people can open.
 
 `read_at` is when Launchplane answered. What it could not read says `Unknown`, and `unread_servers` counts the servers that didn't answer. Waits and failures come only in Launchplane's fixed sentences. The full text can hold a setting's name, a line from the site's log or another product's address, so it stays on the page, and the answer says that Launchplane can't tell it here. These calls cover requests only. A release that waits for the Client's answer doesn't show, so an empty list doesn't mean that nothing waits for the Client.
@@ -698,6 +720,8 @@ Launchplane stores neither what runs now nor what should run. The status page co
 Each kind supplies its update, its quiet and active checks, and the scrub and independent check for copied data. The quiet check runs with outbound connections closed. The active check runs with the connections the lane uses. Both checks only look and cause no effects outside. A product with no outside connections may use the same check for both.
 
 Launchplane sets `PLATFORM_INSTANCE` on every site container, including jobs, first installs and updates. Production gets `prod`, testing gets `testing`, and every other lane gets `preview`. Product settings cannot override it. An update preparing production data gets `prod` even while isolated. A testing copy gets `testing` from its first cleanup step. A takeover practice runs only a database. Testing and preview containers also get `LAUNCHPLANE_ORIGIN`, Launchplane's own web address (`LAUNCHPLANE_NOTICE_ORIGIN` on the worker). The shared add-ons use it to show a Client's release bar on Testing, and to tell Launchplane that someone wrote to the House Assistant. The live site never gets it. A site that is already running gets it with its next version.
+
+Every site container also gets `ODOO_RELEASE_COMMIT`, the full commit that Launchplane verified for its build. The shared base image puts it in Odoo's version, so pages that were left open offer Refresh after a release. Product settings cannot override it. A build that names no publishing run has no verified commit, and its site gets no such variable. Launchplane's own published image carries its commit itself.
 
 Before switching, Launchplane reads the word back from the candidate's container. If it is missing or wrong, the switch stops. A site already serving before this check was introduced can still reopen. The word describes the lane the container was created for. Copying a server by hand would copy that word too.
 

@@ -15,6 +15,9 @@ LEGACY_CPU_FLOOR: Final = 50
 ODOO_BASE_MIB: Final = 128
 ODOO_WORKER_MIB: Final = 256
 MAX_MEMORY_MIB: Final = 1024**2
+# A process of a large Odoo's database holds more files open than PostgreSQL's own limit of 1,000.
+DATABASE_OPEN_FILES: Final = 8192
+POSTGRES: Final = ("postgres", "-c", f"max_files_per_process={DATABASE_OPEN_FILES // 2}")
 SIZE_LABEL: Final = "launchplane.sizing"
 SIZE_SETTING: Final = "sizing"
 
@@ -73,7 +76,7 @@ class Limit:
         return max(20, min(200, self.memory // (16 * MIB)))
 
     def postgres(self) -> list[str]:
-        return ["postgres", "-c", f"max_connections={self.connections}", "-c", f"shared_buffers={self.memory // (4 * MIB)}MB"]
+        return [*POSTGRES, "-c", f"max_connections={self.connections}", "-c", f"shared_buffers={self.memory // (4 * MIB)}MB"]
 
 
 class WebSize(BaseModel, extra="forbid", frozen=True):

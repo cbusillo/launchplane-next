@@ -2,7 +2,9 @@ from datetime import timedelta
 from typing import Any, Final
 
 from odoo import api, models
+from odoo.tools.misc import consteq
 
+from .people import seat_scope
 from .requests import records
 from .seat_files import LARGEST, source_of_seat_files
 from .session_line import SessionLine, now
@@ -14,17 +16,21 @@ SENT_TO_A_SEAT: Final = ("body", "=like", '<div class="lp_written"%')
 
 
 @source_of_seat_files("chat")
-def picture_in_the_chat(env: api.Environment, number: str) -> bytes | None:
-    # noinspection PyProtectedMember
-    line = records(env, SessionLine)._of_seat(env.uid)  # pyright: ignore[reportPrivateUsage]
-    if not line or not number.isdecimal() or len(number) > LONGEST_NUMBER:
+def picture_in_the_chat(env: api.Environment, name: str) -> bytes | None:
+    number = name.partition("-")[0]
+    if not number.isdecimal() or len(number) > LONGEST_NUMBER:
         return None
-    since = max(line["create_date"], now() - KEPT_FOR)
+    lines = records(env, SessionLine).sudo().search([("seat_id", "=", env.uid), ("scope", "=", seat_scope())])
     # noinspection PyProtectedMember
-    his = [*line._in_the_chat(line._director()), SENT_TO_A_SEAT, ("attachment_ids", "in", [int(number)])]  # pyright: ignore[reportPrivateUsage]
-    sent: Any = env["mail.message"].sudo().search([*his, ("date", ">=", since)], limit=1)
-    picture = sent.attachment_ids.browse(int(number)) if sent else None
-    return bytes(picture.raw) if picture and picture.file_size <= LARGEST else None
+    his = [*lines._in_the_chat(lines._director()), SENT_TO_A_SEAT, ("attachment_ids", "in", [int(number)])]  # pyright: ignore[reportPrivateUsage]
+    sent: Any = env["mail.message"].sudo().search([*his, ("date", ">=", now() - KEPT_FOR)], limit=1)
+    # A message's time has no fraction of a second.
+    line = lines.filtered(lambda each: each["chat_id"].id == sent.res_id and each["create_date"].replace(microsecond=0) <= sent.date)
+    # noinspection PyProtectedMember
+    if not line or not consteq(line._name_of_picture(int(number)), name):  # pyright: ignore[reportPrivateUsage]
+        return None
+    picture = sent.attachment_ids.browse(int(number))
+    return bytes(picture.raw) if picture.file_size <= LARGEST else None
 
 
 class SeatPictures(models.Model):

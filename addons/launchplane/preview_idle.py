@@ -308,7 +308,7 @@ def send_preview_comments(stopped: Event, published: CommentReceipts, comments: 
             continue
         published[key] = body, now + WAKE_RETRY
         try:
-            if observed.build and published_build(observed.source, observed.run, preview=key[1]) != observed.build:
+            if observed.build and published_build(observed.source, observed.run, preview=key[1]).image != observed.build:
                 continue
             if publish_preview_comment(*key, body, create=bool(observed.build)):
                 published[key] = body, None

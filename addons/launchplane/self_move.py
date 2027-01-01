@@ -178,6 +178,7 @@ class BedLanes(Lanes):
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
+        host.commit_of = store.commit_of
 
     def retirement_permission(self, name: str, generation: str) -> None:
         try:

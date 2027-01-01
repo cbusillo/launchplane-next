@@ -22,12 +22,20 @@ ENV ODOO_SERVER_WIDE_MODULES=base,web,launchplane
 ARG LAUNCHPLANE_REVISION=development
 ARG LAUNCHPLANE_RUN_ID
 ARG LAUNCHPLANE_RUN_ATTEMPT
-RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision \
+RUN --mount=type=bind,source=deploy/odoo/date_page_files.py,target=/tmp/date_page_files.py \
+    printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision \
+    && printf '\nversion += "-%.12s"\n' "$LAUNCHPLANE_REVISION" >> /odoo/odoo/release.py \
+    && /venv/bin/python -m py_compile /odoo/odoo/release.py \
+    && /venv/bin/python /tmp/date_page_files.py /opt/project/addons /opt/extra_addons \
     && install -d -m 0700 -o ubuntu -g ubuntu /run/launchplane-operations /run/launchplane/odoo-private-settings
 LABEL org.opencontainers.image.revision=$LAUNCHPLANE_REVISION
 LABEL launchplane.run-id=$LAUNCHPLANE_RUN_ID
 LABEL launchplane.run-attempt=$LAUNCHPLANE_RUN_ATTEMPT
 USER ubuntu
+
+# Only a build made from a known commit says so.
+FROM production AS published
+ENV ODOO_RELEASE_COMMIT=$LAUNCHPLANE_REVISION
 
 FROM production AS bed
 COPY --from=shared /test_support /opt/extra_addons/test_support

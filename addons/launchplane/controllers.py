@@ -19,7 +19,7 @@ from launchplane.secret_boundary import JsonValue, cleaned_value
 from .boundary import HistoryChecks, bearer_key, history_for_request, process_secrets, refused_key
 from .client import is_client
 from .inventory import InventoryUnavailable, read_running
-from .people import is_director, is_seat
+from .people import has_only_a_key, is_director
 from .reports import product_named
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
@@ -172,7 +172,7 @@ class Launchplane(http.Controller):
     # The seat address asks this before it passes a call on.
     @bearer_get("/launchplane/seat")
     def check_seat(self) -> http.Response:
-        status = HTTPStatus.NO_CONTENT if is_seat(current.env) else HTTPStatus.FORBIDDEN
+        status = HTTPStatus.NO_CONTENT if has_only_a_key(current.env) else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
 
     @http.route("/<any(decisions,running,requests):_collection>", type="http", auth="none", methods=["GET"], save_session=False)

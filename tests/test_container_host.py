@@ -37,6 +37,7 @@ from launchplane.host_secrets import SECRET_VARIABLES_LABEL, logins_held
 from launchplane.instance import (
     LANE_NETWORK,
     LAUNCHPLANE_ORIGIN_VARIABLE,
+    RELEASE_COMMIT_VARIABLE,
     SITE_LANE_VARIABLE,
     DataSet,
     DataSetDatabase,
@@ -115,6 +116,23 @@ def test_every_part_of_a_site_says_its_own_lane_and_only_test_sites_learn_where_
     assert host.site_lane_said_by(WEB) == says
     told = {given_to(docker, part).get(LAUNCHPLANE_ORIGIN_VARIABLE) for part in parts}
     assert told == {"https://launchplane.example" if lane in ("testing", "preview-7") else None}
+
+
+@pytest.mark.parametrize("kept", ["a" * 40, None])
+def test_every_part_gets_the_commit_of_the_build_it_runs_also_when_a_site_goes_back(kept: str | None) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    host.logins = Mock(make=Mock(return_value={}), given_to=Mock(return_value={}))
+    newer = TARGET.model_copy(update={"build": "site@sha256:" + "2" * 64})
+    host.commit_of = {newer.build: "b" * 40, TARGET.build: kept}.get
+    for target, web, commit in ((newer, "newer", "b" * 40), (TARGET, "back", kept)):
+        host.start_instance(target, web, None)
+        host.start_background_service(target, web, None, ["work"])
+        host.run_once(Update(target, f"{web}-update", LINK, ("update",)))
+        given = [given_to(docker, part) for part in (web, f"{web}-background-service", f"{web}-update")]
+        # An empty word would count as a wrong commit.
+        said = {} if commit is None else {RELEASE_COMMIT_VARIABLE: commit}
+        assert [{name: each[name] for name in each if name == RELEASE_COMMIT_VARIABLE} for each in given] == [said] * 3
 
 
 def test_a_private_job_setting_cannot_replace_the_lane_a_site_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

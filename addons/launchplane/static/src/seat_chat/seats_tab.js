@@ -10,6 +10,14 @@ import { patch } from "@web/core/utils/patch";
 
 MENU_TABS.SEATS = "launchplane_seats";
 
+// Nothing changes its place when somebody speaks: seats stand by name, the Director's own sessions by when they began.
+function inFixedOrder(one, other) {
+    if (one.is_own_session || other.is_own_session) {
+        return Boolean(one.is_own_session) - Boolean(other.is_own_session) || other.id - one.id;
+    }
+    return one.displayName.localeCompare(other.displayName) || one.id - other.id;
+}
+
 patch(MessagingMenu.prototype, {
     setup() {
         super.setup(...arguments);
@@ -21,9 +29,12 @@ patch(MessagingMenu.prototype, {
                 return {
                     id: MENU_TABS.SEATS,
                     recordType: "discuss.channel",
-                    includesChannel: (channel) => Boolean(channel.session_seat),
-                    // A seat keeps its place, whoever spoke last.
-                    compareChannels: (one, other) => one.displayName.localeCompare(other.displayName) || one.id - other.id,
+                    // A seat always stays in the list, one of the Director's own sessions until it ends.
+                    includesChannel: (channel) =>
+                        Boolean(channel.session_seat) && (!channel.is_own_session || Boolean(channel.self_member_id?.is_pinned)),
+                    getChannelSection: (channel) =>
+                        channel.is_own_session ? { id: "own", title: _t("Your sessions") } : { id: "seats", title: _t("Seats") },
+                    compareChannels: inFixedOrder,
                     icon: "smart_toy",
                     sequence: 12,
                     label: _t("Seats"),
@@ -41,8 +52,8 @@ patch(DiscussChannel.prototype, {
         this.messagingMenuTabs = fields.Many("MessagingMenuTab", {
             inverse: "channels",
             compute() {
-                const isASeat = this.store.seats_with_a_chat?.includes(this.session_seat);
-                const isElsewhere = (tab) => isASeat && tab.id === MENU_TABS.CHAT;
+                const isHere = this.store.seats_with_a_chat?.includes(this.session_seat);
+                const isElsewhere = (tab) => isHere && tab.id === MENU_TABS.CHAT;
                 return [...this.store.MessagingMenuTab.records.values()].filter((tab) => tab.includesChannel(this) && !isElsewhere(tab));
             },
             eager: true,
