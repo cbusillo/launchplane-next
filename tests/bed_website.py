@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import docker
+import psycopg
 import requests
 import urllib3
 from cryptography import x509
@@ -112,7 +113,9 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self.answer(200, self.headers.get("X-Forwarded-For", "") if self.path == "/visitor" else BUILD)
+        # As a web server that takes an underscore for a hyphen.
+        said = [value for name, value in self.headers.items() if name.replace("_", "-").lower() == "x-forwarded-for"]
+        self.answer(200, ", ".join(said) if self.path == "/visitor" else BUILD)
 
     def do_POST(self):
         message = self.rfile.read(int(self.headers["Content-Length"]))
@@ -376,7 +379,8 @@ CALL = """
 import http.client, ssl, sys
 link = http.client.HTTPSConnection(sys.argv[1], timeout=5, context=ssl._create_unverified_context())
 try:
-    link.request("GET", "/visitor", headers={"Host": sys.argv[2], "X-Forwarded-For": sys.argv[3]})
+    claims = {"X-Forwarded-For": sys.argv[3], "X_Forwarded_For": "198.51.100.78"}
+    link.request("GET", "/visitor", headers={"Host": sys.argv[2], **claims})
     answer = link.getresponse()
     print(answer.status, answer.read().decode())
 except OSError:
@@ -406,6 +410,19 @@ def only_a_door_is_believed(client: docker.DockerClient, web_address: str) -> No
         assert called(internet, "[2001:db8:15::1]") == "no connection"
 
 
+# The installed worker looks for cut-off proxy updates all the time, and would undo one it doesn't know of.
+@contextmanager
+def proxy_turn() -> Generator[None]:
+    release_worker()
+    turn = import_module("odoo.addons.launchplane.proxy_updates").PROXY_TURN
+    password = Path("/run/secrets/odoo_password").read_text().strip()
+    with closing(
+        psycopg.connect(host="/var/run/postgresql", dbname="launchplane_odoo", user="odoo", password=password, autocommit=True)
+    ) as connection:
+        connection.execute("SELECT pg_advisory_lock(%s, %s)", turn)
+        yield
+
+
 def updates_its_proxy(site: Website) -> None:
     def update(wanted: HelperContainer) -> None:
         with patch.object(proxy_swap, "PROXY", wanted):
@@ -422,7 +439,7 @@ def updates_its_proxy(site: Website) -> None:
     def with_flag(flag: str) -> HelperContainer:
         return replace(PROXY, command=[*PROXY.command, flag])
 
-    with site.forms.throughout():
+    with proxy_turn(), site.forms.throughout():
         away = {
             "to other settings": site.forms.pause_during(lambda: update(with_flag("--log.level=INFO"))),
             "to today's": site.forms.pause_during(lambda: update(PROXY)),

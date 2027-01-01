@@ -1,5 +1,5 @@
 import os
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
+from odoo.sql_db import db_connect
 from odoo.tests import TransactionCase
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -173,3 +174,15 @@ class TestProxyUpdates(TransactionCase):
         ):
             proxy_updates.update_proxies(self.env.registry, Event(), datetime.now(UTC), set())
         self.assertEqual(self.updated, ["test-one"])
+
+    def test_an_update_under_way_elsewhere_is_not_taken_for_one_that_was_cut_off(self) -> None:
+        with (
+            closing(db_connect(self.env.cr.dbname).cursor()) as other,
+            patch.object(proxy_updates, "waiting_hosts", return_value=[]) as look,
+        ):
+            other.execute("SELECT pg_advisory_xact_lock(%s, %s)", proxy_updates.PROXY_TURN)  # pyright: ignore[reportUnknownMemberType]
+            proxy_updates.update_proxies(self.env.registry, Event(), datetime.now(UTC), set())
+            look.assert_not_called()
+            other.rollback()
+            proxy_updates.update_proxies(self.env.registry, Event(), datetime.now(UTC), set())
+            look.assert_called_once()

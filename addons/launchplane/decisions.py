@@ -253,6 +253,7 @@ class Question(models.Model):
     _description = "Question"
     _rec_name = "subject"
     _mail_post_access = "read"
+    _order = "id desc"
 
     number = fields.Char(compute="_compute_number", compute_sql="_number_sql", compute_sudo=False, help="How people name it.")
     subject = fields.Char(
@@ -656,6 +657,9 @@ class Question(models.Model):
         if self["current_id"]:
             # noinspection PyProtectedMember
             raise UserError(self.env._("This question already has an answer, so it cannot be withdrawn."))  # pyright: ignore[reportUnknownMemberType]
+        if self["waiting_on"] == "seat":
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("The Director wrote on this question. Reply to that before you withdraw it."))  # pyright: ignore[reportUnknownMemberType]
         text = reason.strip() if isinstance(reason, str) else ""
         if not text:
             # noinspection PyProtectedMember
