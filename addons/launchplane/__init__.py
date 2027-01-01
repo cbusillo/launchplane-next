@@ -44,6 +44,7 @@ from . import (
     site_slow,
     site_uptime,
     sites,
+    slow_work,
 )
 from .boundary import install
 
@@ -94,4 +95,5 @@ __all__ = [
     "site_slow",
     "site_uptime",
     "sites",
+    "slow_work",
 ]
