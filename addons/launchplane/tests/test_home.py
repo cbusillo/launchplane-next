@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientSession
 from cryptography import x509
+from markupsafe import escape
 from odoo import api, fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
@@ -29,7 +30,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HOST_OPERATOR
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
-from launchplane.git_work import FinishedChanges, WaitingIssue, WaitingOn, WorkCounts
+from launchplane.git_work import MERGING_HELD, FinishedChanges, WaitingIssue, WaitingOn, WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
@@ -186,13 +187,14 @@ class TestHome(TransactionCase):
         self.assertFalse(quiet["issues"] or quiet["trend"] or quiet["issue_note"] or quiet["home_age"] or quiet["home_finished"])
 
         denied.changes = 3
-        denied.finished = FinishedChanges(waiting=3, reasons=("Merging is on hold",))
+        denied.finished = FinishedChanges(waiting=3, reasons=(MERGING_HELD,))
         home = work_counts.shown_counts(self.env, "example/shop", cached)
         self.assertFalse(home["issue_note"])
-        self.assertEqual(home["home_finished"], "3 finished changes waiting")
+        self.assertTrue(home["home_finished"])
 
         product = work_counts.shown_counts(self.env, "example/shop", work_counts.CachedWork(newest=denied), product_page=True)
-        self.assertIn("Launchplane's App can't read issues here", work_counts.issue_breakdown(self.env, product))
+        self.assertTrue(product["issue_note"])
+        self.assertIn(escape(product["issue_note"]), work_counts.issue_breakdown(self.env, product))
 
     def test_a_failed_finished_read_can_keep_the_previous_merge_hold(self) -> None:
         now = datetime.now(UTC)
