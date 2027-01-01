@@ -25,6 +25,10 @@ HEAVY_TASKS: Final = frozenset(
         "vzrestore",
         "vzclone",
         "move_volume",
+        "qmrestore",
+        "qmclone",
+        "qmmove",
+        "qmigrate",
         "vzmigrate",
         "imgcopy",
     }

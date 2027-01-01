@@ -541,7 +541,7 @@ def stopped_at(step: Stop, unread: list[str]) -> Stopped:
 
 
 def unread_logins(judged: Judgement, step: updating.Decided) -> str:
-    if not isinstance(step, Done) or not isinstance(step.answer, MoveResult):
+    if not isinstance(step, Done) or not isinstance(step.answer, MoveResult) or step.answer.error:
         return ""
     serving = subjects_of(judged.lane.data_set(step.answer.data_set))
     return "; ".join(finding.sentence for finding in judged.about(serving) if finding.kind in plan.LOGINS_UNKNOWN)

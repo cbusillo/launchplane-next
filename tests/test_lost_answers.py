@@ -282,7 +282,11 @@ def test_a_release_reads_unread_logins_again_then_ends_and_names_them(
 ) -> None:
     proxy, address, old, go = product_release(monkeypatch, worker=True)
     read, left = proxy.host.read_for_move, times
-    why = Unread(asked="The logins of its database", why="Read timed out")
+
+    def without_logins(pair: DataSet) -> DataSet:
+        unknown = {one.container: Unread(asked=f"The logins of {one.container}", why=UNREAD) for one in pair.databases}
+        databases = tuple(one.model_copy(update={"unheld_logins": unknown[one.container]}) for one in pair.databases)
+        return pair.model_copy(update={"databases": databases})
 
     def read_for_move(lane: tuple[str, str] | str) -> OnHost:
         nonlocal left
@@ -290,17 +294,15 @@ def test_a_release_reads_unread_logins_again_then_ends_and_names_them(
         if proxy.loaded_to(address) in (None, old, BACK_SOON) or old in proxy.host.instances or not left:
             return found
         left -= 1
-        found.data_sets[:] = [
-            each.model_copy(update={"databases": tuple(one.model_copy(update={"unheld_logins": why}) for one in each.databases)})
-            for each in found.data_sets
-        ]
+        found.data_sets[:] = [without_logins(each) for each in found.data_sets]
         return found
 
     monkeypatch.setattr(proxy.host, "read_for_move", read_for_move)
     result = go(1)
     assert result.outcome is Outcome.SWITCHED
     assert left < times
-    assert bool(result.logins_not_read) is named
+    servers = [database.container for pair in proxy.host.data_sets.values() for database in pair.databases]
+    assert [any(server in line for server in servers) for line in result.logins_not_read] == [True] * named
 
 
 def test_a_release_never_says_done_while_the_live_site_runs_on_an_unmerged_copy(monkeypatch: pytest.MonkeyPatch) -> None:

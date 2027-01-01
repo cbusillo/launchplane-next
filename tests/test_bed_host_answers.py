@@ -109,6 +109,7 @@ def test_a_repair_whose_login_read_is_refused_ends_done_and_names_it_and_the_lan
         let_go(WATCHED)
         ended = request_ended(asked["id"])
         [repaired] = of_lane(read_running()["background_services"])
+        assert (repaired["generation"], repaired["state"]) == (asked["generation"], "running")
         did = [f"make {repaired['container']}", f"start {repaired['container']}"]
         assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["did"]) == ("done", "repaired", did), ended
         assert [not_read in each for each in ended["answer"]["logins_not_read"]] == [True], ended

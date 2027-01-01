@@ -450,7 +450,8 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
         ({"type": "vzclone", "id": "999"}, False),
         ({"type": "vzsnapshot", "id": "999"}, False),
         ({"type": "vzrestore", "id": "999"}, False),
-        ({"type": "vzsnapshot", "id": "220"}, True),
+        ({"type": "qmclone", "id": "999"}, False),
+        ({"type": "vzsnapshot", "id": "own"}, True),
         ({"type": "imgcopy", "id": ""}, True),
         ({"type": "vzdump", "id": "999"}, True),
         ({"type": "vzdump", "id": ""}, True),
@@ -459,8 +460,9 @@ def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_b
 def test_a_release_waits_for_its_own_storage_work_and_for_any_backup_but_not_for_another_guests_copy(
     guest: GuestBackup, task: dict[str, str], *, waits: bool
 ) -> None:
+    own = {"id": str(guest.vmid)} if task["id"] == "own" else {}
     with (
-        patch.object(guest, "active_tasks", return_value=[GuestTask.model_validate(task)]),
+        patch.object(guest, "active_tasks", return_value=[GuestTask.model_validate(task | own)]),
         patch.object(guest, "ask", return_value={}),
     ):
         assert guest.storage_busy() is waits
