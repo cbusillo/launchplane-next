@@ -52,6 +52,11 @@ release review says plainly that accepting sends this exact build to
 production, and an admin can hold releases with one switch, without editing a
 record.
 
+Each lane runs one copy of its site, with a second only while it switches.
+One earlier version stays as the way back. Everything else, old versions and
+old data copies alike, goes by itself, on every server, Launchplane's own
+included.
+
 Each call says what it did, why it waits, and who acts next. A screen ships
 for each job the API already does. Only the Director's rules decide who may
 accept or merge.
