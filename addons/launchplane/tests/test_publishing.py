@@ -550,7 +550,10 @@ class TestPublishing(TransactionCase):
         published_again = requests.browse(self.event_move("preview-7", run=8).id)
         self.assertEqual(published_again.build, failed.build)
         published_again.record_end(Stands.FAILED, {"release_verdict": "none"})
-        requests.create(slept | {"work": Work.RETIRE})
+        retired = requests.create(slept | {"work": Work.RETIRE, "stands": Stands.FAILED})
+        with self.raises(store.EventUnchanged):
+            self.event_move("preview-7", run=8)
+        retired.stands = Stands.DONE
         self.assertEqual(self.event_move("preview-7", run=8).stands, "waiting")
 
     def test_someone_who_asks_after_a_failure_gets_one_more_try_even_if_the_preview_slept_since(self) -> None:

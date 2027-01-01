@@ -489,9 +489,10 @@ def last_lane_request(env: api.Environment, product: int, lane: str) -> MoveRequ
     return records(env(su=True), MoveRequest).search(lane_request_domain(product, lane), order="id desc", limit=1)
 
 
-# Sleeping and waking in between change nothing. A preview that closed and opened again starts afresh.
+# Sleeping and waking in between change nothing. A preview that was removed starts afresh.
 def last_start(env: api.Environment, product: int, lane: str) -> MoveRequest:
-    domain = lane_request_domain(product, lane) & fields.Domain("work", "in", [Work.MOVE, Work.RETIRE])
+    removed = fields.Domain([("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)])
+    domain = lane_request_domain(product, lane) & (fields.Domain("work", "=", Work.MOVE) | removed)
     last = records(env(su=True), MoveRequest).search(domain, order="id desc", limit=1)
     return last if last.work == Work.MOVE else last.browse()
 

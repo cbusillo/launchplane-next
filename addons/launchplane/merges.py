@@ -457,22 +457,25 @@ def request_preview(
     lane = f"preview-{number}"
     if pending_idle_pause(env, row.ids[0], lane):
         return waiting("The preview is finishing its pause.", "Preview worker")
-    last = last_lane_request(env, row.ids[0], lane)
+    last, start = last_lane_request(env, row.ids[0], lane), last_start(env, row.ids[0], lane)
+    if gave_up_on(start, publication):
+        if pending and start.ids[0] > pending.ended:
+            return why_it_ended(start)
+        if not pending and not paused:
+            return restart_preview(env, row, publication, start)
     # A preview that fell asleep while the Client waited to be asked has to be woken again.
     if pending and pending.started and not (paused and is_idle_pause(last)):
         return follow_start(env, source, publication, pending, last, lane)
     if paused:
         queue_wake(env, row, lane)
-    start = last_start(env, row.ids[0], lane)
-    if gave_up_on(start, publication) and not paused:
-        if not pending:
-            return restart_preview(env, row, publication, start)
-        if start.stands == Stands.CANCELLED:
-            return waiting(PREVIEW_CANCELLED)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, repository, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
     return waiting(PREVIEW_STARTING, "Preview worker")
+
+
+def why_it_ended(start: MoveRequest) -> Result:
+    return waiting(PREVIEW_CANCELLED) if start.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
 
 
 def follow_start(
@@ -481,7 +484,7 @@ def follow_start(
     ours = last.work == Work.END_MAINTENANCE or starts_build(last, publication)
     if ours and last.ids[0] != pending.ended:
         if last.stands in (Stands.CANCELLED, Stands.FAILED):
-            return waiting(PREVIEW_CANCELLED) if last.stands == Stands.CANCELLED else waiting(PREVIEW_FAILED, "Change author")
+            return why_it_ended(last)
         return waiting(ROOM_WAIT if waits_for_room(last) else PREVIEW_STARTING, "Preview worker")
     held = wake_reason(env, source.repository)
     if held == f"Waiting for a readable host for {lane}.":
