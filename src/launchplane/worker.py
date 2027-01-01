@@ -111,6 +111,12 @@ class Ending:
     skip_cleanup: bool = False
 
 
+def silence_behind(error: BaseException | None) -> NoAnswer | None:
+    while error is not None and not isinstance(error, NoAnswer):
+        error = error.__cause__
+    return error
+
+
 def went_unanswered(request: Request, error: str) -> bool:
     is_same_step = step_of(request.error or "") == step_of(error)
     return is_same_step and request.wait_since is not None and datetime.now(UTC) - request.wait_since >= LONGEST_SILENCE
@@ -437,13 +443,12 @@ class Worker:
         return replace(ending, verdict=verdict)
 
     # A site that is closed, a switch that may still come and a live site's half-done work wait for the host instead.
-    def unanswered_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
+    def unanswered_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending, step: str) -> Ending:
         product, lane, generation = request.product, request.lane, request.generation
         minutes = LONGEST_SILENCE // timedelta(minutes=1)
-        last = str(ending.wait)
-        before = (ending.error or "").removesuffix(last) or f"{request.attempted()} stopped: "
-        why = f"{before}{step_of(last)} got no answer for {minutes} minutes. It can be asked for again."
-        failed = Ending(Stands.FAILED, error=why)
+        before = (ending.error or "").removesuffix(str(ending.wait)) or f"{request.attempted()} stopped: "
+        why = f"{before}{step} got no answer for {minutes} minutes. It can be asked for again."
+        failed = replace(ending, wait=None, error=why)
         try:
             if self.lanes.fence(product, lane, generation, attempt).verdict is not Verdict.NONE:
                 return ending
@@ -451,19 +456,21 @@ class Worker:
                 return ending
         except STOPPED:
             return ending
-        if not request.work.switches_route:
+        if not request.work.switches_route or ending.skip_cleanup:
             return failed
         try:
-            return self.cleaned_up(request.id, failed, (product, lane, generation, attempt), witness)
+            ended = self.cleaned_up(request.id, failed, (product, lane, generation, attempt), witness)
         except STOPPED as error:
-            return ending if lane == "production" else replace(failed, error=f"{why} What it made is left: {error}")
+            ended = replace(failed, error=f"{why} What it made is left: {error}")
+        return ending if lane == "production" and ended != failed else ended
 
     def ended_or_left_open(self, request: Request, attempt: int, witness: Witness, again: bool) -> bool:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.verdict is Verdict.NONE and request.work.switches_route:
             came_to = self.fenced_ending(request, attempt, witness, came_to)
-        if isinstance(came_to.wait, NoAnswer) and went_unanswered(request, came_to.error or ""):
-            came_to = self.unanswered_ending(request, attempt, witness, came_to)
+        silence = silence_behind(came_to.wait) if came_to.stands is Stands.FAILED else None
+        if silence is not None and went_unanswered(request, came_to.error or ""):
+            came_to = self.unanswered_ending(request, attempt, witness, came_to, step_of(str(silence)))
         recheck = came_to.unexpected and came_to.verdict is Verdict.COMMITTED
         if recheck:
             witness.hold()

@@ -9,7 +9,7 @@ import pytest
 from docker.errors import APIError
 from requests import Request, Response
 
-from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, Stopped, Waiting
+from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, RefreshWaiting, Stopped, Waiting
 from launchplane.container_host import ContainerHost, Lane
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, NoAnswer
 from launchplane.gate import Answer as GateAnswer
@@ -494,6 +494,34 @@ def test_an_unanswered_request_stays_open_where_ending_it_could_leave_a_site_wro
     record.leave_open.assert_called_once()
 
 
+def test_a_silence_a_check_reports_as_its_own_wait_still_ends_it() -> None:
+    lanes = silent_lanes()
+    waiting = RefreshWaiting(str(SILENT), "Testing operator")
+    waiting.__cause__ = SILENT
+    lanes.refresh.side_effect = waiting
+    record = worked(lanes, unanswered().model_copy(update={"work": Work.CHECK}))
+    assert f"{STEP} got no answer for 10 minutes." in record.end.call_args.args[3]
+
+
+def test_finished_work_is_not_called_failed_because_only_its_last_look_got_no_answer() -> None:
+    lanes, _ = lanes_serving(BUILD_A, "a")
+    request = unanswered().model_copy(update={"build": BUILD_A.build})
+    worker, record = switch_worker(lanes)
+    silence = f"{STEP} failed: Read timed out."
+    first = f"It was done. It is not ended yet: {silence}"
+    request = request.model_copy(update={"error": first})
+    with patch.object(lanes, "fence", side_effect=[NoAnswer(silence), Mock(verdict=Verdict.NONE)]):
+        worker.ended_or_left_open(request, 1, worker.witness_of(request, 1, lambda: True, again=False), again=False)
+    record.end.assert_not_called()
+    record.leave_open.assert_called_once()
+
+
+def test_a_live_sites_request_stays_open_while_its_clean_up_reports_something_left() -> None:
+    lanes = silent_lanes()
+    lanes.clean_up.return_value = ["The bot could not be started again."]
+    worked(lanes, unanswered(lane="production")).end.assert_not_called()
+
+
 def test_an_unanswered_request_stays_open_while_the_gate_gives_no_answer() -> None:
     lanes = silent_lanes()
     lanes.fence.side_effect = SILENT
@@ -501,7 +529,10 @@ def test_an_unanswered_request_stays_open_while_the_gate_gives_no_answer() -> No
 
 
 def test_a_lane_is_closed_only_behind_the_back_soon_page() -> None:
-    assert lanes_on(lane_in_maintenance()).is_closed("site", "testing", GENERATION)
+    proxy = lane_in_maintenance()
+    assert lanes_on(proxy).is_closed("site", "testing", GENERATION)
+    proxy.written[WEB_ADDRESS] = "web"
+    assert lanes_on(proxy).is_closed("site", "testing", GENERATION), "The proxy still sends visitors to the back soon page."
     assert not lanes_serving(BUILD_A, "a")[0].is_closed("site", "testing", GENERATION)
 
 

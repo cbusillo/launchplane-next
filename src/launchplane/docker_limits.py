@@ -1,4 +1,5 @@
 from collections.abc import Generator, Iterator
+from contextlib import suppress
 from threading import Event, Timer
 from typing import Any, Final, cast, override
 
@@ -31,17 +32,15 @@ class LimitedAnswers(APIClient):
         limited = self.until_the_limit(pieces, response)
         if stream:
             return limited
-        try:
-            return consume_socket_output(limited, demux=demux)
-        finally:
-            response.close()
+        return consume_socket_output(limited, demux=demux)
 
     def until_the_limit(self, pieces: Iterator[Any], response: Response) -> Generator[Any]:
         is_late = Event()
 
         def give_up() -> None:
             is_late.set()
-            CancellableStream(pieces, response).close()
+            with suppress(OSError):
+                CancellableStream(pieces, response).close()
 
         limit = Timer(self.command_seconds, give_up)
         limit.daemon = True
@@ -53,6 +52,7 @@ class LimitedAnswers(APIClient):
                 raise
         finally:
             limit.cancel()
+            response.close()
         if is_late.is_set():
             late = f"Docker did not finish the answer of a command within {self.command_seconds:g} s."
             raise DockerException(late)

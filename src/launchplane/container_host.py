@@ -1952,7 +1952,7 @@ class ContainerHost:
         for helper in helpers:
             if helper.image.startswith(STORAGE_HELPERS):
                 with attempting(f"Removing the earlier helper {helper.name}", self.address), suppress(NotFound):
-                    self.client.api.remove_container(helper.name, force=True)
+                    self.client.api.remove_container(helper.id, force=True)
 
     def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
         from launchplane.odoo import SCRUB_FILES

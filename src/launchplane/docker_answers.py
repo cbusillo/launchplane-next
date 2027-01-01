@@ -188,6 +188,7 @@ type DockerLabels = Annotated[dict[str, str], BeforeValidator(empty_labels_if_nu
 
 
 class DockerContainerSummary(BaseModel, extra="ignore", frozen=True):
+    id: str = Field(default="", alias="Id")
     names: list[str] = Field(alias="Names", min_length=1)
     image: str = Field(alias="Image")
     image_id: str = Field(default="", alias="ImageID")

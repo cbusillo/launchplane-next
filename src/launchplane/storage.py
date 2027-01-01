@@ -120,6 +120,9 @@ def complete_storage_command(helper: Container, action: str) -> str:
             break
         except requests.exceptions.Timeout:
             helper.reload()
+            if helper.status in ("exited", "dead"):
+                status = helper.attrs["State"]["ExitCode"]
+                break
     output = helper.logs().decode(errors="replace").strip()
     if status:
         reason = f"Storage could not complete {action}: {output}"
