@@ -8,7 +8,15 @@ from docker.errors import APIError, DockerException, NotFound
 from requests import ReadTimeout, Response
 
 from launchplane.docker_answers import LONGEST_PATIENCE, ContainerHostRefused, NoAnswer
-from launchplane.legacy_load import COPY_SERVING, NO_ROOM, StoppedPair, copy_serving_pair, load_stopped_pair, run_loader
+from launchplane.legacy_load import (
+    COPY_SERVING,
+    NO_ROOM,
+    SECONDS_UNTIL_MADE,
+    StoppedPair,
+    copy_serving_pair,
+    load_stopped_pair,
+    run_loader,
+)
 from launchplane.storage import DATA, OVERLAY_IMAGE
 
 OLD_IMAGE, DECLARED = "sha256:" + "a" * 64, "postgres:18"
@@ -109,6 +117,7 @@ class SlowLoader:
         self.late, self.status = list(late), "absent"
         self.runs, self.looks, self.made = 0, 0, 0
         self.ended_after = 0.0
+        self.searches = 0
         self.attrs: dict[str, object] = {"State": {"ExitCode": 0}}
 
     def answer(self, point: str) -> None:
@@ -117,12 +126,18 @@ class SlowLoader:
             raise ReadTimeout("Read timed out. (read timeout=5)")
 
     def create(self, *_image: object, **_options: object) -> SlowLoader:
+        if "create, made later" in self.late:
+            raise ReadTimeout("Read timed out. (read timeout=5)")
         self.answer("create, not made")
         self.made, self.status = self.made + 1, "created"
         self.answer("create")
         return self
 
     def get(self, _name: str) -> SlowLoader:
+        self.searches += 1
+        if "create, made later" in self.late and self.searches == 20:
+            self.late.remove("create, made later")
+            self.made, self.status = 1, "created"
         if self.status == "absent":
             raise NotFound("no such container")
         return self
@@ -174,7 +189,16 @@ def loaded_slowly(loader: SlowLoader) -> float:
 
 @pytest.mark.parametrize(
     "late",
-    [["create"], ["start"], ["start, done later"], ["look 5"], ["look 5", "look 6", "look 7"], ["look 8"], ["remove"]],
+    [
+        ["create"],
+        ["create, made later"],
+        ["start"],
+        ["start, done later"],
+        ["look 5"],
+        ["look 5", "look 6", "look 7"],
+        ["look 8"],
+        ["remove"],
+    ],
     ids=" and ".join,
 )
 def test_a_long_load_goes_on_and_runs_once_when_an_answer_comes_late(late: list[str]) -> None:
@@ -190,11 +214,11 @@ def test_a_load_ends_after_ten_minutes_without_an_answer_and_not_before() -> Non
     assert LONGEST_PATIENCE <= loader.ended_after <= LONGEST_PATIENCE + 5
 
 
-def test_a_loader_that_was_never_made_is_not_waited_for() -> None:
+def test_a_loader_that_was_never_made_is_waited_for_no_longer_than_a_minute() -> None:
     loader = SlowLoader("create, not made")
     with pytest.raises(NoAnswer):
         loaded_slowly(loader)
-    assert (loader.made, loader.ended_after) == (0, 0)
+    assert (loader.made, loader.ended_after) == (0, SECONDS_UNTIL_MADE)
 
 
 def test_a_refusal_during_a_load_is_not_asked_again() -> None:

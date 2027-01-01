@@ -25,6 +25,7 @@ from launchplane.docker_answers import (
 from launchplane.storage import OVERLAY_IMAGE, STORAGE_PATHS
 
 LEGACY_LOAD: Final = "launchplane.legacy-pair-load"
+SECONDS_UNTIL_MADE: Final = 60
 NO_ROOM: Final = 24
 
 ATTACHMENT_SQL: Final = """
@@ -211,10 +212,11 @@ def made_loader(host: ContainerHost, make: Callable[[str], Container]) -> Contai
     except APIError:
         raise
     except NO_REPLY as late:
-        try:
-            return asked_until_answered(partial(host.client.containers.get, name), host.sleep, host.clock)
-        except NotFound:
-            raise late from None
+        for _ in range(SECONDS_UNTIL_MADE):
+            with suppress(NotFound):
+                return asked_until_answered(partial(host.client.containers.get, name), host.sleep, host.clock)
+            host.sleep(1)
+        raise late from None
 
 
 # A start can work long after its answer was given up on. It is sent once, so no stage runs twice.
@@ -229,7 +231,7 @@ def start_once(host: ContainerHost, loader: Container) -> None:
             if host.clock() >= given_up_at:
                 raise
             host.sleep(1)
-            asked_until_answered(loader.reload, host.sleep, host.clock)
+            asked_until_answered(loader.reload, host.sleep, host.clock, patience=given_up_at - host.clock())
 
 
 def remove_loader(container: Container) -> None:
