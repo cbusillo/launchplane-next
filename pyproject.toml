@@ -69,7 +69,10 @@ max-complexity = 10
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-markers = ["isolated_bed: run this scenario on its own throwaway bed pair, or on one that cases with the same shared_as name share"]
+markers = [
+    "isolated_bed: run this scenario on its own throwaway bed pair, or on one that cases with the same shared_as name share",
+    "studio_only: GitHub's machines can't run this case, so the Studio does",
+]
 
 [tool.pyright]
 typeCheckingMode = "strict"

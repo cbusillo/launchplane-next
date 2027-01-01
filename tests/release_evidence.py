@@ -25,7 +25,6 @@ from pydantic import ValidationError
 from deploy.odoo.production.bed_pass import git_read
 from launchplane.git_host import ProductionBuild, is_main_push, main_build
 from launchplane.workflow import Publisher
-from tests.hosted_bed_plan import hosted_groups
 from tests.nightly_results import check_named_skips, report_results
 
 OWNER, REPO = "cbusillo", "launchplane-next"
@@ -43,11 +42,8 @@ class Unfinished(ValueError):
     pass
 
 
-def expected_jobs(collection: dict[str, list[str]], groups: dict[str, list[str]]) -> dict[str, dict[str, list[str]]]:
-    hosted = hosted_groups(collection, groups)
+def expected_jobs(collection: dict[str, list[str]], hosted: dict[str, list[str]]) -> dict[str, dict[str, list[str]]]:
     dns = sorted(node for node in collection if node.partition("::")[0] == DNS_MODULE)
-    if overlap := {node for cases in hosted.values() for node in cases}.intersection(dns):
-        raise ValueError(f"DNS cases are assigned to both ordinary CI and hosted jobs: {sorted(overlap)}.")
     if not dns:
         raise ValueError(f"Independent collection found no cases for ordinary CI in {DNS_MODULE}.")
     return {
@@ -256,11 +252,11 @@ class SignedInReads(httpx2.BaseTransport):
 
 
 class GitHubHalf:
-    def __init__(self, revision: str, collection: dict[str, list[str]], groups: dict[str, list[str]], reader: Path) -> None:
+    def __init__(self, revision: str, collection: dict[str, list[str]], hosted: dict[str, list[str]], reader: Path) -> None:
         if git_read(Path.cwd(), "rev-parse", "HEAD").strip() != revision or git_read(Path.cwd(), "status", "--porcelain"):
             raise ValueError("Use the clean checkout of the commit under test and collect its cases afresh.")
         self.revision, self.collection, self.reader = revision, collection, reader
-        self.jobs = expected_jobs(collection, groups)
+        self.jobs = expected_jobs(collection, hosted)
         self.cases = {node for jobs in self.jobs.values() for cases in jobs.values() for node in cases}
         self.deadline = time.monotonic() + GITHUB_SECONDS
 

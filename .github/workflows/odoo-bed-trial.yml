@@ -20,7 +20,7 @@ on:
           - hosted
           - production-release
       group:
-        description: Run one group from the committed hosted plan
+        description: Run one group of the suite, by its job name
         type: string
 
 permissions:
@@ -35,15 +35,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked --python 3.14
+      - run: uv run python -m tests.nightly_results --collect "$RUNNER_TEMP/collection.json" "$(git rev-parse HEAD)"
       - id: plan
         env:
           BED_SUITE: ${{ inputs.suite || 'hosted' }}
           BED_GROUP: ${{ inputs.group }}
           BED_PRACTICES: ${{ inputs.practices }}
         run: |
+          plan=$RUNNER_TEMP/collection.hosted.json
           case "$BED_SUITE" in
-            hosted) groups=$(jq -c 'keys' tests/answers/hosted-bed-groups.json) ;;
-            production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' tests/answers/hosted-bed-groups.json) ;;
+            hosted) groups=$(jq -c 'keys' "$plan") ;;
+            production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' "$plan") ;;
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac
           if [[ -n "$BED_GROUP" ]]; then
@@ -55,7 +59,7 @@ jobs:
           if [[ -n "$BED_PRACTICES" ]]; then
             groups=$(jq -ce --arg files "$BED_PRACTICES" '. as $groups | $files / " " | map(. as $file
               | [$groups | keys[] as $name | select(any($groups[$name][]; startswith($file + "::"))) | $name]
-              | if . == [] then error("No bed group holds " + $file) else .[] end) | unique' tests/answers/hosted-bed-groups.json)
+              | if . == [] then error("No bed group holds " + $file) else .[] end) | unique' "$plan")
           fi
           printf 'groups=%s\n' "$groups" >> "$GITHUB_OUTPUT"
 
