@@ -1,45 +1,29 @@
-import json
-from pathlib import Path
+from itertools import chain
 
-import pytest
+from tests.hosted_bed_plan import hosted_groups
 
-from tests import hosted_bed_plan
-from tests.nightly_results import group_plan_file
-
-ORDINARY = "tests/test_bed_example.py::test_one"
-ISOLATED = "tests/test_bed_example.py::test_two"
+COPY, MOVE, HOME = (f"tests/test_bed_{module}.py" for module in ("copy", "move", "home"))
 
 
-def plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, groups: dict[str, list[str]]) -> Path:
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps(groups))
-    monkeypatch.setattr(hosted_bed_plan, "GROUPS", manifest)
-    collection = tmp_path / "collection.json"
-    collection.write_text(json.dumps({case: [] for case in (ORDINARY, ISOLATED)}))
-    group_plan_file(collection).write_text(json.dumps({"tests/test_bed_example.py": [ORDINARY], ISOLATED: [ISOLATED]}))
-    return collection
+def test_every_shared_case_runs_in_one_shard_and_a_new_one_needs_no_list() -> None:
+    cases = [f"{COPY}::test_{number}" for number in range(23)]
+    shards = hosted_groups({COPY: cases}, set())
+    assert list(chain(*shards.values())) == cases
+    assert len(shards) == 10 and {len(shard) for shard in shards.values()} == {2, 3}
+    assert hosted_groups({COPY: cases[:1]}, set()) == {"ordinary-10": cases[:1]}, "An empty job would run every case."
 
 
-def test_hosted_plan_rejects_a_case_that_disappeared_from_the_tested_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"shard": ["tests/test_bed_example.py::test_deleted"]})
-    with pytest.raises(ValueError, match="absent from the tested commit"):
-        hosted_bed_plan.hosted_plan(collection, "shard")
+def test_an_isolated_scenario_keeps_a_machine_of_its_own() -> None:
+    groups = {MOVE: [f"{MOVE}::test_one"], f"{MOVE}::test_two": [f"{MOVE}::test_two[a]", f"{MOVE}::test_two[b]"]}
+    assert hosted_groups(groups, set())["test_two"] == groups[f"{MOVE}::test_two"]
 
 
-def test_hosted_plan_rejects_an_isolated_case_sharing_a_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"shard": [ORDINARY, ISOLATED]})
-    with pytest.raises(ValueError, match="on its own pair"):
-        hosted_bed_plan.hosted_plan(collection, "shard")
-
-
-def test_hosted_plan_rejects_a_case_assigned_to_two_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"first": [ORDINARY], "second": [ORDINARY]})
-    with pytest.raises(ValueError, match="repeat collected cases"):
-        hosted_bed_plan.hosted_plan(collection, "first")
-
-
-def test_new_case_outside_the_hosted_plan_is_visible(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    collection = plan(tmp_path, monkeypatch, {"shard": [ORDINARY]})
-    cases, omitted = hosted_bed_plan.hosted_plan(collection, "shard")
-    assert cases == [ORDINARY]
-    assert omitted == [ISOLATED]
+def test_a_case_marked_for_the_studio_and_a_module_github_cannot_run_stay_there() -> None:
+    other = "tests/test_bed_providers.py"
+    groups = {
+        MOVE: [f"{MOVE}::test_one", f"{MOVE}::test_two"],
+        f"{HOME}::pages": [f"{HOME}::test_page"],
+        other: [f"{other}::test_a"],
+    }
+    hosted = hosted_groups(groups, {f"{MOVE}::test_two", f"{HOME}::test_page"})
+    assert list(chain(*hosted.values())) == [f"{MOVE}::test_one"]
