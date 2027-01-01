@@ -16,12 +16,21 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.control_adopt import ODOO
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.git_work import WorkCounts, issue_list, pull_request_list, read_work
+from launchplane.git_work import MergeReading, WorkCounts, issue_list, pull_request_list, read_work
 from launchplane.instance import is_test_copy
 from launchplane.product import ProductError
 
 from .decisions import is_director_session
-from .merges import check_approval, merge_receipts, merges_without_client
+from .merges import (
+    CHECKS_PENDING,
+    CHECKS_WAIT,
+    CONFLICTS,
+    NEWER_HEAD,
+    REVIEW_WAIT,
+    check_approval,
+    merge_receipts,
+    merges_without_client,
+)
 from .models import human_age
 from .operations import SOCKET
 from .pressed_merges import pressed_merges
@@ -89,28 +98,57 @@ def product_repository(product: Product) -> str:
     return source.repository if source else ""
 
 
-def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[tuple[int, str], str]]:
-    waiting: dict[int, dict[tuple[int, str], str]] = {}
+type ProductMerges = tuple[dict[int, MergeReading], bool]
+
+
+def change_still_needs_work(reason: str, actor: str) -> bool:
+    return actor in ("CI", "CI or change author", "Change author", "Reviewer") or reason in (
+        CHECKS_PENDING,
+        CHECKS_WAIT,
+        CONFLICTS,
+        NEWER_HEAD,
+        REVIEW_WAIT,
+    )
+
+
+def pending_merges(env: api.Environment, products: Product) -> dict[int, dict[int, MergeReading]]:
+    waiting: dict[int, dict[int, MergeReading]] = {}
     scope = ("product_id", "in", products.ids)
     for press in pressed_merges(env).search([scope, ("ended", "=", False)]):
-        waiting.setdefault(press["product_id"].ids[0], {})[int(press.change), str(press.head)] = str(press.merge_wait or "")
-    for review in merge_receipts(env).search(
-        [scope, ("finished", "=", False), ("tree", "=", False), ("approved_by_id", "!=", False)]
-    ):
+        reason = str(press.merge_wait or "")
+        ready = not change_still_needs_work(reason, str(press.merge_next_actor or ""))
+        waiting.setdefault(press["product_id"].ids[0], {})[int(press.change)] = MergeReading(str(press.head), ready, reason)
+    reviews = merge_receipts(env).search(
+        [scope, ("tree", "=", False), ("client_id", "!=", False), ("preview_build", "!=", False)], order="id"
+    )
+    for review in reviews:
         product = cast(Product, review["product_id"])
-        if not merges_without_client(product) and check_approval(product, review) is None:
-            waiting.setdefault(product.ids[0], {})[int(review.change), str(review.head)] = str(review.merge_wait or "")
+        if merges_without_client(product) or review["client_id"] != product["client_id"]:
+            continue
+        reason = str(review.merge_wait or "")
+        ready = (
+            not review.finished
+            and check_approval(product, review) is None
+            and not change_still_needs_work(reason, str(review.merge_next_actor or ""))
+        )
+        waiting.setdefault(product.ids[0], {})[int(review.change)] = MergeReading(str(review.head), ready, reason)
     return waiting
 
 
-def monitored_repositories(registry: Registry) -> dict[str, dict[tuple[int, str], str]]:
+def monitored_repositories(registry: Registry) -> dict[str, ProductMerges]:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
         products = records(env, Product).search([])
         sources = {product.ids[0]: repo for product in products if (repo := product_repository(product))}
         counts = Counter(sources.values())
         waiting = pending_merges(env, products)
-        return {repo: waiting.get(number, {}) if counts[repo] == 1 else {} for number, repo in sources.items()}
+        return {
+            repo: (waiting.get(product.ids[0], {}), product.name == CONTROL_PRODUCT or merges_without_client(product))
+            if counts[repo] == 1
+            else ({}, False)
+            for product in products
+            if (repo := sources.get(product.ids[0]))
+        }
 
 
 def run_work_counts(registry: Registry, stopped: Event) -> None:
@@ -125,12 +163,13 @@ def run_work_counts(registry: Registry, stopped: Event) -> None:
         stopped.wait(delay)
 
 
-def refresh_counts(repositories: dict[str, dict[tuple[int, str], str]], stopped: Event) -> float:
+def refresh_counts(repositories: dict[str, ProductMerges], stopped: Event) -> float:
     cache = {repo: saved for repo, saved in load_counts().items() if repo in repositories}
     for repository in sorted(repositories):
         if stopped.is_set():
             break
-        answer = read_work(repository, stopped, repositories[repository])
+        merges, director_client = repositories[repository]
+        answer = read_work(repository, stopped, merges, director_client=director_client)
         if stopped.is_set():
             return 0
         previous = cache.get(repository)
@@ -225,7 +264,11 @@ def finished_line(_: Callable[..., str], shown: dict[str, Any]) -> Markup:
         return Markup("%s") % _("Finished changes unavailable")
     count = finished["waiting"]
     if finished["incomplete"]:
-        label = _("At least %(count)s finished changes waiting to merge", count=count)
+        label = (
+            _("At least 1 finished change waiting to merge")
+            if count == 1
+            else _("At least %(count)s finished changes waiting to merge", count=count)
+        )
     elif count == 1:
         label = _("1 finished change waiting to merge")
     else:

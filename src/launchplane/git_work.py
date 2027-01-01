@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from threading import Event
@@ -21,7 +22,7 @@ LIST_PARAGRAPH_LEVEL: Final = 2
 ACTOR: Final = re.compile(r"(?im)^(?:[-*][ \t]+)?(?:\*\*)?Next actor(?:\*\*)?:(?:\*\*)?[ \t]*(?P<actor>[^\r\n]+)")
 CLAIM: Final = re.compile(r"^<!-- github-plan:claim (\{.+}) -->$")
 RELEASE: Final = re.compile(r"^Released claim (\d+)\b")
-HANDOFF_HEAD: Final = re.compile(r"(?m)^Head(?: SHA)?:[ \t]*([0-9a-f]{40})[ \t]*$")
+HANDOFF_HEAD: Final = re.compile(r"(?m)^Head(?: SHA)?:[ \t]*`?([0-9a-f]{40})`?[ \t]*$")
 READY: Final = "Ready for the merge train"
 HELD: Final = "Engineering ready; waiting for "
 REVIEWED: Final = "Review result: weighed"
@@ -33,14 +34,14 @@ _logger = logging.getLogger(__name__)
 COUNTS: Final = """
 query WorkCounts($owner: String!, $repo: String!) {
     repository(owner: $owner, name: $repo) {
-        nameWithOwner
+        nameWithOwner isPrivate
         pullRequests(states: OPEN) { totalCount }
     }
 }
 """
 
 OPEN_CHANGES: Final = """
-query OpenChanges($owner: String!, $repo: String!, $cursor: String) {
+query OpenChanges($owner: String!, $repo: String!, $cursor: String, $checks: Boolean!) {
     repository(owner: $owner, name: $repo) {
         nameWithOwner
         defaultBranchRef { name }
@@ -50,7 +51,7 @@ query OpenChanges($owner: String!, $repo: String!, $cursor: String) {
             nodes {
                 number headRefOid baseRefName isDraft mergeStateStatus reviewDecision
                 labels(first: 20) { nodes { name } }
-                commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+                commits(last: 1) @include(if: $checks) { nodes { commit { statusCheckRollup { state } } } }
                 comments(last: 30) {
                     pageInfo { hasPreviousPage }
                     nodes { fullDatabaseId body createdAt lastEditedAt author { login } }
@@ -114,6 +115,13 @@ query IssueHistory($owner: String!, $repo: String!, $cursor: String, $since: Dat
 """
 
 
+@dataclass(frozen=True)
+class MergeReading:
+    head: str
+    ready: bool
+    reason: str = ""
+
+
 class FinishedChanges(BaseModel):
     waiting: int
     reasons: tuple[str, ...] = ()
@@ -174,11 +182,11 @@ class OpenPull(BaseModel):
     state: str = Field(alias="mergeStateStatus")
     review: str | None = Field(alias="reviewDecision")
     labels: list[ChangeLabel] = Field(validation_alias=AliasPath("labels", "nodes"))
-    commits: list[PullCommit] = Field(validation_alias=AliasPath("commits", "nodes"))
+    commits: tuple[PullCommit, ...] = Field(default=(), validation_alias=AliasPath("commits", "nodes"))
     comments: Comments
 
-    def green(self) -> bool:
-        return any(commit.state == "SUCCESS" for commit in self.commits)
+    def checks(self) -> str | None:
+        return self.commits[0].state if self.commits else None
 
 
 class OpenIssue(Issue):
@@ -320,7 +328,9 @@ def finish_head(comment: Comment, head: str) -> bool:
     return HANDOFF_HEAD.findall(comment.body) == [head]
 
 
-def ready_to_wait(pull: OpenPull, target: str, native: Mapping[tuple[int, str], str]) -> tuple[bool | None, str]:
+def ready_to_wait(
+    pull: OpenPull, target: str, native: Mapping[int, MergeReading], *, director_client: bool = True
+) -> tuple[bool | None, str]:
     if pull.draft or pull.base != target or pull.state == "DIRTY" or pull.review == "CHANGES_REQUESTED":
         return False, ""
     comments = sorted(
@@ -330,26 +340,42 @@ def ready_to_wait(pull: OpenPull, target: str, native: Mapping[tuple[int, str], 
     )
     handoff = next((comment for comment in comments if (note := finish_note(comment)) == READY or note.startswith(HELD)), None)
     note = finish_note(handoff) if handoff else ""
-    hold = note.removeprefix(HELD).strip() if note.startswith(HELD) else ""
-    if hold.casefold() == "the client's acceptance" or pull.review == "REVIEW_REQUIRED":
+    heads = HANDOFF_HEAD.findall(handoff.body) if handoff else []
+    held_here = not heads or heads == [pull.head]
+    hold = note.removeprefix(HELD).strip() if note.startswith(HELD) and held_here else ""
+    known = native.get(pull.number)
+    same = known if known and known.head == pull.head else None
+    checks = pull.checks()
+    if checks not in (None, "SUCCESS") or (same is not None and not same.ready):
         return False, ""
-    known = native.get((pull.number, pull.head))
-    unpinned_hold = bool(hold and handoff and not HANDOFF_HEAD.search(handoff.body))
+    if pull.review == "REVIEW_REQUIRED" or (hold.casefold() == "the client's acceptance" and same is None):
+        return False, ""
     declared = bool(handoff and finish_head(handoff, pull.head))
-    if not declared and unpinned_hold:
+    if hold and not heads and not declared:
         declared = any(finish_note(comment) == READY and finish_head(comment, pull.head) for comment in comments)
-    reviewed = pull.green() and any(finish_note(comment) == REVIEWED and finish_head(comment, pull.head) for comment in comments)
-    if known is None and not (declared or reviewed):
-        return (None if pull.comments.earlier else False), ""
-    if hold and (declared or unpinned_hold):
+    reviewed = (
+        director_client
+        and checks == "SUCCESS"
+        and any(finish_note(comment) == REVIEWED and finish_head(comment, pull.head) for comment in comments)
+    )
+    if same is None and not (declared or reviewed):
+        return (None if known or pull.comments.earlier else False), ""
+    if hold and hold.casefold() != "the client's acceptance" and (heads or declared):
         return True, f"Waiting for {hold}"
     if any(label.name == "merge-blocked" for label in pull.labels):
         return True, "Merging is on hold"
-    return True, known or ""
+    return True, same.reason if same else ""
 
 
 def finished_changes(
-    client: GitHub[Any], repository: str, total: int, stopped: Event, native: Mapping[tuple[int, str], str]
+    client: GitHub[Any],
+    repository: str,
+    total: int,
+    stopped: Event,
+    native: Mapping[int, MergeReading],
+    *,
+    checks: bool,
+    director_client: bool,
 ) -> FinishedChanges:
     cursor = None
     seen: set[int] = set()
@@ -358,7 +384,7 @@ def finished_changes(
     for _ in range(PAGE_LIMIT):
         if stopped.is_set():
             break
-        data = repository_data(client, repository, OPEN_CHANGES, cursor=cursor)
+        data = repository_data(client, repository, OPEN_CHANGES, cursor=cursor, checks=checks)
         default = data.get("defaultBranchRef")
         if not default:
             break
@@ -371,7 +397,7 @@ def finished_changes(
                 message = "The pull request list changed during the read."
                 raise GitHostError(message)
             seen.add(pull.number)
-            ready, reason = ready_to_wait(pull, default["name"], native)
+            ready, reason = ready_to_wait(pull, default["name"], native, director_client=director_client)
             waiting += int(ready is True)
             incomplete |= ready is None
             if reason:
@@ -483,12 +509,17 @@ def issue_counts(client: GitHub[Any], repository: str, answer: WorkCounts, stopp
     return answer
 
 
-def read_work(repository: str, stopped: Event, native: Mapping[tuple[int, str], str] | None = None) -> WorkCounts:
+def read_work(
+    repository: str, stopped: Event, native: Mapping[int, MergeReading] | None = None, *, director_client: bool = True
+) -> WorkCounts:
     answer = WorkCounts(at=datetime.now(UTC))
+    private = True
     try:
         with reader(repository, events=True) as client:
             try:
-                pulls = repository_data(client, repository, COUNTS)["pullRequests"]["totalCount"]
+                data = repository_data(client, repository, COUNTS)
+                private = bool(data["isPrivate"])
+                pulls = data["pullRequests"]["totalCount"]
                 if not isinstance(pulls, int):
                     message = "GitHub didn't return a pull request count."
                     raise GitHostError(message)
@@ -497,7 +528,15 @@ def read_work(repository: str, stopped: Event, native: Mapping[tuple[int, str], 
                 read_problem(repository, "changes", error, answer)
             if answer.changes is not None and not stopped.is_set():
                 try:
-                    answer.finished = finished_changes(client, repository, answer.changes, stopped, native or {})
+                    answer.finished = finished_changes(
+                        client,
+                        repository,
+                        answer.changes,
+                        stopped,
+                        native or {},
+                        checks=not private,
+                        director_client=director_client,
+                    )
                 except READ_ERRORS as error:
                     read_problem(repository, "finished changes", error, answer)
             if not (stopped.is_set() or answer.repository_denied or answer.retry_after is not None):
