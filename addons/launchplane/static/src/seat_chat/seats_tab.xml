@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="launchplane.WaitingQuestions">
+        <span class="lp_waiting_questions badge rounded-pill d-inline-flex align-items-center flex-shrink-0" t-att-title="this.title">
+            <i class="oi oi-filled" data-icon="help" aria-hidden="true"/><span t-out="this.props.count"/>
+        </span>
+    </t>
+    <t t-inherit="mail.MessagingMenuItem" t-inherit-mode="extension">
+        <xpath expr="//t[@t-set-slot='counterSideContent']" position="inside">
+            <WaitingQuestions t-if="this.waitingQuestions" count="this.waitingQuestions"/>
+        </xpath>
+    </t>
+    <t t-inherit="mail.MessagingMenu-navigation" t-inherit-mode="extension">
+        <xpath expr="//span[@t-out='tab.label']" position="after">
+            <t t-set="waitingQuestions" t-value="this.waitingQuestionsIn(tab)"/>
+            <WaitingQuestions t-if="waitingQuestions" count="waitingQuestions"/>
+        </xpath>
+    </t>
+</templates>

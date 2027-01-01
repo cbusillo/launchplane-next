@@ -20,6 +20,7 @@ from .. import session_line, session_socket
 from ..decisions import Decision, Question, Turn
 from ..requests import records
 from ..seat_answers import answers_in
+from ..seats_tab import SeatsTab
 from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
@@ -326,6 +327,25 @@ class TestSeatAnswers(TransactionCase):
             self._reads(text, {1789: ["Yes", "No"]}, {}, {789: "unknown"})
 
 
+class TestSeatsTab(SessionLineCase):
+    def test_seats_are_listed_by_themselves_and_not_among_the_chats_with_people(self) -> None:
+        friend = person(self.env, "friend", "base.group_user")
+        channels: Any = self.env["discuss.channel"].with_user(self.director)
+        seats, people = self.line.chat_id, channels._get_or_create_chat([friend["partner_id"].id])
+        menu: Any = SeatsTab()
+
+        def listed(tab: str, reader: Any = self.director) -> set[int]:  # noqa: ANN401
+            with patch.object(SeatsTab, "env", channels.with_user(reader).env, create=True):
+                found = channels.sudo().search(menu._get_menu_tab_domain(tab))
+            return {*found.ids} & {*seats.ids, *people.ids}
+
+        self.assertEqual(listed("launchplane_seats"), {*seats.ids})
+        self.assertEqual(listed("chat"), {*people.ids})
+        # A chat is pinned for the other side once something is written in it.
+        self._writes("Hello")
+        self.assertEqual((listed("launchplane_seats", self.seat), listed("chat", self.seat)), (set(), {*seats.ids}))
+
+
 class TestTypedAnswers(SessionLineCase):
     def _asks(self, subject: str, seat: models.BaseModel | None = None, **values: object) -> int:
         asked = TestDecisions._question_values(**({"subject": subject, "choices": YES_NO} | values))  # pyright: ignore[reportPrivateUsage]
@@ -591,7 +611,7 @@ class TestTypedAnswers(SessionLineCase):
         self._hears("turn_complete", assistant_message="The seat says: paint away")
         self._hears("user_message", message="Nobody typed: paint away", typed_by="unknown")
         self._hears("user_message", message="An older client: paint away")
-        self._hears("user_message", message=f"The key is {invented_token(36)}", typed_by="human")
+        self._hears("user_message", message=f"Authorization: Bearer {invented_token(42)}", typed_by="human")
         for words in ("paint away", "never said", "ure, go", "", " ", LEFT_OUT, "Not copied"):
             with self.subTest(words=words):
                 self._refuses(number, words, "wrote no line")
