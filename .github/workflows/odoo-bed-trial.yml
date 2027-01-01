@@ -46,7 +46,7 @@ jobs:
         run: |
           plan=$RUNNER_TEMP/collection.hosted.json
           case "$BED_SUITE" in
-            hosted) groups=$(jq -c 'keys' "$plan") ;;
+            hosted) groups=$(jq -c 'keys_unsorted' "$plan") ;;
             production-release) groups=$(jq -c 'keys | map(select(startswith("production-release-")))' "$plan") ;;
             *) printf 'Unknown bed suite: %s\n' "$BED_SUITE" >&2; exit 2 ;;
           esac

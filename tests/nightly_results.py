@@ -71,7 +71,10 @@ class FullCollection:
             module = node.partition("::")[0]
             isolated = item.get_closest_marker("isolated_bed")
             shared = isolated and isolated.kwargs.get("shared_as")
-            name = f"{module}::{shared}" if shared else node.partition("[")[0] if isolated else module
+            if isolated:
+                name = f"{module}::{shared}" if shared else node.partition("[")[0]
+            else:
+                name = node.replace("::", " ", 1) if item.get_closest_marker("independent") else module
             self.groups.setdefault(name, []).append(node)
         on_studio = {item.nodeid for item in session.items if item.get_closest_marker("studio_only")}
         self.hosted = hosted_groups(self.groups, on_studio)
