@@ -528,6 +528,9 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | Call | What it does |
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
+| `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
+| `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. |
+| `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
 | `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on. |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
@@ -554,6 +557,21 @@ What a seat may read, it may search, and the Director's own seats read each othe
 The Seat role is only for the Director's own agents. A Client's agents must get a role of their own, with its own rows in `addons/launchplane/security/decisions/ir.access.csv` that name only their products. `/decisions` refuses every other role until then.
 
 The front proxy must write the caller's address in `X-Forwarded-For`, last if the caller sent one too. The door counts calls by that last address. It logs no key and no address.
+
+### Read the state of a product
+
+A seat reads the state of the products it holds ([Chris, December 31, 2026](https://github.com/cbusillo/launchplane-next/issues/1108): "Yes, read only"). These calls change nothing. A product that the seat doesn't hold gets the same refusal as one that doesn't exist.
+
+```sh
+seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop
+seat_call https://launchplane-production.shinycomputers.com/lanes/example-shop/changes/12
+```
+
+- **A product:** each lane with its `state` as Home shows it, `why`, `address`, `version` (the build, the publishing run and since when), `checked_at` and `read_at`. Then the requests that wait or run, and who holds Testing or releases. Launchplane knows the publishing run and not the commit. The run's page on GitHub names it.
+- **A change:** `preview` is `Running`, `Asleep`, `None` or `Unknown`. Without a preview, `why` gives the reason in the words of the site's page, `next` says whose move it is, and `solve` what would help.
+- **A request:** `stands`, what it `waits_for`, who is `next`, and the `error` when it failed.
+
+`read_at` at the top is when Launchplane answered. What it could not read says `Unknown`, and a live site that another tool runs says so. A request's text goes through the same check for secrets as on the page. When it could not be checked, or when it names a setting, the text is left out and the answer says that.
 
 ### Look a person up
 

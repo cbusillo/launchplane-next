@@ -52,7 +52,7 @@ from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group, visible_products, who_acts, who_is_needed
+from .people import has_group, is_seat, visible_products, who_acts, who_is_needed
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import (
@@ -1135,7 +1135,7 @@ def home_rows(
     from .store import reserved_previews
 
     env = products.env
-    signed_in = not request or current_request.session.uid == env.uid
+    signed_in = not request or current_request.session.uid == env.uid or is_seat(env)
     public = latest_public_checks(env, products.ids) if signed_in else {}
     targets = production_targets(env(su=True)) if observed.pending and signed_in else {}
     backups = data_health(products, snapshot)
