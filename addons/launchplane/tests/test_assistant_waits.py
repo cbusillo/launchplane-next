@@ -232,9 +232,8 @@ class TestSlowWorkReachesTheSeat(ConnectedSeats):
         for began, ended in tries:
             attempt: Any = self.env["launchplane.attempt"].create([{"request_id": row.id}])
             attempt.ended_at = ended is not None and now - timedelta(minutes=ended)
-            self.env.cr.execute(
-                "UPDATE launchplane_attempt SET create_date = %s WHERE id = %s", (now - timedelta(minutes=began), attempt.id)
-            )
+            started = [now - timedelta(minutes=began), attempt.id]
+            self.env.cr.execute("UPDATE launchplane_attempt SET create_date = %s WHERE id = %s", started)  # pyright: ignore[reportUnknownMemberType]
         self.env.invalidate_all()
         return row
 
@@ -273,7 +272,7 @@ class TestSlowWorkReachesTheSeat(ConnectedSeats):
 
     def test_a_request_waiting_in_line_is_not_told(self) -> None:
         row = self._request(stands="waiting")
-        self.env.cr.execute("UPDATE launchplane_request SET create_date = now() - interval '3 hours' WHERE id = %s", (row.id,))
+        self.env.cr.execute("UPDATE launchplane_request SET create_date = now() - interval '3 hours' WHERE id = %s", [row.id])  # pyright: ignore[reportUnknownMemberType]
         self.env.invalidate_all()
         self.assertFalse(self._hears())
 
