@@ -382,10 +382,8 @@ class TestQuestionLinks(SessionLineCase):
         self._hears("turn_complete", assistant_message=f"Part AQ{number}B, Q{number}0 and [this](https://example.com/Q{number}).")
         self._hears("turn_complete", assistant_message=f"Q{number}: Should I paint it?")
         after = self.line.chat_id.message_ids[0].id
-        self.env.cr.execute(
-            "UPDATE mail_message SET date = now()::timestamp + '3 seconds'::interval WHERE id IN %s", ((after - 1, after),)
-        )  # pyright: ignore[reportUnknownMemberType]
-        self.env.invalidate_all()
+        later = "UPDATE mail_message SET date = now()::timestamp + '3 seconds'::interval WHERE id IN %s"
+        self.env.cr.execute(later, ((after - 1, after),))  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(self._found(named)["message"], after)
         self.assertEqual(self._found(unnamed), {"chat": self.line.chat_id.id, "message": before})
 
