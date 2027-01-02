@@ -41,7 +41,7 @@ export class InBetween extends Component {
         this.state = proxy({ isOpen: false, rows: [] });
         this.loads = 0;
         useOnChange(
-            () => [this.props.gap.after.join(), this.props.gap.to?.toMillis()],
+            () => [this.props.gap.has],
             () => this.state.isOpen && this.load()
         );
     }
@@ -125,10 +125,12 @@ patch(Thread.prototype, {
             const wrote = notes.filter((note) => after.includes(note.after));
             const times = [...ends.map(({ datetime }) => datetime), ...wrote.flatMap((note) => [note.from, note.to].map((at) => DateTime.fromISO(at)))];
             if (times.length) {
-                gaps.set(before, { after, from: DateTime.min(...times), to: DateTime.max(...times) });
+                const has = JSON.stringify([ends.map(({ id, body }) => [id, String(body).length]), wrote]);
+                gaps.set(before, { after, has, from: DateTime.min(...times), to: DateTime.max(...times) });
             }
         };
-        let after = [];
+        // A seat may have written before anything was said.
+        let after = [0];
         let ends = [];
         let isWhole = !this.props.thread.loadOlder;
         for (const message of messages) {

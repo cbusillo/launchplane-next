@@ -87,6 +87,7 @@ ROUTINE = "routine"
 IN_BETWEEN = "in_between"
 # A text stands in the record a second or two after Claude wrote it.
 WRITTEN_WITHIN_SECONDS = 2.0
+MOST_WAITING = 50
 # How long a turn's end waits for the record of a prompt that came just before it.
 PROOF_SECONDS = 1.0
 ROUTINE_REMINDER = (
@@ -663,20 +664,24 @@ class ClaudeSession(AgentSessionClient):
     async def look_later(self, path: str) -> None:
         await asyncio.sleep(WRITTEN_WITHIN_SECONDS)
         async with self.hook_lock:
-            await self.send_what_was_written(path)
+            # Another conversation may have begun meanwhile.
+            if path == self.read_to[0]:
+                await self.send_what_was_written(path)
 
     async def send_what_was_written(self, path: str) -> None:
-        if not path or IN_BETWEEN not in (self.server_features or ()):
+        # While much waits to be sent, they stay in the record, so they never push out what matters.
+        if not path or IN_BETWEEN not in (self.server_features or ()) or len(self.outbox) > MOST_WAITING:
             return
         known, offset = self.read_to
         if known != path:
             # What stood there before belongs to an earlier time.
-            self.read_to = (path, await self.transcript.size(path) or 0)
+            if (size := await self.transcript.size(path)) is not None:
+                self.read_to = (path, size)
             return
         if (written := await self.transcript.written_after(path, offset)) is not None:
             self.read_to = (path, written.offset)
             for at, text in written.texts:
-                self.publish(IN_BETWEEN, message=clip(text), at=at)
+                self.publish(IN_BETWEEN, message=clip(text), **({"at": at} if at > 0 else {}))
 
     def takes_part(self, what: str) -> None:
         if not self.taking_part:

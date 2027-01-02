@@ -1,4 +1,4 @@
-import { expect, test } from "@odoo/hoot";
+import { advanceTime, expect, test } from "@odoo/hoot";
 import { click, contains, defineMailModels, mailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
 import { Command, getService, MockServer, onRpc, patchWithCleanup, serverState } from "@web/../tests/web_test_helpers";
 import { Thread } from "@mail/core/common/thread";
@@ -11,7 +11,7 @@ const QUIET = '<div class="lp_formatted lp_update lp_quiet"><p>Healthy</p></div>
 const at = (time) => `2027-01-01T${time}Z`;
 
 // A chat with "An answer", what stands between, and "Thanks". Notes stand after the message of that number, 0 for the answer.
-async function openSeat({ between = [], notes = [], state = "idle", since = at("15:12:00"), waiting = 0, prompts = [], knows = Promise.resolve(), readUpTo = 10_000 }) {
+async function openSeat({ between = [], notes = [], state = "idle", since = at("15:12:00"), waiting = 0, prompts = [], firstNoteIsBeforeAll = false, knows = Promise.resolve(), readUpTo = 10_000 }) {
     const pyEnv = await startServer();
     const channelId = pyEnv["discuss.channel"].create({
         name: "Seat",
@@ -25,7 +25,7 @@ async function openSeat({ between = [], notes = [], state = "idle", since = at("
     const ids = [write("<p>An answer</p>", "comment", { ...me, date: "2027-01-01 01:20:00" })];
     ids.push(...between.map(([body, date]) => write(body, "notification", { date })));
     ids.push(write("<p>Thanks</p>", "comment", { ...me, date: "2027-01-01 01:36:00" }));
-    const told = notes.map(([after, from, to]) => ({ after: ids.at(after), from: at(from), to: at(to) }));
+    const told = notes.map(([after, from, to]) => ({ after: firstNoteIsBeforeAll ? 0 : ids.at(after), from: at(from), to: at(to) }));
     onRpc("discuss.channel", "seat_state", () => ({ state, since, notes: told, prompts: prompts.map((at_) => ids.at(at_)) }));
     const ends = between.map(([body, date], index) => ({ after: ids[index + 1], at: `${date.replace(" ", "T")}Z`, end: body }));
     const texts = told.map((note) => ({ after: note.after, at: note.from, text: `Words of ${ids.indexOf(note.after)}` }));
@@ -68,6 +68,19 @@ test("what came after the last message has its line too, and an open one takes i
     MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
     await contains(".lp_on_the_way:contains(Just now)");
     await contains(".lp_in_between button:contains(/:40 to .*:45/)");
+});
+
+test("what was written before the first message has its line above it", async () => {
+    await openSeat({ notes: [[0, "01:25:00", "01:26:00"]], firstNoteIsBeforeAll: true });
+    await contains(".lp_in_between ~ .o-mail-Message:contains(An answer)");
+});
+
+test("a session that is lost without a word shows within a minute", async () => {
+    await openSeat({ state: "works", since: false });
+    await contains(".lp_bottom_line:contains(Working)");
+    onRpc("discuss.channel", "seat_state", () => ({ state: "away", since: at("15:12:00"), notes: [], prompts: [] }));
+    await advanceTime(61_000);
+    await contains(".lp_bottom_line:contains(Not connected since)");
 });
 
 test("the bottom line is always there and says the state", async () => {

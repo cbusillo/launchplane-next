@@ -70,7 +70,7 @@ class SessionPicture(models.Model):
         self["attachment_id"] = self.env["ir.attachment"].create([{"name": self.file_name, "raw": content}])
         if message := self["message_id"]:
             self.show_with(message)
-            self["line_id"]._tell_the_card()
+            self["line_id"]._tell_of_the_seat()
         return HTTPStatus.OK
 
     @api.autovacuum

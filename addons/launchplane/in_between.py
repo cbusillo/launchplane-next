@@ -39,11 +39,23 @@ class LineInBetween(models.Model):
     )
     idle_since = fields.Datetime()
 
+    def _begin(self, hello: Event, connection: str) -> bool:
+        before = self["session"], self["epoch"]
+        parent: Any = super()
+        begins = bool(parent._begin(hello, connection))
+        if begins and before != (self["session"], self["epoch"]):
+            self.write({"is_working": False, "idle_since": False})
+        if begins:
+            cast(SeatUpdates, self)._tell_of_the_seat()  # pyright: ignore[reportPrivateUsage]
+        return begins
+
     def _hear(self, event: Event, connection: str) -> bool:
         parent: Any = super()
         heard = bool(parent._hear(event, connection))
         if heard and event.type == "status_changed" and event.works is not None:
             self._say_it_works(is_working=event.works)
+        elif heard and event.type == "session_end":
+            self._say_it_works(is_working=False)
         return heard
 
     def _copy(self, event: Event) -> None:
@@ -58,21 +70,30 @@ class LineInBetween(models.Model):
     def _say_it_works(self, *, is_working: bool) -> None:
         if self.is_working != is_working or not (is_working or self.idle_since):
             self.write({"is_working": is_working, "idle_since": False if is_working else now()})
-        cast(SeatUpdates, self)._tell_the_card()  # pyright: ignore[reportPrivateUsage]
+        if not is_working:
+            cast(SeatUpdates, self).turn_started_by = False
+        cast(SeatUpdates, self)._tell_of_the_seat()  # pyright: ignore[reportPrivateUsage]
 
     def _keep_what_it_wrote(self, event: Event) -> None:
         text = without_secrets(event.message or "")
         if not text.strip():
             return
         at = _time_of(event)
-        after = self["chat_id"]["message_ids"][:1].id or 0
+        after = self._newest_message_at(at)
         notes: Any = records(self.env, InBetween).sudo()
         row = [at.isoformat(), text]
         if kept := notes.search([("line_id", "=", self.ids[0]), ("after_id", "=", after)]):
             kept.write({"texts": [*kept.texts, row], "ended_at": max(kept.ended_at, at)})
         else:
             notes.create([{"line_id": self.ids[0], "after_id": after, "began_at": at, "ended_at": at, "texts": [row]}])
-        self._say_it_works(is_working=True)
+        # One that comes late says nothing about now.
+        if not self.idle_since or at >= self.idle_since:
+            self._say_it_works(is_working=True)
+
+    # By its time, because a text is read a moment after it was written, and something may have been said since.
+    def _newest_message_at(self, at: datetime) -> int:
+        chat: Any = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id), ("date", "<=", at)]
+        return max(self.env["mail.message"].sudo().search(chat, order="id desc", limit=1).ids, default=0)
 
 
 # Its time is the client's, and never later than now.
@@ -99,9 +120,14 @@ class ChatInBetween(models.Model):
             "state": "works" if works else "idle" if is_here else "away",
             "since": since and not works and f"{since.isoformat()}Z",
             # Where each permission prompt that nobody has answered stands in the chat.
-            "prompts": line._open_prompts().message_id.ids,
+            "prompts": line._open_prompts(("answer", "=", False)).message_id.ids,
             "notes": [
-                {"after": note.after_id, "from": f"{note.began_at.isoformat()}Z", "to": f"{note.ended_at.isoformat()}Z"}
+                {
+                    "after": note.after_id,
+                    "count": len(note.texts),
+                    "from": f"{note.began_at.isoformat()}Z",
+                    "to": f"{note.ended_at.isoformat()}Z",
+                }
                 for note in found
             ],
         }

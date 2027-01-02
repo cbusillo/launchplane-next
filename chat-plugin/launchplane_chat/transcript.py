@@ -322,13 +322,16 @@ class Written(NamedTuple):
     offset: int
 
 
-def written_after(path: str, offset: int) -> Written:
+def written_after(path: str, offset: int) -> Written | None:
     """Each text that Claude followed with a tool, so it isn't how the turn ends, and where to go on from."""
-    size = os.stat(path).st_size
-    start = max(offset, size - STOP_READ_LIMIT) if offset <= size else size
-    with open(path, "rb") as transcript:
-        transcript.seek(start)
-        lines = transcript.read(size - start).splitlines(keepends=True)
+    try:
+        size = os.stat(path).st_size
+        start = max(offset, size - STOP_READ_LIMIT) if offset <= size else size
+        with open(path, "rb") as transcript:
+            transcript.seek(start)
+            lines = transcript.read(size - start).splitlines(keepends=True)
+    except OSError:
+        return None
     position = goes_on_at = start
     texts: list[tuple[float, str]] = []
     waiting: dict[object, list[tuple[float, str]]] = {}
@@ -337,7 +340,7 @@ def written_after(path: str, offset: int) -> Written:
             break
         record = json_record(line)
         message = record.get("message")
-        if record.get("type") == "assistant" and not record.get("isSidechain") and isinstance(message, dict):
+        if record.get("type") == "assistant" and not record.get("isSidechain") and isinstance(message, dict) and message.get("id"):
             parts = [part for part in message.get("content") or [] if isinstance(part, dict)]
             if message.get("id") not in waiting:
                 # Only the newest message can still be waiting for its tool.

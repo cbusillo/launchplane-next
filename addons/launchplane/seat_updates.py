@@ -21,7 +21,7 @@ ROUTINE: Final = "routine"
 SIGN: Final = re.compile(r"\s*(?:\*\*routine:\*\*\s+|(\*\*)?routine:\s+)(?=\S)", re.IGNORECASE)
 
 
-# The Director reads in the chat what answers him. What nobody asked for stands in the card above the box.
+# The Director reads in the chat what answers him. What nobody asked for folds.
 def folds(started_by: str, *, owes_a_result: bool) -> bool:
     return started_by in (OTHER, TIMER) and not owes_a_result
 
@@ -76,7 +76,7 @@ class SeatUpdates(models.Model):
         parent._copy(event)
         if event.type == "turn_complete":
             self.turn_started_by = False
-            self._tell_the_card()
+            self._tell_of_the_seat()
 
     # The session has the message, whichever connection says so.
     def _settle(self, event: Event, connection: str) -> None:
@@ -102,7 +102,7 @@ class SeatUpdates(models.Model):
         running = str(self.turn_started_by or "")
         if not running or RANKS[by] > RANKS[running]:
             self.turn_started_by = by
-        self._tell_the_card()
+        self._tell_of_the_seat()
 
     def _show_a_prompt(self, event: Event, text: str) -> None:
         # What a job or another program put in is no part of the conversation.
@@ -149,7 +149,7 @@ class SeatUpdates(models.Model):
         if self["just_asked_id"] != before and str(newest["body"]).startswith(FOLDED):
             self["just_asked_id"] = False
 
-    def _tell_the_card(self) -> None:
+    def _tell_of_the_seat(self) -> None:
         # noinspection PyProtectedMember
         self._director()["partner_id"]._bus_send("launchplane.updates", {"seat": self["seat_id"].id})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 

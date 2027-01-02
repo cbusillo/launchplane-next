@@ -1,11 +1,13 @@
 import { ChatWindow } from "@mail/core/common/chat_window";
 import { DiscussContent } from "@mail/core/public_web/discuss_content";
-import { Component, t, useOnChange, useProps } from "@odoo/owl";
+import { Component, onMounted, onWillDestroy, t, useOnChange, useProps } from "@odoo/owl";
+import { browser } from "@web/core/browser/browser";
 import { _t } from "@web/core/l10n/translation";
 import { useService } from "@web/core/utils/hooks";
 import { useSeatNews } from "./updates";
 
 const { DateTime } = luxon;
+const EVERY_MINUTE = 60_000;
 
 // Always there above the box: whether the seat works, and how many questions wait for him.
 export class BottomLine extends Component {
@@ -19,6 +21,10 @@ export class BottomLine extends Component {
         this.questions.load();
         this.load();
         useSeatNews(this.props.channel, () => this.load());
+        // A session that is lost tells nobody.
+        let again;
+        onMounted(() => (again = browser.setInterval(() => this.load(), EVERY_MINUTE)));
+        onWillDestroy(() => browser.clearInterval(again));
         useOnChange(
             () => this.loaded,
             () => this.load()
@@ -26,8 +32,10 @@ export class BottomLine extends Component {
     }
 
     get loaded() {
-        const ids = this.props.channel.thread?.messages.map(({ id }) => id) || [];
-        return [Math.floor(ids[0] || 0), Math.ceil(ids.at(-1) || 0)];
+        const { thread } = this.props.channel;
+        const ids = thread?.messages.map(({ id }) => id) || [];
+        // Once all of it is loaded, also what was written before the first message.
+        return [thread?.loadOlder ? Math.floor(ids[0] || 0) : 0, Math.ceil(ids.at(-1) || 0)];
     }
 
     async load() {
