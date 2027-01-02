@@ -361,15 +361,17 @@ def test_only_a_call_about_new_mail_passes_without_a_sign_in_and_nothing_that_lo
     other_ways = [("GET", MAIL), ("PUT", MAIL), ("DELETE", MAIL), ("OPTIONS", MAIL)]
     asked = [*(("POST", path) for path in spelled + beside), *other_ways]
     said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(from_everywhere(asked, ""))).stdout
-    with_a_sign_in = call_door("POST", MAIL, cookie="session_id=person")
-    (tmp_path / "person").mkdir()
-    person = ask_door(tmp_path / "person", SEAT_ROUTE, with_a_sign_in).stdout
+    (tmp_path / "known").mkdir()
+    known = [call_door("POST", MAIL, cookie="session_id=person"), call_door("POST", MAIL, key="seat-key")]
+    from_known = ask_door(tmp_path / "known", SEAT_ROUTE, "\n".join(known)).stdout
 
     heard = f"POST {MAIL} host={SITE} cookie=[] key=[] 200"
     assert said.splitlines()[: len(spelled)] == [heard] * len(spelled)
     assert said.count(" host=") == len(spelled)
     assert set(re.findall(r" (\d{3})$", said.partition(f"{heard}\n" * len(spelled))[2], re.MULTILINE)) <= {"400", "401", "404"}
-    assert person.strip() == heard
+    # The site never learns who is signed in, or a caller's key.
+    assert "session_id" not in from_known and "seat-key" not in from_known
+    assert from_known.splitlines()[0] == heard
 
 
 def test_calls_about_new_mail_are_small_and_few(tmp_path: Path) -> None:

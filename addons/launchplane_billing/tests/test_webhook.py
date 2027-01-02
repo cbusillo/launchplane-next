@@ -18,7 +18,9 @@ class TestWebhook(HttpCase):
         now = str(int(time.time()))
         told = f"fixture-call.{now}.{CALL}".encode()
         digest = base64.b64encode(hmac.digest(base64.b64decode(SECRET), told, "sha256")).decode()
-        headers = {"svix-id": "fixture-call", "svix-timestamp": now, "svix-signature": f"v1,{digest if signed else 'made-up'}"}
+        signature = digest if signed else "made-up"
+        headers = {"Content-Type": "application/json", "svix-id": "fixture-call", "svix-timestamp": now}
+        headers["svix-signature"] = f"v1,{signature}"
         return self.url_open(ADDRESS, data=CALL.encode(), headers=headers).status_code  # pyright: ignore[reportUnknownMemberType]
 
     def _listed(self) -> int:
