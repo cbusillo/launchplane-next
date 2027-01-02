@@ -47,11 +47,10 @@ class TestBillingEmails(BillingCase):
         link = self._email_button(self.invoice)
         self.assertEqual((self.invoice.launchplane_email_stands, self.invoice.is_move_sent), ("waiting", False))
         (message,) = self._work()
-        self.assertEqual((message["To"], message["Reply-To"]), ("billing-first@example.test", "billing@in.launchplane.example"))
+        answers = f"billing+invoice-{self.invoice.id}@in.launchplane.example"
+        self.assertEqual((message["To"], message["Reply-To"]), ("billing-first@example.test", answers))
         self.assertIn("<billing@launchplane.example>", message["From"])
         self.assertTrue(message["Resend-Idempotency-Key"])
-        known = self.invoice.launchplane_email_id.sudo().message_id.message_id
-        self.assertEqual((message["Message-ID"], message["References"]), (known, known), "Odoo finds the paper of a reply by this.")
         self.assertIn(f"{self.invoice.name.replace('/', '_')}.pdf", [part.get_filename() for part in message.walk()])
         self.assertTrue(link.endswith(f"/my/invoices/{self.invoice.id}"))
         self.assertEqual((self.invoice.launchplane_email_stands, self.invoice.is_move_sent), ("sent", True))

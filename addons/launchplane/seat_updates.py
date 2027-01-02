@@ -16,6 +16,8 @@ RANKS: Final = {DIRECTOR: 2, UNKNOWN: 1, OTHER: 0}
 FOLDED = '<div class="lp_formatted lp_update'
 QUIET = f"{FOLDED} lp_quiet"
 SHOWN_AT_ONCE = 50
+IS_NEWS: Final = ("body", "not =like", f"{QUIET}%")
+IS_QUIET: Final = ("body", "=like", f"{QUIET}%")
 
 
 # The Director reads in the chat what answers him. What nobody asked for stands in the card above the box.
@@ -42,7 +44,8 @@ class SeatUpdates(models.Model):
     owes_a_result = fields.Boolean(
         help="The first news after an answer to the Director stays in the chat: it's often what the seat promised."
     )
-    updates_seen_id = fields.Integer(help="The newest update the Director had in front of him.")
+    updates_seen_id = fields.Integer(help="Everything up to this update counts as read.")
+    updates_read_ids = fields.Many2many("mail.message", "launchplane_read_update", help="What the Director opened after that.")
 
     def _begin(self, hello: Event, connection: str) -> bool:
         session, epoch = self["session"], self["epoch"]
@@ -140,32 +143,58 @@ class ChatWithACard(models.Model):
         # noinspection PyProtectedMember
         return [*line._in_the_chat(line["seat_id"]), ("body", "=like", f"{FOLDED}%"), *also]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
-    def seat_updates(self, limit: int = SHOWN_AT_ONCE) -> dict[str, object]:
+    # What the seat did since the last thing anybody said here. Everything before that folds at its own place in the chat.
+    # The page says from which message to which it has loaded the chat. It can't show any other as unread.
+    def seat_updates(self, limit: int = SHOWN_AT_ONCE, loaded: tuple[int, int] = (0, 0)) -> dict[str, object]:
         self.ensure_one()
         if not (line := self._seat_for_the_director()):
-            return {"works": False, "news": [], "unseen": 0, "more": False, "quiet": 0}
+            return {"works": False, "news": [], "unseen": 0, "more": False, "quiet": 0, "unread": [], "since": 0}
         messages: Any = self.env["mail.message"].sudo()
-        is_news, is_quiet = ("body", "not =like", f"{QUIET}%"), ("body", "=like", f"{QUIET}%")
-        found = messages.search(self._folded(line, is_news), order="id desc", limit=limit + 1)
-        shown = found[:limit]
-        since = ("id", ">", shown[-1:].id or 0)
+        in_here = [("model", "=", "discuss.channel"), ("res_id", "=", self.ids[0])]
+        said = messages.search([*in_here, ("body", "not =like", f"{FOLDED}%")], order="id desc", limit=1).id or 0
+        found = messages.search(self._folded(line, IS_NEWS, ("id", ">", said)), order="id desc", limit=limit + 1)
+        shown, first, last = found[:limit], *loaded
+        has_more = len(found) > limit
+        since = ("id", ">", shown[-1:].id if has_more else said)
         # noinspection PyProtectedMember
         is_here = bool(line._session_here())  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         return {
             "works": bool(line.turn_started_by) and is_here,
-            "news": [
-                {
-                    "id": message.id,
-                    "at": f"{message['date'].isoformat()}Z",
-                    "headline": headline_of(message["body"]),
-                    "is_new": message.id > line.updates_seen_id,
-                }
-                for message in shown
-            ],
-            "unseen": messages.search_count(self._folded(line, is_news, ("id", ">", line.updates_seen_id))),
-            "more": len(found) > limit,
-            "quiet": messages.search_count(self._folded(line, is_quiet, since)),
+            "news": self._told(shown, self._unread(line, ("id", "in", shown.ids))),
+            "unseen": len(self._unread(line, ("id", ">", said))),
+            "more": has_more,
+            "since": said,
+            "quiet": messages.search_count(self._folded(line, IS_QUIET, since)),
+            "unread": self._unread(line, ("id", ">=", first), ("id", "<=", last)).ids,
         }
+
+    def seat_updates_among(self, updates: list[int]) -> list[dict[str, object]]:
+        self.ensure_one()
+        if not (line := self._seat_for_the_director()):
+            return []
+        messages: Any = self.env["mail.message"].sudo()
+        return self._told(
+            messages.search(self._folded(line, IS_NEWS, ("id", "in", updates)), order="id"),
+            self._unread(line, ("id", "in", updates)),
+        )
+
+    def _unread(self, line: SeatUpdates, *among: tuple[str, str, object]) -> Any:  # noqa: ANN401
+        messages: Any = self.env["mail.message"].sudo()
+        since = messages.search(self._folded(line, IS_NEWS, ("id", ">", line.updates_seen_id), *among))
+        read: Any = line["updates_read_ids"]
+        return since - read
+
+    @staticmethod
+    def _told(updates: Any, unread: Any) -> list[dict[str, object]]:  # noqa: ANN401
+        return [
+            {
+                "id": update.id,
+                "at": f"{update['date'].isoformat()}Z",
+                "headline": headline_of(update["body"]),
+                "is_new": update in unread,
+            }
+            for update in updates
+        ]
 
     def read_seat_update(self, message: int) -> str:
         self.ensure_one()
@@ -174,9 +203,12 @@ class ChatWithACard(models.Model):
         found = messages.search(self._folded(line, ("id", "=", message))) if line else messages.browse()
         return str(found["body"]) if found else ""
 
-    def see_seat_updates(self, newest: int) -> bool:
+    def see_seat_updates(self, updates: list[int]) -> bool:
         self.ensure_one()
         line = self._seat_for_the_director()
-        if line and newest > line.updates_seen_id:
-            line.updates_seen_id = newest
+        if line and (seen := self._unread(line, ("id", "in", updates)).ids):
+            line.updates_read_ids = [fields.Command.link(each) for each in seen]
+            # His other devices show it as read too.
+            # noinspection PyProtectedMember
+            line._tell_the_card()  # pyright: ignore[reportPrivateUsage]
         return True
