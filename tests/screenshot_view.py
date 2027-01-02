@@ -237,7 +237,8 @@ for key in (shop | parts).key_ids:
     key.name, key.purpose = about[key.field_name]
     if key.product_id == shop:
         saved |= saved.create({
-            "key_id": key.id, "sealed": lock(b"invented", public_half(root)), "saved": now - timedelta(days=40), "saved_by_id": viewer.id,
+            "key_id": key.id, "sealed": lock(b"invented", public_half(root)), "saved": now - timedelta(days=40),
+            "saved_by_id": viewer.id,
         })
 env["launchplane.key.set"].create({"product_id": shop.id, "name": "first", "value_ids": [Command.set(saved.ids)]})
 store = shop.key_ids.filtered(lambda key: key.field_name == "STORE_TOKEN")
