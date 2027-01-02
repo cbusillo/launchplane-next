@@ -24,14 +24,14 @@ export class SeatCard extends Component {
         this.load();
         useUpdates(this.props.channel, () => this.load());
         useOnChange(
-            () => [this.lastSaid],
+            () => [this.lastSaid, ...this.loaded],
             () => this.load()
         );
     }
 
     async load() {
         const load = ++this.loads;
-        const found = await this.orm.call("discuss.channel", "seat_updates", [[this.props.channel.id], this.limit]);
+        const found = await this.orm.call("discuss.channel", "seat_updates", [[this.props.channel.id], this.limit, this.loaded]);
         if (load === this.loads) {
             const { unread, ...state } = found;
             Object.assign(this.state, state);
@@ -40,6 +40,11 @@ export class SeatCard extends Component {
                 this.see();
             }
         }
+    }
+
+    get loaded() {
+        const ids = this.props.channel.thread?.messages.map(({ id }) => id) || [];
+        return [Math.floor(ids[0] || 0), Math.ceil(ids.at(-1) || 0)];
     }
 
     get lastSaid() {

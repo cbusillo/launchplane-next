@@ -26,7 +26,10 @@ async function openSeat({ works = false, news = [], unseen = 0, quiet = 0, unrea
     const folded = write('<div class="lp_formatted lp_update"><p>Folded</p></div>', "notification");
     write('<div class="lp_formatted lp_update"><p>Another</p></div>', "notification");
     const seen = [];
-    onRpc("discuss.channel", "seat_updates", () => ({ works, news, unseen: seen.length ? 0 : unseen, quiet, more: false, since, unread: unread.map((at) => inBetween[at]) }));
+    onRpc("discuss.channel", "seat_updates", ({ args: [, , [first, last]] }) => {
+        const among = unread.map((at) => inBetween[at]).filter((id) => first <= id && id <= last);
+        return { works, news, unseen: seen.length ? 0 : unseen, quiet, more: false, since, unread: among };
+    });
     onRpc("discuss.channel", "seat_updates_among", ({ args }) => args[1].map((id) => update(id, `News ${inBetween.indexOf(id)}`)));
     onRpc("discuss.channel", "read_seat_update", ({ args }) => `<p>All of ${args[1]}</p>`);
     onRpc("discuss.channel", "see_seat_updates", ({ args }) => seen.push(args[1]) && true);
@@ -175,10 +178,10 @@ for (const [where, readUpTo] of [["its first unread message", 0], ["its end", 10
                 return { ...found, messages: found.messages.slice(-limit) };
             },
         });
-        await openSeat({ between: [...Array(100).keys()].map(() => [FOLDED, "2027-01-01 00:10:00"]), readUpTo });
+        await openSeat({ between: [...Array(100).keys()].map(() => [FOLDED, "2027-01-01 00:10:00"]), readUpTo, unread: [0] });
         await contains(".o-mail-Message:contains(An answer)");
         await contains(".o-mail-Message:contains(Thanks)");
-        await contains(".lp_folded_head:contains(100 updates)", { count: 1 });
+        await contains(".lp_folded_head:contains(100 updates) .fw-bold", { count: 1 });
     });
 }
 

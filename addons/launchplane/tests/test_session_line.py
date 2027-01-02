@@ -398,9 +398,9 @@ class TestQuestionLinks(SessionLineCase):
 
 
 class TestSeatUpdates(SessionLineCase):
-    def _updates(self) -> dict[str, Any]:
+    def _updates(self, *loaded: int) -> dict[str, Any]:
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            return self.line.chat_id.with_user(self.director).seat_updates()
+            return self.line.chat_id.with_user(self.director).seat_updates(loaded=loaded or (0, 2**31 - 1))
 
     def _folded(self) -> list[str]:
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
@@ -511,6 +511,19 @@ class TestSeatUpdates(SessionLineCase):
             theirs = self.line.chat_id.with_user(colleague)
             self.assertEqual((theirs.seat_updates()["news"], theirs.read_seat_update(newest)), ([], ""))
             self.assertEqual(theirs.seat_updates_among([newest]), [])
+
+    def test_the_page_gets_only_the_unread_updates_among_what_it_has_loaded(self) -> None:
+        self._turn("The first job has ended.", "unknown")
+        update = self.line.chat_id.message_ids[:1]
+        values = {name: update[name].id for name in ("author_id", "subtype_id")} | {
+            "model": "discuss.channel",
+            "res_id": update.res_id,
+        }
+        many = update.create([values | {"body": update.body, "message_type": "notification"} for _number in range(3000)])
+        self._turn("You're welcome, always.", "human")
+        found = self._updates(many[2000].id, many[2049].id)
+        self.assertEqual(sorted(found["unread"]), many[2000:2050].ids)
+        self.assertEqual((found["news"], found["unseen"]), ([], 0))
 
     def test_the_card_starts_anew_with_what_is_said_and_each_older_update_stays_unread_until_it_was_opened(self) -> None:
         for job in ("first", "second"):

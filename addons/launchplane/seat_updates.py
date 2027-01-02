@@ -144,7 +144,8 @@ class ChatWithACard(models.Model):
         return [*line._in_the_chat(line["seat_id"]), ("body", "=like", f"{FOLDED}%"), *also]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
     # What the seat did since the last thing anybody said here. Everything before that folds at its own place in the chat.
-    def seat_updates(self, limit: int = SHOWN_AT_ONCE) -> dict[str, object]:
+    # The page says from which message to which it has loaded the chat. It can't show any other as unread.
+    def seat_updates(self, limit: int = SHOWN_AT_ONCE, loaded: tuple[int, int] = (0, 0)) -> dict[str, object]:
         self.ensure_one()
         if not (line := self._seat_for_the_director()):
             return {"works": False, "news": [], "unseen": 0, "more": False, "quiet": 0, "unread": [], "since": 0}
@@ -152,19 +153,19 @@ class ChatWithACard(models.Model):
         in_here = [("model", "=", "discuss.channel"), ("res_id", "=", self.ids[0])]
         said = messages.search([*in_here, ("body", "not =like", f"{FOLDED}%")], order="id desc", limit=1).id or 0
         found = messages.search(self._folded(line, IS_NEWS, ("id", ">", said)), order="id desc", limit=limit + 1)
-        shown, unread = found[:limit], self._unread(line)
+        shown, first, last = found[:limit], *loaded
         has_more = len(found) > limit
         since = ("id", ">", shown[-1:].id if has_more else said)
         # noinspection PyProtectedMember
         is_here = bool(line._session_here())  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         return {
             "works": bool(line.turn_started_by) and is_here,
-            "news": self._told(shown, unread),
-            "unseen": len([each for each in unread.ids if each > said]),
+            "news": self._told(shown, self._unread(line, ("id", "in", shown.ids))),
+            "unseen": len(self._unread(line, ("id", ">", said))),
             "more": has_more,
             "since": said,
             "quiet": messages.search_count(self._folded(line, IS_QUIET, since)),
-            "unread": unread.ids,
+            "unread": self._unread(line, ("id", ">=", first), ("id", "<=", last)).ids,
         }
 
     def seat_updates_among(self, updates: list[int]) -> list[dict[str, object]]:
