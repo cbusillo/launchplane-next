@@ -430,6 +430,12 @@ def visible_log_tail(container: Container, *, lines: int = LOG_TAIL_LINES) -> st
     return container.logs(tail=lines).decode(errors="replace")
 
 
+def chosen_keys(saved: Mapping[str, bytes], names: Collection[str]) -> dict[str, bytes]:
+    if missing := sorted(set(names) - saved.keys()):
+        raise ContainerHostRefused(f"The saved keys of this release don't include {missing[0]}.")
+    return {name: saved[name] for name in names}
+
+
 def with_private_variables(options: RunOptions, private: dict[str, str]) -> RunOptions:
     if not private:
         return options
@@ -466,6 +472,8 @@ class ContainerHost:
         self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
+        # The keys a release names, or None where that set is still only in its folder.
+        self.saved_keys: Callable[[str, str], dict[str, bytes] | None] = lambda _product, _name: None
         self.secrets = secrets if secrets is not None else HostSecrets()
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
@@ -984,6 +992,8 @@ class ContainerHost:
             return {}
         if not re.fullmatch(BOT_SETTINGS_NAME, bundle) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", target.product):
             raise ContainerHostRefused("Invalid production Odoo bundle name.")
+        if (saved := self.saved_keys(target.product, bundle)) is not None:
+            return chosen_keys(saved, names)
         folder = odoo_bundle_root() / target.product / bundle
         if folder.resolve() != folder or not folder.is_dir():
             raise ContainerHostRefused("Choose an existing private production bundle for this product.")

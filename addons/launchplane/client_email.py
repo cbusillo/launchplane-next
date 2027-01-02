@@ -3,7 +3,6 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from os import environ
-from pathlib import Path
 from threading import Event
 from typing import Any, Final, cast
 
@@ -12,14 +11,15 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 
 from .client import client_address
+from .keys import open_own
 from .release_reviews import listed_changes, own_origin
 from .release_start import is_unchanged
 from .requests import records
 from .reviews import ReleaseReview, uses_standing_acceptance, was_emailed
 
 # This key sends the release email and nothing else. Launchplane has no mail server, so Odoo's other mail stays off. Each
-# kind of email has its own key file beside this one, so putting one there never starts another kind.
-MAIL_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/resend-key")
+# kind of email has its own key in the list, so adding one never starts another kind.
+MAIL_KEY: Final = "release-mail"
 RESEND: Final = {"smtp_server": "smtp.resend.com", "smtp_port": 587, "smtp_user": "resend", "smtp_encryption": "starttls_strict"}
 _logger = logging.getLogger(__name__)
 
@@ -28,14 +28,8 @@ _logger = logging.getLogger(__name__)
 OTHER_SENDERS: Final[list[Callable[[Registry, Event], None]]] = []
 
 
-def read_mail_key(file: Path | None = None) -> str:
-    try:
-        return (file or MAIL_KEY_FILE).read_text().strip()
-    except FileNotFoundError:
-        return ""
-    except OSError, UnicodeError:
-        _logger.warning("Could not read a key for sending emails.")
-        return ""
+def read_mail_key(registry: Registry, name: str = MAIL_KEY) -> str:
+    return open_own(registry, name)
 
 
 def is_due(review: ReleaseReview) -> bool:
@@ -66,7 +60,7 @@ def send_release_email(review: ReleaseReview, address: str, key: str) -> None:
 
 
 def send_waiting_emails(registry: Registry, stopped: Event) -> None:
-    if is_private_check() or not (key := read_mail_key()):
+    if is_private_check() or not (key := read_mail_key(registry)):
         return
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})

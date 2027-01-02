@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import socket
 from collections.abc import Mapping
@@ -9,6 +10,7 @@ from contextlib import ExitStack, closing
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from threading import Event
 from typing import Literal, Protocol, cast, override
 
 from aiohttp import web
@@ -26,6 +28,7 @@ from launchplane.power import read_power
 from launchplane.secret_boundary import JsonValue
 from launchplane.slowness import read_slowness
 
+log = logging.getLogger(__name__)
 type Operation = Literal[
     "inventory",
     "placement",
@@ -39,7 +42,6 @@ type Operation = Literal[
     "release_status",
     "hotfix",
     "rollback",
-    "store_odoo_secrets",
     "site_backups",
     "site_power",
     "site_slow",
@@ -48,7 +50,7 @@ type Operation = Literal[
     "open_changes",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
-WORKER_OPERATIONS = ("store_odoo_secrets", "site_backups", "change", "open_changes")
+WORKER_OPERATIONS = ("site_backups", "change", "open_changes")
 PRIVATE_SETTINGS_SOCKET = SOCKET.with_name("private-settings.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -178,10 +180,6 @@ def director_operation(env: api.Environment, call: Call) -> Reply:
         from .site_power import read_serving_web
 
         return read_serving_web(env, call.arguments["product"], read_power if call.operation == "site_power" else read_slowness)
-    if call.operation == "store_odoo_secrets":
-        from .production_secrets import save_from_session
-
-        return save_from_session(env, call.arguments)
     if call.operation == "hotfix":
         from .hotfix import hotfix_from_session
 
@@ -339,3 +337,25 @@ def serve_operations(registry: Registry) -> None:
     os.umask(0o077)
     SOCKET.unlink(missing_ok=True)
     web.run_app(operation_app(registry), path=str(SOCKET), access_log=None, print=None)
+
+
+async def private_server(registry: Registry, stopped: Event) -> None:
+    PRIVATE_SETTINGS_SOCKET.unlink(missing_ok=True)
+    runner = web.AppRunner(operation_app(registry, private_settings=True), access_log=None)
+    await runner.setup()
+    try:
+        await web.UnixSite(runner, str(PRIVATE_SETTINGS_SOCKET)).start()
+        PRIVATE_SETTINGS_SOCKET.chmod(0o600)
+        await asyncio.to_thread(stopped.wait)
+    finally:
+        await runner.cleanup()
+        PRIVATE_SETTINGS_SOCKET.unlink(missing_ok=True)
+
+
+def serve_private_settings(registry: Registry, stopped: Event) -> None:
+    while not stopped.is_set() and PRIVATE_SETTINGS_SOCKET.parent.is_dir():
+        try:
+            asyncio.run(private_server(registry, stopped))
+        except OSError, RuntimeError:
+            log.warning("The worker could not start its private socket. Retrying.")
+            stopped.wait(15)

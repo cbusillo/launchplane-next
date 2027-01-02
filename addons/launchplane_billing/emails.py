@@ -9,6 +9,7 @@ from typing import Any, Final, cast
 from odoo import api, fields, models
 from odoo.addons.launchplane.client import is_client
 from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
+from odoo.addons.launchplane.keys import OWN_KEYS
 from odoo.exceptions import UserError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
@@ -17,7 +18,12 @@ from launchplane.instance import is_test_copy
 
 from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, reader_address, require_a_reader
 
-BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
+BILLING_KEY: Final = "billing-mail"
+OWN_KEYS[BILLING_KEY] = (
+    Path("/run/secrets/launchplane-mail/billing-key"),
+    "Resend, billing emails",
+    "Sends the agreements and invoices you send by hand",
+)
 EMAIL: Final = "launchplane.billing.email"
 PAPER_FIELDS: Final = {"sale.order": "order_id", "account.move": "invoice_id"}
 MOST_TRIES: Final = 3
@@ -355,7 +361,7 @@ def send_billing_emails(registry: Registry, stopped: Event) -> None:
     for number in waiting:
         if stopped.is_set():
             return
-        send_one(registry, number, read_mail_key(BILLING_KEY_FILE))
+        send_one(registry, number, read_mail_key(registry, BILLING_KEY))
 
 
 OTHER_SENDERS.append(send_billing_emails)

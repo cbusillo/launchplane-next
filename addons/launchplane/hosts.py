@@ -11,14 +11,16 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
+from odoo.tools import config
 from psycopg2 import OperationalError
 from pydantic import TypeAdapter
 
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostError
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBinding
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import PREVIEW, TEST_COPY_ONLY, is_test_copy
+from launchplane.sealed import CannotOpen
 
 from .people import visible_products
 from .reports import product_named
@@ -101,11 +103,23 @@ class Host:
             if role == "executor" and reading:
                 role = "inventory"
             host = ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root, role=role)
+            if role == "executor":
+                host.saved_keys = saved_keys
             if role == "executor" and self.guest is not None:
                 host.connect_guest_backup = lambda: self.guest_backup(host)
             return host
         except (DockerException, GuestBackupError, OSError) as error:
             raise ContainerHostError(f"Opening Docker on {self.name} failed. Check its mounted credential.") from error
+
+
+def saved_keys(product: str, name: str) -> dict[str, bytes] | None:
+    from .keys import open_set
+
+    [database] = config["db_name"]
+    try:
+        return open_set(database, product, name)
+    except CannotOpen as error:
+        raise ContainerHostRefused(f"The keys of {product} could not be opened. {error}") from error
 
 
 class HostRecord(models.Model):

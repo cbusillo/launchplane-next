@@ -13,7 +13,6 @@ from odoo.tools import SQL, format_date, html2plaintext, plaintext2html
 from odoo.tools.misc import format_datetime
 from pydantic import BaseModel, ConfigDict, Field
 
-from launchplane.instance import is_test_copy
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
@@ -337,21 +336,6 @@ class Question(models.Model):
         self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
             "SELECT setval('launchplane_question_id_seq', 2000) FROM launchplane_question_id_seq WHERE last_value < 2000"
         )  # pyright: ignore[reportUnknownMemberType]
-
-    @api.model
-    def production_secret_reminders(self) -> dict[str, object]:
-        from .operations import OperationsUnavailable, call_operation
-        from .rollback import signed_in_director
-
-        if not http.request or not signed_in_director() or is_test_copy():
-            return {"reminders": [], "unavailable": False}
-        try:
-            answer = call_operation(self.env, "store_odoo_secrets", {"action": "reminders"}, seconds=20)
-        except OperationsUnavailable:
-            return {"reminders": [], "unavailable": True}
-        if answer.status == HTTPStatus.OK and isinstance(answer.body, dict):
-            return dict(answer.body)
-        return {"reminders": [], "unavailable": True}
 
     _scope = models.Constraint(
         "CHECK ((product_id IS NOT NULL) <> (step IS NOT NULL AND btrim(step) <> ''))",

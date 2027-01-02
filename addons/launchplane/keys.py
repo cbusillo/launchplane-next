@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Final, Literal, Self, cast
+from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from odoo import api, fields, models
+from odoo.exceptions import AccessError, UserError
+from odoo.orm.registry import Registry
+from odoo.orm.utils import SUPERUSER_ID
+
+from launchplane.container_host import odoo_bundle_root
+from launchplane.record import Gate, RecordError, Refused, Stands, key_digest
+from launchplane.sealed import ROOT_KEY_NAME, CannotOpen, lock, make_root_key, public_half, read_root_key, unlock
+
+from .boundary import process_secrets
+from .description import product_description
+from .hosts import lane_host
+from .people import is_director
+from .reports import Product
+from .requests import MoveRequest, records
+from .store import RequestStore
+
+_logger = logging.getLogger(__name__)
+PUBLIC_HALF: Final = "launchplane.keys.public"
+MAX_VALUE: Final = 4096
+RENEW_BEFORE: Final = timedelta(days=30)
+IN_PROGRESS: Final = (Stands.WAITING, Stands.WORKING)
+NOT_SET, IN_USE, NOT_APPLIED, ON_SERVER = "missing", "used", "waiting", "server"
+# Launchplane's own keys that the worker uses: the file each came from, its name in the list and what it's for. An addon
+# with a key of its own adds it here.
+OWN_KEYS: Final[dict[str, tuple[Path, str, str]]] = {
+    "release-mail": (
+        Path("/run/secrets/launchplane-mail/resend-key"),
+        "Resend, release emails",
+        "Asks a Client to approve a release",
+    ),
+    "alerts": (Path("/run/secrets/launchplane-alerts/discord-webhook"), "Discord, alerts", "Tells you when a site is down"),
+}
+
+
+def value_bytes(text: str) -> bytes:
+    if re.search(r"[\r\n\0]", text):
+        raise UserError("The key must be one line.")
+    data = text.strip().encode()
+    if not 0 < len(data) <= MAX_VALUE:
+        raise UserError("That key is too long." if data else "Paste the new key.")
+    return data
+
+
+class Key(models.Model):
+    _name = "launchplane.key"
+    _description = "Key"
+    _order = "site, name"
+
+    name = fields.Char("Key", required=True)
+    purpose = fields.Char("What it's for")
+    maker = fields.Char("Who can make a new one")
+    product_id = fields.Many2one("launchplane.product", "Product", readonly=True, ondelete="cascade", index=True)
+    site = fields.Char(compute="_compute_site", store=True)
+    # The name the site asks for, or the one Launchplane uses for a key of its own.
+    field_name = fields.Char("Name on the site", required=True, readonly=True)
+    on_server = fields.Boolean(readonly=True)
+    end_date = fields.Date("Ends")
+    value_ids = fields.One2many("launchplane.key.value", "key_id", "Saved keys", readonly=True)
+    replaced = fields.Datetime(compute="_compute_state")
+    state = fields.Selection(
+        [(NOT_SET, "Not set"), (IN_USE, "In use"), (NOT_APPLIED, "New one not applied"), (ON_SERVER, "Kept on the server")],
+        compute="_compute_state",
+    )
+    renew = fields.Boolean(compute="_compute_renew", search="_search_renew")
+    new_value = fields.Char(compute="_compute_new_value", inverse="_inverse_new_value")
+    _one_name = models.UniqueIndex("(COALESCE(product_id, 0), field_name)", "This key is in the list already.")
+
+    @api.depends("product_id.label", "product_id.name")
+    def _compute_site(self) -> None:
+        for key in self:
+            key.site = key.product_id.display_name if key.product_id else "Launchplane"
+
+    def _compute_new_value(self) -> None:
+        self.new_value = False
+
+    # The value never becomes a stored field. It is locked here and only the locked text reaches the database.
+    def _inverse_new_value(self) -> None:
+        for key in self.filtered("new_value"):
+            key._save(value_bytes(str(key.new_value)))
+
+    # Odoo answers a save with the record as it stands, and the pasted value must not go back to the browser.
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        saved = super().write(vals)
+        if "new_value" in vals:
+            self.invalidate_recordset(["new_value"])
+        return saved
+
+    def _save(self, value: bytes) -> None:
+        self.ensure_one()
+        if not is_director(self.env):
+            raise AccessError("Only the Director can replace a key.")
+        if self.on_server:
+            raise UserError("This key is kept on the server.")
+        public = self.env["ir.config_parameter"].sudo().get_str(PUBLIC_HALF)
+        if not public:
+            raise UserError("Launchplane isn't ready to save keys yet. Try again in a minute.")
+        sealed = {"key_id": self.id, "sealed": lock(value, public), "saved_by_id": self.env.uid}
+        saved = self.env["launchplane.key.value"].sudo().create(sealed)
+        if self.product_id:
+            sets_of(self.product_id).stage(saved)
+
+    @api.depends("value_ids", "value_ids.used", "value_ids.waiting", "on_server")
+    def _compute_state(self) -> None:
+        for key in self:
+            used = key.value_ids.filtered("used")
+            key.replaced = used[:1].saved
+            key.state = (
+                ON_SERVER if key.on_server else NOT_APPLIED if key.value_ids.filtered("waiting") else IN_USE if used else NOT_SET
+            )
+
+    @api.depends("end_date")
+    def _compute_renew(self) -> None:
+        soon = fields.Date.context_today(self) + RENEW_BEFORE
+        for key in self:
+            key.renew = bool(key.end_date and cast(date, key.end_date) <= soon)
+
+    def _search_renew(self, operator: str, value: object) -> fields.Domain:
+        if operator != "in":
+            return NotImplemented
+        return fields.Domain("end_date", "<=", fields.Date.context_today(self) + RENEW_BEFORE)
+
+    def action_apply(self) -> dict[str, Any]:
+        self.ensure_one()
+        return sets_of(self.product_id).apply(self.env)
+
+    def action_discard(self) -> None:
+        self.ensure_one()
+        sets_of(self.product_id).discard(self.env)
+
+
+class ProductKeys(models.Model):
+    _inherit = "launchplane.product"
+
+    key_ids = fields.One2many("launchplane.key", "product_id", "Keys", groups="launchplane.group_director")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        made = super().create(vals_list)
+        made._list_keys()
+        return made
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        saved = super().write(vals)
+        if "description" in vals:
+            self._list_keys()
+        return saved
+
+    # Every key the product asks for has a row, so the Director sees what is missing and can add it.
+    def _list_keys(self) -> None:
+        keys = self.env["launchplane.key"].sudo()
+        for product in self:
+            description = product_description(product["description"])
+            known = set(keys.search([("product_id", "=", product.id)]).mapped("field_name"))
+            keys.create(
+                [{"product_id": product.id, "field_name": name, "name": name} for name in sorted(description.private_names - known)]
+            )
+
+
+class KeyValue(models.Model):
+    _name = "launchplane.key.value"
+    _description = "Saved Key"
+    _order = "saved desc, id desc"
+
+    key_id = fields.Many2one("launchplane.key", required=True, readonly=True, ondelete="cascade", index=True)
+    sealed = fields.Text(required=True, readonly=True, groups=fields.NO_ACCESS)
+    saved = fields.Datetime(required=True, readonly=True, default=fields.Datetime.now)
+    saved_by_id = fields.Many2one("res.users", readonly=True, ondelete="set null")
+    set_ids = fields.Many2many("launchplane.key.set", readonly=True)
+    used = fields.Boolean(compute="_compute_use")
+    waiting = fields.Boolean(compute="_compute_use")
+
+    def _compute_use(self) -> None:
+        for product in self.key_id.product_id:
+            sets, values = sets_of(product), self.filtered(lambda value, of=product: value.key_id.product_id == of)
+            live, waiting = sets.live().value_ids, sets.waiting().value_ids
+            for value in values:
+                value.used, value.waiting = value in live, value in waiting and value not in live
+        # Launchplane reads the newest of its own keys each time, so that one is always in use.
+        for value in self.filtered(lambda value: not value.key_id.product_id):
+            value.used, value.waiting = value == value.key_id.value_ids[:1], False
+
+    def action_use_again(self) -> None:
+        self.ensure_one()
+        if not is_director(self.env):
+            raise AccessError("Only the Director can change a key.")
+        if self.key_id.product_id:
+            sets_of(self.key_id.product_id).stage(self)
+        else:
+            self.sudo().copy({"saved": fields.Datetime.now(), "saved_by_id": self.env.uid})
+
+
+# What a release of a site names: one value for each of its keys. A set never changes once a release has named it, so
+# going back to an earlier release finds the keys it ran with.
+class KeySet(models.Model):
+    _name = "launchplane.key.set"
+    _description = "Keys of a Release"
+    _order = "id desc"
+
+    name = fields.Char(required=True, readonly=True)
+    product_id = fields.Many2one("launchplane.product", required=True, readonly=True, ondelete="cascade", index=True)
+    value_ids = fields.Many2many("launchplane.key.value", readonly=True)
+    # The set the site used when this one was saved.
+    based_on_id = fields.Many2one("launchplane.key.set", readonly=True, ondelete="set null")
+    _one_name = models.Constraint("unique(product_id, name)", "This set of keys is saved already.")
+
+
+class SetsOf:
+    def __init__(self, product: Product) -> None:
+        self.product = product.sudo()
+        self.sets = cast(KeySet, self.product.env["launchplane.key.set"])
+
+    def named(self, name: str | None) -> KeySet:
+        return self.sets.search([("product_id", "=", self.product.id), ("name", "=", name)], limit=1) if name else self.sets
+
+    def releases(self) -> MoveRequest:
+        return records(self.product.env, MoveRequest).search(
+            [
+                ("product_id", "=", self.product.id),
+                ("lane", "=", "production"),
+                ("release_verdict", "=", "committed"),
+                "|",
+                ("stands", "=", Stands.DONE),
+                "&",
+                "&",
+                ("stands", "=", Stands.FAILED),
+                ("release_switch_sent", "=", True),
+                ("release_rollback_verified", "=", False),
+            ],
+            order="id desc",
+        )
+
+    def source(self) -> MoveRequest:
+        return self.releases()[:1]
+
+    # A release from before the first saved change ran with the files the host operator had placed.
+    @staticmethod
+    def set_name(release: MoveRequest) -> str | None:
+        if not release:
+            return None
+        description = release["accepted_description"]
+        return (product_description(description).odoo_bundle if description else None) or f"original-{release.ids[0]}"
+
+    def live(self) -> KeySet:
+        return self.named(self.set_name(self.source()))
+
+    # The newest set that no release has named yet.
+    def waiting(self) -> KeySet:
+        newest = self.sets.search([("product_id", "=", self.product.id)], limit=1)
+        named = {self.set_name(release) for release in self.releases()}
+        return self.sets if newest.name in named else newest
+
+    def changing(self) -> bool:
+        return bool(
+            records(self.product.env, MoveRequest).search_count(
+                [("product_id", "=", self.product.id), ("settings_source_id", "!=", False), ("stands", "in", IN_PROGRESS)], limit=1
+            )
+        )
+
+    def require_change(self, env: api.Environment) -> None:
+        if not is_director(env):
+            raise AccessError("Only the Director can change a key.")
+        if self.changing():
+            raise UserError("Another key change is running. Try again after it.")
+
+    def stage(self, value: KeyValue) -> None:
+        self.require_change(value.env)
+        value, waiting, live = value.sudo(), self.waiting(), self.live()
+        values = (waiting or live).value_ids.filtered(lambda each: each.key_id != value.key_id) | value
+        self.drop(waiting, keep=values)
+        if values != live.value_ids:
+            self.sets.create(
+                {
+                    "product_id": self.product.id,
+                    "name": uuid4().hex[:30],
+                    "value_ids": [fields.Command.set(values.ids)],
+                    "based_on_id": live.id,
+                }
+            )
+
+    def discard(self, env: api.Environment) -> None:
+        self.require_change(env)
+        self.drop(self.waiting())
+
+    # A value that no release ever named goes with the change it was saved for.
+    def drop(self, waiting: KeySet, *, keep: KeyValue | None = None) -> None:
+        values = waiting.value_ids
+        waiting.unlink()
+        values.filtered(lambda value: not value.set_ids and not (keep and value in keep)).unlink()
+
+    def apply(self, env: api.Environment) -> dict[str, Any]:
+        self.require_change(env)
+        waiting, source = self.waiting(), self.source()
+        if not waiting or not source:
+            raise UserError("There is no saved change to apply." if source else "Available after the first release.")
+        if waiting.based_on_id != self.live():
+            raise UserError("The site went back to other keys after you saved this. Discard it and enter the key again.")
+        names = product_description(self.product["description"]).private_names
+        if missing := sorted(names - set(waiting.value_ids.key_id.mapped("field_name"))):
+            raise UserError(f"Add the missing keys first: {', '.join(missing)}.")
+        host = lane_host(env, str(self.product.name), "production")
+        if host is None:
+            raise UserError("This site has no server yet.")
+        store = RequestStore(env.registry, Gate(process_secrets), host_id=host.id, default=host.is_default)
+        number, name = source.ids[0], waiting.name
+        try:
+            request = store.admit_private_settings(
+                str(self.product.name), number, name, key_digest(uuid4().hex) or "", env.uid, key="odoo_bundle"
+            )
+        except (Refused, RecordError) as error:
+            raise UserError(str(error)) from error
+        form = [[False, "form"]]
+        return {"type": "ir.actions.act_window", "res_model": "launchplane.request", "res_id": request.id, "views": form}
+
+
+def sets_of(product: Product) -> SetsOf:
+    return SetsOf(product)
+
+
+# Only the worker's container has the folder with the root key. Without a saved public half this Launchplane never had a
+# root key, so the worker makes one. With one, a missing root key is lost or not mounted, and a new one would leave every
+# saved key unreadable.
+def ready_root_key(env: api.Environment) -> X25519PrivateKey:
+    folder, parameters = odoo_bundle_root(), env["ir.config_parameter"].sudo()
+    public = parameters.get_str(PUBLIC_HALF)
+    root = read_root_key(folder) if public or (folder / ROOT_KEY_NAME).exists() else make_root_key(folder)
+    if not public:
+        parameters.set_str(PUBLIC_HALF, public_half(root))
+    elif public != public_half(root):
+        reason = "The root key isn't the one the saved keys were locked for."
+        raise CannotOpen(reason)
+    return root
+
+
+def open_values(values: KeyValue) -> dict[str, bytes]:
+    root = read_root_key(odoo_bundle_root())
+    opened = {str(value.key_id.field_name): unlock(str(value.sudo().sealed), root) for value in values}
+    process_secrets.note([value.decode() for value in opened.values()])
+    return opened
+
+
+# The keys a release names, or None for a set that is still only in its folder.
+def open_set(database: str, product: str, name: str) -> dict[str, bytes] | None:
+    with Registry(database).cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        found = env["launchplane.key.set"].search([("product_id.name", "=", product), ("name", "=", name)], limit=1)
+        return open_values(found.value_ids) if found else None
+
+
+def open_own(registry: Registry, field_name: str) -> str:
+    with registry.cursor() as cr:
+        keys = api.Environment(cr, SUPERUSER_ID, {})["launchplane.key"]
+        key = keys.search([("product_id", "=", False), ("field_name", "=", field_name)], limit=1)
+        try:
+            return open_values(key.value_ids[:1])[field_name].decode() if key.value_ids else ""
+        except CannotOpen as error:
+            _logger.warning("Could not open a key of Launchplane's own. %s", error)
+            return ""
