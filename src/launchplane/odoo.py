@@ -351,7 +351,8 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
         column = SQL.identifier(name)
         pair = (table, name)
         text = kind in scannable_kinds
-        named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
+        # A link holds only the number of another row, whatever its name.
+        named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection", "many2one")
         unclassified = text and pair not in mapped
         if pair == ("mail_guest", "access_token"):
             database_uuid = env["ir.config_parameter"].sudo().get_str("database.uuid")
