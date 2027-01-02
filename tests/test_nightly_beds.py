@@ -1,10 +1,11 @@
 import json
+import os
 import sys
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.client import IncompleteRead
-from ipaddress import IPv4Interface
+from ipaddress import IPv4Interface, ip_address, ip_network
 from pathlib import Path
 from subprocess import PIPE, Popen, TimeoutExpired
 from threading import Barrier, Event
@@ -116,6 +117,9 @@ class PretendPool(bed_host.Pool):
         self.deleted: list[int] = []
         self.stopped: set[int] = set()
         self.started_cards: set[str] = set()
+        self.runner = ""
+        self.rules: dict[int, list[dict[str, str | int]]] = {guest: [] for guest in bed_host.TEST_GUESTS}
+        self.walled: set[int] = set()
         self.memory, self.load = 1024**4, 1.0
         self.host = Mock(active_tasks=Mock(return_value=[]))
 
@@ -125,6 +129,20 @@ class PretendPool(bed_host.Pool):
 
     def finish(self, *jobs: str) -> None:
         assert not any(jobs)
+
+    def ask_firewall(self, method: str, guest: int, path: list[str], fields: dict[str, str | int]) -> object:
+        rules = self.rules[guest]
+        match method, path:
+            case "GET", ["rules"]:
+                return [rule | {"pos": place} for place, rule in enumerate(rules)]
+            case "POST", ["rules"]:
+                rules.insert(0, fields)
+            case "DELETE", ["rules", place]:
+                del rules[int(place)]
+            case _:
+                assert (method, path) == ("PUT", ["options"]) and fields["enable"] and fields["policy_in"] == "DROP"
+                self.walled.add(guest)
+        return None
 
     def ask(self, method: str, path: str, **fields: str | int) -> object:
         match method, path.removeprefix(f"{self.node}/").split("/"):
@@ -138,7 +156,10 @@ class PretendPool(bed_host.Pool):
                 return {"status": "running"}
             case "PUT", ["lxc", guest, "config"]:
                 self.guests[int(guest)] |= fields
+            case _, ["lxc", guest, "firewall", *rest]:
+                return self.ask_firewall(method, int(guest), rest, fields)
             case "POST", ["lxc", guest, "status", "start"]:
+                assert int(guest) in self.walled
                 self.started_cards.add(str(self.guests[int(guest)]["net0"]))
             case "POST", ["lxc", guest, "status", "stop"]:
                 self.stopped.add(int(guest))
@@ -189,6 +210,75 @@ def test_every_test_server_number_always_starts_with_its_own_address_and_card_cl
     hosts = {int(IPv4Interface(card["ip"]).ip) - int(pool.settings.gateway.network.network_address) for card in cards}
     assert len(cards) == len(hosts) == len({card["hwaddr"] for card in cards}) == len(bed_host.TEST_GUESTS)
     assert hosts.isdisjoint({0, 1, 4, 255, *range(50, 200)})
+
+
+# The first rule that fits decides, as in Proxmox.
+def lets_through(pool: PretendPool, guest: int, way: str, other: str, port: int) -> bool:
+    end = "dest" if way == "out" else "source"
+    for rule in pool.rules[guest]:
+        network = ip_network(str(rule[end]), strict=False) if end in rule else None
+        fits = rule["type"] == way and network and ip_address(other) in network and rule.get("dport", port) == port
+        if fits:
+            return rule["action"] == "ACCEPT"
+    return way == "out"
+
+
+def test_a_test_server_starts_behind_walls_of_its_own_even_as_a_copy_of_another() -> None:
+    pool = PretendPool()
+    pool.settings.gateway, pool.runner = IPv4Interface("10.1.2.1/24"), "10.1.2.4"
+    pair, other = bed_host.Pair(412), bed_host.Pair(414)
+    for each in (pair, other):
+        pool.hold(each)
+    other.start(pool)
+    for guest, source in zip(pair.guests, other.guests, strict=True):
+        pool.rules[guest] = list(pool.rules[source])
+    pair.start(pool)
+    for guest, partner in (pair.guests, pair.guests[::-1]):
+        beside = pool.address(partner)
+        assert lets_through(pool, guest, "out", beside, 2376) and lets_through(pool, guest, "in", beside, 2376)
+        assert lets_through(pool, guest, "out", "10.1.2.1", 53) and lets_through(pool, guest, "out", "140.82.112.3", 443)
+        assert lets_through(pool, guest, "in", pool.runner, 22)
+        private = ("10.1.2.1", "10.9.9.9", "172.20.0.1", "192.168.1.1", "100.64.0.1", "fe80::1")
+        strangers = (pool.address(other.control), pool.runner, *private)
+        assert not [stranger for stranger in strangers if lets_through(pool, guest, "out", stranger, 22)]
+        assert not lets_through(pool, guest, "in", pool.address(other.control), 22)
+
+
+@pytest.mark.parametrize(
+    ("outside", "partner", "stands"),
+    [
+        pytest.param(124, 0, True, id="only the partner answers"),
+        pytest.param(0, 0, False, id="something outside answers"),
+        pytest.param(1, 0, False, id="something outside refuses, so it was reached"),
+        pytest.param(124, 124, False, id="the partner is walled off too"),
+    ],
+)
+def test_a_pair_is_used_only_when_each_server_reaches_the_other_and_nothing_else_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outside: int, partner: int, *, stands: bool
+) -> None:
+    pool, pair = PretendPool(), bed_host.Pair(412)
+    (tmp_path / "timeout").write_text(f'#!/bin/sh\ncase "$*" in *192.0.2.77*) exit {outside};; esac\nexit {partner}\n')
+    (tmp_path / "sleep").write_text("#!/bin/sh\n")
+    for command in tmp_path.iterdir():
+        command.chmod(0o755)
+    signed_in = ["env", f"PATH={tmp_path}:{os.defpath}", "SSH_CONNECTION=192.0.2.77 50000 192.0.2.10 22", "bash", "-c"]
+    told = Mock()
+    monkeypatch.setattr(pool, "shell", Mock(return_value=signed_in))
+    monkeypatch.setattr(pool, "tell", told)
+
+    def ready_guest(number: int, hostname: str, key: str) -> Guest:
+        return Guest(number, hostname, pool.address(number), key)
+
+    monkeypatch.setattr(pool, "ready_guest", ready_guest)
+    pool.hold(pair)
+    sources = [Guest(number, "source", pool.address(number), "key") for number in (410, 411)]
+    if stands:
+        pair.clone(pool, sources)
+        assert told.called and pool.runner == "192.0.2.77"
+    else:
+        with pytest.raises(RuntimeError, match="firewall of CT 412"):
+            pair.clone(pool, sources)
+        assert not told.called
 
 
 def test_retirement_waits_for_a_clone_that_proxmox_is_still_making(monkeypatch: pytest.MonkeyPatch) -> None:

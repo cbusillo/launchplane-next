@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
-from ipaddress import IPv4Interface
+from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import FrameType
@@ -41,8 +41,22 @@ CONTROL_SIZE = {"cores": 4, "memory": 8192}
 SCRATCH_SIZE = {"cores": 6, "memory": 16384}
 RETIREMENT_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 BOOKING_SIGNALS = (*RETIREMENT_SIGNALS, signal.SIGALRM)
+# A test guest runs unfinished code, so of everything private it reaches only its partner and the name server.
+PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "::/0")
+WALLS = {"enable": 1, "policy_in": "DROP", "policy_out": "ACCEPT", "macfilter": 1}
 LOCK = Path.home() / ".launchplane-test-pool.lock"
 GUEST_SECONDS = 300
+# A wall lets a try run out of time, while an open way answers or refuses at once.
+WALLS_STAND = """
+partner=$1 runner=${SSH_CONNECTION%% *}
+try() { timeout 3 bash -c "</dev/tcp/$1/22" 2>/dev/null; }
+for _ in $(seq 20); do
+    try "$runner"
+    if [ $? = 124 ] && try "$partner"; then echo "$runner"; exit 0; fi
+    sleep 1
+done
+exit 1
+"""
 INSTALL = Path(__file__).resolve().parents[1] / "scripts/install-bed-guest"
 FAILURES = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
@@ -81,6 +95,8 @@ class Pool:
         token = subprocess.check_output(settings.token_command, text=True, timeout=30).strip()  # noqa: S603
         self.session.headers["Authorization"] = f"PVEAPIToken={token.removeprefix('PVEAPIToken=')}"
         self.host = GuestBackup(self.session, settings.origin, settings.node, settings.storage, PAIR_NUMBERS.start)
+        # Where this run's sign-ins come from, once a guest has seen one. Until then any address of the test network may sign in.
+        self.runner = ""
 
     def ask(self, method: str, path: str, **fields: str | int) -> Any:  # noqa: ANN401 the reply depends on the path
         return self.host.ask(method, path, **fields)
@@ -162,6 +178,34 @@ class Pool:
         address = f"ip={self.address(guest)}/{gateway.network.prefixlen},gw={gateway.ip}"
         return {"net0": f"{card},{address}", "nameserver": str(gateway.ip)}
 
+    # The first rule that fits decides. Proxmox puts each new rule on top, so they go in from the last to the first.
+    def wall_in(self, guest: int, partner: int) -> None:
+        firewall = f"{self.node}/lxc/{guest}/firewall"
+        beside, names = self.address(partner), str(self.settings.gateway.ip)
+        rules: list[dict[str, str | int]] = [
+            {"type": "out", "action": "ACCEPT", "dest": beside},
+            *({"type": "out", "action": "ACCEPT", "dest": names, "proto": proto, "dport": 53} for proto in ("udp", "tcp")),
+            *({"type": "out", "action": "DROP", "dest": network} for network in PRIVATE),
+            {"type": "in", "action": "ACCEPT", "source": beside},
+            {"type": "in", "action": "ACCEPT", "source": self.runner or str(self.settings.gateway.network), "proto": "tcp"},
+        ]
+        for rule in sorted(self.ask("GET", f"{firewall}/rules"), key=lambda rule: -rule["pos"]):
+            self.ask("DELETE", f"{firewall}/rules/{rule['pos']}")
+        for rule in reversed(rules):
+            self.ask("POST", f"{firewall}/rules", enable=1, **rule)
+        self.ask("PUT", f"{firewall}/options", **WALLS)
+
+    # Proxmox needs some seconds to put up new walls. Nothing is installed or run before both guests have shown theirs.
+    def prove_walls(self, *pair: Guest) -> None:
+        for guest, partner in zip(pair, reversed(pair), strict=True):
+            proof = [*self.shell(guest), f"bash -s {partner.address}"]
+            shown = subprocess.run(proof, input=WALLS_STAND, capture_output=True, text=True, check=False, timeout=GUEST_SECONDS)  # noqa: S603
+            if shown.returncode:
+                raise RuntimeError(
+                    f"The firewall of CT {guest.number} does not work, so it runs nothing. {shown.stderr.strip()}".strip()
+                )
+            self.runner = str(IPv4Address(shown.stdout.strip()))
+
     def ready_guest(self, number: int, hostname: str, key: str) -> Guest:
         guest = Guest(number, hostname, self.address(number), key)
         proof = [*self.shell(guest), f'test "$(hostname)" = {hostname}']
@@ -241,6 +285,7 @@ class Pair:
             pool.ready_guest(guest, self.hostname(guest), created_key(pool.address(guest), pool.log(job)))
             for guest, job in zip(self.guests, jobs, strict=True)
         ]
+        pool.prove_walls(*guests)
         with ThreadPoolExecutor() as installs:
             installed = [installs.submit(pool.tell, guest, "bash -s", INSTALL.read_text()) for guest in guests]
         for guest in installed:
@@ -259,15 +304,17 @@ class Pair:
         )
         self.start(pool)
         # A clone keeps the host key of the guest it came from.
-        ready = (
+        control, scratch = (
             pool.ready_guest(guest, self.hostname(guest), source.ssh_key) for source, guest in zip(sources, self.guests, strict=True)
         )
-        return self.configure(pool, *ready)
+        pool.prove_walls(control, scratch)
+        return self.configure(pool, control, scratch)
 
     def start(self, pool: Pool) -> None:
         # Proxmox allows the tag only once the guest is a pool member.
         for guest in self.guests:
             pool.ask("PUT", f"{pool.node}/lxc/{guest}/config", tags=BED_TAG, **pool.network(guest))
+            pool.wall_in(guest, self.scratch if guest == self.control else self.control)
         pool.finish(*(pool.ask("POST", f"{pool.node}/lxc/{guest}/status/start") for guest in self.guests))
 
     def configure(self, pool: Pool, control: Guest, scratch: Guest) -> dict[str, object]:
