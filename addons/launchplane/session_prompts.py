@@ -248,7 +248,7 @@ class SessionPrompts(models.Model):
     def _card(self, event: Event, parts: list[Part], why_not: str) -> Markup:
         who = self["chat_id"]["name"] if self["own_session"] else self["seat_id"]["name"]
         asks = f"{who} asks something" if event.type == "request_user_input" else f"{who} asks for your permission"
-        # Only for a shell command does the client say where it runs now.
+        # An older client says only for a plain shell command where it runs now.
         where = event.cwd or self.runs_in or ""
         if not where or why_not == KEPT_BACK or could_mislead(where):
             place = "Look in the terminal for its folder."

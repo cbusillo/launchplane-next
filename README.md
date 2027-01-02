@@ -534,6 +534,7 @@ Known limits of the client: it cuts a line at 32,000 characters. A client that o
 When a seat's session or one of the Director's own asks for permission, its chat shows the session, the folder and the whole command, with **Don't allow** and **Allow once**. The prompt stands in the terminal at the same time, and the first answer counts. So nothing waits for Launchplane.
 
 - For an edit, the file, the old lines and the new lines each stand by themselves. Another tool shows its name and everything it gets, each part by its own name. A number, a yes or no, a list, a group and an empty part say what they are.
+- A shell command that is to run in the background, without the sandbox or with a time limit says so. With a setting that Launchplane doesn't know, it's left to the terminal, and so is an edit.
 - One press answers that one prompt, for exactly the words on the page. There is no "always allow". Several prompts each have their own buttons.
 - Only the Director can press, signed in on the live site. No key can, and words written in the chat or typed in the terminal never count. Testing and previews don't offer prompts.
 - The buttons take a press once the card has stood still for a second.
