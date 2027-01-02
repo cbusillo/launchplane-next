@@ -1240,14 +1240,13 @@ def test_inventory_traces_a_preview_to_its_own_live_backup(
     inherited = captured + timedelta(days=4)
     original = Snapshot("backup", "live-backup", captured, facts, received=True)
     from_testing = Snapshot(testing, "testing-copy", inherited, facts.model_copy(update={"lane": "testing", "data_set": testing}))
+    options: dict[str, dict[str, str] | None] = {}
     for name, lane, receipt in ((testing, "testing", original), (preview, "preview-1", from_testing)):
         folder = tmp_path / name
         (folder / "plain").mkdir(parents=True)
         (folder / "owner").write_text(f"shop/{lane}")
         (folder / "restore.json").write_text(storage.snapshot_record(receipt))
-    options: dict[str, dict[str, str] | None] = {
-        name: {"type": "none", "o": "bind", "device": str(storage.DATA / name / "plain" / "database")} for name in (testing, preview)
-    }
+        options[name] = {"type": "none", "o": "bind", "device": str(storage.DATA / name / "plain" / "database")}
     old_data = DataSet(product="shop", lane="testing", data_set=testing, volumes=(testing,), networks=(), databases=())
     preview_data = old_data.model_copy(update={"data_set": preview, "lane": "preview-1", "volumes": (preview,)})
     assert host.read_folder_data(old_data, options, overlay_copy.read_folder(tmp_path, testing, None)).live_backup_at == captured
@@ -1255,7 +1254,8 @@ def test_inventory_traces_a_preview_to_its_own_live_backup(
 
     (tmp_path / testing / "restore.json").write_text("unreadable")
     unread = host.read_folder_data(preview_data, options, overlay_copy.read_folder(tmp_path, preview, None))
-    assert unread.live_backup_at is None and unread.storage_ready
+    assert unread.live_backup_at is None
+    assert unread.storage_ready
 
     source = tmp_path / testing
     (source / "restore.json").write_text(storage.snapshot_record(original))

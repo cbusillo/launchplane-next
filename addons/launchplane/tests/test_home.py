@@ -88,7 +88,6 @@ from ..moves import Moves
 from ..reports import Product
 from ..requests import LATE, SELF_RELEASE, LaneRegistration, MoveRequest, records
 from ..reviews import ReleaseReview
-from ..status import Owners
 from ..store import RequestStore
 
 QUESTION = {
@@ -524,7 +523,10 @@ class TestHome(TransactionCase):
         )
         another = current.model_copy(update={"data_set": "newer-unused", "live_backup_at": now})
         routed = ProxySeen(
-            True, True, {address: WrittenRoute("not-serving", now)}, {address: LoadedRoute(serving.container, RouteStatus.ENABLED)}
+            runs=True,
+            back_soon_runs=True,
+            written={address: WrittenRoute("not-serving", now)},
+            loaded={address: LoadedRoute(serving.container, RouteStatus.ENABLED)},
         )
         observed = WebAddressJudged(
             web_address=address,
@@ -537,13 +539,13 @@ class TestHome(TransactionCase):
             says="",
             standing=Standing.GOOD,
         )
-        owners: Owners = {(*key, generation): owner}
+        owners: dict[tuple[str, str, str], int] = {(*key, generation): owner}
         website = ProductSpec(database=Database(image="fixture-db"))
         for label, description, proxy, copy in (
             ("Data 6 days old", website, routed, current),
             ("Data age unknown", website, routed, current.model_copy(update={"live_backup_at": None})),
             ("", ProductSpec(), routed, current),
-            ("", website, ProxySeen(True, True), current),
+            ("", website, ProxySeen(runs=True, back_soon_runs=True), current),
         ):
             with self.subTest(label=label, route=proxy):
                 part = serving.model_copy(update={"data_set": None}) if description.guest_backup_only else serving
