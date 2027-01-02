@@ -11,7 +11,7 @@ const QUIET = '<div class="lp_formatted lp_update lp_quiet"><p>Healthy</p></div>
 const at = (time) => `2027-01-01T${time}Z`;
 
 // A chat with "An answer", what stands between, and "Thanks". Notes stand after the message of that number, 0 for the answer.
-async function openSeat({ between = [], notes = [], state = "idle", since = at("15:12:00"), waiting = 0, readUpTo = 10_000 }) {
+async function openSeat({ between = [], notes = [], state = "idle", since = at("15:12:00"), waiting = 0, prompts = [], knows = Promise.resolve(), readUpTo = 10_000 }) {
     const pyEnv = await startServer();
     const channelId = pyEnv["discuss.channel"].create({
         name: "Seat",
@@ -26,14 +26,14 @@ async function openSeat({ between = [], notes = [], state = "idle", since = at("
     ids.push(...between.map(([body, date]) => write(body, "notification", { date })));
     ids.push(write("<p>Thanks</p>", "comment", { ...me, date: "2027-01-01 01:36:00" }));
     const told = notes.map(([after, from, to]) => ({ after: ids.at(after), from: at(from), to: at(to) }));
-    onRpc("discuss.channel", "seat_state", () => ({ state, since, notes: told }));
+    onRpc("discuss.channel", "seat_state", () => ({ state, since, notes: told, prompts: prompts.map((at_) => ids.at(at_)) }));
     const ends = between.map(([body, date], index) => ({ after: ids[index + 1], at: `${date.replace(" ", "T")}Z`, end: body }));
     const texts = told.map((note) => ({ after: note.after, at: note.from, text: `Words of ${ids.indexOf(note.after)}` }));
     onRpc("discuss.channel", "read_in_between", ({ args }) =>
         [...texts, ...ends].filter((row) => args[1].includes(row.after)).sort((one, other) => one.at.localeCompare(other.at))
     );
     const rows = [...Array(waiting).keys()].map((id) => ({ id: id + 1, waiting_on: "you", subject: "Paint it?" }));
-    onRpc("launchplane.question", "web_search_read", () => ({ length: rows.length, records: rows }));
+    onRpc("launchplane.question", "web_search_read", async () => (await knows, { length: rows.length, records: rows }));
     onRpc("launchplane.question", "formatted_read_group", () => []);
     await start();
     getService("mail.store")["discuss.channel"].insert(channelId).session_seat = 5;
@@ -74,6 +74,24 @@ test("the bottom line is always there and says the state", async () => {
     await openSeat({ state: "works", since: false });
     await contains(".lp_bottom_line:contains(Working) .lp_works");
     await contains(".lp_bottom_line:contains(No questions for you)");
+});
+
+test("nothing is said about questions before Launchplane has told which ones wait", async () => {
+    const { promise, resolve } = Promise.withResolvers();
+    await openSeat({ knows: promise });
+    await contains(".lp_bottom_line:contains(Idle since)");
+    expect(".lp_bottom_line:contains(questions)").toHaveCount(0);
+    resolve();
+    await contains(".lp_bottom_line:contains(No questions for you)");
+});
+
+test("a waiting prompt counts in its own words and leads to where it stands", async () => {
+    const { thread, ids } = await openSeat({ prompts: [0] });
+    await contains(".lp_bottom_line button:contains(1 prompt for you)");
+    expect(".lp_bottom_line:contains(No questions)").toHaveCount(0);
+    await click(".lp_bottom_line button");
+    await contains(".o-mail-Message.o-highlighted:contains(An answer)");
+    expect(thread.messages[0].id).toBe(ids[0]);
 });
 
 test("a session that is gone says so, and waiting questions are one button", async () => {

@@ -4,10 +4,9 @@
         <div class="lp_bottom_line d-flex align-items-center gap-2 flex-shrink-0 px-3 pb-2 small">
             <span class="lp_seat_dot rounded-circle flex-shrink-0" t-att-class="{ lp_works: this.works }" aria-hidden="true"/>
             <span class="text-nowrap flex-grow-1" role="status" t-out="this.stateText"/>
-            <t t-if="this.props.channel.asksQuestions">
-                <button t-if="this.questions.waiting" type="button" class="btn btn-primary btn-sm rounded-pill flex-shrink-0" t-on-click="() => this.props.openQuestions()" t-out="this.questionsText"/>
-                <span t-else="" class="text-muted text-nowrap">No questions for you</span>
-            </t>
+            <button t-if="this.prompts.length" type="button" class="btn btn-primary btn-sm rounded-pill flex-shrink-0" t-on-click="() => this.showPrompt()" t-out="this.promptsText"/>
+            <button t-if="this.props.channel.asksQuestions and this.questions.waiting" type="button" class="btn btn-primary btn-sm rounded-pill flex-shrink-0" t-on-click="() => this.props.openQuestions()" t-out="this.questionsText"/>
+            <span t-if="this.props.channel.asksQuestions and this.needsNothing" class="text-muted text-nowrap">No questions for you</span>
         </div>
     </t>
     <t t-inherit="mail.DiscussContent" t-inherit-mode="extension">

@@ -56,6 +56,24 @@ export class BottomLine extends Component {
         return state === "idle" ? _t("Idle since %s", time) : _t("Not connected since %s", time);
     }
 
+    get prompts() {
+        return this.props.channel.seat_state?.prompts || [];
+    }
+
+    get promptsText() {
+        return this.prompts.length === 1 ? _t("1 prompt for you") : _t("%s prompts for you", this.prompts.length);
+    }
+
+    // Nothing is said about questions until Launchplane has told which ones wait.
+    get needsNothing() {
+        const knows = Boolean(this.props.channel.seat_state?.state) && this.questions.state.isLoaded;
+        return knows && !this.questions.waiting && !this.prompts.length;
+    }
+
+    showPrompt() {
+        this.props.channel.thread.highlightMessage = this.prompts[0];
+    }
+
     get questionsText() {
         const { waiting } = this.questions;
         return waiting === 1 ? _t("1 question for you") : _t("%s questions for you", waiting);

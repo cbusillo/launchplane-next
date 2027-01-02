@@ -90,7 +90,7 @@ class ChatInBetween(models.Model):
         chat: Any = self
         line: Any = chat._seat_for_the_director()
         if not line:
-            return {"state": "", "since": False, "notes": []}
+            return {"state": "", "since": False, "notes": [], "prompts": []}
         is_here = bool(line._session_here())
         works = is_here and (line.is_working or bool(line.turn_started_by))
         since = line.idle_since if is_here else line.heard_at
@@ -98,6 +98,8 @@ class ChatInBetween(models.Model):
         return {
             "state": "works" if works else "idle" if is_here else "away",
             "since": since and not works and f"{since.isoformat()}Z",
+            # Where each permission prompt that nobody has answered stands in the chat.
+            "prompts": line._open_prompts().message_id.ids,
             "notes": [
                 {"after": note.after_id, "from": f"{note.began_at.isoformat()}Z", "to": f"{note.ended_at.isoformat()}Z"}
                 for note in found

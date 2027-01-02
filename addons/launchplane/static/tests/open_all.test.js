@@ -30,7 +30,7 @@ async function openQuestions(questions, { allWaits } = {}) {
     });
     onRpc("launchplane.question", "read", () => [{ message_ids: [] }]);
     onRpc("launchplane.question", "formatted_read_group", () => []);
-    onRpc("discuss.channel", "seat_state", () => ({ state: "", since: false, notes: [] }));
+    onRpc("discuss.channel", "seat_state", () => ({ state: "", since: false, notes: [], prompts: [] }));
     await start();
     getService("mail.store")["discuss.channel"].insert(channelId).session_seat = 5;
     await openDiscuss(channelId);

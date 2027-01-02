@@ -86,6 +86,14 @@ class TestInBetween(SessionLineCase):
         self.line.heard_at = session_line.now() - timedelta(minutes=3)
         self.assertEqual(self._page()[0]["state"], "away")
 
+    def test_a_prompt_counts_until_it_was_answered_anywhere_also_one_that_only_the_terminal_can_answer(self) -> None:
+        for number, command in (("one", "git push"), ("two", "x" * 5000)):
+            self._hears("approval_request", approval_id=number, command_text=command, cwd="/work")
+        prompts = self._page()[0]["prompts"]
+        self.assertEqual(sorted(prompts), sorted(self.line.chat_id.message_ids[:2].ids))
+        self._hears("approval_resolved", approval_id="two")
+        self.assertEqual(len(self._page()[0]["prompts"]), 1)
+
     def test_they_go_after_thirty_days_and_the_messages_stay(self) -> None:
         self._writes_on_the_way("Old.")
         self._hears("turn_complete", assistant_message="Done.")

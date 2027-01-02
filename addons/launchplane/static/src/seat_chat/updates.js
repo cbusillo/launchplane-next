@@ -18,7 +18,11 @@ export function useSeatNews(channel, again) {
     const bus = useService("bus_service");
     let stop;
     onMounted(() => {
-        stop = bus.subscribe("launchplane.updates", ({ seat }) => seat === channel.session_seat && again());
+        const stops = [
+            bus.subscribe("launchplane.updates", ({ seat }) => seat === channel.session_seat && again()),
+            bus.subscribe("launchplane.prompt", again),
+        ];
+        stop = () => stops.forEach((each) => each());
         bus.addEventListener("BUS:RECONNECT", again);
     });
     onWillDestroy(() => {

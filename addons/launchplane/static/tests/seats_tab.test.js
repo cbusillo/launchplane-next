@@ -31,7 +31,7 @@ async function openWith({ readsSeats, pyEnv }) {
         { create_uid: [1, "Launchplane"], __count: 1 },
     ]);
     onRpc("launchplane.question", "web_search_read", () => ({ length: 0, records: [] }));
-    onRpc("discuss.channel", "seat_state", () => ({ state: "", since: false, notes: [] }));
+    onRpc("discuss.channel", "seat_state", () => ({ state: "", since: false, notes: [], prompts: [] }));
     await start();
     await openDiscuss();
     const store = getService("mail.store");
