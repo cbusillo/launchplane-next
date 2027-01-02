@@ -119,6 +119,20 @@ patch(Thread.prototype, {
             () => [this.opened, this.opened?.message_type],
             (opened) => opened && (opened.message_type = "comment")
         );
+        // Odoo loads on when an end of the chat comes into view. What is folded moves nothing, so that end just stays there.
+        useOnChange(
+            () => [this.props.thread.messages[0], this.loadOlderState.isVisible, this.props.thread.status],
+            (first, isInView) => isInView && this.loadPast(first, "older")
+        );
+        useOnChange(
+            () => [this.props.thread.messages.at(-1), this.loadNewerState.isVisible, this.props.thread.status],
+            (last, isInView) => isInView && this.loadPast(last, "newer")
+        );
+    },
+    loadPast(message, epoch) {
+        if (this.props.thread.channel?.session_seat && isFolded(message) && this.shouldTriggerLoadOnVisible) {
+            this.props.thread.fetchMoreMessages({ epoch, routeParams: this.messageFetchRouteParams });
+        }
     },
     get opened() {
         const message = this.store["mail.message"].get(this.state.lookedFor);

@@ -902,7 +902,7 @@ class TestTypedAnswers(SessionLineCase):
             records(self.env, Question).with_user(self.director).browse(other).action_choose(0)
         self._refuses(number, "Yes", "wrote no line")
         self._hears("user_message", message="Sure, go", typed_by="human")
-        self.env.cr.execute("UPDATE launchplane_session_line SET create_date = now()::timestamp + '1 minute'::interval")  # pyright: ignore[reportUnknownMemberType]
+        self.env.cr.execute("UPDATE launchplane_session_line SET create_date = clock_timestamp()::timestamp + '1 minute'::interval")  # pyright: ignore[reportUnknownMemberType]
         self.env.invalidate_all()
         self._refuses(number, "Sure, go", "wrote no line")
 

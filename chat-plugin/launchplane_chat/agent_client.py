@@ -21,6 +21,8 @@ from typing import Any, ClassVar, Protocol
 
 import aiohttp
 
+from launchplane_chat.limits import as_sent
+
 Json = dict[str, Any]
 logger = logging.getLogger(__name__)
 
@@ -209,7 +211,7 @@ class AgentSessionClient:
 
     async def send(self, websocket: aiohttp.ClientWebSocketResponse, message: Json) -> None:
         async with asyncio.timeout(15):
-            await websocket.send_json(message)
+            await websocket.send_str(as_sent(json.dumps(message, ensure_ascii=False)))
 
     async def run(self, http: aiohttp.ClientSession) -> None:
         headers = {"Authorization": f"Bearer {self.config.token}"}

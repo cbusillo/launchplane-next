@@ -6,12 +6,12 @@ which Claude Code queues as the next prompt.
 
 Every terminal dialog, a permission prompt or a question Claude asks, reaches
 this server as the plugin's PermissionRequest hook call, with the tool's exact
-input, before Claude Code shows it: the terminal shows nothing until the call
-returns. While a card in the chat is open the call waits: an answer in the chat becomes
+input. While a card in the chat is open the call waits, and the terminal shows its own
+dialog meanwhile; the first answer counts. An answer in the chat becomes
 the hook's decision, so it can only apply to that dialog, and an allow carries
 the exact input the chat showed. A spawned worker's dialog nobody answers is
-denied after two minutes. Anything the chat cannot show whole returns at
-once, so Claude Code shows it in the terminal or applies its own settings.
+denied after two minutes. Launchplane says what it does not show and why; only what
+is too long to send returns at once.
 Claude Code tells no hook when the terminal rejected a call, so an answer in the chat
 first checks the transcript for the call's result.
 
@@ -53,9 +53,8 @@ from launchplane_chat.limits import (
     REPLY_LIMIT,
     TEXT_LIMIT,
     TURN_DONE,
+    can_be_sent_whole,
     command_argv,
-    command_text_displayable,
-    tool_content_displayable,
 )
 from launchplane_chat.pictures import FEATURE, PASTED, SEND_TOOL, SentFile, Upload, Uploads, files_sent, name_of, read_sent
 from launchplane_chat.transcript import HUMAN, TranscriptTitles, Titles
@@ -82,9 +81,10 @@ UNANSWERED = (
 )
 UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told no"
 QUESTION_TOOL = "AskUserQuestion"
-# Bash fields a command card leaves unshown: Claude's own description is shown as the reason, and a timeout or
-# running in the background changes how the command runs, not what it does. Any other field shows the whole input.
-COMMAND_FIELDS = frozenset({"command", "description", "timeout", "run_in_background"})
+# A card for a plain command shows just these. Anything else that is set changes how it runs, so the whole call is shown.
+COMMAND_FIELDS = frozenset({"command", "description"})
+# Switches that change nothing while they are off.
+COMMAND_SWITCHES = frozenset({"run_in_background", "dangerouslyDisableSandbox"})
 # PreToolUse calls remembered so a dialog can be tied to its tool call; dialogs follow their PreToolUse at once.
 TOOL_CALL_MEMORY = 64
 # Tool names the chat may show: built-in names and MCP names such as mcp__server__tool.
@@ -339,7 +339,7 @@ class ClaudeSession(AgentSessionClient):
             self.dialogs[key] = dialog
             prompt = None if tool_input is None else self.dialog_prompt(key, dialog, fields)
             if prompt is None or not self.shows(prompt):
-                # Holding the call would keep the dialog out of the terminal too; its tool call still closes it.
+                # Nobody can answer it in the chat, so nothing waits for that; its tool call still closes it.
                 dialog.answer.set_result(None)
                 self.wait_locally(tool_name)
                 return ""
@@ -388,10 +388,12 @@ class ClaudeSession(AgentSessionClient):
                 return None
             return self.event("request_user_input", call_id=key, turn_id=turn_id, questions=questions)
         command = tool_input.get("command")
-        if dialog.tool_name == "Bash" and set(tool_input) <= COMMAND_FIELDS and isinstance(command, str):
-            if not command_text_displayable(command):
-                return None
+        off = {name for name in COMMAND_SWITCHES if tool_input.get(name) is False}
+        is_plain = set(tool_input) <= COMMAND_FIELDS | off
+        if dialog.tool_name == "Bash" and is_plain and isinstance(command, str):
             description = tool_input.get("description")
+            if not can_be_sent_whole(f"{command}{description}"):
+                return None
             return self.event(
                 "approval_request",
                 approval_id=key,
@@ -403,7 +405,7 @@ class ClaudeSession(AgentSessionClient):
                 reason=description if isinstance(description, str) else None,
             )
         text = json.dumps({"tool": dialog.tool_name, "input": tool_input}, indent=2, ensure_ascii=False)
-        if not tool_content_displayable(text):
+        if not can_be_sent_whole(text):
             return None
         return self.event(
             "approval_request",
@@ -412,6 +414,7 @@ class ClaudeSession(AgentSessionClient):
             turn_id=turn_id,
             approval_kind="tool",
             content_text=text,
+            cwd=fields.get("cwd") or self.identity.cwd,
         )
 
     def shows(self, prompt: Json) -> bool:
