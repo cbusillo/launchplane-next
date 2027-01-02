@@ -727,7 +727,7 @@ def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> 
             ("stands", "=", Stands.DONE),
             ("saved_release_changes", "!=", False),
         ],
-        order="ended_at desc,id desc",
+        order="ended_at desc nulls last, id desc",
         limit=1,
     )
     if latest != row or not is_request_open(row):
@@ -1383,7 +1383,7 @@ def check_again(env: api.Environment, number: int) -> bool:
         review = review_for(transaction(user=actor, su=False), number)
         asked = [("product_id", "=", review["product_id"].id), ("lane", "=", "testing"), ("stands", "=", Stands.DONE)]
         intent = records(transaction, MoveRequest).search(
-            fields.Domain([*asked, ("saved_release_changes", "!=", False)]), order="ended_at desc,id desc", limit=1
+            fields.Domain([*asked, ("saved_release_changes", "!=", False)]), order="ended_at desc nulls last, id desc", limit=1
         )
         lock_requests(intent)
         if not intent or intent.build != review.build or opening_refusal(intent, review["product_id"]):
