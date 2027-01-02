@@ -10,6 +10,7 @@ from typing import Any, Final, cast
 from odoo import api, fields
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
+from odoo.tools import email_normalize, formataddr  # pyright: ignore[reportUnknownVariableType]
 
 from .client import client_address
 from .release_reviews import listed_changes, own_origin
@@ -47,10 +48,19 @@ def is_private_check() -> bool:
     return environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
 
 
-def hand_to_resend(env: api.Environment, address: str, subject: str, body: str, key: str, **more: Any) -> None:  # noqa: ANN401 Odoo's own options
-    sender = env.company["email_formatted"]
+# Launchplane writes from a mailbox of its own at the company's domain. Replies come in beside that domain's ordinary mail.
+def own_addresses(env: api.Environment, mailbox: str) -> tuple[str, str]:
+    company = env.company
+    domain = str(cast(object, email_normalize(company["email"])) or "").rpartition("@")[2]
+    if not domain:
+        return "", ""
+    return formataddr((company["name"], f"{mailbox}@{domain}")), f"{mailbox}@in.{domain}"
+
+
+def hand_to_resend(env: api.Environment, mailbox: str, address: str, subject: str, body: str, key: str, **more: Any) -> None:  # noqa: ANN401 Odoo's own options
+    sender, more["reply_to"] = own_addresses(env, mailbox)
     if not sender:
-        problem = "Launchplane's company has no email address to send from."
+        problem = "Launchplane's company has no email address, so there is no domain to send from."
         raise ValueError(problem)
     server = cast(Any, env["ir.mail_server"])
     message = server._build_email__(sender, [address], subject, body, subtype="html", **more)
@@ -62,7 +72,7 @@ def send_release_email(review: ReleaseReview, address: str, key: str) -> None:
     shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
     body = env["ir.qweb"]._render("launchplane.release_email", shown)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
     subject = f"New version ready for {review['product_id'].display_name}"
-    hand_to_resend(env, address, subject, str(body), key)  # pyright: ignore[reportUnknownArgumentType]
+    hand_to_resend(env, "launchplane", address, subject, str(body), key)  # pyright: ignore[reportUnknownArgumentType]
 
 
 def send_waiting_emails(registry: Registry, stopped: Event) -> None:

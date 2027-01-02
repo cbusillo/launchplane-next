@@ -195,11 +195,20 @@ If GitHub can't be reached, the tool uses the suite results and images already o
 
 ### Send billing papers
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from the company's name and address in Odoo's company settings, and replies go there too. That address needs a domain verified in Resend. Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from `billing@` at the domain of the company's email address in Odoo, under the company's name. That domain must be verified in Resend. Replies go to `billing@in.` at the same domain, see [Receive replies](#receive-replies). Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+
+### Receive replies
+
+Replies come in through the shared add-on `mail_resend_inbound`. Before the first paper goes out, do both of these, or replies are returned to the sender or wait at Resend:
+
+1. In Resend, add `in.` at the company's domain with **Receiving** on, and publish the records it shows.
+2. Put the key in `deploy/odoo/private/receiving.env` as one line, `RESEND_INBOUND_API_KEY=` and the key. It needs Resend's full access. Root owns the file, and nobody else can read it. Launchplane takes it at its next update.
+
+Odoo asks Resend every five minutes. There is no webhook, so nothing opens past the sign-in. Without the key nothing is fetched, and Resend keeps the mail for 30 days. Testing and previews never fetch. [What happens to a reply](docs/odoo.md#billing)
 
 ### Send the release email
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
+Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from `launchplane@` at the domain of the company's email address in Odoo, so that domain must be verified in Resend. Replies go to `launchplane@in.` at the same domain. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
 A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
