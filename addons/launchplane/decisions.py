@@ -19,8 +19,10 @@ from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, t
 from .brief import at_most, brief_html, brief_problems, choices_of, tidy, to_do_html, words_of
 from .controllers import RoutedRequest, bearer_get, json_response
 from .people import can_work_on, has_group, is_seat, production_id
+from .question_pictures import ONLY_A_PICTURE, WITH_A_PICTURE, as_images, names_of, take_back
 from .reports import product_named
 from .requests import records
+from .seat_files import just_uploaded
 from .session_markdown import inline
 
 DIRECTOR = "launchplane.group_director"
@@ -225,7 +227,7 @@ def _as_data(
     return {
         "id": message.ids[0],
         "from": "launchplane" if is_note else "seat" if message["author_id"] == seat else "director",
-        "text": words or plain_text(message["body"]),
+        "text": "\n\n".join(filter(None, [words or plain_text(message["body"]), names_of(message)])),
         "at": said_at.replace(tzinfo=UTC).isoformat(),
         **((note or {"kind": "note"}) if is_note else {"kind": "message"}),
     }
@@ -509,7 +511,10 @@ class Question(models.Model):
             # noinspection PyStringConversionWithoutDunderMethod
             when = format_datetime(self.env, message["date"], tz=str(self.env.tz), dt_format="MMM d, h:mm a")
             is_from_seat = not mine and message["message_type"] == "comment"
-            lines.append(_line(inline(text) if is_from_seat else text, f"{who} · {when}", message["message_type"], mine=mine))
+            images = as_images(message)
+            only_images = images and not plain_text(message["body"]).strip()
+            shown = inline(text) if is_from_seat else Markup("%s%s") % ("" if only_images else text, images)
+            lines.append(_line(shown, f"{who} · {when}", message["message_type"], mine=mine))
         return lines
 
     @api.model_create_multi
@@ -608,7 +613,8 @@ class Question(models.Model):
         self.sudo(False).check_access("read")
         body = kwargs.get("body")
         text = plain_text(body)
-        if not text.strip():
+        pictures = kwargs.get("attachment_ids")
+        if not (text.strip() or pictures):
             # noinspection PyProtectedMember
             raise UserError(self.env._("Write something first."))  # pyright: ignore[reportUnknownMemberType]
         if isinstance(body, str) and not isinstance(body, Markup):
@@ -622,17 +628,21 @@ class Question(models.Model):
             message = self._post(kwargs)
             self._ring_when_it_comes_back(waited_on)
             return message
+        if pictures:
+            just_uploaded(self.sudo(False).env, pictures)
+            kwargs["body"] = WITH_A_PICTURE % (kwargs["body"] or "")
+        text = text if text.strip() else self._only_a_picture()
         with self.env.cr.savepoint():
-            message = self._post(kwargs)
+            message = self._post(kwargs, {*POST_FIELDS, "attachment_ids"})
             self._keep_words(message, text)
         # A seat must not take "yes, but where?" for a yes.
         # noinspection PyProtectedMember
         kind = self.env._("not a new answer") if self["current_id"] else self.env._("not an answer yet")  # pyright: ignore[reportUnknownMemberType]
-        self._tell_the_session(text, kind)
+        self._tell_the_session(text, kind, names_of(message))
         return message
 
-    def _post(self, kwargs: dict[str, object]) -> models.BaseModel:
-        if extra := set(kwargs) - POST_FIELDS:
+    def _post(self, kwargs: dict[str, object], accepted: set[str] = POST_FIELDS) -> models.BaseModel:
+        if extra := set(kwargs) - accepted:
             # noinspection PyProtectedMember
             refusal = self.env._("A message on a question carries only its words: %s is not accepted.", ", ".join(sorted(extra)))  # pyright: ignore[reportUnknownMemberType]
             raise AccessError(refusal)
@@ -673,7 +683,7 @@ class Question(models.Model):
         self._refresh_the_chat()
         return logged
 
-    def _tell_the_session(self, words: str, kind: str = "") -> None:
+    def _tell_the_session(self, words: str, kind: str = "", pictures: str = "") -> None:
         """A seat with a live conversation hears there what the Director did. Without one it reads the question."""
 
     def _refresh_the_chat(self) -> None:
@@ -777,8 +787,9 @@ class Question(models.Model):
         self._tell_the_session(str(reading.reading))
         return True
 
-    def action_write_back(self, text: object) -> bool:
-        self.message_post(body=text, message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
+    def action_write_back(self, text: object, pictures: object = None) -> bool:
+        attached = {"attachment_ids": pictures} if pictures else {}
+        self.message_post(body=text, message_type="comment", subtype_xmlid="mail.mt_comment", **attached)  # pyright: ignore[reportUnknownMemberType]
         return True
 
     def action_retract(self) -> bool:
@@ -797,6 +808,11 @@ class Question(models.Model):
     def _not_quite(self) -> str:
         # noinspection PyProtectedMember
         return str(self.env._("Not quite."))  # pyright: ignore[reportUnknownMemberType]
+
+    # A seat may say how it reads a picture, and he confirms it. Like the words above, these are not his.
+    def _only_a_picture(self) -> str:
+        # noinspection PyProtectedMember
+        return str(self.env._(ONLY_A_PICTURE))  # pyright: ignore[reportUnknownMemberType]
 
     def action_not_quite(self) -> bool:
         self._lock_for_answer()
@@ -886,6 +902,7 @@ class Decision(models.Model):
         line = question._log(self.env._("Retracted: %s", question["current_id"]["reading"]))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         answers = self.sudo().search([("question_id", "=", question.ids[0]), ("state", "=", "decided")])
         super(Decision, answers).write({"state": "retracted", "retracted_message_id": line})
+        take_back(question, answers["turn_id"])
         question._match_activities()  # pyright: ignore[reportPrivateUsage]
 
     def _effect(self, older: models.BaseModel, *, replaces: bool) -> str:

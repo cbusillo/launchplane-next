@@ -42,7 +42,7 @@ class TestPicturesInTheChat(SessionLineCase):
         self.assertTrue(str(self._next()).startswith("[A picture in Launchplane's chat: chat-"))
 
     def test_what_is_no_picture_too_large_or_somebody_elses_is_refused(self) -> None:
-        with patch.object(seat_files, "LARGEST", len(PNG)), patch.object(session_line, "LARGEST", len(PNG)):
+        with patch.object(seat_files, "LARGEST", len(PNG)):
             for file in (
                 uploaded(self.director, SVG, "picture.svg"),
                 uploaded(self.director, SVG),
