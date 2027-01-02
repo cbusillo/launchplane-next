@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="launchplane.UpdateList">
+        <div t-foreach="this.props.updates" t-as="update" t-key="update.id" class="lp_seat_update">
+            <button type="button" class="btn rounded-0 border-0 d-flex gap-3 w-100 px-0 py-2 text-start" t-att-aria-expanded="this.state.whole[update.id] ? 'true' : 'false'" t-on-click="() => this.show(update)">
+                <span class="lp_seat_update_time text-muted small text-nowrap flex-shrink-0" t-out="this.time(update)"/>
+                <span class="text-break" t-att-class="{ 'fw-bold': update.is_new }" t-out="update.headline"/>
+            </button>
+            <div t-if="this.state.whole[update.id]" class="pb-2 text-break" t-out="this.state.whole[update.id]"/>
+        </div>
+    </t>
+    <t t-name="launchplane.FoldedUpdates">
+        <div class="lp_folded px-3 my-1">
+            <button type="button" class="lp_folded_head btn border-0 d-inline-flex align-items-center gap-1 px-0 small" t-att-aria-expanded="this.state.isOpen ? 'true' : 'false'" t-on-click="() => this.toggle()">
+                <i class="oi" t-att-data-icon="this.state.isOpen ? 'keyboard_arrow_down' : 'chevron_right'" aria-hidden="true"/>
+                <span t-att-class="this.isUnread ? 'fw-bold' : 'text-muted'" t-out="this.text"/>
+            </button>
+            <div t-if="this.state.isOpen" class="lp_folded_list ms-2 ps-3 border-start border-2">
+                <UpdateList channel="this.props.channel" updates="this.state.updates" showsDay="false"/>
+            </div>
+        </div>
+    </t>
+    <t t-inherit="mail.Thread" t-inherit-mode="extension">
+        <xpath expr="//t[@t-foreach='messages']/t[@t-set='prevMsg']" position="after">
+            <t t-set="folded" t-value="this.foldedBefore.get(msg.id)"/>
+            <FoldedUpdates t-if="folded and folded.at(-1).dateDay !== msg.dateDay" channel="this.props.thread.channel" messages="folded"/>
+        </xpath>
+        <xpath expr="//div[hasclass('o-mail-Thread-newMessage')]" position="before">
+            <FoldedUpdates t-if="folded and folded.at(-1).dateDay === msg.dateDay" channel="this.props.thread.channel" messages="folded"/>
+        </xpath>
+    </t>
+</templates>

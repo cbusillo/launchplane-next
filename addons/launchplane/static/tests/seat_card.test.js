@@ -1,23 +1,32 @@
 import { expect, test } from "@odoo/hoot";
 import { click, contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
-import { getService, MockServer, onRpc, serverState } from "@web/../tests/web_test_helpers";
+import { Command, getService, MockServer, onRpc, serverState } from "@web/../tests/web_test_helpers";
 import "@launchplane/seat_chat/seat_card";
 
 defineMailModels();
 
 const update = (id, headline, more) => ({ id, at: "2027-01-01T01:00:00Z", headline, is_new: true, ...more });
 
-async function openSeat({ works = false, news = [], unseen = 0, quiet = 0 }) {
+async function openSeat({ works = false, news = [], unseen = 0, quiet = 0, unread = [], between = [], readUpTo = 0 }) {
     const pyEnv = await startServer();
-    const channelId = pyEnv["discuss.channel"].create({ name: "Seat", channel_type: "channel" });
+    const channelId = pyEnv["discuss.channel"].create({
+        name: "Seat",
+        channel_type: "channel",
+        channel_member_ids: [Command.create({ partner_id: serverState.partnerId, new_message_separator: readUpTo })],
+    });
     const author_id = pyEnv["res.partner"].create({ name: "Workshop" });
     const write = (body, message_type, more) =>
         pyEnv["mail.message"].create({ author_id, body, message_type, model: "discuss.channel", res_id: channelId, ...more });
     write("<p>An answer</p>", "comment", { author_id: serverState.partnerId });
+    const inBetween = between.map(([body, date]) => write(body, "notification", { date }));
+    if (between.length) {
+        write("<p>Thanks</p>", "comment", { author_id: serverState.partnerId, date: "2027-01-01 01:36:00" });
+    }
     const folded = write('<div class="lp_formatted lp_update"><p>Folded</p></div>', "notification");
     write('<div class="lp_formatted lp_update"><p>Another</p></div>', "notification");
     const seen = [];
-    onRpc("discuss.channel", "seat_updates", () => ({ works, news, unseen: seen.length ? 0 : unseen, quiet, more: false }));
+    onRpc("discuss.channel", "seat_updates", () => ({ works, news, unseen: seen.length ? 0 : unseen, quiet, more: false, unread: unread.map((at) => inBetween[at]) }));
+    onRpc("discuss.channel", "seat_updates_among", ({ args }) => args[1].map((id) => update(id, `News ${inBetween.indexOf(id)}`)));
     onRpc("discuss.channel", "read_seat_update", ({ args }) => `<p>All of ${args[1]}</p>`);
     onRpc("discuss.channel", "see_seat_updates", ({ args }) => seen.push(args[1]) && true);
     onRpc("launchplane.question", "web_search_read", () => ({ length: 0, records: [] }));
@@ -25,7 +34,7 @@ async function openSeat({ works = false, news = [], unseen = 0, quiet = 0 }) {
     await start();
     getService("mail.store")["discuss.channel"].insert(channelId).session_seat = 5;
     await openDiscuss(channelId);
-    return { seen, folded, thread: getService("mail.store")["discuss.channel"].get(channelId).thread };
+    return { seen, folded, inBetween, thread: getService("mail.store")["discuss.channel"].get(channelId).thread };
 }
 
 test("the card shows the newest headline, its list counts as seen, and a press shows the whole message", async () => {
@@ -36,9 +45,25 @@ test("the card shows the newest headline, its list counts as seen, and a press s
     await contains(".lp_seat_card:contains(and 1 check without news)");
     await click(".lp_seat_update button:contains(Second)");
     await contains(".lp_seat_update:contains(All of 8)");
-    expect(seen).toEqual([9]);
+    expect(seen).toEqual([[9, 8]]);
     await click(".lp_seat_card_head");
     await contains(".lp_seat_card", { count: 0 });
+});
+
+test("an open card closes with what is said next, so what comes after that isn't read unseen", async () => {
+    const { seen } = await openSeat({ news: [update(9, "Third")], unseen: 1 });
+    await click(".lp_seat_card_head");
+    await contains(".lp_seat_update");
+    const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
+    const hears = (news) => {
+        onRpc("discuss.channel", "seat_updates", () => ({ works: false, news, unseen: news.length, quiet: 0, more: false, unread: [] }));
+        MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
+    };
+    hears([]);
+    await contains(".lp_seat_card", { count: 0 });
+    hears([update(12, "Fourth")]);
+    await contains(".lp_seat_card_head[aria-expanded=false]:contains(Fourth)");
+    expect(seen).toEqual([[9]]);
 });
 
 test("the chat leaves out what is folded, and an idle seat with nothing new has no card", async () => {
@@ -72,4 +97,51 @@ test("a picture that arrives in an update which stands open shows at once", asyn
     const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
     MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
     await contains(".lp_seat_update:contains(With its picture)");
+});
+
+const FOLDED = '<div class="lp_formatted lp_update"><p>Folded</p></div>';
+const QUIET = '<div class="lp_formatted lp_update lp_quiet"><p>Healthy</p></div>';
+
+test("what the seat did between two messages is one line there, which opens to its headlines and then the whole update", async () => {
+    const between = [[FOLDED, "2027-01-01 01:29:00"], [QUIET, "2027-01-01 01:30:00"], [FOLDED, "2027-01-01 01:33:00"]];
+    const { seen, inBetween } = await openSeat({ between, unread: [2] });
+    await contains(".lp_folded", { count: 1 });
+    await contains(".o-mail-Message:contains(An answer) ~ .lp_folded:has(~ .o-mail-Message:contains(Thanks))");
+    await contains(".lp_folded_head[aria-expanded=false]:contains(/2 updates · .*:29 to .*:33/) .fw-bold");
+    await click(".lp_folded_head");
+    await contains(".lp_folded .lp_seat_update", { count: 2 });
+    await contains(".lp_folded .lp_seat_update:first:contains(News 0)");
+    await click(".lp_folded .lp_seat_update button:contains(News 2)");
+    await contains(`.lp_folded .lp_seat_update:contains(All of ${inBetween[2]})`);
+    expect(seen).toEqual([[inBetween[0], inBetween[2]]]);
+    await contains(".lp_folded_head .fw-bold", { count: 0 });
+});
+
+test("checks without news between two messages get no line", async () => {
+    await openSeat({ between: [[QUIET, "2027-01-01 01:30:00"]] });
+    await contains(".o-mail-Message:contains(Thanks)");
+    expect(".lp_folded").toHaveCount(0);
+});
+
+test("a line is not bold once all of it was read", async () => {
+    await openSeat({ between: [[FOLDED, "2027-01-01 01:29:00"]] });
+    await contains(".lp_folded_head:contains(1 update)");
+    expect(".lp_folded_head .fw-bold").toHaveCount(0);
+});
+
+test("a chat loads past a hundred updates, and the line there counts each once", async () => {
+    const between = [...Array(100).keys()].map(() => [FOLDED, "2027-01-01 00:10:00"]);
+    await openSeat({ between, readUpTo: 10_000 });
+    await contains(".o-mail-Message:contains(An answer)");
+    await contains(".lp_folded_head", { count: 1 });
+    await contains(".lp_folded_head:contains(100 updates)");
+});
+
+test("a jump to an update inside a line shows it and leaves the line as it was", async () => {
+    const between = [[FOLDED, "2027-01-01 01:29:00"], [FOLDED, "2027-01-01 01:31:00"], [FOLDED, "2027-01-01 01:33:00"]];
+    const { thread, inBetween } = await openSeat({ between });
+    await contains(".lp_folded_head:contains(3 updates)");
+    thread.highlightMessage = inBetween[1];
+    await contains(".o-mail-Message:contains(Folded) .o-mail-Message-bubble");
+    await contains(".lp_folded_head:contains(3 updates)", { count: 1 });
 });

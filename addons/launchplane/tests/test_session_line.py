@@ -403,7 +403,9 @@ class TestSeatUpdates(SessionLineCase):
             return self.line.chat_id.with_user(self.director).seat_updates()
 
     def _folded(self) -> list[str]:
-        return [update["headline"] for update in self._updates()["news"]]
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            chat = self.line.chat_id.with_user(self.director)
+            return [update["headline"] for update in chat.seat_updates_among(chat.sudo().message_ids.ids)]
 
     def _reader(self) -> Any:  # noqa: ANN401
         mine: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
@@ -496,17 +498,39 @@ class TestSeatUpdates(SessionLineCase):
         newest = self._updates()["news"][0]["id"]
         self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, True])
         chat = self.line.chat_id.with_user(self.director)
-        chat.see_seat_updates(newest)
+        chat.see_seat_updates([newest])
         self.assertTrue(self._updates()["news"][0]["is_new"])
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            chat.see_seat_updates(newest)
+            chat.see_seat_updates([newest])
         self._turn("The third job has ended.", "unknown")
-        self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, False, False])
-        self.assertEqual(self.line.chat_id.with_user(self.seat).seat_updates()["news"], [])
+        self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, False, True])
+        theirs = self.line.chat_id.with_user(self.seat)
+        self.assertEqual((theirs.seat_updates()["news"], theirs.seat_updates_among([newest])), ([], []))
         colleague = person(self.env, "colleague", "base.group_system", "launchplane.group_director")
         with TestDecisions._session(colleague.ids[0]):  # pyright: ignore[reportPrivateUsage]
             theirs = self.line.chat_id.with_user(colleague)
             self.assertEqual((theirs.seat_updates()["news"], theirs.read_seat_update(newest)), ([], ""))
+            self.assertEqual(theirs.seat_updates_among([newest]), [])
+
+    def test_the_card_starts_anew_with_what_is_said_and_each_older_update_stays_unread_until_it_was_opened(self) -> None:
+        for job in ("first", "second"):
+            self._turn(f"The {job} job has ended.", "unknown")
+        first, second = (update["id"] for update in reversed(self._updates()["news"]))
+        self._turn("You're welcome, always.", "human")
+        self.line.owes_a_result = False
+        found = self._updates()
+        self.assertEqual((found["news"], found["unseen"], sorted(found["unread"])), ([], 0, [first, second]))
+        self._turn("The third job has ended.", "unknown")
+        self._turn("All sites are healthy.")
+        found = self._updates()
+        self.assertEqual([update["headline"] for update in found["news"]], ["The third job has ended."])
+        self.assertEqual((found["unseen"], found["quiet"]), (1, 1))
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            chat = self.line.chat_id.with_user(self.director)
+            chat.see_seat_updates([second, found["news"][0]["id"]])
+            among = [(update["headline"], update["is_new"]) for update in chat.seat_updates_among([second, first])]
+        self.assertEqual(among, [("The first job has ended.", True), ("The second job has ended.", False)])
+        self.assertEqual((self._updates()["unread"], self._updates()["unseen"]), ([first], 0))
 
     def test_a_seat_works_from_what_starts_a_turn_until_its_answer(self) -> None:
         self.assertFalse(self._updates()["works"])

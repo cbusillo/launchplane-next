@@ -13,13 +13,7 @@
                 <i class="oi flex-shrink-0" t-att-data-icon="this.state.isOpen ? 'keyboard_arrow_down' : 'keyboard_arrow_up'" aria-hidden="true"/>
             </button>
             <div t-if="this.state.isOpen" class="lp_seat_card_list overflow-auto border-top px-3">
-                <div t-foreach="this.state.news" t-as="update" t-key="update.id" class="lp_seat_update">
-                    <button type="button" class="btn rounded-0 border-0 d-flex gap-3 w-100 px-0 py-2 text-start" t-att-aria-expanded="this.state.whole[update.id] ? 'true' : 'false'" t-on-click="() => this.show(update)">
-                        <span class="lp_seat_update_time text-muted small text-nowrap flex-shrink-0" t-out="this.time(update)"/>
-                        <span class="text-break" t-att-class="{ 'fw-bold': update.is_new }" t-out="update.headline"/>
-                    </button>
-                    <div t-if="this.state.whole[update.id]" class="pb-2 text-break" t-out="this.state.whole[update.id]"/>
-                </div>
+                <UpdateList channel="this.props.channel" updates="this.state.news" showsDay="true"/>
                 <button t-if="this.state.more" type="button" class="btn btn-link px-0" t-on-click="() => this.showMore()">Show more</button>
                 <p t-if="this.state.quiet" class="text-muted small py-2 m-0" t-out="this.quietText"/>
             </div>
