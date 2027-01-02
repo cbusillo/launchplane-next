@@ -162,6 +162,7 @@ OPEN_CALLS = [
         ("GET", f"/lanes{rest}")
         for rest in ("", "/sample", "/3d-shop", "/sample/release", "/sample/changes/12", "/sample/requests/345")
     ),
+    *((method, "/lanes/sample/changes/12/ready") for method in ("GET", "POST")),
     *(("POST", f"{QUESTION}/{call}") for call in ("create", "read", "search_read", "fields_get", "message_post", "withdraw")),
     *(("POST", f"{TURN}/{call}") for call in ("read", "search_read")),
     *(("POST", f"{DECISION}/{call}") for call in ("create", "read", "search_read")),
@@ -176,11 +177,20 @@ CLOSED_CALLS = [
     *(("POST", f"/lanes/sample/testing/{call}") for call in ("refresh", "settings")),
     *(
         ("POST", f"/lanes/sample{rest}")
-        for rest in ("", "/changes/12", "/changes/12/ready", "/requests/345", "/requests/345/cancel")
+        for rest in ("", "/changes/12", "/changes/12/ready/", "/changes/0/ready", "/requests/345", "/requests/345/cancel")
     ),
     *(
         ("GET", f"/lanes/sample/{rest}")
-        for rest in ("testing", "release/", "release?now=1", "changes/12/ready", "changes/0", "requests/345?all=1", "changes/")
+        for rest in (
+            "testing",
+            "release/",
+            "release?now=1",
+            "changes/12/ready?a=1",
+            "requests/345/ready",
+            "changes/0",
+            "requests/345?all=1",
+            "changes/",
+        )
     ),
     *(("POST", f"/json/2/launchplane.product/{call}") for call in ("search", "read", "assign_lane_host")),
     *(("POST", f"{QUESTION}/{call}") for call in ("action_choose", "unlink", "create/", "create?x=1")),
