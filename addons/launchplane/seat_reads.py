@@ -10,7 +10,7 @@ from launchplane.act import Work
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.git_host import GitHostError, PublishedCommits, Standing, change_standing, published_commits
 from launchplane.instance import Verdict
-from launchplane.odoo import own_words
+from launchplane.own_words import own_words
 from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, Stands
 from launchplane.secret_boundary import JsonValue

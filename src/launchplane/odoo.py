@@ -23,22 +23,6 @@ from launchplane.workflow import Publisher
 FOUND_EMPTY: Final = "The new site is empty. Installing."
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
 JOBS_COMMAND: Final = (SERVER, "--no-http", "--max-cron-threads=1")
-# What stops a check of ours is told in our own words, with at most the names of models and fields. Only such a line begins like
-# this. Anything else in a log may be the site's, with a customer's name in it. What names a setting leaves through builtins.
-OWN_WORDS: Final = "Launchplane's own check: "
-MARK_OWN_WORDS: Final = f"""\
-import builtins
-class SystemExit(builtins.SystemExit):
-    def __init__(self, said=None):
-        super().__init__({OWN_WORDS!r} + said if isinstance(said, str) else said)
-"""
-
-
-def own_words(log: str) -> str:
-    said = [line.removeprefix(OWN_WORDS) for line in log.splitlines() if line.startswith(OWN_WORDS)]
-    return said[-1] if said else ""
-
-
 SCRUB_FILES: Final = """\
 import shutil
 import sys
@@ -217,7 +201,6 @@ def test_sign_in():
 """
 
 TESTING_CHECK: Final = """\
-import builtins
 import re
 
 parameters = env["ir.config_parameter"].sudo()
@@ -266,7 +249,7 @@ if env["ir.cron"].search([]) - autovacuum != approved_test_jobs() - autovacuum:
     raise SystemExit("The enabled scheduled jobs differ from the testing lane's decision.")
 for key in settings["remove"]:
     if parameters.get_str(key, "") != values.get(key, ""):
-        raise builtins.SystemExit(f"Testing setting {key} changed. Check its test value or key file and refresh testing.")
+        raise SystemExit(f"Testing setting {key} changed. Check its test value or key file and refresh testing.")
 for records, name, pattern in anonymization(settings["anonymize"]):
     if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
         raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
@@ -1036,7 +1019,7 @@ ODOO
         return (
             "sh",
             "-ec",
-            f"{neutralize}\nexec {self.shell} <<'ODOO'\n{MARK_OWN_WORDS}{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
+            f"{neutralize}\nexec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
             f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{CLEAR_TEST_ACCESS}anonymize(rules)\nenv.cr.commit()\nODOO\n",
         )
@@ -1116,7 +1099,7 @@ env.cr.rollback()
         return (
             "sh",
             "-c",
-            f"exec {self.shell} <<'ODOO'\nimport json, os\n{MARK_OWN_WORDS}{CHECK_REGISTRY}{rules}\n"
+            f"exec {self.shell} <<'ODOO'\nimport json, os\n{CHECK_REGISTRY}{rules}\n"
             'values = settings["parameters"] | {key: os.environ[var] for key, var in settings["credentials"].items()}\n'
             f"{ANONYMIZATION}{APPROVED_TEST_JOBS}{APPROVED_SIGN_IN}{script}ODOO\n",
         )

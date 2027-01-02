@@ -1,15 +1,38 @@
-from unittest.mock import Mock
-
 import pytest
 
-from launchplane.odoo import MARK_OWN_WORDS, TESTING_CHECK, own_words
+from launchplane.own_words import every_sentence, own_words
+
+LEFT = "A credential field or unclassified column is still populated in auditlog.http.request, auditlog.log on the testing copy."
 
 
-def test_a_sentence_that_names_a_setting_is_not_told_as_our_own() -> None:
-    about_settings = TESTING_CHECK[TESTING_CHECK.index('for key in settings["remove"]') :]
-    parameters = Mock()
-    parameters.get_str.return_value = "left over"
-    scope = {"settings": {"remove": ["shop.private_address"]}, "values": {}, "parameters": parameters}
-    with pytest.raises(SystemExit, match=r"shop\.private_address") as stopped:
-        exec(MARK_OWN_WORDS + about_settings, scope)  # noqa: S102 a part of the script that runs on the copy
-    assert own_words(str(stopped.value)) == ""
+@pytest.mark.parametrize(
+    "said",
+    [
+        LEFT,
+        "The installed modules could not be loaded: sale_extra, web_extra.",
+        "The testing copy still contains data covered by its anonymization rules.",
+        "Could not complete the secret scan on the testing copy.",
+    ],
+)
+def test_a_checks_own_sentence_is_told_without_anything_around_it(said: str) -> None:
+    log = (
+        f"It ended with code 1.\nPat Example, 12 Main Street\n{said} It left the login lp-example-7 on lp-example-db.\nprofiling: x"
+    )
+    assert own_words(log) == said
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Testing setting shop.private_address changed. Check its test value or key file and refresh testing.",
+        LEFT.replace("auditlog.log", "Pat Example, 12 Main Street"),
+        "KeyError: Pat Example, 12 Main Street",
+        "",
+    ],
+)
+def test_a_settings_name_or_the_sites_own_words_are_not_told(said: str) -> None:
+    assert own_words(said) == ""
+
+
+def test_the_sentences_come_from_the_checks_themselves() -> None:
+    assert every_sentence().pattern.count("|") > 15
