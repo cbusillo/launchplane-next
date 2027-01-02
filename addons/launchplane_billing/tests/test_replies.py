@@ -97,6 +97,7 @@ class TestReplies(BillingCase):
         elsewhere: Any = self.env["res.partner"].create({"name": "Not a paper"})
         cases: dict[str, tuple[str, dict[str, Any]]] = {
             "stranger": (address, {"sender": STRANGER}),
+            "stranger-guesses": (plain.replace("@", "+invoice-999999999@"), {"sender": STRANGER}),
             "other-client": (address, {"sender": "billing-second@example.test"}),
             "other-paper": (other, {}),
             "not-proven": (address, {"authentication": PASSED | {"dmarc": "fail"}}),
@@ -109,10 +110,12 @@ class TestReplies(BillingCase):
             "a-strangers-known-answer": (plain, {"sender": STRANGER, "answers": self._message_on(self.invoice)}),
             "no-such-paper": (plain.replace("@", "+order-999999999@"), {}),
             "no-such-kind": (plain.replace("@", "+partner-1@"), {}),
+            "two-papers": (f"{address}, {self._address(self.agreement)}", {}),
             "new-mail": (plain, {}),
         }
         for name, (to, more) in cases.items():
             self._arrives(name, to, **more)
+        before = self.env["mail.mail"].search_count([])
         states = self._fetch()
 
         self.assertEqual(set(states), set(cases))
@@ -120,6 +123,10 @@ class TestReplies(BillingCase):
         for paper in (self.invoice, self.papers["second"]["invoice"], elsewhere):
             self.assertFalse(self._replies(paper))
         self.assertFalse(self._reminders(self.invoice))
+        self.assertFalse(self._replies(self.agreement))
+        self.assertEqual(
+            self.env["mail.mail"].search_count([]), before, "Nobody gets an answer that tells a real number from another."
+        )
         self._sign_in("first")
         asked: dict[str, Any] = {"model": "mail.resend.inbound", "method": "search_read", "args": [], "kwargs": {}}
         self.assertIn("error", self._call("/web/dataset/call_kw", asked))

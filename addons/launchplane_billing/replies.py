@@ -30,10 +30,14 @@ def proven_sender(received: models.BaseModel) -> ProvenSender:
     return ProvenSender(address or "")
 
 
-# Anyone can write to this address. Only the paper's own Client gets past the check on the route.
+# Anyone can write to this address. Only the paper's own Client gets past the check on the route. An email about two papers waits
+# for a person.
 def tagged_paper(received: models.BaseModel) -> tuple[str, int] | None:
-    found = TAG.search(received["delivered_to"] or "")
-    return (TAGGED[found[1]], int(found[2])) if found else None
+    found = set(TAG.findall(received["delivered_to"] or ""))
+    if len(found) != 1:
+        return None
+    kind, number = found.pop()
+    return TAGGED[kind], int(number)
 
 
 class ReceivedEmail(models.Model):
