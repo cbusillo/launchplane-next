@@ -18,6 +18,7 @@ SHARDS: Final = {
                 "host_answers",
                 "hosts",
                 "interruptions",
+                "keys",
                 "lanes",
                 "maintenance",
                 "move",

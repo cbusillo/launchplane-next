@@ -69,9 +69,8 @@ class TestSites(TransactionCase):
             patch.multiple(self.sites, request=True, signed_in_director=lambda: True, call_operation=worker),
             patch.object(self.sites.inventory, "read_snapshot") as read,
         ):
-            row = site.read(["site_read", "site_check", "site_keys", "site_updates", "site_live", "site_update"])[0]
+            row = site.read(["site_read", "site_check", "site_updates", "site_live", "site_update"])[0]
             self.assertTrue(row["site_check"])
-            self.assertEqual(row["site_keys"], "mail-key")
             self.assertFalse(row["site_read"])
             self.assertFalse(row["site_live"])
             self.assertIn(self.recovery.eastern(self.now).removesuffix(" ET"), row["site_check"])
@@ -100,7 +99,7 @@ class TestSites(TransactionCase):
             {"product_id": site.id, "product": site.name, "work": Work.MOVE, "lane": "production"}
         )
         self.assertEqual(site.site_updates.ids, job.ids)
-        self.assertTrue({"site_check", "site_keys", "public_address", "testing_address"}.isdisjoint(site.fields_get()))
+        self.assertTrue({"site_check", "public_address", "testing_address"}.isdisjoint(site.fields_get()))
         self.assertFalse(site.site_return or site.site_retry or site.site_refresh or site.site_backup)
         for action in (
             site.action_pause,

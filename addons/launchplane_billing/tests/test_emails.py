@@ -1,8 +1,6 @@
 import os
 from datetime import timedelta
-from pathlib import Path
 from smtplib import SMTPDataError, SMTPRecipientsRefused
-from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Any, cast
 from unittest import TestCase
@@ -314,22 +312,22 @@ class TestBillingEmails(BillingCase):
             composer.action_send_mail()
 
 
-class TestKeyFiles(ClientBarCase):
-    def test_one_key_file_never_starts_the_other_kind_of_email(self) -> None:
+class TestKeysForEmail(ClientBarCase):
+    def test_one_key_never_starts_the_other_kind_of_email(self) -> None:
         self.client["partner_id"].email = "client@bikes.example"
         self.env.company["email"] = "shop@launchplane.example"
-        with TemporaryDirectory() as folder:
-            release, billing = Path(folder) / "resend-key", Path(folder) / "billing-key"
-            billing.write_text("fixture-key")
-            with (
-                patch.object(client_email, "MAIL_KEY_FILE", release),
-                patch.object(emails, "BILLING_KEY_FILE", billing),
-                patch.object(type(self.env["ir.mail_server"]), "send_email") as send,
-            ):
-                for sender in (client_email.send_waiting_emails, *client_email.OTHER_SENDERS):
-                    sender(self.env.registry, Event())
-                send.assert_not_called()
-                self.assertEqual((client_email.read_mail_key(), client_email.read_mail_key(billing)), ("", "fixture-key"))
-                release.write_text("fixture-key")
-                client_email.send_waiting_emails(self.env.registry, Event())
-                send.assert_called_once()
+        saved = {emails.BILLING_KEY: "fixture-key"}
+
+        def opened(_registry: object, name: str) -> str:
+            return saved.get(name, "")
+
+        with (
+            patch.object(client_email, "open_own", side_effect=opened),
+            patch.object(type(self.env["ir.mail_server"]), "send_email") as send,
+        ):
+            for sender in (client_email.send_waiting_emails, *client_email.OTHER_SENDERS):
+                sender(self.env.registry, Event())
+            send.assert_not_called()
+            saved[client_email.MAIL_KEY] = "fixture-key"
+            client_email.send_waiting_emails(self.env.registry, Event())
+            send.assert_called_once()

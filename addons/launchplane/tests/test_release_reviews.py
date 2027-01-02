@@ -134,11 +134,12 @@ from .. import (
     event_intake,
     hotfix,
     image_retention,
+    key_files,
+    keys,
     late_releases,
     moves,
     operations,
     preview_idle,
-    production_secrets,
     recovery,
     release_reviews,
     release_schedule,
@@ -2212,7 +2213,7 @@ class TestReleaseReviews(HttpCase):
         row, release = accept()
         worker_ends(row, release, Outcome.PUBLIC_CHECK_FAILED, old_site)
         self.assertTrue(may_reject())
-        self.assertFalse(production_secrets.release_rows(self.product))
+        self.assertFalse(keys.sets_of(self.product).releases())
         row.release_rollback_verified = False
         self.assertFalse(may_reject())
         row.release_verdict = Verdict.NONE
@@ -3988,30 +3989,18 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(Refused):
             worker.admit_private_settings(str(self.product.name), serving.ids[0], "next", digest, director.ids[0], key="odoo_bundle")
         target = Host(production.ids[0], str(production["name"]), str(production["address"]), Path("fixture"))
-        description = ProductDescription.model_validate(serving["accepted_description"])
-        active = self.production_source.model_copy(
-            update={"generation": serving.generation, "build": serving.build, "settings_revision": description.settings_revision}
-        )
-        reading = rollback.ProductionReading(active, True, production.ids[0])
         env = self.env(user=director.ids[0], su=False)
-        product = str(self.product.name)
         with (
             TemporaryDirectory() as directory,
             patch.object(Host, "prepared", return_value=target) as prepared,
-            patch.object(production_secrets, "odoo_bundle_root", return_value=Path(directory)),
-            patch.object(production_secrets, "read_production", return_value=reading),
+            patch.object(keys, "odoo_bundle_root", return_value=Path(directory)),
+            patch.object(keys, "signed_in_director", return_value=True),
         ):
-            baseline = serving.ids[0]
-            saved = production_secrets.save_from_session(
-                env, {"product": product, "action": "save", "baseline": baseline, "values": {"account": "invented"}}
-            )
-            self.assertEqual(saved.status, 200, saved.body)
-            path = Path(directory) / product / production_secrets.WAITING
-            waiting = production_secrets.Waiting.model_validate_json(path.read_bytes())
-            admitted = production_secrets.save_from_session(
-                env, {"product": product, "action": "apply", "baseline": baseline, "expected": waiting.version}
-            )
-            self.assertEqual(admitted.status, 200, admitted.body)
+            keys.ready_root_key(self.env)
+            key = self._key(env, "account")
+            key.new_value = "invented"
+            waiting = keys.sets_of(self.product).waiting()
+            key.action_apply()
             prepared.assert_called_once_with(target.name, target.id)
             request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
             self.assertEqual(request["settings_source_id"], serving)
@@ -4025,7 +4014,7 @@ class TestReleaseReviews(HttpCase):
             if accepted is None:
                 raise AssertionError("The queued settings request did not resolve as a production release.")
             self.assertEqual(accepted.baseline_generation, serving.generation)
-            self.assertEqual(accepted.description.odoo_bundle, waiting.version)
+            self.assertEqual(accepted.description.odoo_bundle, waiting.name)
 
             request.write(
                 {
@@ -4033,13 +4022,9 @@ class TestReleaseReviews(HttpCase):
                     "error": "The private check for account did not confirm the production destination.",
                 }
             )
-            view = production_secrets.save_from_session(env, {"product": product, "action": "view"})
-            self.assertEqual(view.status, 200, view.body)
-            if not isinstance(view.body, dict):
-                raise AssertionError("The settings view did not return a record.")
-            self.assertEqual(view.body["failed_key"], "account")
-            self.assertTrue(view.body["waiting"])
-            self.assertNotIn("invented", str(view.body))
+            self.env.invalidate_all()
+            self.assertEqual(key.state, "waiting")
+            self.assertNotIn("invented", str(key.read()))
 
             request.write(
                 {
@@ -4048,12 +4033,18 @@ class TestReleaseReviews(HttpCase):
                     "release_rollback_verified": True,
                 }
             )
-            pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
-            self.assertEqual(pending.body, {"pending": True})
+            self.env.invalidate_all()
+            self.assertEqual(key.state, "waiting")
 
             request.release_rollback_verified = False
-            pending = production_secrets.save_from_session(env, {"product": product, "action": "pending"})
-            self.assertEqual(pending.body, {"pending": False})
+            self.env.invalidate_all()
+            self.assertEqual(key.state, "used")
+
+    def _key(self, env: api.Environment, field_name: str) -> keys.Key:
+        self.env["res.users"].browse(env.uid).write(
+            {"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]}
+        )
+        return records(env, keys.Key).search([("product_id", "=", self.product.id), ("field_name", "=", field_name)])
 
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
@@ -7422,27 +7413,28 @@ class TestReleaseReviews(HttpCase):
         update = {"data_set": data_set, "build": BUILD, "generation": serving.generation, "settings_revision": revision}
         return self.production_source.model_copy(update=update)
 
-    # Saves values on Keys when there are any, or else restores the previous ones, and runs the release to its end.
+    # Replaces the named keys, or uses the ones before them again, and runs the release to its end.
     def _change_keys(
-        self, env: api.Environment, root: Path, serving: MoveRequest, data_set: str | None, **values: str
-    ) -> tuple[MoveRequest, Path]:
+        self, env: api.Environment, root: Path, serving: MoveRequest, data_set: str | None, *again: str, **values: str
+    ) -> tuple[MoveRequest, dict[str, bytes]]:
         active = self._active_website(serving, data_set)
-        asked: dict[str, JsonValue] = {"product": str(self.product.name), "baseline": serving.ids[0]}
-        folder = root / "versions" / str(self.product.name)
+        (root / "versions").mkdir(exist_ok=True)
         with (
             patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": str(root / "operator")}),
-            patch.object(production_secrets, "odoo_bundle_root", return_value=root / "versions"),
-            patch.object(production_secrets, "read_production", return_value=rollback.ProductionReading(active, True, 0)),
-            patch.object(production_secrets, "lane_host", return_value=Mock(id=False, is_default=True)),
+            patch.object(keys, "odoo_bundle_root", return_value=root / "versions"),
+            patch.object(keys, "signed_in_director", return_value=True),
+            patch.object(key_files, "odoo_bundle_root", return_value=root / "versions"),
+            patch.object(keys, "lane_host", return_value=Mock(id=False, is_default=True)),
         ):
-            action: dict[str, JsonValue] = {"action": "previous"}
-            if values:
-                saved = production_secrets.save_from_session(env, {**asked, "action": "save", "values": dict(values)})
-                self.assertEqual(saved.status, 200, saved.body)
-                waiting = production_secrets.Waiting.model_validate_json((folder / production_secrets.WAITING).read_bytes())
-                action = {"action": "apply", "expected": waiting.version}
-            applied = production_secrets.save_from_session(env, asked | action)
-            self.assertEqual(applied.status, 200, applied.body)
+            key_files.TakeOver(self.env).product(self.product)
+            self.env.invalidate_all()
+            for name, value in values.items():
+                self._key(env, name).new_value = value
+            for name in again:
+                cast(keys.KeyValue, self._key(env, name)["value_ids"])[-1:].action_use_again()
+            self._key(env, next(iter((*values, *again)))).action_apply()
+            named = keys.sets_of(self.product).waiting()
+            opened = keys.open_values(named["value_ids"])
         request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
         release = self.store.accepted_release(str(request.generation))
         if release is None:
@@ -7456,8 +7448,9 @@ class TestReleaseReviews(HttpCase):
         if data_set:
             verified = Mock(switching=True, facts=self.snapshot.facts)
             lanes.verify_release_copy(verified, release.invitation, check, settings_only=release.settings_on_copy)
+        self.assertEqual(version, named.name)
         self._finish_production(request, data_set=data_set)
-        return request, folder / version
+        return request, opened
 
     def test_a_website_with_a_database_changes_and_restores_the_keys_of_both_its_parts_on_its_own_data(self) -> None:
         self.product["description"] = {
@@ -7473,19 +7466,19 @@ class TestReleaseReviews(HttpCase):
             files.mkdir(parents=True)
             for name in ("site", "job"):
                 (files / name).write_text(f"first-{name}")
-            changed, version = self._change_keys(env, root, serving, "production", job="invented")
+            changed, opened = self._change_keys(env, root, serving, "production", job="invented")
             self.assertNotIn("invented", str(changed.read()))
-            self.assertEqual([(version / name).read_text() for name in ("site", "job")], ["first-site", "invented"])
-            _, version = self._change_keys(env, root, changed, "production")
-            self.assertEqual([(version / name).read_text() for name in ("site", "job")], ["first-site", "first-job"])
+            self.assertEqual(opened, {"site": b"first-site", "job": b"invented"})
+            _, opened = self._change_keys(env, root, changed, "production", "job")
+            self.assertEqual(opened, {"site": b"first-site", "job": b"first-job"})
 
     def test_a_plain_websites_saved_values_reach_production_through_its_own_settings_release(self) -> None:
         serving, _ = self._website_candidate()
         self.product["description"] = {"production_settings": {"MAIL_KEY": "mail"}}
         env = self.env(user=self._director().ids[0], su=False)
         with TemporaryDirectory() as directory:
-            request, folder = self._change_keys(env, Path(directory).resolve(), serving, None, mail="invented")
-        version = folder.name
+            request, _ = self._change_keys(env, Path(directory).resolve(), serving, None, mail="invented")
+        version = request["accepted_description"]["odoo_bundle"]
         self.assertNotIn("invented", str(request.read()))
         proof = WebsiteInvitation(self.product.ids[0], str(self.product.name), BASELINE, self.proof.invited_at)
         declared = self.store.description(self.product)

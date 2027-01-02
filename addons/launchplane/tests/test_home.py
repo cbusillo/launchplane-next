@@ -1836,17 +1836,14 @@ class TestHome(TransactionCase):
         at = datetime.now(UTC).replace(microsecond=0)
         stop = Event()
         with (
-            TemporaryDirectory() as root,
             patch.object(self.env.cr, "commit"),
             patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": origin, "LAUNCHPLANE_PUBLIC_ORIGIN": "http://scratch.invalid"}),
+            patch.object(home, "read_alert_webhook", return_value="test-sender"),
         ):
-            webhook = Path(root) / "discord-webhook"
-            webhook.write_text("test-sender\n")
-            with patch.object(home, "ALERT_WEBHOOK_FILE", webhook):
-                for index, (outcome, calls) in enumerate(samples):
-                    result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
-                    home.record_production_checks(registry, home.public_targets(self.env), result, stop)
-                    self.assertEqual(post.call_count, calls)
+            for index, (outcome, calls) in enumerate(samples):
+                result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
+                home.record_production_checks(registry, home.public_targets(self.env), result, stop)
+                self.assertEqual(post.call_count, calls)
         return product
 
     def test_alert_retries_until_accepted_and_stuck_never_sends(self) -> None:

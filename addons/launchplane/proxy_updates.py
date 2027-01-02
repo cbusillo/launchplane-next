@@ -154,8 +154,8 @@ def update_server(registry: Registry, server: Server) -> bool:
 
 
 # The failed proxy gets its last name once the message is out, so a message that can't be sent is tried again.
-def tell_failure(target: Host, failed: Container) -> None:
-    if failed.name == FAILED or not (webhook := read_alert_webhook()):
+def tell_failure(registry: Registry, target: Host, failed: Container) -> None:
+    if failed.name == FAILED or not (webhook := read_alert_webhook(registry)):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     link = urljoin(origin, f"/odoo/launchplane-hosts/{target.id}") if origin else ""
@@ -205,7 +205,7 @@ def update_proxies(registry: Registry, stopped: Event, now: datetime, warned: se
                     continue
                 servers.append(server)
                 if server.failed is not None:
-                    tell_failure(target, server.failed)
+                    tell_failure(registry, target, server.failed)
             except UNREAD as error:
                 _logger.info("Could not look at the proxy on %s: %s", target.name, error)
         try:
