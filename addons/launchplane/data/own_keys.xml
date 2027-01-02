@@ -1,0 +1,39 @@
+<odoo noupdate="1">
+    <!-- Launchplane needs these to start, to update or to rescue itself, so they stay on its server. -->
+    <record id="key_github_app" model="launchplane.key">
+        <field name="name">GitHub app</field>
+        <field name="field_name">github-app</field>
+        <field name="purpose">Reads builds and merges changes</field>
+        <field name="on_server" eval="True"/>
+    </record>
+    <record id="key_github_events" model="launchplane.key">
+        <field name="name">GitHub events</field>
+        <field name="field_name">github-events</field>
+        <field name="purpose">Proves that a message comes from GitHub</field>
+        <field name="on_server" eval="True"/>
+    </record>
+    <record id="key_mail_receiving" model="launchplane.key">
+        <field name="name">Resend, replies</field>
+        <field name="field_name">mail-receiving</field>
+        <field name="purpose">Fetches the replies to Launchplane's emails</field>
+        <field name="on_server" eval="True"/>
+    </record>
+    <record id="key_image_registry" model="launchplane.key">
+        <field name="name">Image registry</field>
+        <field name="field_name">image-registry</field>
+        <field name="purpose">Fetches the builds of private repositories</field>
+        <field name="on_server" eval="True"/>
+    </record>
+    <record id="key_proxmox" model="launchplane.key">
+        <field name="name">Proxmox</field>
+        <field name="field_name">proxmox</field>
+        <field name="purpose">Backs up each site before a release</field>
+        <field name="on_server" eval="True"/>
+    </record>
+    <record id="key_docker" model="launchplane.key">
+        <field name="name">Docker certificates</field>
+        <field name="field_name">docker</field>
+        <field name="purpose">Runs the sites on their servers. They renew themselves.</field>
+        <field name="on_server" eval="True"/>
+    </record>
+</odoo>

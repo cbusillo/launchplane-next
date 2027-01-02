@@ -5,14 +5,11 @@
                  class="px-3 py-2 border-bottom" aria-labelledby="lp-key-reminders">
             <h2 id="lp-key-reminders" class="h6 mb-2">Keys to renew</h2>
             <ul t-if="this.state.reminders.length" class="list-unstyled mb-0">
-                <li t-foreach="this.state.reminders" t-as="reminder" t-key="reminder.url" class="py-1">
-                    <a class="lp-key-reminder-link" t-att-href="reminder.url">
-                        <t t-out="reminder.product"/> · <t t-out="reminder.key"/>
+                <li t-foreach="this.state.reminders" t-as="reminder" t-key="reminder.id" class="py-1">
+                    <a class="lp-key-reminder-link" t-attf-href="/odoo/launchplane-keys/{{reminder.id}}">
+                        <t t-out="reminder.site"/> · <t t-out="reminder.name"/>
                     </a>
-                    <span class="text-muted ms-2">
-                        <t t-if="reminder.expired">Expired <t t-out="reminder.end"/></t>
-                        <t t-else="">Ends <t t-out="reminder.end"/></t>
-                    </span>
+                    <span class="text-muted ms-2">Ends <t t-out="reminder.end_date"/></span>
                 </li>
             </ul>
             <p t-if="this.state.unavailable" class="text-muted mb-0">Some key dates unavailable</p>

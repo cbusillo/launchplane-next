@@ -143,14 +143,6 @@ class Product(models.Model):
         existing.filtered(lambda claim: claim["hostname"] not in hosts).unlink()
         claims.create([{"product_id": self.id, "hostname": host} for host in sorted(missing)])
 
-    def action_production_secrets(self) -> dict[str, object]:
-        from .people import is_director
-
-        self.ensure_one()
-        if not is_director(self.env):
-            raise AccessError(self.env._("Only the Director can do this."))  # pyright: ignore[reportUnknownMemberType]
-        return {"type": "ir.actions.act_url", "url": f"/products/{self.id}/production-secrets", "target": "self"}
-
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_name(self) -> None:
         for product in self:

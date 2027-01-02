@@ -421,9 +421,9 @@ A release stops the original jobs before freezing the site and database. If the 
 
 Under `production_jobs.settings`, map each application environment variable to a file name under the executor's
 production settings directory at `<product>/production` before the first managed key change. The Director can replace
-declared values on **Keys**. Saving keeps the live values in use. **Apply** takes the production backup
-and checks the candidate before switching web and jobs to the same saved version. **Restore previous** returns both
-parts to the preceding complete set through the same checked request. A file used by both parts must also be named
+declared values on **Keys**. Saving keeps the live values in use. **Apply to the site** takes the production backup
+and checks the candidate before switching web and jobs to the same saved set. **Use again** brings an earlier value
+of a key back through the same checked request. A file used by both parts must also be named
 in `odoo.production_secrets`. Odoo also reads settings already present in the production database.
 Keep test approvals under `odoo.testing`.
 

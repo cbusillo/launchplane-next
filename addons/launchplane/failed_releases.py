@@ -174,7 +174,7 @@ def what_happened(row: MoveRequest) -> str:
 
 
 def report_failed_releases(registry: Registry, stopped: Event, now: datetime) -> None:
-    if environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook()):
+    if environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook(registry)):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as cursor:

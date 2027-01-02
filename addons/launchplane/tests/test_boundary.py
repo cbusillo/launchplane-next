@@ -35,7 +35,7 @@ from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 from launchplane.slowness import Traffic
 from launchplane.worker import UNANSWERED, Worker
 
-from .. import backups, boundary, executor, hosts, inventory, moves, operations, self_move
+from .. import backups, boundary, executor, hosts, inventory, key_files, moves, operations, self_move
 from .. import requests as request_model
 from .. import store as store_module
 from ..backup_work import ProductionStorage
@@ -229,6 +229,7 @@ class TestSavedOutcome(TransactionCase):
                 patch.object(lane_worker, "Registry"),
                 patch.object(lane_worker, "Thread", return_value=Mock(is_alive=Mock(return_value=True))),
                 patch.object(lane_worker, "start_processors"),
+                patch.object(key_files, "take_over_keys"),
                 patch.object(executor, "running_executor", return_value=nullcontext()),
                 patch.object(hosts, "discover_hosts", side_effect=[[target, other], []]),
                 patch.object(self_move, "BedLanes"),

@@ -6,7 +6,6 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from os import environ
-from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Any, cast
@@ -50,6 +49,7 @@ from .event_intake import stuck_since
 from .executor import executor_running
 from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
+from .keys import open_own
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_seat, visible_products, who_acts, who_is_needed
@@ -93,7 +93,6 @@ REQUEST_NUMBER = re.compile(r"(?i)\brequest #?\d+")
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
-ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
 
@@ -327,14 +326,8 @@ def save_public_checks(
     return downtime
 
 
-def read_alert_webhook() -> str:
-    try:
-        return ALERT_WEBHOOK_FILE.read_text().strip()
-    except FileNotFoundError:
-        return ""
-    except OSError, UnicodeError:
-        _logger.warning("Could not read the public check webhook file.")
-        return ""
+def read_alert_webhook(registry: Registry) -> str:
+    return open_own(registry, "alerts")
 
 
 def production_is_still_paused(product: Product) -> bool:
@@ -379,7 +372,7 @@ def record_check_gap_notice(registry: Registry, number: int, notified: bool) -> 
 
 
 def report_check_gaps(registry: Registry, stopped: Event, started: datetime, now: datetime) -> None:
-    if stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook()):
+    if stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook(registry)):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as lock:
@@ -498,7 +491,7 @@ def deliver_second_notice(row: PublicCheck, target: Target, webhook: str, origin
 def send_public_notices(
     registry: Registry, results: Mapping[int, Result], stopped: Event, downtime: Mapping[int, timedelta] | None = None
 ) -> None:
-    if not (webhook := read_alert_webhook()):
+    if not (webhook := read_alert_webhook(registry)):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as cursor:
