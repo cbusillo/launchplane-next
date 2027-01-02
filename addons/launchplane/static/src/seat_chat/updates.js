@@ -5,19 +5,24 @@ import { useService } from "@web/core/utils/hooks";
 import { patch } from "@web/core/utils/patch";
 
 const { DateTime, Interval } = luxon;
-const FOLDED = '<div class="lp_formatted lp_update';
-const QUIET = `${FOLDED} lp_quiet`;
+const ROUTINE = '<div class="lp_formatted lp_update';
+// Checks without news, from a seat whose program doesn't mark what is routine.
+const QUIET = `${ROUTINE} lp_quiet`;
 const DAY_AND_TIME = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
 
 const startsWith = (message, start) => String(message?.body || "").startsWith(start);
-export const isFolded = (message) => startsWith(message, FOLDED);
+const isRoutine = (message) => startsWith(message, ROUTINE);
 
-// Runs again whenever something about this seat's updates may have changed.
-export function useUpdates(channel, again) {
+// Runs again whenever something about this seat may have changed.
+export function useSeatNews(channel, again) {
     const bus = useService("bus_service");
     let stop;
     onMounted(() => {
-        stop = bus.subscribe("launchplane.updates", ({ seat }) => seat === channel.session_seat && again());
+        const stops = [
+            bus.subscribe("launchplane.updates", ({ seat }) => seat === channel.session_seat && again()),
+            bus.subscribe("launchplane.prompt", again),
+        ];
+        stop = () => stops.forEach((each) => each());
         bus.addEventListener("BUS:RECONNECT", again);
     });
     onWillDestroy(() => {
@@ -26,96 +31,41 @@ export function useUpdates(channel, again) {
     });
 }
 
-export class UpdateList extends Component {
-    static template = "launchplane.UpdateList";
+// What the seat wrote between two messages that stay in full: short texts on the way, and ends that are routine.
+export class InBetween extends Component {
+    static template = "launchplane.InBetween";
 
     setup() {
-        this.props = useProps({ channel: t.object(), updates: t.array(), showsDay: t.boolean() });
+        this.props = useProps({ channel: t.object(), gap: t.object(), isUnderAnEarlierDay: t.boolean() });
         this.orm = useService("orm").silent;
-        this.state = proxy({ whole: {} });
-        this.wasNew = new Set();
-        // A picture may have arrived in one that stands open.
+        this.state = proxy({ isOpen: false, rows: [] });
+        this.loads = 0;
         useOnChange(
-            () => [this.props.updates],
-            () => Object.keys(this.state.whole).filter((id) => this.state.whole[id]).forEach((id) => this.read(Number(id)))
+            () => [this.props.gap.has],
+            () => this.state.isOpen && this.load()
         );
     }
 
-    time(update) {
-        const at = DateTime.fromISO(update.at);
-        const isDay = this.props.showsDay && !at.hasSame(DateTime.now(), "day");
-        return at.toLocaleString(isDay ? DAY_AND_TIME : DateTime.TIME_SIMPLE);
-    }
-
-    // Opening the list counts as reading it. What was new stays marked as long as the list is open.
-    isNew(update) {
-        if (update.is_new) {
-            this.wasNew.add(update.id);
-        }
-        return this.wasNew.has(update.id);
-    }
-
-    async show(update) {
-        if (this.state.whole[update.id]) {
-            this.state.whole[update.id] = "";
-        } else {
-            await this.read(update.id);
-        }
-    }
-
-    async read(id) {
-        this.state.whole[id] = markup(await this.orm.call("discuss.channel", "read_seat_update", [[this.props.channel.id], id]));
-    }
-}
-
-// What the seat did between two messages, as one thin line at that place.
-export class FoldedUpdates extends Component {
-    static template = "launchplane.FoldedUpdates";
-    static components = { UpdateList };
-
-    setup() {
-        this.props = useProps({ channel: t.object(), messages: t.array(), isUnderAnEarlierDay: t.boolean() });
-        this.orm = useService("orm").silent;
-        this.state = proxy({ isOpen: false, updates: [] });
-        this.loads = 0;
-        const again = () => this.state.isOpen && this.load();
-        useUpdates(this.props.channel, again);
-        useOnChange(() => [this.ids.join()], again);
-    }
-
-    get ids() {
-        return this.props.messages.map((message) => message.id);
-    }
-
-    get isUnread() {
-        const ids = new Set(this.ids);
-        return Boolean(this.props.channel.unread_updates?.some((id) => ids.has(id)));
-    }
-
     get showsDay() {
-        const { messages, isUnderAnEarlierDay } = this.props;
-        return isUnderAnEarlierDay || messages[0].dateDay !== messages.at(-1).dateDay;
+        const { gap, isUnderAnEarlierDay } = this.props;
+        return isUnderAnEarlierDay || !gap.from.hasSame(gap.to, "day");
     }
 
-    get text() {
-        const { messages } = this.props;
-        const count = messages.length === 1 ? _t("1 update") : _t("%s updates", messages.length);
-        const between = Interval.fromDateTimes(messages[0].datetime, messages.at(-1).datetime);
-        return `${count} · ${between.toLocaleString(this.showsDay ? DAY_AND_TIME : DateTime.TIME_SIMPLE).split(/\s*–\s*/).join(_t(" to "))}`;
+    get span() {
+        const { from, to } = this.props.gap;
+        const span = Interval.fromDateTimes(from, to).toLocaleString(this.showsDay ? DAY_AND_TIME : DateTime.TIME_SIMPLE);
+        return span.split(/\s*–\s*/).join(_t(" to "));
+    }
+
+    time(at) {
+        return at.toLocaleString(this.showsDay && !at.hasSame(DateTime.now(), "day") ? DAY_AND_TIME : DateTime.TIME_SIMPLE);
     }
 
     async load() {
         const load = ++this.loads;
-        const updates = await this.orm.call("discuss.channel", "seat_updates_among", [[this.props.channel.id], this.ids]);
-        if (load !== this.loads || !this.state.isOpen) {
-            return;
-        }
-        this.state.updates = updates;
-        const seen = new Set(updates.filter((update) => update.is_new).map(({ id }) => id));
-        if (seen.size) {
-            const { channel } = this.props;
-            await this.orm.call("discuss.channel", "see_seat_updates", [[channel.id], [...seen]]);
-            channel.unread_updates = channel.unread_updates?.filter((id) => !seen.has(id));
+        const rows = await this.orm.call("discuss.channel", "read_in_between", [[this.props.channel.id], this.props.gap.after]);
+        if (load === this.loads) {
+            this.state.rows = rows.map(({ at, text, end }) => ({ at: DateTime.fromISO(at), text, end: end && markup(end) }));
         }
     }
 
@@ -151,44 +101,59 @@ patch(Thread.prototype, {
         );
     },
     loadPast(message, epoch) {
-        if (this.props.thread.channel?.session_seat && isFolded(message) && this.shouldTriggerLoadOnVisible) {
+        if (this.isSeat && isRoutine(message) && this.shouldTriggerLoadOnVisible) {
             this.props.thread.fetchMoreMessages({ epoch, routeParams: this.messageFetchRouteParams });
         }
     },
+    get isSeat() {
+        return Boolean(this.props.thread.channel?.session_seat);
+    },
     get opened() {
         const message = this.store["mail.message"].get(this.state.lookedFor);
-        return this.props.thread.channel?.session_seat && isFolded(message) ? message : undefined;
+        return this.isSeat && isRoutine(message) ? message : undefined;
     },
     get orderedMessages() {
         const messages = super.orderedMessages;
-        this.foldedBefore = new Map();
-        if (!this.props.thread.channel?.session_seat) {
-            return messages;
-        }
-        this.foldedBefore = this.foldsIn(messages);
-        return messages.filter((message) => message.id === this.state.lookedFor || !isFolded(message));
+        this.gaps = this.isSeat ? this.gapsIn(messages) : new Map();
+        return this.isSeat ? messages.filter((message) => message.id === this.state.lookedFor || !isRoutine(message)) : messages;
     },
-    // What comes after the last message stands in the card. What comes before the first one waits until all of it is loaded.
-    foldsIn(messages) {
-        const found = new Map();
-        let between = [];
+    // By the message that follows each, or by "end". What comes before the first one waits until all of it is loaded.
+    gapsIn(messages) {
+        const gaps = new Map();
+        const notes = this.props.thread.channel.seat_state?.notes || [];
+        const close = (after, ends, before) => {
+            const wrote = notes.filter((note) => after.includes(note.after));
+            const times = [...ends.map(({ datetime }) => datetime), ...wrote.flatMap((note) => [note.from, note.to].map((at) => DateTime.fromISO(at)))];
+            if (times.length) {
+                const has = JSON.stringify([ends.map(({ id, body }) => [id, String(body).length]), wrote]);
+                gaps.set(before, { after, has, from: DateTime.min(...times), to: DateTime.max(...times) });
+            }
+        };
+        // A seat may have written before anything was said.
+        let after = [0];
+        let ends = [];
         let isWhole = !this.props.thread.loadOlder;
         for (const message of messages) {
-            if (!isFolded(message)) {
-                if (isWhole && between.length) {
-                    found.set(message.id, between);
+            if (isRoutine(message)) {
+                after.push(message.id);
+                if (!startsWith(message, QUIET)) {
+                    ends.push(message);
                 }
-                between = [];
-                isWhole = true;
-            } else if (!startsWith(message, QUIET)) {
-                between.push(message);
+                continue;
             }
+            if (isWhole) {
+                close(after, ends, message.id);
+            }
+            [after, ends, isWhole] = [[message.id], [], true];
         }
-        return found;
+        if (isWhole && !this.props.thread.loadNewer) {
+            close(after, ends, "end");
+        }
+        return gaps;
     },
     isSquashed(message) {
-        return !this.foldedBefore?.has(message.id) && super.isSquashed(...arguments);
+        return !this.gaps?.has(message.id) && super.isSquashed(...arguments);
     },
 });
 
-Object.assign(Thread.components, { FoldedUpdates });
+Object.assign(Thread.components, { InBetween });

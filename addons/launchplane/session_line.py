@@ -59,6 +59,7 @@ ANSWERS = {"command_ack", "command_reject"}
 # A title is often taken from the first thing that was typed, so it is checked for secrets like a line.
 TRANSCRIPT = {
     "user_message",
+    "in_between",
     "turn_complete",
     "notice",
     "error",
@@ -88,6 +89,9 @@ class Event(BaseModel):
     assistant_message: str | None = None
     # The client has proof from Claude Code's record that no person started or joined this turn.
     is_by_nobody: bool = False
+    # Whether the session works on something now. Without it, a status says nothing about that.
+    works: bool | None = None
+    at: float | None = Field(default=None, gt=0, lt=2**33)
     command_id: str | None = None
     approval_id: str | None = Field(default=None, pattern=NAME)
     approval_kind: str | None = None

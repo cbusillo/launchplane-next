@@ -18,7 +18,7 @@ from launchplane.secret_scan import SecretScanUnavailable
 
 from .. import seat_updates, session_line, session_socket
 from ..decisions import Decision, Question, Turn
-from ..headline import headline_of
+from ..headline import opens_in_bold
 from ..reports import Product
 from ..requests import records
 from ..seat_answers import answers_in
@@ -398,14 +398,11 @@ class TestQuestionLinks(SessionLineCase):
 
 
 class TestSeatUpdates(SessionLineCase):
-    def _updates(self, *loaded: int) -> dict[str, Any]:
-        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            return self.line.chat_id.with_user(self.director).seat_updates(loaded=loaded or (0, 2**31 - 1))
-
     def _folded(self) -> list[str]:
-        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            chat = self.line.chat_id.with_user(self.director)
-            return [update["headline"] for update in chat.seat_updates_among(chat.sudo().message_ids.ids)]
+        folded = [
+            str(message.body) for message in self.line.chat_id.message_ids if str(message.body).startswith(seat_updates.FOLDED)
+        ]
+        return [words_typed_in(Markup(body)).strip() for body in folded if not body.startswith(seat_updates.QUIET)]  # noqa: S704
 
     def _reader(self) -> Any:  # noqa: ANN401
         mine: Any = [("channel_id", "=", self.line.chat_id.id), ("partner_id", "=", self.director["partner_id"].id)]
@@ -450,11 +447,10 @@ class TestSeatUpdates(SessionLineCase):
         self._turn("All sites are healthy.")
         self._turn("**The release is out.**", "unknown")
         self._turn("**One site is down.** I look.")
-        self.assertEqual((self._folded(), self._updates()["quiet"]), (["One site is down."], 0))
+        self.assertEqual(self._folded(), ["One site is down. I look."])
         for _check in range(60):
             self._turn("All sites are healthy.")
-        found = self._updates()
-        self.assertEqual((self._folded(), found["unseen"], found["quiet"]), (["One site is down."], 1, 60))
+        self.assertEqual(self._folded(), ["One site is down. I look."])
 
     def test_an_answer_to_the_director_never_folds_while_the_connection_changes(self) -> None:
         self._writes("Is it done?")
@@ -567,85 +563,32 @@ class TestSeatUpdates(SessionLineCase):
         self._turn("I answered the person there.")
         self.assertEqual(self._folded(), ["I answered the person there."])
 
-    def test_updates_are_new_until_the_list_was_open_and_only_for_the_director(self) -> None:
-        self._turn("The first job has ended.", "unknown")
-        self._turn("The second job has ended.", "unknown")
-        newest = self._updates()["news"][0]["id"]
-        self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, True])
-        chat = self.line.chat_id.with_user(self.director)
-        chat.see_seat_updates([newest])
-        self.assertTrue(self._updates()["news"][0]["is_new"])
+    def _works(self) -> bool:
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            chat.see_seat_updates([newest])
-        self._turn("The third job has ended.", "unknown")
-        self.assertEqual([update["is_new"] for update in self._updates()["news"]], [True, False, True])
-        theirs = self.line.chat_id.with_user(self.seat)
-        self.assertEqual((theirs.seat_updates()["news"], theirs.seat_updates_among([newest])), ([], []))
-        colleague = person(self.env, "colleague", "base.group_system", "launchplane.group_director")
-        with TestDecisions._session(colleague.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            theirs = self.line.chat_id.with_user(colleague)
-            self.assertEqual((theirs.seat_updates()["news"], theirs.read_seat_update(newest)), ([], ""))
-            self.assertEqual(theirs.seat_updates_among([newest]), [])
-
-    def test_the_page_gets_only_the_unread_updates_among_what_it_has_loaded(self) -> None:
-        self._turn("The first job has ended.", "unknown")
-        update = self.line.chat_id.message_ids[:1]
-        values = {name: update[name].id for name in ("author_id", "subtype_id")} | {
-            "model": "discuss.channel",
-            "res_id": update.res_id,
-        }
-        many = update.create([values | {"body": update.body, "message_type": "notification"} for _number in range(3000)])
-        self._turn("You're welcome, always.", "human")
-        found = self._updates(many[2000].id, many[2049].id)
-        self.assertEqual(sorted(found["unread"]), many[2000:2050].ids)
-        self.assertEqual((found["news"], found["unseen"]), ([], 0))
-
-    def test_the_card_starts_anew_with_what_is_said_and_each_older_update_stays_unread_until_it_was_opened(self) -> None:
-        for job in ("first", "second"):
-            self._turn(f"The {job} job has ended.", "unknown")
-        first, second = (update["id"] for update in reversed(self._updates()["news"]))
-        self._turn("All sites are healthy.")
-        self._turn("You're welcome, always.", "human")
-        self.line.owes_a_result = False
-        found = self._updates()
-        self.assertEqual((found["news"], found["unseen"], sorted(found["unread"])), ([], 0, [first, second]))
-        self._turn("All sites are healthy.")
-        self._turn("The third job has ended.", "unknown")
-        self._turn("All sites are healthy.")
-        found = self._updates()
-        self.assertEqual([update["headline"] for update in found["news"]], ["The third job has ended."])
-        self.assertEqual((found["unseen"], found["quiet"]), (1, 2))
-        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
-            chat = self.line.chat_id.with_user(self.director)
-            chat.see_seat_updates([second, found["news"][0]["id"]])
-            among = [(update["headline"], update["is_new"]) for update in chat.seat_updates_among([second, first])]
-        self.assertEqual(among, [("The first job has ended.", True), ("The second job has ended.", False)])
-        self.assertEqual((self._updates()["unread"], self._updates()["unseen"]), ([first], 0))
+            return bool(self.line.chat_id.with_user(self.director).seat_state(0, 0)["state"] == "works")
 
     def test_a_seat_works_from_what_starts_a_turn_until_its_answer(self) -> None:
-        self.assertFalse(self._updates()["works"])
+        self.assertFalse(self._works())
         self._hears("user_message", message="Go", typed_by="unknown")
-        self.assertTrue(self._updates()["works"])
+        self.assertTrue(self._works())
         self.line.heard_at = session_line.now() - timedelta(minutes=3)
-        self.assertFalse(self._updates()["works"])
+        self.assertFalse(self._works())
         self.line.heard_at = session_line.now()
         self._hears("turn_complete", assistant_message="It's done now.")
-        self.assertFalse(self._updates()["works"])
+        self.assertFalse(self._works())
 
 
 class TestHeadline(TestCase):
-    def test_a_headline_is_what_opens_in_bold_or_else_the_first_sentence(self) -> None:
-        for answer, headline in {
-            "**The bot is live on your Mac.** It made a backup first.": "The bot is live on your Mac.",
-            "**Done.** The bot is live. More follows.": "Done. The bot is live.",
-            "## Three things are ready\n\nThe first one.": "Three things are ready",
-            "- **Seats page:** it's up at v1.2.3 now. Try it.": "Seats page: it's up at v1.2.3 now.",
-            "I looked at **both** files. They match.": "I looked at both files.",
-            "word " * 40: "word " * 17 + "word…",
-            "`uv sync` ran": "uv sync ran",
+    def test_news_opens_in_bold_or_with_a_heading(self) -> None:
+        for answer, is_news in {
+            "**The bot is live.** More follows.": True,
+            "## Three things are ready": True,
+            "- **Seats page:** it's up.": True,
+            "I looked at **both** files.": False,
+            "All sites are healthy.": False,
         }.items():
             with self.subTest(answer=answer):
-                self.assertEqual(headline_of(formatted(answer)), headline)
+                self.assertEqual(opens_in_bold(formatted(answer)), is_news)
 
 
 class TestSeatsTab(SessionLineCase):

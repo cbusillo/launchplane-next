@@ -20,6 +20,7 @@ from odoo.tools import config
 from pydantic import ValidationError
 
 from .controllers import bearer_get, bearer_post, current, json_response
+from .in_between import IN_BETWEEN
 from .people import has_only_a_key, is_for_own_sessions, is_seat, seat_scope
 from .requests import records
 from .seat_updates import ROUTINE
@@ -120,7 +121,7 @@ class SessionSocket(Websocket):
             self.hang_up(CloseCode.TRY_LATER, "Another session holds this conversation.")
             return
         self.identity = {"session_id": hello.session_id, "session_epoch": hello.session_epoch}
-        features = [*([RECEIPTS] if hello.wants_receipts() else []), *prompts_shown_to(hello), ROUTINE]
+        features = [*([RECEIPTS] if hello.wants_receipts() else []), *prompts_shown_to(hello), ROUTINE, IN_BETWEEN]
         if not was_started_by_an_agent(hello):
             features.append(PICTURES)
         self.say({"type": "hello_ack", "thread_id": chat, "features": features})
