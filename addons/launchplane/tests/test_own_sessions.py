@@ -9,8 +9,9 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import DEFAULT, patch
 
+from markupsafe import Markup
 from odoo import http, models
-from odoo.exceptions import AccessDenied
+from odoo.exceptions import AccessDenied, AccessError, UserError
 from odoo.tests import HttpCase
 
 from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY
@@ -89,10 +90,65 @@ class TestOwnSessions(OwnSessionCase):
         self.assertNotIn(chat, self._listed("chat"))
         self._hears("turn_complete", assistant_message="Done.")
         self._hears("session_end")
-        self.assertEqual(self._listed(), {self.seats_chat.id})
+        self.assertEqual(self._tells(self.line), (True, True))
         self.assertIn("Done.", str(self._shown()))
         begun(self.own, "first", session_epoch="two")
+        self.assertEqual(self._tells(self.line), (False, False))
         self.assertIn(chat, self._listed())
+
+    # What a page is told: whether it has ended, and whether it stands among the ended ones.
+    def _tells(self, line: Any) -> tuple[bool, bool]:  # noqa: ANN401
+        told = line._end()
+        return told["is_ended_session"], bool(told["session_ended_at"])
+
+    def test_the_last_ten_that_ended_stay_listed_and_one_without_a_word_takes_no_place(self) -> None:
+        self._hears("session_end")
+        self.assertEqual((self._listed(), self._tells(self.line)), ({self.seats_chat.id}, (True, False)))
+        ended: list[int] = []
+        for number in range(own_sessions.ENDED_SHOWN + 1):
+            line = begun(self.own, f"more-{number}")
+            here: dict[str, Any] = {"session_id": f"more-{number}", "session_epoch": "one"}
+            line._hear(Event(type="turn_complete", assistant_message="Done.", **here), "now")
+            line._hear(Event(type="session_end", **here), "now")
+            line.write({"heard_at": session_line.now() - timedelta(minutes=number)})
+            line.chat_id.last_interest_dt = line["heard_at"]
+            ended.append(line.chat_id.id)
+        self.assertEqual(self._listed(), {self.seats_chat.id, *ended[:-1]})
+        self.assertNotIn(ended[0], self._listed("chat"))
+
+    def test_an_ended_session_takes_no_words_until_it_is_resumed(self) -> None:
+        self._writes("Go on")
+        self._hears("session_end")
+        with TestCase.assertRaisesRegex(self, UserError, "has ended"), self.env.cr.savepoint():
+            self._writes("Are you there?")
+        # Nobody else learns that it has ended.
+        with TestCase.assertRaisesRegex(self, AccessError, "Only the Director"), self.env.cr.savepoint():
+            self.line.chat_id.with_user(person(self.env, "guest", "base.group_user")).message_post(body="Hello?")
+        begun(self.own, "first", session_epoch="two")
+        self._writes("Welcome back")
+        self.assertIn("Welcome back", str(self._shown()))
+
+    def test_a_goodbye_that_comes_twice_ends_a_session_that_seemed_to_be_back(self) -> None:
+        numbered = {"event_stream": "run"}
+        self.line._begin(hello("first", **numbered), "now")
+        self._hears("session_end", event_seq=1)
+        # Its confirmation was lost, so the client connects again and sends it once more.
+        self.line._begin(hello("first", **numbered), "later")
+        self.assertFalse(self.line._has_ended())
+        self._hears("session_end", "later", event_seq=1)
+        self.assertTrue(self.line._has_ended())
+
+    def test_an_open_page_hears_at_once_that_a_session_ended_and_that_it_is_back(self) -> None:
+        told: list[Any] = []
+
+        def send(_partner: object, kind: str, said: Any, **_more: object) -> None:  # noqa: ANN401
+            if kind == "mail.record/insert" and "discuss.channel" in dict(said):
+                told.append([(chat["id"], chat["is_ended_session"]) for chat in said["discuss.channel"]])
+
+        with patch.object(type(self.director["partner_id"]), "_bus_send", send):
+            self._hears("session_end")
+            begun(self.own, "first", session_epoch="two")
+        self.assertEqual(told, [[(self.line.chat_id.id, True)], [(self.line.chat_id.id, False)]])
 
     def test_the_tab_is_there_before_the_first_session_starts(self) -> None:
         (self.line | self.seats_line).unlink()
@@ -131,8 +187,19 @@ class TestOwnSessions(OwnSessionCase):
         self.line._hide_sessions_that_vanished()
         self.assertIn(self.line.chat_id.id, self._listed())
         self.line.chat_id.last_interest_dt = long_ago
+        self.assertEqual(self._tells(self.line), (True, False))
         self.line._hide_sessions_that_vanished()
         self.assertEqual(self._listed(), {self.seats_chat.id})
+        self.assertFalse(self.seats_line._has_ended())
+        # His own word to it was the last sign, so it counts from then.
+        self.line.chat_id.last_interest_dt = long_ago + timedelta(minutes=30)
+        self._said_something()
+        self.assertEqual(self.line._end()["session_ended_at"], str(long_ago + timedelta(minutes=30)))
+
+    def _said_something(self) -> None:
+        body = Markup('<div class="lp_formatted"><p>Done.</p></div>')
+        about = {"model": "discuss.channel", "res_id": self.line.chat_id.id, "message_type": "comment"}
+        self.env["mail.message"].create([about | {"body": body}])
 
     def test_an_answer_typed_or_written_there_settles_no_question_and_leaves_no_mark_on_it(self) -> None:
         asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]

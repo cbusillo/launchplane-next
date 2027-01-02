@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any, cast
 
 from odoo import api, models
@@ -47,7 +48,10 @@ class SeatsTab(DiscussMessagingMenuController):
         lines = _lines_read_by(env)
         if tab_id == SEATS:
             own = lines.filtered("own_session")["chat_id"]
-            # A seat always stays in the list, one of the Director's own sessions until it ends.
+            # A seat always stays in the list. One of the Director's own sessions moves to the ended ones when it ends.
             listed: list[int] = self._get_self_pinned_channel_ids()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            return Domain("id", "in", (lines["chat_id"] - own).ids) | Domain("id", "in", sorted({*own.ids} & {*listed}))
+            has_ended: Callable[[Any], bool] = lambda line: line._has_ended()  # noqa: E731
+            ended: Any = lines.filtered(has_ended)
+            running = {*(own - ended["chat_id"]).ids} & {*listed}
+            return Domain("id", "in", sorted({*(lines["chat_id"] - own).ids, *running, *ended._last_ended()["chat_id"].ids}))
         return cast(Domain, parent._get_menu_tab_domain(tab_id)) & ~Domain("id", "in", lines["chat_id"].ids)

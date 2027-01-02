@@ -2,6 +2,7 @@ import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model"
 import { MessagingMenu as MessagingMenuList } from "@mail/core/public_web/messaging_menu/messaging_menu";
 import { MessagingMenuItem } from "@mail/core/public_web/messaging_menu/messaging_menu_item";
 import { MENU_TABS, MessagingMenu } from "@mail/core/public_web/messaging_menu/messaging_menu_model";
+import { MessagingMenuTab } from "@mail/core/public_web/messaging_menu/messaging_menu_tab_model";
 import { fields } from "@mail/model/export";
 import { Component, t, useProps } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
@@ -10,13 +11,65 @@ import { patch } from "@web/core/utils/patch";
 
 MENU_TABS.SEATS = "launchplane_seats";
 
+const ENDED = "launchplane_ended";
+const ENDED_SHOWN = 10;
+const SECTIONS = [
+    { id: "seats", title: _t("Seats") },
+    { id: "own", title: _t("Your sessions") },
+    { id: ENDED, title: _t("Ended"), isFoldable: true, hasNoCount: true },
+];
+
+function sectionOf(channel) {
+    return SECTIONS[channel.is_ended_session ? 2 : channel.is_own_session ? 1 : 0];
+}
+
+// Times of the same form sort as text.
+function endedLastFirst(one, other) {
+    return (other.session_ended_at || "").localeCompare(one.session_ended_at || "") || other.id - one.id;
+}
+
 // Nothing changes its place when somebody speaks: seats stand by name, the Director's own sessions by when they began.
 function inFixedOrder(one, other) {
-    if (one.is_own_session || other.is_own_session) {
-        return Boolean(one.is_own_session) - Boolean(other.is_own_session) || other.id - one.id;
+    const [section, another] = [sectionOf(one), sectionOf(other)];
+    if (section !== another) {
+        return SECTIONS.indexOf(section) - SECTIONS.indexOf(another);
     }
-    return one.displayName.localeCompare(other.displayName) || one.id - other.id;
+    if (section.id === "seats") {
+        return one.displayName.localeCompare(other.displayName) || one.id - other.id;
+    }
+    return section.id === ENDED ? endedLastFirst(one, other) : other.id - one.id;
 }
+
+// A page that stays open while more sessions end still shows only the last ones.
+function isAmongTheLastEnded(channel) {
+    const ended = [...channel.store["discuss.channel"].records.values()].filter((each) => each.session_seat && each.session_ended_at);
+    return ended.sort(endedLastFirst).slice(0, ENDED_SHOWN).includes(channel);
+}
+
+function isListed(channel) {
+    if (!channel.session_seat || !channel.is_own_session) {
+        return Boolean(channel.session_seat);
+    }
+    return channel.is_ended_session ? isAmongTheLastEnded(channel) : Boolean(channel.self_member_id?.is_pinned);
+}
+
+patch(MessagingMenuTab.prototype, {
+    setup() {
+        super.setup(...arguments);
+        this.has_folded_ended = this.localStorage(false);
+        // Folded at first. From then on, the browser remembers what he chose.
+        this.onChange(
+            () => [this.id],
+            function foldEndedOnce(id) {
+                if (id === MENU_TABS.SEATS && !this.has_folded_ended) {
+                    this.has_folded_ended = true;
+                    this.foldedChannelSectionIds = [...this.foldedChannelSectionIds, ENDED];
+                }
+            },
+            { immediate: true }
+        );
+    },
+});
 
 patch(MessagingMenu.prototype, {
     setup() {
@@ -29,11 +82,8 @@ patch(MessagingMenu.prototype, {
                 return {
                     id: MENU_TABS.SEATS,
                     recordType: "discuss.channel",
-                    // A seat always stays in the list, one of the Director's own sessions until it ends.
-                    includesChannel: (channel) =>
-                        Boolean(channel.session_seat) && (!channel.is_own_session || Boolean(channel.self_member_id?.is_pinned)),
-                    getChannelSection: (channel) =>
-                        channel.is_own_session ? { id: "own", title: _t("Your sessions") } : { id: "seats", title: _t("Seats") },
+                    includesChannel: isListed,
+                    getChannelSection: sectionOf,
                     compareChannels: inFixedOrder,
                     icon: "smart_toy",
                     sequence: 12,

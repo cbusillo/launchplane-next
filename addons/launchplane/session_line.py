@@ -232,7 +232,8 @@ class SessionLine(models.Model):
     def _hear(self, event: Event, connection: str) -> bool:
         if not self._is_from_its_session(event):
             return False
-        if self._has_stored(event):
+        # A goodbye that comes once more, because its confirmation was lost, still ends what has begun again meanwhile.
+        if self._has_stored(event) and event.type != "session_end":
             return True
         if event.type in TRANSCRIPT:
             self._copy(event)
