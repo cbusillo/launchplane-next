@@ -86,7 +86,7 @@ def version_source(row: MoveRequest, *, observed_build: str = "") -> MoveRequest
                 ("build", "=", build),
                 ("stands", "=", Stands.DONE),
             ],
-            order="ended_at desc, id desc",
+            order="ended_at desc nulls last, id desc",
             limit=1,
         )
         return deployed or source

@@ -515,6 +515,7 @@ This opens one private chat between the Director and the seat. Point the client'
 - The Director's seats have their own tab, **Seats**, in Discuss and in the chat menu, in a fixed order by name. They no longer stand under **Chats**. The blue mark beside a seat counts its questions that wait for him, also where he muted the chat.
 - Two switches stand at the top of that list. **All seats** shows the questions of every seat, newest first, each with its seat's name; **This seat** is the other way. **All** shows every question, newest first, or why it was withdrawn; **Open** only what waits. The list starts at **This seat** and **Open** each time.
 - An answered question becomes one line with its answer, in the same place. What the answer leaves for the Director to do stays below it. A press opens the question again, where the answer can be changed or retracted.
+- A picture that the session sends with Claude Code's `SendUserFile` shows in the chat where it was sent, with its caption, and one he pastes in the terminal shows at his own line. In a turn he didn't start, it belongs to that turn's update. PNG, JPEG, WebP and GIF show, by what is in the file, up to 10 MB each. Anything else, and a picture that didn't arrive, shows its name and that it can be opened in the terminal. Each is deleted after 30 days; the words stay. **No client sends them yet.**
 - The Director can add pictures to a message: PNG, JPEG, WebP or GIF, up to 10 MB each. The session gets the words and, for each picture, a line that says where to fetch it. Launchplane can't check a picture for secrets, and it deletes each one after 30 days; the words stay.
 - A question's number in a seat's answer, such as `Q2001`, leads to the question. **In the chat** on the question's page, and the small button beside each question in the list, lead back: to the first line that names it, or else to where the chat was when it was asked.
 - Questions in Launchplane start at 2001, so no number is also that of a decision recorded on GitHub.
@@ -617,6 +618,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. A number that is no pull request gets a 404. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `POST /session-pictures/<session>/<name>` | The content of a picture that this session has named in its conversation within the last 10 minutes, as the body. Anything else gets a 404, what is no picture a 415, and more than 10 MB a 413. |
 | `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on, or of one of [the Director's own sessions](#the-directors-own-sessions). |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |

@@ -75,6 +75,8 @@ def allow_reader(response: http.Response, origin: str) -> http.Response:
 _bearer_route = partial(http.route, auth="bearer", bearer_scope="launchplane")  # pyright: ignore[reportArgumentType]
 bearer_get = partial(_bearer_route, type="http", methods=["GET"], readonly=True)
 bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
+# The call is the file, and a key is no browser's sign-in that another page could borrow.
+bearer_file = partial(_bearer_route, type="http", methods=["POST"], csrf=False)
 
 
 def prefers_html() -> bool:
@@ -206,7 +208,7 @@ class Launchplane(http.Controller):
         if not model.has_access("read"):
             return json_response({"error": "You cannot read Launchplane requests."}, HTTPStatus.FORBIDDEN)
         unfinished = model.search([("stands", "in", ["waiting", "working"])])
-        ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc, id desc", limit=20)
+        ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc nulls last, id desc", limit=20)
         links = readable_links(unfinished | ended)
         checks: HistoryChecks = {}
         body = {

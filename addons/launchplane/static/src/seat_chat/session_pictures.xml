@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-inherit="mail.Message" t-inherit-mode="extension">
+        <xpath expr="//AttachmentList/.." position="after">
+            <div t-if="this.message.missingPictures.length" class="lp_session_pictures px-2 pb-1 small text-muted text-break">
+                <div t-foreach="this.message.missingPictures" t-as="line" t-key="line_index" t-out="line"/>
+            </div>
+        </xpath>
+    </t>
+</templates>

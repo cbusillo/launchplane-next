@@ -28,7 +28,7 @@ from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS
 from launchplane.down_alert import EASTERN, confirm_outcome, eastern_time, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
-from launchplane.instance import InstanceState, background_service_container_of, is_test_copy, web_address_of
+from launchplane.instance import InstanceState, Verdict, background_service_container_of, is_test_copy, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
@@ -901,10 +901,29 @@ def address_down(check: LaneCheck | None) -> bool:
     )
 
 
+def is_opening_preview(move: MoveRequest) -> bool:
+    lane = move.lane or ""
+    if (
+        move.stands != Stands.WORKING
+        or move.work != Work.MOVE
+        or move.release_verdict == Verdict.COMMITTED
+        or not PREVIEW.fullmatch(lane)
+    ):
+        return False
+    opened = fields.Domain(
+        [("work", "=", Work.MOVE), "|", ("stands", "=", Stands.DONE), ("release_verdict", "=", Verdict.COMMITTED)]
+    )
+    removed = fields.Domain([("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)])
+    changed = opened | removed
+    earlier = fields.Domain([("id", "<", move.ids[0]), ("product_id", "=", move["product_id"].id), ("lane", "=", lane)])
+    last = move.search(earlier & changed, order="id desc", limit=1)
+    return last.work != Work.MOVE
+
+
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
     if check and check.paused and not failed:
         return Surface("Paused")
-    if address_down(check):
+    if address_down(check) and not is_opening_preview(move):
         return Surface("Down", SITE_UNREACHABLE)
     surface = move_surface(move)
     if surface and surface.label != "Scheduled":
@@ -1024,7 +1043,13 @@ def own_live_card(product: Product, card: dict[str, Any]) -> dict[str, Any]:
         return card
     now = datetime.now(UTC)
     running = records(product.env, MoveRequest).search(
-        [("product_id", "=", product.ids[0]), ("lane", "=", "production"), ("work", "=", Work.MOVE.value), ("stands", "=", "done")],
+        [
+            ("product_id", "=", product.ids[0]),
+            ("lane", "=", "production"),
+            ("work", "=", Work.MOVE.value),
+            ("stands", "=", "done"),
+            ("ended_at", "!=", False),
+        ],
         order="ended_at desc",
         limit=1,
     )

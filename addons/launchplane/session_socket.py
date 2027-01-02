@@ -22,7 +22,16 @@ from pydantic import ValidationError
 from .controllers import bearer_get, bearer_post, current, json_response
 from .people import has_only_a_key, is_for_own_sessions, is_seat, seat_scope
 from .requests import records
-from .session_line import ANSWERS, RECEIPTS, TRANSCRIPT, Event, SessionLine, needs_a_persons_label
+from .session_line import (
+    ANSWERS,
+    PICTURES,
+    RECEIPTS,
+    TRANSCRIPT,
+    Event,
+    SessionLine,
+    needs_a_persons_label,
+    was_started_by_an_agent,
+)
 from .session_prompts import RINGS_AFTER, prompts_shown_to
 
 _logger = logging.getLogger(__name__)
@@ -111,6 +120,8 @@ class SessionSocket(Websocket):
             return
         self.identity = {"session_id": hello.session_id, "session_epoch": hello.session_epoch}
         features = [*([RECEIPTS] if hello.wants_receipts() else []), *prompts_shown_to(hello)]
+        if not was_started_by_an_agent(hello):
+            features.append(PICTURES)
         self.say({"type": "hello_ack", "thread_id": chat, "features": features})
         self.with_line(self.listen)
         self.hand_over()

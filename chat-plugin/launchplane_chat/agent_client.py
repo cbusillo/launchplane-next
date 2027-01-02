@@ -115,9 +115,12 @@ class AgentSessionClient:
     def enqueue(self, event: Json) -> None:
         if len(self.outbox) >= OUTBOX_LIMIT:
             logger.warning("Dropping the oldest queued event for session %s", self.session_id)
-            self.outbox.popleft()
+            self.on_dropped(self.outbox.popleft())
         self.outbox.append(self.numbered(event))
         self.wakeup.set()
+
+    def on_dropped(self, event: Json) -> None:
+        """Called for an event that had to go before it was sent or confirmed."""
 
     def numbered(self, event: Json) -> Json:
         self.last_seq += 1
@@ -130,6 +133,9 @@ class AgentSessionClient:
 
     def hello(self, *, first: bool) -> Json:
         raise NotImplementedError
+
+    def on_start(self, http: aiohttp.ClientSession) -> None:
+        """Called once, before the first connection."""
 
     def on_server_features(self) -> None:
         """Called after each hello_ack, before pending prompts are replayed, to drop what this server cannot show."""
@@ -207,6 +213,7 @@ class AgentSessionClient:
 
     async def run(self, http: aiohttp.ClientSession) -> None:
         headers = {"Authorization": f"Bearer {self.config.token}"}
+        self.on_start(http)
         first = True
         while not self.stopped.is_set():
             epoch = self.epoch

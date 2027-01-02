@@ -96,10 +96,13 @@ class SeatUpdates(models.Model):
             parent: Any = super()
             parent._show_a_prompt(event, text)
 
+    def _brings_pictures(self) -> bool:
+        return False
+
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
         shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        is_quiet = started_by == TIMER and not opens_in_bold(shown)
+        is_quiet = started_by == TIMER and not opens_in_bold(shown) and not self._brings_pictures()
         if folds(started_by, owes_a_result=bool(self.owes_a_result) and not is_quiet):
             folded = Markup(str(shown).replace(FINISHED, QUIET if is_quiet else FOLDED, 1))  # noqa: S704
             # Odoo never counts this kind of message as unread.
