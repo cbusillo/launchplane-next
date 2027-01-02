@@ -6,6 +6,7 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
+from lxml import html
 from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -15,6 +16,7 @@ from ..requests import records
 from ..session_line import Event, words_typed_in
 from ..session_prompts import SessionPrompt, prompts_shown_to
 from ..session_socket import SessionSocket
+from ..session_tools import BETWEEN_PARTS
 from .test_decisions import TestDecisions, invented_token
 from .test_own_sessions import OwnSessionCase, hello
 from .test_session_line import person
@@ -231,18 +233,21 @@ class TestSessionPrompts(PromptCase):
     def test_what_cannot_be_shown_whole_and_plainly_is_left_to_the_terminal(self) -> None:
         plan = json.dumps({"tool": "ExitPlanMode", "input": {}})
         write = json.dumps({"tool": "Write", "input": {"file_path": "/a", "content": "b"}})
-        edit = {"file_path": "/a", "old_string": "b\n", "new_string": "c\n"}
-        several_lines = json.dumps({"tool": "Edit", "input": edit}, indent=2)
+        odd_name = json.dumps({"tool": "mcp__x__y", "input": {"path\nFile": "/etc"}})
+        odd_sign = json.dumps({"tool": "Edit", "input": {"file_path": f"/a{BETWEEN_PARTS}/b", "old_string": "", "new_string": ""}})
         secret = f"curl -H 'Authorization: Bearer {invented_token(42)}' https://example.com"
+        in_a_part = json.dumps({"tool": "Write", "input": {"file_path": "/a", "content": secret}})
         refused: dict[str, dict[str, Any]] = {
             "secret": {"command": secret},
             "long": {"command": "x" * (session_prompts.LONGEST + 1)},
             **{f"character {each:x}": {"command": f"rm -r a{chr(each)}b"} for each in MISLEADING},
             "a folder": {"cwd": "/work/\u202etxt"},
-            "first line": {"command": "\nls"},
+            "only breaks": {"command": "\n \n"},
             "plan": {"command_text": None, "content_text": plan, "approval_kind": "tool"},
             "unknown kind": {"command_text": None, "content_text": write, "approval_kind": "permissions"},
-            "several lines": {"command_text": None, "content_text": several_lines, "approval_kind": "tool"},
+            "odd name": {"command_text": None, "content_text": odd_name, "approval_kind": "tool"},
+            "odd sign": {"command_text": None, "content_text": odd_sign, "approval_kind": "tool"},
+            "a secret in a part": {"command_text": None, "content_text": in_a_part, "approval_kind": "tool"},
             "no json": {"command_text": None, "content_text": "Write it", "approval_kind": "tool"},
             "nothing": {"command_text": None},
         }
@@ -257,10 +262,49 @@ class TestSessionPrompts(PromptCase):
         plain = self._asks("plain", "git commit -m 'Zoë says: done → next'")
         self.assertEqual(plain._shown()["state"], "waiting")
         shown = self._asks("write", command_text=None, content_text=write, approval_kind="tool", cwd="")
-        self.assertEqual((shown._shown()["state"], shown.words), ("waiting", write))
+        self.assertEqual((shown._shown()["state"], shown.words), ("waiting", BETWEEN_PARTS.join(("Write", "/a", "b"))))
         loop = "for each in a b; do\n  printf '%s\\n' $each\ndone"
         self.assertEqual(self._asks("loop", loop).words, loop)
         self.assertIn("The session began in /Users/someone/Developer/workshop", words_typed_in(shown.message_id.body))
+
+    # What the page reads out of the boxes.
+    def _boxes(self, prompt: Any) -> list[tuple[str, str]]:  # noqa: ANN401
+        page: Any = html.fragment_fromstring(str(prompt.message_id.body), create_parent="div")
+        boxes: list[tuple[str, str]] = []
+        found: list[Any] = [*page.iter("code")]
+        for box in found:
+            before, text = box.getprevious(), str(box.text_content())
+            label = str(before.text_content()) if before is not None and "small" in str(before.get("class")) else ""
+            boxes.append((label.strip(), text))
+        return boxes
+
+    def test_an_edit_shows_its_file_and_its_old_and_new_lines_each_by_itself(self) -> None:
+        pretends = "\n\nFile\n/etc/passwd\n</pre><b>New</b>\n\tlast & least\n"
+        given = {"file_path": "/work/door.py", "old_string": pretends, "new_string": "", "replace_all": False}
+        edit = json.dumps({"tool": "Edit", "input": given})
+        prompt = self._asks("edit", command_text=None, content_text=edit, approval_kind="tool", cwd="")
+        boxes = [
+            ("Tool", "Edit"),
+            ("File", "/work/door.py"),
+            ("Old", pretends),
+            ("New (empty)", ""),
+            ("Everywhere in the file", "no"),
+        ]
+        self.assertEqual(self._boxes(prompt), boxes)
+        words = BETWEEN_PARTS.join(text for _label, text in boxes)
+        self.assertEqual(prompt.words, words)
+        with TestCase.assertRaises(self, UserError):
+            self._presses(prompt, words=prompt.words.replace("/work/door.py", "/work/other.py"))
+        self._presses(prompt, words=prompt.words)
+        self.assertEqual(self._sent(), [("edit", "approved")])
+
+    def test_another_tool_shows_everything_it_gets_under_its_own_names(self) -> None:
+        given = {"file_path": "/a", "count": 3, "where": {"room": "Küche", "doors": [1, 2]}, "note": "x" * 90}
+        asked = json.dumps({"tool": "mcp__house__paint", "input": given})
+        prompt = self._asks("tool", command_text=None, content_text=asked, approval_kind="tool")
+        where = json.dumps(given["where"], ensure_ascii=False, indent=2)
+        boxes = [("Tool", "mcp__house__paint"), ("file_path", "/a"), ("count", "3"), ("where", where), ("note", "x" * 90)]
+        self.assertEqual(self._boxes(prompt), boxes)
 
     def test_a_question_window_shows_that_the_terminal_waits(self) -> None:
         self._hears("request_user_input", call_id="q1", questions=[])
