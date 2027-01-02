@@ -1,4 +1,4 @@
-import { expect, test } from "@odoo/hoot";
+import { animationFrame, expect, test } from "@odoo/hoot";
 import { click, contains, defineMailModels, mailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
 import { Command, getService, MockServer, onRpc, patchWithCleanup, serverState } from "@web/../tests/web_test_helpers";
 import { Thread } from "@mail/core/common/thread";
@@ -18,15 +18,15 @@ async function openSeat({ works = false, news = [], unseen = 0, quiet = 0, unrea
     const author_id = pyEnv["res.partner"].create({ name: "Workshop" });
     const write = (body, message_type, more) =>
         pyEnv["mail.message"].create({ author_id, body, message_type, model: "discuss.channel", res_id: channelId, ...more });
-    write("<p>An answer</p>", "comment", { author_id: serverState.partnerId });
+    let since = write("<p>An answer</p>", "comment", { author_id: serverState.partnerId });
     const inBetween = between.map(([body, date]) => write(body, "notification", { date }));
     if (between.length) {
-        write("<p>Thanks</p>", "comment", { author_id: serverState.partnerId, date: "2027-01-01 01:36:00" });
+        since = write("<p>Thanks</p>", "comment", { author_id: serverState.partnerId, date: "2027-01-01 01:36:00" });
     }
     const folded = write('<div class="lp_formatted lp_update"><p>Folded</p></div>', "notification");
     write('<div class="lp_formatted lp_update"><p>Another</p></div>', "notification");
     const seen = [];
-    onRpc("discuss.channel", "seat_updates", () => ({ works, news, unseen: seen.length ? 0 : unseen, quiet, more: false, unread: unread.map((at) => inBetween[at]) }));
+    onRpc("discuss.channel", "seat_updates", () => ({ works, news, unseen: seen.length ? 0 : unseen, quiet, more: false, since, unread: unread.map((at) => inBetween[at]) }));
     onRpc("discuss.channel", "seat_updates_among", ({ args }) => args[1].map((id) => update(id, `News ${inBetween.indexOf(id)}`)));
     onRpc("discuss.channel", "read_seat_update", ({ args }) => `<p>All of ${args[1]}</p>`);
     onRpc("discuss.channel", "see_seat_updates", ({ args }) => seen.push(args[1]) && true);
@@ -51,20 +51,22 @@ test("the card shows the newest headline, its list counts as seen, and a press s
     await contains(".lp_seat_card", { count: 0 });
 });
 
-test("an open card closes with what is said next, so what comes after that isn't read unseen", async () => {
+test("an open card closes with what is said next, also when new updates arrive together with it", async () => {
     const { seen } = await openSeat({ news: [update(9, "Third")], unseen: 1 });
     await click(".lp_seat_card_head");
-    await contains(".lp_seat_update");
+    await contains(".lp_seat_update .fw-bold:contains(Third)");
     const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
-    const hears = (news) => {
-        onRpc("discuss.channel", "seat_updates", () => ({ works: false, news, unseen: news.length, quiet: 0, more: false, unread: [] }));
-        MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
-    };
-    hears([]);
-    await contains(".lp_seat_card", { count: 0 });
-    hears([update(12, "Fourth")]);
+    onRpc("discuss.channel", "seat_updates", () => ({ works: false, news: [update(12, "Fourth")], unseen: 1, since: 11, unread: [12] }));
+    MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
     await contains(".lp_seat_card_head[aria-expanded=false]:contains(Fourth)");
     expect(seen).toEqual([[9]]);
+});
+
+test("a message on its way folds the card at once, before Launchplane has it", async () => {
+    const { thread } = await openSeat({ news: [update(9, "Third")], unseen: 1 });
+    await contains(".lp_seat_card");
+    thread.messages.add({ id: 9.01, body: "<p>On its way</p>", thread, model: "discuss.channel", res_id: thread.id });
+    await contains(".lp_seat_card", { count: 0 });
 });
 
 test("the chat leaves out what is folded, and an idle seat with nothing new has no card", async () => {
@@ -116,6 +118,35 @@ test("what the seat did between two messages is one line there, which opens to i
     await contains(`.lp_folded .lp_seat_update:contains(All of ${inBetween[2]})`);
     expect(seen).toEqual([[inBetween[0], inBetween[2]]]);
     await contains(".lp_folded_head .fw-bold", { count: 0 });
+});
+
+test("a line that is closed before its headlines arrive stays unread", async () => {
+    const { seen } = await openSeat({ between: [[FOLDED, "2027-01-01 01:29:00"]], unread: [0] });
+    const arrives = Promise.withResolvers();
+    onRpc("discuss.channel", "seat_updates_among", async ({ args }) => (await arrives.promise, args[1].map((id) => update(id, "Late"))));
+    await click(".lp_folded_head");
+    await contains(".lp_folded_head[aria-expanded=true]");
+    await click(".lp_folded_head");
+    await contains(".lp_folded_head[aria-expanded=false]");
+    arrives.resolve();
+    await animationFrame();
+    await contains(".lp_folded_head .fw-bold");
+    expect(seen).toEqual([]);
+});
+
+test("what was new stays marked while its line is open", async () => {
+    await openSeat({ between: [[FOLDED, "2027-01-01 01:29:00"]], unread: [0] });
+    await click(".lp_folded_head");
+    await contains(".lp_folded .lp_seat_update .fw-bold");
+    onRpc("discuss.channel", "seat_updates_among", ({ args }) => args[1].map((id) => update(id, "Read by now", { is_new: false })));
+    const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
+    MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
+    await contains(".lp_folded .lp_seat_update .fw-bold:contains(Read by now)");
+});
+
+test("a line says its day when it doesn't stand under it, or when it goes on past midnight", async () => {
+    await openSeat({ between: [[FOLDED, "2026-12-29 12:10:00"], [FOLDED, "2026-12-29 12:20:00"]] });
+    await contains(".lp_folded_head:contains(/2 updates · Dec 29, .*:10 to .*:20/)");
 });
 
 test("checks without news between two messages get no line", async () => {

@@ -147,20 +147,22 @@ class ChatWithACard(models.Model):
     def seat_updates(self, limit: int = SHOWN_AT_ONCE) -> dict[str, object]:
         self.ensure_one()
         if not (line := self._seat_for_the_director()):
-            return {"works": False, "news": [], "unseen": 0, "more": False, "quiet": 0, "unread": []}
+            return {"works": False, "news": [], "unseen": 0, "more": False, "quiet": 0, "unread": [], "since": 0}
         messages: Any = self.env["mail.message"].sudo()
         in_here = [("model", "=", "discuss.channel"), ("res_id", "=", self.ids[0])]
         said = messages.search([*in_here, ("body", "not =like", f"{FOLDED}%")], order="id desc", limit=1).id or 0
         found = messages.search(self._folded(line, IS_NEWS, ("id", ">", said)), order="id desc", limit=limit + 1)
         shown, unread = found[:limit], self._unread(line)
-        since = ("id", ">", shown[-1:].id or 0)
+        has_more = len(found) > limit
+        since = ("id", ">", shown[-1:].id if has_more else said)
         # noinspection PyProtectedMember
         is_here = bool(line._session_here())  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         return {
             "works": bool(line.turn_started_by) and is_here,
             "news": self._told(shown, unread),
             "unseen": len([each for each in unread.ids if each > said]),
-            "more": len(found) > limit,
+            "more": has_more,
+            "since": said,
             "quiet": messages.search_count(self._folded(line, IS_QUIET, since)),
             "unread": unread.ids,
         }
@@ -170,11 +172,14 @@ class ChatWithACard(models.Model):
         if not (line := self._seat_for_the_director()):
             return []
         messages: Any = self.env["mail.message"].sudo()
-        return self._told(messages.search(self._folded(line, IS_NEWS, ("id", "in", updates)), order="id"), self._unread(line))
+        return self._told(
+            messages.search(self._folded(line, IS_NEWS, ("id", "in", updates)), order="id"),
+            self._unread(line, ("id", "in", updates)),
+        )
 
-    def _unread(self, line: SeatUpdates) -> Any:  # noqa: ANN401
+    def _unread(self, line: SeatUpdates, *among: tuple[str, str, object]) -> Any:  # noqa: ANN401
         messages: Any = self.env["mail.message"].sudo()
-        since = messages.search(self._folded(line, IS_NEWS, ("id", ">", line.updates_seen_id)))
+        since = messages.search(self._folded(line, IS_NEWS, ("id", ">", line.updates_seen_id), *among))
         read: Any = line["updates_read_ids"]
         return since - read
 
@@ -200,7 +205,7 @@ class ChatWithACard(models.Model):
     def see_seat_updates(self, updates: list[int]) -> bool:
         self.ensure_one()
         line = self._seat_for_the_director()
-        if line and (seen := set(self._unread(line).ids) & set(updates)):
+        if line and (seen := self._unread(line, ("id", "in", updates)).ids):
             line.updates_read_ids = [fields.Command.link(each) for each in seen]
             # His other devices show it as read too.
             # noinspection PyProtectedMember

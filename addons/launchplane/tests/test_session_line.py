@@ -521,11 +521,12 @@ class TestSeatUpdates(SessionLineCase):
         self.line.owes_a_result = False
         found = self._updates()
         self.assertEqual((found["news"], found["unseen"], sorted(found["unread"])), ([], 0, [first, second]))
+        self._turn("All sites are healthy.")
         self._turn("The third job has ended.", "unknown")
         self._turn("All sites are healthy.")
         found = self._updates()
         self.assertEqual([update["headline"] for update in found["news"]], ["The third job has ended."])
-        self.assertEqual((found["unseen"], found["quiet"]), (1, 1))
+        self.assertEqual((found["unseen"], found["quiet"]), (1, 2))
         with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
             chat = self.line.chat_id.with_user(self.director)
             chat.see_seat_updates([second, found["news"][0]["id"]])

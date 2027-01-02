@@ -7,6 +7,7 @@ import { patch } from "@web/core/utils/patch";
 const { DateTime, Interval } = luxon;
 const FOLDED = '<div class="lp_formatted lp_update';
 const QUIET = `${FOLDED} lp_quiet`;
+const DAY_AND_TIME = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
 
 const startsWith = (message, start) => String(message?.body || "").startsWith(start);
 export const isFolded = (message) => startsWith(message, FOLDED);
@@ -32,6 +33,7 @@ export class UpdateList extends Component {
         this.props = useProps({ channel: t.object(), updates: t.array(), showsDay: t.boolean() });
         this.orm = useService("orm").silent;
         this.state = proxy({ whole: {} });
+        this.wasNew = new Set();
         // A picture may have arrived in one that stands open.
         useOnChange(
             () => [this.props.updates],
@@ -42,7 +44,15 @@ export class UpdateList extends Component {
     time(update) {
         const at = DateTime.fromISO(update.at);
         const isDay = this.props.showsDay && !at.hasSame(DateTime.now(), "day");
-        return at.toLocaleString(isDay ? { month: "short", day: "numeric" } : DateTime.TIME_SIMPLE);
+        return at.toLocaleString(isDay ? DAY_AND_TIME : DateTime.TIME_SIMPLE);
+    }
+
+    // Opening the list counts as reading it. What was new stays marked as long as the list is open.
+    isNew(update) {
+        if (update.is_new) {
+            this.wasNew.add(update.id);
+        }
+        return this.wasNew.has(update.id);
     }
 
     async show(update) {
@@ -64,10 +74,13 @@ export class FoldedUpdates extends Component {
     static components = { UpdateList };
 
     setup() {
-        this.props = useProps({ channel: t.object(), messages: t.array() });
+        this.props = useProps({ channel: t.object(), messages: t.array(), isUnderAnEarlierDay: t.boolean() });
         this.orm = useService("orm").silent;
         this.state = proxy({ isOpen: false, updates: [] });
-        useUpdates(this.props.channel, () => this.state.isOpen && this.load());
+        this.loads = 0;
+        const again = () => this.state.isOpen && this.load();
+        useUpdates(this.props.channel, again);
+        useOnChange(() => [this.ids.join()], again);
     }
 
     get ids() {
@@ -75,27 +88,41 @@ export class FoldedUpdates extends Component {
     }
 
     get isUnread() {
-        return this.ids.some((id) => this.props.channel.unread_updates?.includes(id));
+        const ids = new Set(this.ids);
+        return Boolean(this.props.channel.unread_updates?.some((id) => ids.has(id)));
+    }
+
+    get showsDay() {
+        const { messages, isUnderAnEarlierDay } = this.props;
+        return isUnderAnEarlierDay || messages[0].dateDay !== messages.at(-1).dateDay;
     }
 
     get text() {
         const { messages } = this.props;
         const count = messages.length === 1 ? _t("1 update") : _t("%s updates", messages.length);
         const between = Interval.fromDateTimes(messages[0].datetime, messages.at(-1).datetime);
-        return `${count} · ${between.toLocaleString(DateTime.TIME_SIMPLE).split(/\s*–\s*/).join(_t(" to "))}`;
+        return `${count} · ${between.toLocaleString(this.showsDay ? DAY_AND_TIME : DateTime.TIME_SIMPLE).split(/\s*–\s*/).join(_t(" to "))}`;
     }
 
     async load() {
-        this.state.updates = await this.orm.call("discuss.channel", "seat_updates_among", [[this.props.channel.id], this.ids]);
+        const load = ++this.loads;
+        const updates = await this.orm.call("discuss.channel", "seat_updates_among", [[this.props.channel.id], this.ids]);
+        if (load !== this.loads || !this.state.isOpen) {
+            return;
+        }
+        this.state.updates = updates;
+        const seen = new Set(updates.filter((update) => update.is_new).map(({ id }) => id));
+        if (seen.size) {
+            const { channel } = this.props;
+            await this.orm.call("discuss.channel", "see_seat_updates", [[channel.id], [...seen]]);
+            channel.unread_updates = channel.unread_updates?.filter((id) => !seen.has(id));
+        }
     }
 
     async toggle() {
         this.state.isOpen = !this.state.isOpen;
         if (this.state.isOpen) {
             await this.load();
-            const { channel } = this.props;
-            await this.orm.call("discuss.channel", "see_seat_updates", [[channel.id], this.ids]);
-            channel.unread_updates = channel.unread_updates?.filter((id) => !this.ids.includes(id));
         }
     }
 }

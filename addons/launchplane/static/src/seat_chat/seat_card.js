@@ -17,15 +17,14 @@ export class SeatCard extends Component {
         this.props = useProps({ channel: t.object(), openQuestions: t.function(), showsQuestions: t.boolean() });
         this.orm = useService("orm").silent;
         this.questions = useService("launchplane.seat_questions").of(this.props.channel.session_seat);
-        this.state = proxy({ works: false, news: [], unseen: 0, more: false, quiet: 0, isOpen: false });
+        this.state = proxy({ works: false, news: [], unseen: 0, more: false, quiet: 0, since: 0, openedSince: undefined });
         this.limit = AT_ONCE;
         this.loads = 0;
         this.questions.load();
         this.load();
         useUpdates(this.props.channel, () => this.load());
-        // What he or the seat says last folds everything before it.
         useOnChange(
-            () => [this.props.channel.thread?.messages.findLast((message) => !isFolded(message))?.id],
+            () => [this.lastSaid],
             () => this.load()
         );
     }
@@ -37,11 +36,29 @@ export class SeatCard extends Component {
             const { unread, ...state } = found;
             Object.assign(this.state, state);
             this.props.channel.unread_updates = unread;
-            this.state.isOpen &&= Boolean(this.state.news.length);
-            if (this.state.isOpen && this.state.unseen && this.shows === "updates") {
+            if (this.isOpen && this.state.unseen && this.shows === "updates") {
                 this.see();
             }
         }
+    }
+
+    get lastSaid() {
+        return this.props.channel.thread?.messages.findLast((message) => !isFolded(message))?.id || 0;
+    }
+
+    // What is said folds everything before it, also while it's still on its way.
+    get since() {
+        return Math.max(this.state.since, this.lastSaid);
+    }
+
+    get news() {
+        const { news } = this.state;
+        return news.at(-1)?.id > this.since ? news : news.filter((update) => update.id > this.since);
+    }
+
+    // Opened for what came since then. What comes after the next message he hasn't opened.
+    get isOpen() {
+        return this.state.openedSince === this.since;
     }
 
     get questionsText() {
@@ -56,7 +73,7 @@ export class SeatCard extends Component {
         if (this.props.showsQuestions && this.questions.waiting) {
             return "questions";
         }
-        return this.state.news.length && (this.state.unseen || this.state.works || this.state.isOpen) ? "updates" : "";
+        return this.news.length && (this.state.unseen || this.state.works || this.isOpen) ? "updates" : "";
     }
 
     time(update) {
@@ -70,8 +87,8 @@ export class SeatCard extends Component {
     }
 
     toggle() {
-        this.state.isOpen = !this.state.isOpen;
-        if (this.state.isOpen) {
+        this.state.openedSince = this.isOpen ? undefined : this.since;
+        if (this.isOpen) {
             this.see();
         } else {
             Object.assign(this.state, { unseen: 0 });
@@ -81,7 +98,7 @@ export class SeatCard extends Component {
     }
 
     see() {
-        return this.orm.call("discuss.channel", "see_seat_updates", [[this.props.channel.id], this.state.news.map(({ id }) => id)]);
+        return this.orm.call("discuss.channel", "see_seat_updates", [[this.props.channel.id], this.news.map(({ id }) => id)]);
     }
 }
 
