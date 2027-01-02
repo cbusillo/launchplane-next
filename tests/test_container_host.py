@@ -1,9 +1,10 @@
 import json
+import shutil
 import time
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -56,6 +57,7 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
+from launchplane.legacy_import import LEGACY_SOURCE
 from launchplane.product import Product
 from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
@@ -1216,6 +1218,77 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
 
     assert unread.storage_error and not unread.storage_ready
     assert healthy.storage_ready and healthy.storage_error is None
+
+
+@pytest.mark.parametrize("source_lane", ["production", LEGACY_SOURCE])
+def test_inventory_traces_a_preview_to_its_own_live_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_lane: str
+) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    testing, preview = "refresh-original", "preview-inherited"
+    facts = BackupFacts(
+        product="shop",
+        lane=source_lane,
+        data_set="live",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="settings",
+        files=False,
+        registration=31,
+    )
+    captured = datetime(2027, 1, 1, tzinfo=UTC)
+    inherited = captured + timedelta(days=4)
+    original = Snapshot("backup", "live-backup", captured, facts, received=True)
+    from_testing = Snapshot(testing, "testing-copy", inherited, facts.model_copy(update={"lane": "testing", "data_set": testing}))
+    for name, lane, receipt in ((testing, "testing", original), (preview, "preview-1", from_testing)):
+        folder = tmp_path / name
+        (folder / "plain").mkdir(parents=True)
+        (folder / "owner").write_text(f"shop/{lane}")
+        (folder / "restore.json").write_text(storage.snapshot_record(receipt))
+    options: dict[str, dict[str, str] | None] = {
+        name: {"type": "none", "o": "bind", "device": str(storage.DATA / name / "plain" / "database")} for name in (testing, preview)
+    }
+    old_data = DataSet(product="shop", lane="testing", data_set=testing, volumes=(testing,), networks=(), databases=())
+    preview_data = old_data.model_copy(update={"data_set": preview, "lane": "preview-1", "volumes": (preview,)})
+    assert host.read_folder_data(old_data, options, overlay_copy.read_folder(tmp_path, testing, None)).live_backup_at == captured
+    assert host.read_folder_data(preview_data, options, overlay_copy.read_folder(tmp_path, preview, None)).live_backup_at == captured
+
+    (tmp_path / testing / "restore.json").write_text("unreadable")
+    unread = host.read_folder_data(preview_data, options, overlay_copy.read_folder(tmp_path, preview, None))
+    assert unread.live_backup_at is None and unread.storage_ready
+
+    source = tmp_path / testing
+    (source / "restore.json").write_text(storage.snapshot_record(original))
+    (source / "preview" / "plain" / "database").mkdir(parents=True)
+    checked = storage.snapshot_record(from_testing)
+    (source / "preview" / "receipt.json").write_text(checked)
+    copied = tmp_path / "preview-with-origin"
+    (copied / "incoming").mkdir(parents=True)
+    (copied / "owner").write_text("shop/preview-1")
+
+    def local_copy(*command: str) -> None:
+        if command[0] == "cp":
+            shutil.copytree(command[-2], command[-1])
+
+    monkeypatch.setattr(overlay_copy, "run", local_copy)
+    overlay_copy.restore_preview(source, copied, "shop/preview-1", checked)
+    overlay_copy.finish_restore(copied, "shop/preview-1", checked, ("database",))
+    assert (copied / "restore.json").read_text() == checked
+
+    unwritable = tmp_path / "preview-without-origin"
+    (unwritable / "incoming").mkdir(parents=True)
+    (unwritable / "owner").write_text("shop/preview-1")
+    overlay_copy.preview_origin_file(unwritable, testing).mkdir()
+    overlay_copy.restore_preview(source, unwritable, "shop/preview-1", checked)
+    overlay_copy.finish_restore(unwritable, "shop/preview-1", checked, ("database",))
+    assert (unwritable / "restore.json").read_text() == checked
+
+    shutil.rmtree(source)
+    after_refresh = preview_data.model_copy(update={"data_set": copied.name, "volumes": (copied.name,)})
+    options[copied.name] = {"type": "none", "o": "bind", "device": str(storage.DATA / copied.name / "plain" / "database")}
+    observed = overlay_copy.read_folder(tmp_path, copied.name, None)
+    assert host.read_folder_data(after_refresh, options, observed).live_backup_at == captured
+    assert host.read_folder_data(after_refresh, {}, observed).live_backup_at is None
 
 
 def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(

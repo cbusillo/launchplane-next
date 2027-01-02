@@ -72,6 +72,7 @@ class PreviewReading:
     address: str = ""
     has_server: bool = True
     generation: str = ""
+    data_age: str = ""
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -431,12 +432,13 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
     if snapshot.lanes.get(key) != product.id:
         return PreviewReading("")
     reading = inventory.LaneInventory.model_validate_json(snapshot.body)
+    age = inventory.copy_age_line(snapshot.copy_ages, key, datetime.now(UTC))
     if build := snapshot.serving_builds.get(key, ""):
         address = web_address_of(*key)
         serves = next((each.sends_to_container for each in reading.web_addresses if each.web_address == address), None)
         runs = next((own_generation(each) for each in reading.instances if each.container == serves), "")
-        return PreviewReading(build, address=serving_address(reading, address), generation=runs)
-    return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
+        return PreviewReading(build, address=serving_address(reading, address), generation=runs, data_age=age)
+    return PreviewReading("", paused_preview(env, reading, product.ids[0], key), data_age=age)
 
 
 # A copy made with another image than its label says tells nothing about the request that made it.
@@ -487,19 +489,24 @@ def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "")
 
 
 class PreviewEntry(http.Controller):
-    @http.route("/products/<product>/previews/<int:number>", type="http", auth="user", methods=["GET"])
-    def open_preview(self, product: str, number: int, waking: str = "") -> http.Response:
+    @http.route(
+        ["/products/<product>/previews/<int:number>", "/products/<product>/previews/<int:number>/<any(details):view>"],
+        type="http",
+        auth="user",
+        methods=["GET"],
+    )
+    def open_preview(self, product: str, number: int, waking: str = "", view: str = "") -> http.Response:
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         from .merges import client_review, note_title, page_to_look_at, read_preview, review_note
 
         preview = read_preview(current.env, row, number)
-        if preview.build:
+        if preview.build and view != "details":
             page = urljoin(public_lane_url(preview.address), page_to_look_at(row, number))
             return http.request.redirect(page, local=False)  # pyright: ignore[reportUnknownMemberType]
-        review = client_review(current.env, preview=(row.ids[0], number))[:1]
-        pending = pending_preview_move(current.env, row.ids[0], lane)
+        review = client_review(current.env, preview=(row.ids[0], number))[:1] if view != "details" else None
+        pending = pending_preview_move(current.env, row.ids[0], lane) if not preview.build else None
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
@@ -507,11 +514,13 @@ class PreviewEntry(http.Controller):
                 "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
+                "data_age": preview.data_age,
+                "running": bool(preview.build),
                 "paused": preview.paused and not pending,
-                "wake_on_visit": not waking,
+                "wake_on_visit": not waking and view != "details",
                 "working": bool(pending),
-                "needs_room": waits_for_room(pending),
-                "failed": preview.build is not None and last_start(current.env, row.ids[0], lane).stands == Stands.FAILED,
+                "needs_room": bool(pending and waits_for_room(pending)),
+                "failed": preview.build == "" and last_start(current.env, row.ids[0], lane).stands == Stands.FAILED,
             },
         )
 

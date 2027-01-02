@@ -1,7 +1,7 @@
 from collections.abc import Iterable
 from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from runpy import run_path
@@ -1239,6 +1239,36 @@ class TestPreviewReview(HttpCase):
                 self.assertEqual(self._opens(), f"https://{address}{page}")
             host.change.side_effect = GitHostError("Host unavailable")
             self.assertEqual(self._opens(), f"https://{address}/")
+
+    def test_preview_details_show_the_age_of_that_preview_and_keep_its_open_link(self) -> None:
+        login = "preview-age"
+        product = self._review_fixture(login)["product_id"]
+        lane = f"preview-{CHANGE.number}"
+        records(self.env, LaneRegistration).create([{"product_id": product.id, "name": lane}])
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        path = f"{preview_link(PRODUCT, CHANGE.number)}/details"
+        key = PRODUCT, lane
+        now = datetime.now(UTC)
+        raw = inventory.LaneInventory(read_at=now, lanes=[], instances=[], web_addresses=[]).model_dump_json().encode()
+        snapshot = inventory.Snapshot(raw, {}, {key: product.id}, {key: BUILD}, {}, {})
+        with patch.object(inventory, "read_from_host") as read, patch.object(hosts, "lane_host"):
+            for ages, words in (
+                ({(PRODUCT, "testing"): now, key: now - timedelta(days=6)}, "Data 6 days old"),
+                ({(PRODUCT, "testing"): now, key: None}, "Data age unknown"),
+                ({(PRODUCT, "testing"): now}, ""),
+            ):
+                with self.subTest(words=words):
+                    read.return_value = replace(snapshot, copy_ages=ages)
+                    page = self.url_open(path)  # pyright: ignore[reportUnknownMemberType]
+                    self.assertEqual(page.status_code, HTTPStatus.OK)
+                    content = html.fromstring(page.text)
+                    self.assertEqual(
+                        content.xpath("normalize-space(//div[contains(@class, 'lp_preview_entry')]/p[@class='small text-muted'])"),
+                        words,
+                    )
+                    self.assertEqual(
+                        content.xpath("//a[normalize-space(.)='Open preview']/@href"), [preview_link(PRODUCT, CHANGE.number)]
+                    )
 
     def test_a_preview_that_failed_says_it_waits_for_someone(self) -> None:
         login = "preview-failed"

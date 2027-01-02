@@ -29,19 +29,33 @@ from werkzeug.datastructures import Headers
 
 import launchplane.down_alert as down_alert
 import launchplane.host_backup as host_backup
-from launchplane.act import HOST_OPERATOR
+from launchplane.act import HOST_OPERATOR, LaneDescription, Status
 from launchplane.control_release import PRODUCT
 from launchplane.down_alert import eastern_time
 from launchplane.git_work import MERGING_HELD, FinishedChanges, WaitingIssue, WaitingOn, WorkCounts
 from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
-from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
-from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
+from launchplane.instance import (
+    DataSet,
+    InstanceState,
+    LoadedRoute,
+    OnHost,
+    ProxySeen,
+    Reading,
+    RouteStatus,
+    RunningInstance,
+    Verdict,
+    WrittenRoute,
+    web_address_of,
+)
+from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.outside_watch import HISTORY as OUTSIDE_HISTORY
+from launchplane.product import Database
+from launchplane.product import Product as ProductSpec
 from launchplane.proxy import BACK_SOON_BODY, public_lane_url
 from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Result, public_url
 from launchplane.record import Gate, Stands
-from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
+from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, running_answer
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.telling import Witness
 from launchplane.updating import NOT_FINISHED
@@ -74,6 +88,7 @@ from ..moves import Moves
 from ..reports import Product
 from ..requests import LATE, SELF_RELEASE, LaneRegistration, MoveRequest, records
 from ..reviews import ReleaseReview
+from ..status import Owners
 from ..store import RequestStore
 
 QUESTION = {
@@ -472,6 +487,87 @@ class TestHome(TransactionCase):
             self.assertEqual((surface.label, surface.request_id, surface.next_actor), ("Scheduled", move.ids[0], ""))
             unavailable = home.lane_surface(None, True, move, home.DataHealth(False, "", ""), move.browse())
             self.assertEqual(unavailable.label, home.UNKNOWN)
+
+    def test_testing_data_age_uses_the_serving_copy_even_after_a_newer_refresh(self) -> None:
+        product = self._product("testing-data-age")
+        host = cast(HostRecord, self._external_host())
+        name, owner = str(product.name), product.ids[0]
+        key = name, "testing"
+        records(self.env, LaneRegistration).create([{"product_id": owner, "name": "testing", "host_id": host.id}])
+        now = datetime.now(UTC)
+        self._move(product, lane="testing", ended_at=(now - timedelta(hours=1)).replace(tzinfo=None))
+        refreshed = self._move(
+            product, lane="testing", work=Work.REFRESH, ended_at=(now - timedelta(minutes=1)).replace(tzinfo=None)
+        )
+        generation = str(refreshed.generation)
+        serving = RunningInstance(
+            product=name,
+            lane="testing",
+            container="shop-serving",
+            build="shop:serving",
+            state=InstanceState.RUNNING,
+            networks=(),
+            data_set="from-backup",
+            generation=generation,
+        )
+        address = web_address_of(*key)
+        captured = now - timedelta(days=6)
+        current = DataSet(
+            product=name,
+            lane="testing",
+            data_set="from-backup",
+            volumes=(),
+            databases=(),
+            networks=(),
+            generation=generation,
+            live_backup_at=captured,
+        )
+        another = current.model_copy(update={"data_set": "newer-unused", "live_backup_at": now})
+        routed = ProxySeen(
+            True, True, {address: WrittenRoute("not-serving", now)}, {address: LoadedRoute(serving.container, RouteStatus.ENABLED)}
+        )
+        observed = WebAddressJudged(
+            web_address=address,
+            product=name,
+            lane="testing",
+            sends_to_container=serving.container,
+            answers=True,
+            shows_back_soon_page=False,
+            error=None,
+            says="",
+            standing=Standing.GOOD,
+        )
+        owners: Owners = {(*key, generation): owner}
+        website = ProductSpec(database=Database(image="fixture-db"))
+        for label, description, proxy, copy in (
+            ("Data 6 days old", website, routed, current),
+            ("Data age unknown", website, routed, current.model_copy(update={"live_backup_at": None})),
+            ("", ProductSpec(), routed, current),
+            ("", website, ProxySeen(True, True), current),
+        ):
+            with self.subTest(label=label, route=proxy):
+                part = serving.model_copy(update={"data_set": None}) if description.guest_backup_only else serving
+                data_sets = [] if description.guest_backup_only else [copy, another]
+                reading = Reading(now, proxy, OnHost([part], [], data_sets))
+                status = Status(reading, [Judgement(reading.lane(*key), None, Condition.GOOD, (), {})], [observed])
+                ages = inventory.serving_copy_ages(status, {key: owner}, owners, {key: LaneDescription(description, "/")})
+                raw = running_answer(status).model_dump_json().encode()
+                snapshot = Snapshot(raw, owners, {key: owner}, {key: "shop:serving"}, {}, {}, copy_ages=ages)
+                answer = InventoryAnswer.from_snapshot(snapshot).model_dump_json()
+                [row] = home.host_rows(product, host, InventoryAnswer.model_validate_json(answer).snapshot())
+                self.assertEqual(row["testing"]["data_age"], label)
+                self.assertEqual(row["testing"]["serving"], home.serving_name(refreshed))
+
+    def test_data_age_counts_calendar_days_across_midnight_in_eastern_time(self) -> None:
+        key = "shop", "testing"
+        saved = datetime(2027, 1, 2, 4, 56, tzinfo=UTC)
+        for at, words in (
+            (datetime(2027, 1, 2, 4, 59, tzinfo=UTC), "Data from today"),
+            (datetime(2027, 1, 2, 5, 0, tzinfo=UTC), "Data 1 day old"),
+            (datetime(2027, 1, 7, 5, 0, tzinfo=UTC), "Data 6 days old"),
+        ):
+            with self.subTest(at=at):
+                self.assertEqual(inventory.copy_age_line({key: saved}, key, at), words)
 
     def test_the_running_version_says_when_it_went_live_in_eastern_time(self) -> None:
         product, now = self._product("site"), datetime(2026, 12, 30, 20, 30, tzinfo=UTC)

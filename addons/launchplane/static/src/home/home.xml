@@ -43,6 +43,7 @@
             <span t-if="fact.text" t-out="fact.text"/>
             <a t-if="fact.href" t-att-class="this.props.part === 'previews' ? '' : 'btn btn-secondary'" t-att-href="fact.href" t-att-target="fact.outside ? '_blank' : undefined" t-att-rel="fact.outside ? 'noopener' : undefined" t-out="fact.link"/>
             <button t-elif="fact.link" type="button" class="btn btn-secondary" t-on-click="this.openQuestions" t-out="fact.link"/>
+            <a t-if="fact.details" class="small" t-att-href="fact.details" t-attf-aria-label="Details for {{fact.link}}">Details</a>
         </p>
     </t>
 
