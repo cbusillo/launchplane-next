@@ -121,7 +121,10 @@ class Agreement(models.Model):
 
     def action_quotation_send(self) -> dict[str, Any]:
         require_a_reader(self)
-        return cast(dict[str, Any], super().action_quotation_send())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        window = cast(dict[str, Any], super().action_quotation_send())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        # Whoever replied follows the paper, and Odoo leaves followers it counts as internal out of this window. A Client is one.
+        window["context"]["default_partner_ids"] = self["partner_id"].ids
+        return window
 
 
 class Invoice(models.Model):

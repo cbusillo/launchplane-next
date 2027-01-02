@@ -335,7 +335,13 @@ class HomeRows extends KanbanRenderer {
         const fresh = good && recent(good);
         const card = (fresh ? good : counted.find(({ read }) => !read) || good)?.card;
         const checked = saved?.["observed"] && !(fresh && card["observed"]);
-        return (card || saved) && { ...card, ...(checked || !card ? saved : {}), serving: good?.card.serving, updated: good?.card.updated || saved?.updated };
+        return (card || saved) && {
+            ...card,
+            ...(checked || !card ? saved : {}),
+            serving: good?.card.serving,
+            updated: good?.card.updated || saved?.updated,
+            data_age: fresh ? good.card.data_age : undefined,
+        };
     }
 
     withReadings(saved) {
@@ -454,7 +460,9 @@ class HomeRows extends KanbanRenderer {
             lanes,
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
-            previews: previews.map(({ name, url, label, text }) => ({ href: url, name: [name, label !== "Healthy" && text].filter(Boolean).join(" · ") })),
+            previews: previews.map(({ name, url, label, text, data_age }) => ({
+                href: url, name: [name, label !== "Healthy" && text, data_age].filter(Boolean).join(" · "),
+            })),
             production,
             week: production.label !== "Not live" && row.week,
             held: Boolean(holds.testing || holds.production),

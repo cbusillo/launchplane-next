@@ -214,7 +214,7 @@
         .lp_home_heading { padding: 14px 0 8px; font-size: 12px; line-height: 16px; }
         .lp_home_name { grid-template-columns: 1fr auto; align-items: baseline; a { font: 600 15px $lp-body-font; } }
         .lp_home_columns { display: none !important; }
-        .lp_home_about, .lp_home_asks:not(.lp_home_waiting), .lp_home_cell:not(:has(.badge)) { display: none; }
+        .lp_home_about, .lp_home_asks:not(.lp_home_waiting), .lp_home_cell:not(:has(.badge, .lp_home_data_age)) { display: none; }
         .lp_home_name .small > :last-child::before { content: none !important; }
         .lp_home_asks { order: 4; text-align: start !important; }
         .lp_home_grid { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px !important; }
@@ -245,7 +245,14 @@
             .lp_home_what, .lp_home_reason { grid-area: 2 / 2 / auto / -1; max-width: 100%; }
             .lp_home_what:not(:empty) + .lp_home_reason { grid-row: 3; margin: 0; &::before { content: none !important; } }
             .lp_home_age { grid-area: 1 / 3; font-size: 12px; }
-            .lp_home_updated { grid-area: 4 / 2 / auto / -1; }
+            .lp_home_updated, .lp_home_data_age { grid-area: 4 / 2 / auto / -1; }
+        }
+
+        .lp_home_cell:has(.lp_home_data_age) { order: 5; padding-inline-start: 16px; }
+        .lp_home_cell:has(.lp_home_data_age):not(:has(.badge)) {
+            grid-template-columns: 52px minmax(0, 1fr) auto;
+            .lp_home_what { grid-row: 1; }
+            .lp_home_data_age { grid-row: 2; }
         }
 
         [data-place="3"] {
@@ -260,6 +267,13 @@
             summary .small:not(.lp_home_work), .lp_home_label, .lp_home_age, .lp_home_updated, .lp_home_cell { display: none; }
             .lp_home_cell[data-column="Live site"] { &, .lp_home_reading { display: contents; color: var(--lp-muted); font-size: 12px; } }
             .lp_home_reading .lp_home_dot { order: -1; }
+            .lp_home_grid:has(.lp_home_data_age) { flex-wrap: wrap; padding-block: 6px !important; row-gap: 2px; }
+            .lp_home_cell:has(.lp_home_data_age) {
+                display: grid;
+                flex-basis: 100%;
+                order: 2;
+                .lp_home_label, .lp_home_data_age { display: block; }
+            }
         }
 
         h2 + [data-place="3"] { border-block-start-width: 1px; border-radius: $lp-detail-radius $lp-detail-radius 0 0 !important; }
