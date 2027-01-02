@@ -169,6 +169,6 @@ def take_over_keys(registry: Registry) -> None:
     if not may_open():
         return
     with registry.cursor() as cr:
-        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).with_context(active_test=False).search([]).ids
+        products = records(api.Environment(cr, SUPERUSER_ID, {"active_test": False}), Product).search([]).ids
     for number in (None, *products):
         take_over(registry, number)
