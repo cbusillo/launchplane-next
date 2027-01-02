@@ -59,9 +59,11 @@ test("a press counts once the card has stood still, and sends the words that sta
 });
 
 test("a press sends every part that stands on the card, just as it stands there", async () => {
-    await openWith({ words: "", boxes: '<code class="lp_prompt_words">Edit</code><code class="lp_prompt_words lp_box">\n\n  old &amp; &lt;b&gt;\n</code><code class="lp_prompt_words"></code>' });
+    const part = (name, words) =>
+        `<div class="lp_prompt_part"><span class="lp_prompt_name">${name}</span> <code class="lp_prompt_words lp_box">${words}</code></div>`;
+    await openWith({ words: "", boxes: part("Tool", "Edit") + part("Old", "\n\n  old &amp; &lt;b&gt;\n") + part("New (empty)", "") });
     await press(ALLOW, 1);
-    await expect.waitForSteps([[0, 3, true, "Edit\x1e\n\n  old & <b>\n\x1e"]]);
+    await expect.waitForSteps([[0, 3, true, "Tool\x1fEdit\x1eOld\x1f\n\n  old & <b>\n\x1eNew (empty)\x1f"]]);
 });
 
 test("a card that has just moved takes no press, also between two looks", async () => {

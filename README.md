@@ -532,11 +532,11 @@ Known limits of the client: it cuts a line at 32,000 characters. A client that o
 
 When a seat's session or one of the Director's own asks for permission, its chat shows the session, the folder and the whole command, with **Don't allow** and **Allow once**. The prompt stands in the terminal at the same time, and the first answer counts. So nothing waits for Launchplane.
 
-- For an edit, the file, the old lines and the new lines each stand by themselves. Another tool shows its name and everything it gets, each part by its own name.
+- For an edit, the file, the old lines and the new lines each stand by themselves. Another tool shows its name and everything it gets, each part by its own name. A number, a yes or no, a list, a group and an empty part say what they are.
 - One press answers that one prompt, for exactly the words on the page. There is no "always allow". Several prompts each have their own buttons.
 - Only the Director can press, signed in on the live site. No key can, and words written in the chat or typed in the terminal never count. Testing and previews don't offer prompts.
 - The buttons take a press once the card has stood still for a second.
-- A prompt is left to the terminal when it is too long to show whole, may have a secret in it, or would change how the session goes on, such as leaving plan mode. So is one with characters that could mislead: only plain ones and accented letters can be allowed here. The chat then says so and why.
+- A prompt is left to the terminal when it is too long to show whole, may have a secret in it, or would change how the session goes on, such as leaving plan mode. So is one that could be read in two ways, or with characters that could mislead: only plain ones and accented letters can be allowed here. The chat then says so and why.
 - Nothing is allowed by waiting. A press goes to the session once, within 30 seconds or not at all. If the connection breaks, the session offers again what it got no answer to, and the buttons come back. If it got the answer and only its confirmation was lost, the chat says that it doesn't know, and the terminal does.
 - A prompt that comes back with other words under the same number is closed.
 - The card stays, with who answered and when.

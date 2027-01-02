@@ -52,8 +52,11 @@ def could_mislead(words: str) -> bool:
 def _why_not_here(event: Event, parts: list[Part]) -> str:
     if event.type == "request_user_input":
         return "It asks in its own question window."
-    said = "\n".join([part.text for part in parts] or [event.content_text or ""])
-    if without_secrets(f"{said}\n{event.cwd}\n{event.reason or ''}") in (LEFT_OUT, UNCHECKED):
+    said = "\n".join(part.text for part in parts)
+    named = "\n".join(f"{part.name} {part.text}" for part in parts)
+    # As it came, as it's shown, and run together, because a secret can hide from each of these in another way.
+    everything = [event.content_text or "", named, "".join(part.text for part in parts), event.cwd, event.reason or ""]
+    if without_secrets("\n".join(everything)) in (LEFT_OUT, UNCHECKED):
         return KEPT_BACK
     if len(said) > LONGEST:
         return "It's too long to show whole."
