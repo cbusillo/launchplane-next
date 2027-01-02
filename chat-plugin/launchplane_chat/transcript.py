@@ -21,11 +21,15 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
+
+from launchplane_chat.pictures import SentFile, pictures_in
 
 TAIL_BYTES = 256 * 1024
 # Hook output, such as a failing test report, can be large; read whole records around a stop.
 STOP_READ_LIMIT = 16 * 1024 * 1024
+# A prompt with pasted pictures is one line of their whole size.
+LONGEST_RECORD = 32 * 1024 * 1024
 READ_TIMEOUT_SECONDS = 1.0
 
 
@@ -42,16 +46,27 @@ class Queued(NamedTuple):
     at: float
 
 
+def is_the_same(row: Queued, prompt: str, arrived: float) -> bool:
+    return row.prompt == prompt and row.at >= arrived - QUEUED_BEFORE_ITS_HOOK_SECONDS
+
+
 def queued_prompt(attached: object) -> Queued | None:
     if not isinstance(attached, dict) or attached.get("type") != "queued_command":
         return None
-    prompt, at = attached.get("prompt"), attached.get("timestamp")
+    prompt, at = words_of(attached.get("prompt")), attached.get("timestamp")
     if not isinstance(prompt, str) or not isinstance(at, str):
         return None
     try:
         return Queued(prompt, is_by_human(attached), datetime.fromisoformat(at).timestamp())
     except ValueError:
         return None
+
+
+def words_of(prompt: object) -> object:
+    """The text of a prompt, which is a list of parts once a picture was pasted into it."""
+    if not isinstance(prompt, list):
+        return prompt
+    return "".join(str(part.get("text") or "") for part in prompt if isinstance(part, dict) and part.get("type") == "text")
 
 
 def is_by_human(record: dict[str, object]) -> bool:
@@ -74,7 +89,7 @@ class Titles:
         if prompt_id in self.recorded_prompt_ids:
             return HUMAN if prompt_id in self.human_prompt_ids else UNKNOWN
         # The same words from earlier say nothing about this prompt.
-        same = [row.by_human for row in self.queued if row.prompt == prompt and row.at >= arrived - QUEUED_BEFORE_ITS_HOOK_SECONDS]
+        same = [row.by_human for row in self.queued if is_the_same(row, prompt, arrived)]
         return (HUMAN if all(same) else UNKNOWN) if same else None
 
 
@@ -128,6 +143,10 @@ class TranscriptTitles:
         """Whether the tool call has a result written after offset: it ran, failed, or was rejected in the terminal."""
         return await self.bounded(tool_result_after, path, offset, tool_use_id)
 
+    async def pasted(self, path: str, prompt_id: str, prompt: str, arrived: float) -> list[SentFile] | None:
+        """The pictures in a prompt, from the same record that says who wrote it."""
+        return await self.bounded(pasted_pictures, path, prompt_id, prompt, arrived)
+
     async def bounded[T](self, read: Callable[..., T | None], path: str, *args: object) -> T | None:
         if not path.endswith(".jsonl"):
             return None
@@ -140,15 +159,7 @@ class TranscriptTitles:
 
     @staticmethod
     def scan(path: str, size: int) -> Titles:
-        start = max(0, size - TAIL_BYTES)
-        try:
-            with open(path, "rb") as transcript:
-                transcript.seek(start)
-                lines = transcript.read(TAIL_BYTES).split(b"\n")
-        except OSError:
-            return Titles()
-        if start:
-            lines = lines[1:]  # The first line was cut by the seek.
+        start, lines = last_lines(path, size)
         custom = ai = None
         scheduled_prompt_ids: set[str] = set()
         recorded_prompt_ids: set[str] = set()
@@ -198,6 +209,30 @@ class TranscriptTitles:
         )
 
 
+def last_lines(path: str, size: int) -> tuple[int, list[bytes]]:
+    """The lines of the file's end and where they start. A line the end would cut is read from its beginning."""
+    try:
+        with open(path, "rb") as transcript:
+            start = line_start(transcript, max(0, size - TAIL_BYTES))
+            transcript.seek(start)
+            return start, transcript.read(size - start).split(b"\n")
+    except OSError:
+        return 0, []
+
+
+def line_start(transcript: BinaryIO, position: int) -> int:
+    """Where the line begins that holds this position, or the position itself when that is too far back."""
+    searched = position
+    while searched and position - searched < LONGEST_RECORD:
+        length = min(TAIL_BYTES, searched)
+        transcript.seek(searched - length)
+        found = transcript.read(length).rfind(b"\n")
+        if found >= 0:
+            return searched - length + found + 1
+        searched -= length
+    return position if searched else 0
+
+
 def transcript_size(path: str) -> int | None:
     try:
         return os.stat(path).st_size
@@ -221,6 +256,28 @@ def stop_verdict(path: str, offset: int) -> bool | None:
     # A hook that finished before this session's own may already be recorded before offset.
     before = read_records(path, start, offset - start, partial_first=start > 0)
     return any(continues(record, stop) for record in [*before, *after])
+
+
+def pasted_pictures(path: str, prompt_id: str, prompt: str, arrived: float) -> list[SentFile] | None:
+    taken_in_the_turn = None
+    for line in reversed(last_lines(path, transcript_size(path) or 0)[1]):
+        # Most lines hold no picture, and reading one that does takes a while.
+        if b'"image"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        message, queued = record.get("message"), record.get("attachment")
+        if record.get("type") == "user" and record.get("promptId") == prompt_id and isinstance(message, dict):
+            return pictures_in(message.get("content"), record.get("imagePasteIds"))
+        row = queued_prompt(queued)
+        if taken_in_the_turn is None and row is not None and isinstance(queued, dict) and is_the_same(row, prompt, arrived):
+            if row.by_human:
+                taken_in_the_turn = pictures_in(queued.get("prompt"), queued.get("imagePasteIds"))
+    return taken_in_the_turn
 
 
 def tool_result_after(path: str, offset: int, tool_use_id: str) -> bool:
