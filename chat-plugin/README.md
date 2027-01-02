@@ -29,6 +29,13 @@ Both clients can be installed at once. This one connects only when its own varia
 
 It can wake a session only once the computer's managed settings allow it. The first start of each new version fetches what the program needs, so it needs the network once.
 
+## Pictures
+
+- A picture that Claude sends with `SendUserFile` shows in the chat where it was sent, with its caption, and one pasted in the terminal shows at that line. It works by itself.
+- PNG, JPEG, WebP and GIF, by what is in the file, up to 10 MB. Anything else shows its name only.
+- The session waits for no picture. One that doesn't arrive is named in the chat, and it can be opened in the terminal.
+- What a subagent sends isn't shown. Codex isn't supported.
+
 ## A new version
 
 Claude Code offers an update when `version` in `.claude-plugin/plugin.json` rises. A change without that reaches nobody.

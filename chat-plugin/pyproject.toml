@@ -23,6 +23,9 @@ pattern = '"version": "(?P<version>[^"]+)"'
 [tool.hatch.build.targets.wheel]
 packages = ["launchplane_chat"]
 
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = ".claude-plugin/plugin.json" }]
+
 [tool.ruff]
 line-length = 133
 

@@ -69,7 +69,8 @@
               "session_id": "${session_id}",
               "tool_name": "${tool_name}",
               "tool_input": "${tool_input}",
-              "tool_use_id": "${tool_use_id}"
+              "tool_use_id": "${tool_use_id}",
+              "agent_id": "${agent_id}"
             },
             "timeout": 3
           }

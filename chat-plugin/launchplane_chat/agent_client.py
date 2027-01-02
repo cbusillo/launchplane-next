@@ -131,6 +131,9 @@ class AgentSessionClient:
     def hello(self, *, first: bool) -> Json:
         raise NotImplementedError
 
+    def on_start(self, http: aiohttp.ClientSession) -> None:
+        """Called once, before the first connection."""
+
     def on_server_features(self) -> None:
         """Called after each hello_ack, before pending prompts are replayed, to drop what this server cannot show."""
 
@@ -207,6 +210,7 @@ class AgentSessionClient:
 
     async def run(self, http: aiohttp.ClientSession) -> None:
         headers = {"Authorization": f"Bearer {self.config.token}"}
+        self.on_start(http)
         first = True
         while not self.stopped.is_set():
             epoch = self.epoch
