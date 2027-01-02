@@ -1,5 +1,0 @@
-services:
-  db: {}
-  odoo: {}
-  worker: {}
-  reader: {}
