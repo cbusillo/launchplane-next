@@ -1,7 +1,8 @@
 {
   "mcpServers": {
-    "dui": {
-      "command": "discord-blue-claude-channel"
+    "chat": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--locked", "--no-dev", "--project", "${CLAUDE_PLUGIN_ROOT}", "launchplane-chat"]
     }
   }
 }

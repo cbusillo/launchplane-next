@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "launchplane-chat"
+dynamic = ["version"]
+description = "Connects a Claude Code session with its chat in Launchplane"
+requires-python = ">=3.13"
+dependencies = ["aiohttp"]
+
+[dependency-groups]
+dev = ["mypy"]
+
+[project.scripts]
+launchplane-chat = "launchplane_chat.__main__:main"
+
+# Claude Code offers an update when this number rises.
+[tool.hatch.version]
+path = ".claude-plugin/plugin.json"
+pattern = '"version": "(?P<version>[^"]+)"'
+
+[tool.hatch.build.targets.wheel]
+packages = ["launchplane_chat"]
+
+[tool.ruff]
+line-length = 133
+
+[tool.ruff.lint]
+select = ["ANN", "B", "E", "F", "RUF", "S323", "S501", "S502", "S503", "S504"]

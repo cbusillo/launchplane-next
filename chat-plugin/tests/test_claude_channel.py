@@ -5,18 +5,16 @@ import json
 import unittest
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from discord_blue.claude_channel.__main__ import run_channel
-from discord_blue.claude_channel.mcp import METHOD_NOT_FOUND, PROTOCOL_VERSIONS
-from discord_blue.claude_channel.session import CAPABILITIES, CHANNEL, WAITING_LOCALLY, Identity, waiting_message
-from discord_blue.codex_bridge.config import BridgeConfig
-from discord_blue.doodads.agent_session.protocol import REMOTE_ACTIONS, SessionHello
-from tests.fakes_discord_blue import TOKEN, FakeDiscordBlue
+from launchplane_chat.__main__ import run_channel
+from launchplane_chat.mcp import METHOD_NOT_FOUND, PROTOCOL_VERSIONS
+from launchplane_chat.session import CAPABILITIES, CHANNEL, WAITING_LOCALLY, Identity, waiting_message
+from launchplane_chat.config import ChatConfig
+from tests.fakes import TOKEN, FakeDiscordBlue
 
 Json = dict[str, Any]
 IDENTITY = Identity(session_id="433c3568-3ee5-46df-8728-9756255b9028", cwd="/work/project", branch="fix/login", pid=4242)
@@ -87,9 +85,7 @@ async def running_channel(
     app.router.add_get("/agent-session/connect", discord.connect)
     async with TestServer(app, host="127.0.0.1") as server:
         url = f"ws://127.0.0.1:{server.port}/agent-session/connect"
-        config = BridgeConfig(
-            server_url=url, token=TOKEN, socket_path=Path("/unused"), host_label="Claude Code on test", reconnect_seconds=0.05
-        )
+        config = ChatConfig(server_url=url, token=TOKEN, host_label="Claude Code on test", reconnect_seconds=0.05)
         claude = FakeClaudeCode()
         channel = asyncio.create_task(run_channel(claude.stdin, claude, config if configured else None, identity))
         try:
@@ -125,14 +121,14 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await claude.notification(CHANNEL))["content"], "Still here")
             await claude.request(
                 "tools/call",
-                {"name": "dui_hook_event", "arguments": {"event": "Stop", "last_assistant_message": "Reply after restart"}},
+                {"name": "chat_hook_event", "arguments": {"event": "Stop", "last_assistant_message": "Reply after restart"}},
             )
             self.assertEqual((await discord.next("turn_complete"))["assistant_message"], "Reply after restart")
 
     async def test_handshake_registers_a_relaying_channel_and_opens_the_session(self) -> None:
         async with running_channel() as (claude, discord):
             initialized = await claude.initialize()
-            hello = SessionHello.from_payload(await discord.next("hello"))
+            hello = await discord.next("hello")
             newest = (await claude.request("initialize", {"protocolVersion": "2026-07-28"}))["result"]["protocolVersion"]
             unknown = await claude.request("resources/list")
 
@@ -144,11 +140,9 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(newest, "2026-07-28")
         self.assertEqual(unknown["error"]["code"], METHOD_NOT_FOUND)
         self.assertEqual(
-            (hello.session_id, hello.cwd, hello.branch, hello.pid, hello.host_label, hello.capabilities),
-            (IDENTITY.session_id, IDENTITY.cwd, IDENTITY.branch, IDENTITY.pid, "Claude Code on test", frozenset(CAPABILITIES)),
+            [hello[key] for key in ("session_id", "cwd", "branch", "pid", "host_label", "capabilities", "harness")],
+            [IDENTITY.session_id, IDENTITY.cwd, IDENTITY.branch, IDENTITY.pid, "Claude Code on test", CAPABILITIES, "claude"],
         )
-        self.assertLess(frozenset(CAPABILITIES), REMOTE_ACTIONS)
-        self.assertEqual(hello.harness, "claude")
 
     async def test_a_discord_reply_is_injected_once_and_other_controls_are_refused(self) -> None:
         async with running_channel() as (claude, discord):

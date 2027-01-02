@@ -10,8 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from discord_blue.claude_channel import transcript as transcript_module
-from discord_blue.claude_channel.transcript import TAIL_BYTES, Titles, TranscriptTitles
+from launchplane_chat import transcript as transcript_module
+from launchplane_chat.transcript import TAIL_BYTES, Titles, TranscriptTitles
 
 
 def record(kind: str, **fields: str) -> str:

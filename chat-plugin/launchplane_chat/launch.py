@@ -13,7 +13,7 @@ import os
 import subprocess
 
 CHANNEL_FLAGS = ("--channels", "--dangerously-load-development-channels")
-PLUGIN_ENTRY = "plugin:dui"
+PLUGIN_ENTRY = "plugin:chat"
 ANCESTORS = 4
 
 
@@ -68,25 +68,3 @@ def channel_entries(words: list[str]) -> list[str]:
 
 def is_plugin_entry(entry: str) -> bool:
     return entry == PLUGIN_ENTRY or entry.startswith(f"{PLUGIN_ENTRY}@")
-
-
-def launch_prompt(command_lines: list[str]) -> str | None:
-    for line in command_lines:
-        options, separator, prompt = line.partition(" -- ")
-        words = options.split()
-        if not words or not os.path.basename(words[0]).startswith("claude"):
-            continue
-        if len(words) > 1 and words[1].startswith("bg-"):
-            return None
-        if any(
-            word.split("=", 1)[0]
-            in {"--resume", "--continue", "--fork-session", "--from-pr", "--no-session-persistence", "-r", "-c"}
-            for word in words
-        ):
-            return None
-        return prompt if separator and prompt.strip() else None
-    return None
-
-
-def matches_launch_prompt(rendered: str | None, prompt: str | None) -> bool:
-    return rendered is not None and prompt is not None and rendered in {prompt, prompt.replace("\n", r"\012").replace("\t", r"\011")}

@@ -1,12 +1,8 @@
 {
-  "name": "dui",
-  "description": "Mirror each Claude Code session into its own Discord Blue thread, with channel replies and answers to terminal dialogs. Load it as a channel with --channels plugin:dui@discord-blue once it is approved in managed settings.",
-  "version": "0.1.0",
-  "keywords": [
-    "discord",
-    "channel",
-    "mcp"
-  ],
+  "name": "chat",
+  "description": "Shows a Claude Code session in its chat in Launchplane, with what the Director writes there and his answers to permission prompts. Load it as a channel with --channels plugin:chat@launchplane once it is approved in managed settings.",
+  "version": "1.0.0",
+  "keywords": ["launchplane", "channel", "mcp"],
   "author": {
     "name": "Chris Busillo"
   }

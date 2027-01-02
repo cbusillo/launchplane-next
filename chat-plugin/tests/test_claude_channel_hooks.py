@@ -13,9 +13,9 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from discord_blue.agent_client import bridge_http_session
-from discord_blue.claude_channel.launch import loaded_as_channel, launch_prompt, matches_launch_prompt
-from discord_blue.claude_channel.session import (
+from launchplane_chat.agent_client import bridge_http_session
+from launchplane_chat.launch import loaded_as_channel
+from launchplane_chat.session import (
     ANSWERED_IN_TERMINAL,
     CHANNEL,
     CONTINUING,
@@ -25,11 +25,9 @@ from discord_blue.claude_channel.session import (
     ClaudeSession,
     waiting_message,
 )
-from discord_blue.codex_bridge.config import BridgeConfig
-from discord_blue.doodads.agent_session.interactions import SessionInteractions
-from discord_blue.doodads.agent_session.protocol import LAUNCH_BRIEF_ORIGIN, SERVER_FEATURES, RemoteApprovalRequest, SessionHello
-from tests.fakes_discord_blue import TOKEN, FakeDiscordBlue
-from tests.test_thread_titles import HARNESS_PROMPTS
+from launchplane_chat.config import ChatConfig
+from tests.fakes import TOKEN, FakeDiscordBlue
+from tests.test_session_titles import HARNESS_PROMPTS
 from tests.test_claude_channel import IDENTITY, FakeClaudeCode, command, decision, running_channel
 
 Json = dict[str, Any]
@@ -79,48 +77,6 @@ def append(transcript: Path, *records: str) -> None:
 
 
 class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
-    def test_launch_identity_uses_the_explicit_supervisor_payload(self) -> None:
-        brief = "Brief from the Supervisor.\nDo the work."
-        self.assertEqual(launch_prompt([f"/bin/claude --disallowedTools AskUserQuestion -- {brief}"]), brief)
-        for command_line in (
-            f"/bin/claude --resume {IDENTITY.session_id} -- {brief}",
-            f"/bin/claude --continue -- {brief}",
-            f"/bin/claude --no-session-persistence -- {brief}",
-            "/bin/claude bg-session",
-            "/bin/claude",
-            "/bin/claude -- ",
-        ):
-            self.assertIsNone(launch_prompt([command_line]))
-
-    def test_multiline_launch_matches_the_observed_macos_ps_rendering(self) -> None:
-        prompt = "Brief first line\nSecond line “hello” with a tab\tand literal \\012."
-        rendered = r"Brief first line\012Second line “hello” with a tab\011and literal \012."
-        self.assertTrue(matches_launch_prompt(rendered, prompt))
-        self.assertFalse(matches_launch_prompt(rendered, "Human correction"))
-
-    async def test_launch_origin_requires_a_matching_brief_and_unused_transcript(self) -> None:
-        for launch_text, transcript_record, expected in (
-            ("Initial input", None, LAUNCH_BRIEF_ORIGIN),
-            ("Initial input", {"type": "system"}, LAUNCH_BRIEF_ORIGIN),
-            (None, {"type": "system"}, None),
-            ("Different brief", {"type": "system"}, None),
-            ("Initial input", {"type": "user", "message": "Earlier brief"}, None),
-        ):
-            with tempfile.TemporaryDirectory() as directory:
-                transcript = Path(directory) / "session.jsonl"
-                if transcript_record is not None:
-                    transcript.write_text(json.dumps(transcript_record) + "\n")
-                identity = dataclasses.replace(IDENTITY, kind="spawned", launch_prompt=launch_text)
-                async with running_channel(identity=identity) as (claude, discord):
-                    await claude.initialize()
-                    await discord.next("hello")
-                    await hook(claude, "UserPromptSubmit", prompt="Initial input", transcript_path=str(transcript))
-                    first = await discord.next("user_message")
-                    await hook(claude, "UserPromptSubmit", prompt="Initial input", transcript_path=str(transcript))
-                    second = await discord.next("user_message")
-                    self.assertEqual(first.get("input_origin"), expected)
-                    self.assertNotIn("input_origin", second)
-
     async def test_only_the_current_proven_scheduled_prompt_is_hidden(self) -> None:
         prompt = "Check the build and report any failures"
         for origin, meta, record_id, hook_id, expected in (
@@ -260,9 +216,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_get("/agent-session/connect", connect)
         async with TestServer(app, host="127.0.0.1") as server:
             url = f"ws://127.0.0.1:{server.port}/agent-session/connect"
-            config = BridgeConfig(
-                server_url=url, token=TOKEN, socket_path=Path("/unused"), host_label="test", reconnect_seconds=0.01
-            )
+            config = ChatConfig(server_url=url, token=TOKEN, host_label="test", reconnect_seconds=0.01)
             session = ClaudeSession(config, IDENTITY, notify)
             async with bridge_http_session() as http:
                 for answer, words in (
@@ -358,7 +312,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(ClaudeSession, "send", blocked_send),
-            patch("discord_blue.claude_channel.session.SESSION_END_TIMEOUT_SECONDS", 0.02),
+            patch("launchplane_chat.session.SESSION_END_TIMEOUT_SECONDS", 0.02),
         ):
             await asyncio.wait_for(close_channel(), timeout=1)
         self.assertTrue(terminal_send_started.is_set())
@@ -372,7 +326,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             await claude.initialize()
             hello = await discord.next("hello")
             await discord.control(command(hello, "cmd-1", "reply", text="Say PINEAPPLE."))
-            echo = '<channel source="plugin:dui:dui" command_id="cmd-1">\nSay PINEAPPLE.\n</channel>'
+            echo = '<channel source="plugin:chat:dui" command_id="cmd-1">\nSay PINEAPPLE.\n</channel>'
             output = [
                 await hook(claude, "UserPromptSubmit", session_title="dui-live-test", prompt=echo),
                 await hook(claude, "Stop", last_assistant_message="PINEAPPLE"),
@@ -526,12 +480,12 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_session_without_the_channel_flag_answers_dialogs_but_not_replies_and_says_why(self) -> None:
         async with running_channel(identity=dataclasses.replace(IDENTITY, channel=False)) as (claude, discord):
             await claude.initialize()
-            hello = SessionHello.from_payload(await discord.next("hello"))
+            hello = await discord.next("hello")
             notice = await discord.next("notice")
 
         # Dialogs reach Discord through the hooks; replies need the channel.
-        self.assertEqual(hello.capabilities, frozenset({"status_request", "approval_decision", "request_user_input_response"}))
-        self.assertIn(f"claude --resume {IDENTITY.session_id} --channels plugin:dui@discord-blue", notice["message"])
+        self.assertEqual(hello["capabilities"], ["status_request", "approval_decision", "request_user_input_response"])
+        self.assertIn(f"claude --resume {IDENTITY.session_id} --channels plugin:chat@launchplane", notice["message"])
 
     async def test_a_conversation_switch_rejects_controls_meant_for_the_old_one(self) -> None:
         async with running_channel() as (claude, discord):
@@ -566,7 +520,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
-FEATURES = sorted(SERVER_FEATURES)
+FEATURES = ["approval_content", "command_text", "multi_select", "tool_content"]
 COMMAND = {"command": "touch notes.txt", "description": "Create notes.txt"}
 QUESTION = {
     "questions": [
@@ -650,10 +604,9 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(card["content_text"])["input"]["url"], "https://example.com")
         self.assertEqual(answer and answer["behavior"], "deny")
 
-    async def test_an_unanswered_worker_dialog_is_denied_and_its_card_says_whose_it_is(self) -> None:
-        brief = "Do the work.\nAnchor and claim: https://github.com/owner/repo/issues/412\nMore."
-        worker = dataclasses.replace(IDENTITY, kind="spawned", launch_prompt=brief)
-        with patch("discord_blue.claude_channel.session.UNATTENDED_DIALOG_SECONDS", 0.05):
+    async def test_an_unanswered_worker_dialog_is_denied(self) -> None:
+        worker = dataclasses.replace(IDENTITY, kind="spawned")
+        with patch("launchplane_chat.session.UNATTENDED_DIALOG_SECONDS", 0.05):
             async with running_channel(identity=worker, features=FEATURES) as (claude, discord):
                 await claude.initialize()
                 hello = await discord.next("hello")
@@ -664,15 +617,13 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                 notice = await discord.next("notice")
                 late = await discord.control(decision(hello, card["approval_id"], "approved"))
 
-        first_line = SessionInteractions.format_approval_request(RemoteApprovalRequest.from_payload(card)).splitlines()[0]
-        self.assertEqual(first_line, "**Approval requested · owner/repo#412** `uv run helper.py queue`")
         self.assertEqual(answer, {"behavior": "deny", "message": UNANSWERED})
         self.assertEqual(retired["approval_id"], card["approval_id"])
         self.assertIn("(Bash)", notice["message"])
         self.assertEqual(late["type"], "approval_decision_reject")
 
     async def test_a_director_dialog_keeps_waiting_for_discord(self) -> None:
-        with patch("discord_blue.claude_channel.session.UNATTENDED_DIALOG_SECONDS", 0.05):
+        with patch("launchplane_chat.session.UNATTENDED_DIALOG_SECONDS", 0.05):
             async with running_channel(features=FEATURES) as (claude, discord):
                 await claude.initialize()
                 hello = await discord.next("hello")
@@ -682,13 +633,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                 await discord.control(decision(hello, card["approval_id"], "approved"))
                 answer = await hook_answer(claude, request)
 
-        self.assertNotIn("anchor", card)
         self.assertEqual(answer, {"behavior": "allow", "updatedInput": COMMAND})
-
-    def test_a_card_shows_only_a_well_formed_anchor(self) -> None:
-        card = {"approval_id": "a", "session_id": "s", "session_epoch": "e", "command_text": "ls", "anchor": "**x** @here"}
-        first_line = SessionInteractions.format_approval_request(RemoteApprovalRequest.from_payload(card)).splitlines()[0]
-        self.assertEqual(first_line, "**Approval requested**")
 
     async def test_questions_are_answered_from_discord_by_question_text(self) -> None:
         async with running_channel(features=FEATURES) as (claude, discord):
@@ -916,14 +861,14 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
 class LaunchTests(unittest.TestCase):
     def test_the_nearest_claude_command_line_decides_whether_the_channel_loaded(self) -> None:
         own = "/Users/me/.local/share/uv/tools/discord-blue/bin/python /Users/me/.local/bin/discord-blue-claude-channel"
-        flagged = "claude --allow-dangerously-skip-permissions --dangerously-load-development-channels plugin:dui@discord-blue"
+        flagged = "claude --allow-dangerously-skip-permissions --dangerously-load-development-channels plugin:chat@launchplane"
         cases = {
             "launched with the flag": ([own, flagged, "-zsh"], True),
-            "launched as an approved channel": ([own, "claude --model opus --channels plugin:dui@discord-blue", "-zsh"], True),
-            "approved channel written with =": ([own, "claude --channels=server:x,plugin:dui@discord-blue"], True),
-            "dui named only in other text": ([own, "claude --channels server:other --append-system-prompt plugin:dui"], False),
-            "dui named only in the prompt": ([own, "claude --channels server:other -- use plugin:dui@discord-blue"], False),
-            "a different plugin with the same prefix": ([own, "claude --channels plugin:duix@discord-blue"], False),
+            "launched as an approved channel": ([own, "claude --model opus --channels plugin:chat@launchplane", "-zsh"], True),
+            "approved channel written with =": ([own, "claude --channels=server:x,plugin:chat@launchplane"], True),
+            "dui named only in other text": ([own, "claude --channels server:other --append-system-prompt plugin:chat"], False),
+            "dui named only in the prompt": ([own, "claude --channels server:other -- use plugin:chat@launchplane"], False),
+            "a different plugin with the same prefix": ([own, "claude --channels plugin:chatx@discord-blue"], False),
             "launched without it": ([own, "claude --allow-dangerously-skip-permissions", "-zsh"], False),
             "flag for another channel only": ([own, "claude --dangerously-load-development-channels server:other"], False),
             "background session claimed from the daemon": ([own, "claude bg-spare --bg-spare /tmp/x.sock"], None),

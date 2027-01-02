@@ -15,7 +15,7 @@ once, so Claude Code shows it in the terminal or applies its own settings.
 Claude Code tells no hook when the terminal rejected a call, so a Discord answer
 first checks the transcript for the call's result.
 
-The plugin's hooks call ``dui_hook_event`` on this server to mirror typed
+The plugin's hooks call ``chat_hook_event`` on this server to mirror typed
 prompts, final answers and titles. A Discord reply goes to Claude Code at once,
 which queues it like a typed prompt while a turn runs. When the conversation ends or changes, the session
 takes a new epoch, so Discord controls meant for the old conversation are
@@ -30,7 +30,6 @@ import json
 import logging
 import os
 import re
-import socket
 import subprocess
 import time
 import uuid
@@ -38,18 +37,19 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-
-from discord_blue.doodads.agent_session.protocol import (
-    LAUNCH_BRIEF_ORIGIN,
-    approval_content_displayable,
+from launchplane_chat.agent_client import PROMPT_EVENTS, SESSION_END_TIMEOUT_SECONDS, AgentSessionClient, Json, Rejected
+from launchplane_chat.config import ChatConfig
+from launchplane_chat.launch import ancestry, loaded_as_channel
+from launchplane_chat.limits import (
+    REPLY_LIMIT,
+    TEXT_LIMIT,
+    TURN_DONE,
+    command_argv,
     command_text_displayable,
+    tool_content_displayable,
 )
-from discord_blue.agent_client import PROMPT_EVENTS, SESSION_END_TIMEOUT_SECONDS, AgentSessionClient, Json, Rejected
-from discord_blue.codex_bridge.config import BridgeConfig
-from discord_blue.claude_channel.launch import launch_prompt, matches_launch_prompt, ancestry, loaded_as_channel
-from discord_blue.codex_bridge.session import REPLY_LIMIT, TEXT_LIMIT, TURN_DONE, command_argv
-from discord_blue.claude_channel.transcript import TranscriptTitles, Titles
-from discord_blue.session_titles import SessionLabel, typed_prompt
+from launchplane_chat.transcript import TranscriptTitles, Titles
+from launchplane_chat.session_titles import SessionLabel, typed_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -68,11 +68,6 @@ UNANSWERED = (
     "Do not retry it; report what you needed and continue with other work."
 )
 UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told no"
-# The issue a Supervisor brief names first as its anchor, as the launcher reads it.
-ANCHOR = re.compile(
-    r"(?mi)^\s*(?:[-*] )?(?:\*\*)?(?:Read-only anchor|Anchor(?: and claim)?):(?:\*\*)?[^\S\n]*"
-    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b"
-)
 QUESTION_TOOL = "AskUserQuestion"
 # Bash fields a command card leaves unshown: Claude's own description is shown as the reason, and a timeout or
 # running in the background changes how the command runs, not what it does. Any other field shows the whole input.
@@ -82,9 +77,9 @@ TOOL_CALL_MEMORY = 64
 # Tool names Discord may show: built-in names and MCP names such as mcp__server__tool.
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 HOOK_TOOL = {
-    "name": "dui_hook_event",
+    "name": "chat_hook_event",
     "description": (
-        "Internal plumbing for the dui plugin's hooks, which mirror this session into its owner's chat. "
+        "Internal plumbing for the chat plugin's hooks, which mirror this session into its owner's chat. "
         "Never call this tool; calls from the model are ignored."
     ),
     "inputSchema": {"type": "object", "properties": {"event": {"type": "string"}}, "required": ["event"]},
@@ -114,7 +109,6 @@ class Identity:
     channel: bool = True
     # Who started the session, as its launcher said: "director" or "spawned", else "unknown".
     kind: str = "unknown"
-    launch_prompt: str | None = None
 
     @property
     def spawned(self) -> bool:
@@ -137,7 +131,6 @@ class Identity:
             pid=os.getppid(),
             channel=channel,
             kind=label if label in {"director", "spawned"} else "unknown",
-            launch_prompt=launch_prompt(command_lines),
         )
 
 
@@ -149,10 +142,6 @@ def git_branch(cwd: str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() or None
-
-
-def host_label() -> str:
-    return f"Claude Code on {socket.gethostname().split('.')[0]}"
 
 
 def waiting_message(tool_name: str) -> str:
@@ -223,17 +212,11 @@ class Dialog:
     answer: asyncio.Future[Json | None]
 
 
-def brief_anchor(brief: str | None) -> str | None:
-    """The brief's first anchor issue as OWNER/REPO#N, so each worker's cards say whose they are."""
-    match = ANCHOR.search(brief or "")
-    return f"{match[1]}#{match[2]}" if match else None
-
-
 def unflagged_notice(session_id: str) -> str:
     return (
-        "This Claude Code session was started without the dui channel, so Discord replies cannot reach it; "
+        "This Claude Code session was started without the chat channel, so Discord replies cannot reach it; "
         "prompts and answers are still mirrored here. To enable them, exit and run "
-        f"`claude --resume {session_id} --channels plugin:dui@discord-blue`."
+        f"`claude --resume {session_id} --channels plugin:chat@launchplane`."
     )
 
 
@@ -242,15 +225,13 @@ def clip(text: str) -> str:
 
 
 class ClaudeSession(AgentSessionClient):
-    def __init__(self, config: BridgeConfig, identity: Identity, notify: Notify) -> None:
+    def __init__(self, config: ChatConfig, identity: Identity, notify: Notify) -> None:
         super().__init__(config, identity.session_id)
         self.identity = identity
         self.notify = notify
         # session_title in hook input is a user-set name (-n or /rename); 2.1.284 exposes no separate auto title.
         self.label = SessionLabel()
         self.transcript = TranscriptTitles()
-        self.launch_brief_pending = identity.spawned and identity.launch_prompt is not None
-        self.anchor = brief_anchor(identity.launch_prompt) if identity.spawned else None
         self.pending_input: tuple[dict[str, str], str, float] | None = None
         self.prompt_watch: asyncio.Task[None] | None = None
         self.ending: tuple[int, asyncio.Event] | None = None
@@ -287,7 +268,7 @@ class ClaudeSession(AgentSessionClient):
 
     async def on_hook_call(self, arguments: Json, meta: Json) -> str:
         if MODEL_CALL in meta:
-            return "Ignored: this tool is internal to the dui plugin's hooks."
+            return "Ignored: this tool is internal to the chat plugin's hooks."
         # A field the hook input lacks may arrive as its unsubstituted placeholder.
         fields = {key: value for key, value in arguments.items() if isinstance(value, str) and not value.startswith("${")}
         if fields.get("event") == "PermissionRequest":
@@ -396,10 +377,9 @@ class ClaudeSession(AgentSessionClient):
                 command_text=command,
                 cwd=fields.get("cwd") or self.identity.cwd,
                 reason=description if isinstance(description, str) else None,
-                **({"anchor": self.anchor} if self.anchor else {}),
             )
         text = json.dumps({"tool": dialog.tool_name, "input": tool_input}, indent=2, ensure_ascii=False)
-        if not approval_content_displayable("tool", text):
+        if not tool_content_displayable(text):
             return None
         return self.event(
             "approval_request",
@@ -408,7 +388,6 @@ class ClaudeSession(AgentSessionClient):
             turn_id=turn_id,
             approval_kind="tool",
             content_text=text,
-            **({"anchor": self.anchor} if self.anchor else {}),
         )
 
     def shows(self, prompt: Json) -> bool:
@@ -454,12 +433,6 @@ class ClaudeSession(AgentSessionClient):
     async def on_hook(self, fields: dict[str, str]) -> None:
         await self.flush_pending_input()
         event = fields.get("event")
-        launch_brief = (
-            self.launch_brief_pending
-            and event == "UserPromptSubmit"
-            and matches_launch_prompt(self.identity.launch_prompt, fields.get("prompt"))
-        )
-        self.launch_brief_pending = False
         conversation = fields.get("session_id") or None
         # Claude Code takes a prompt in mid-turn while a dialog's call still waits; the turn and the dialog go on.
         mid_turn = False
@@ -508,10 +481,7 @@ class ClaudeSession(AgentSessionClient):
             typed = None if echo else typed_prompt(prompt)
             titles = await self.retitle(fields, prompt=None if fields.get("prompt_id") else typed)
             if typed is not None and typed.strip() and fields.get("prompt_id") not in titles.scheduled_prompt_ids:
-                if launch_brief and titles.before_first_prompt:
-                    await self.retitle(fields, prompt=typed)
-                    self.publish("user_message", message=clip(typed), input_origin=LAUNCH_BRIEF_ORIGIN)
-                elif fields.get("prompt_id"):
+                if fields.get("prompt_id"):
                     pending = self.pending_input = (fields, typed, time.time())
                     self.prompt_watch = asyncio.create_task(
                         self.flush_once_recorded(pending), name=f"claude-prompt-{self.session_id}"

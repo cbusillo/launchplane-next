@@ -1,5 +1,5 @@
 {
-  "description": "Mirror this Claude Code session into its Discord Blue thread through the dui channel server.",
+  "description": "Mirror this Claude Code session into its chat in Launchplane through the chat channel server.",
   "hooks": {
     "SessionStart": [
       {
@@ -7,8 +7,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "SessionStart",
               "session_id": "${session_id}",
@@ -26,8 +26,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "SessionEnd",
               "session_id": "${session_id}"
@@ -42,8 +42,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "UserPromptSubmit",
               "session_id": "${session_id}",
@@ -62,8 +62,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "PreToolUse",
               "session_id": "${session_id}",
@@ -81,8 +81,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "PostToolUse",
               "session_id": "${session_id}",
@@ -98,8 +98,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "PostToolUseFailure",
               "session_id": "${session_id}",
@@ -115,8 +115,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "timeout": 86400,
             "input": {
               "event": "PermissionRequest",
@@ -137,8 +137,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "Notification",
               "session_id": "${session_id}"
@@ -153,8 +153,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "Stop",
               "session_id": "${session_id}",
@@ -171,8 +171,8 @@
         "hooks": [
           {
             "type": "mcp_tool",
-            "server": "plugin:dui:dui",
-            "tool": "dui_hook_event",
+            "server": "plugin:chat:chat",
+            "tool": "chat_hook_event",
             "input": {
               "event": "StopFailure",
               "session_id": "${session_id}"
