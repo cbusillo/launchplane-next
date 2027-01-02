@@ -8,7 +8,7 @@ DOOR: Final = Path("/opt/project/door.conf")
 OPEN_CALLS: Final = re.compile(
     r'^map "\$request_method \$request_uri" \$launchplane_seat_call [{]\n(.*?)^[}]', re.MULTILINE | re.DOTALL
 )
-OPEN_CALL: Final = re.compile(r'^\s*"(~\^)?(.+)" /_launchplane_seat_(?:open|session);$', re.MULTILINE)
+OPEN_CALL: Final = re.compile(r'^\s*"(~\^)?(.+)" /_launchplane_seat_(?:open|session|picture);$', re.MULTILINE)
 REFUSAL: Final = re.compile(r"location @not_open [{].*? return 404 '([{].*?[}])'; [}]")
 
 

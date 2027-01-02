@@ -150,11 +150,14 @@ def test_a_signed_out_page_gets_the_sign_in_and_a_scripts_call_does_not(
 
 
 QUESTION, TURN, DECISION, WAIT = (f"/json/2/launchplane.{name}" for name in ("question", "turn", "decision", "assistant.wait"))
+OPEN_PICTURE = "/session-pictures/433c3568-3ee5/toolu_01Ab-0"
 OPEN_CALLS = [
     ("GET", "/decisions"),
     ("POST", "/people"),
     ("GET", "/agent-session/connect"),
     *(("GET", f"/seat-files/{name}") for name in ("chat-12", "person-5-12")),
+    ("POST", OPEN_PICTURE),
+    ("POST", "/session-pictures/run.1:a/p"),
     *(
         ("GET", f"/lanes{rest}")
         for rest in ("", "/sample", "/3d-shop", "/sample/release", "/sample/changes/12", "/sample/requests/345")
@@ -186,6 +189,26 @@ CLOSED_CALLS = [
     ("POST", "/json/2/launchplane%2Equestion/create"),
     *(("GET", f"/seat-files/{name}") for name in ("", "chat", "chat-", "chat-1/", "chat-1?a=1", "../odoo", "chat-%2e%2e", "Chat-1")),
     ("POST", "/seat-files/chat-12"),
+    ("GET", OPEN_PICTURE),
+    *(
+        ("POST", f"/session-pictures/{name}")
+        for name in (
+            "",
+            "s",
+            "s/",
+            "/p",
+            "s/p/",
+            "s/p/q",
+            "s/p?a=1",
+            "../people",
+            "../p",
+            ".s/p",
+            "s/..",
+            "s/%2e%2e",
+            "s/a.png",
+            "s/a%2Fb",
+        )
+    ),
     ("POST", "/decisions"),
     ("PUT", "/decisions"),
     ("DELETE", "/people"),
@@ -259,8 +282,16 @@ def test_the_site_hears_which_call_a_key_is_for_and_a_caller_cannot_say_otherwis
 
 
 def test_a_seat_call_is_no_larger_than_it_needs_to_be(tmp_path: Path) -> None:
-    call = call_door("POST", "/people", key="seat-key").replace("curl -s", "head -c 1100000 /dev/zero | curl -s --data-binary @-")
-    assert ask_door(tmp_path, SEAT_ROUTE, call).stdout.strip().endswith("413")
+    def sends(path: str, size: int) -> str:
+        call = call_door("POST", path, key="seat-key", caller=f"203.0.113.{size % 251}")
+        return call.replace("curl -s", f"head -c {size} /dev/zero | curl -s --data-binary @-")
+
+    picture, most, more = "/session-pictures/s/p", 10 * 1024 * 1024, 1_100_000
+    others = [path for method, path in OPEN_CALLS if method == "POST" and not path.startswith("/session-pictures/")]
+    calls = [sends(picture, most), sends(picture, most + 1), *(sends(path, more + n) for n, path in enumerate(others))]
+    site = SEAT_ROUTE.replace("access_log off;", "access_log off; client_max_body_size 128m;")
+    said = re.findall(r" (\d{3})$", ask_door(tmp_path, site, "\n".join(calls)).stdout, re.MULTILINE)
+    assert said == ["200", "413", *["413"] * len(others)]
 
 
 def test_a_signed_in_person_uses_the_same_paths_without_a_key_as_before(tmp_path: Path) -> None:

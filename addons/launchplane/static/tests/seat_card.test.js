@@ -1,6 +1,6 @@
 import { expect, test } from "@odoo/hoot";
 import { click, contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
-import { getService, onRpc, serverState } from "@web/../tests/web_test_helpers";
+import { getService, MockServer, onRpc, serverState } from "@web/../tests/web_test_helpers";
 import "@launchplane/seat_chat/seat_card";
 
 defineMailModels();
@@ -61,4 +61,15 @@ test("a folded message that he jumps to reads like any other of the seat's, and 
     await contains(".o-mail-Message:contains(Folded) .o-mail-Message-author:contains(Workshop)");
     await contains(".o-mail-NotificationMessage", { count: 0 });
     expect(".o-mail-Message:contains(Another)").toHaveCount(0);
+});
+
+test("a picture that arrives in an update which stands open shows at once", async () => {
+    await openSeat({ news: [update(8, "Second")], unseen: 1 });
+    await click(".lp_seat_card_head");
+    await click(".lp_seat_update button:contains(Second)");
+    await contains(".lp_seat_update:contains(All of 8)");
+    onRpc("discuss.channel", "read_seat_update", () => "<p>With its picture</p>");
+    const [director] = MockServer.env["res.partner"].browse(serverState.partnerId);
+    MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
+    await contains(".lp_seat_update:contains(With its picture)");
 });
