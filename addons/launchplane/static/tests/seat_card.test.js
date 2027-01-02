@@ -1,6 +1,7 @@
 import { expect, test } from "@odoo/hoot";
-import { click, contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
-import { Command, getService, MockServer, onRpc, serverState } from "@web/../tests/web_test_helpers";
+import { click, contains, defineMailModels, mailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
+import { Command, getService, MockServer, onRpc, patchWithCleanup, serverState } from "@web/../tests/web_test_helpers";
+import { Thread } from "@mail/core/common/thread";
 import "@launchplane/seat_chat/seat_card";
 
 defineMailModels();
@@ -129,12 +130,35 @@ test("a line is not bold once all of it was read", async () => {
     expect(".lp_folded_head .fw-bold").toHaveCount(0);
 });
 
-test("a chat loads past a hundred updates, and the line there counts each once", async () => {
-    const between = [...Array(100).keys()].map(() => [FOLDED, "2027-01-01 00:10:00"]);
-    await openSeat({ between, readUpTo: 10_000 });
-    await contains(".o-mail-Message:contains(An answer)");
-    await contains(".lp_folded_head", { count: 1 });
-    await contains(".lp_folded_head:contains(100 updates)");
+for (const [where, readUpTo] of [["its first unread message", 0], ["its end", 10_000]]) {
+    test(`a chat that opens at ${where} loads past a hundred updates to what was said beyond them, and its line counts each once`, async () => {
+        // Odoo's server hands out the next messages. The one for tests hands out the newest and leaves a hole.
+        patchWithCleanup(mailModels.MailMessage.prototype, {
+            _message_fetch(asked) {
+                const { after, limit = 30 } = asked;
+                if (!after) {
+                    return super._message_fetch(...arguments);
+                }
+                asked.limit = 10_000;
+                const found = super._message_fetch(asked);
+                return { ...found, messages: found.messages.slice(-limit) };
+            },
+        });
+        await openSeat({ between: [...Array(100).keys()].map(() => [FOLDED, "2027-01-01 00:10:00"]), readUpTo });
+        await contains(".o-mail-Message:contains(An answer)");
+        await contains(".o-mail-Message:contains(Thanks)");
+        await contains(".lp_folded_head:contains(100 updates)", { count: 1 });
+    });
+}
+
+test("a line waits until its beginning is loaded, so it never counts only a part", () => {
+    const said = { id: 1, body: "<p>Said</p>" };
+    const update = { id: 2, body: FOLDED };
+    const foldsIn = (loadOlder, ...messages) =>
+        [...Thread.prototype.foldsIn.call({ props: { thread: { loadOlder } } }, messages)].map(([id, { length }]) => [id, length]);
+    expect(foldsIn(true, update, said)).toEqual([]);
+    expect(foldsIn(false, update, said)).toEqual([[1, 1]]);
+    expect(foldsIn(true, { ...said, id: 0 }, update, said)).toEqual([[1, 1]]);
 });
 
 test("a jump to an update inside a line shows it and leaves the line as it was", async () => {

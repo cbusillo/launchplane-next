@@ -516,6 +516,7 @@ class TestSeatUpdates(SessionLineCase):
         for job in ("first", "second"):
             self._turn(f"The {job} job has ended.", "unknown")
         first, second = (update["id"] for update in reversed(self._updates()["news"]))
+        self._turn("All sites are healthy.")
         self._turn("You're welcome, always.", "human")
         self.line.owes_a_result = False
         found = self._updates()

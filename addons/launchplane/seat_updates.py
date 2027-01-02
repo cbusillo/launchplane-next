@@ -153,7 +153,7 @@ class ChatWithACard(models.Model):
         said = messages.search([*in_here, ("body", "not =like", f"{FOLDED}%")], order="id desc", limit=1).id or 0
         found = messages.search(self._folded(line, IS_NEWS, ("id", ">", said)), order="id desc", limit=limit + 1)
         shown, unread = found[:limit], self._unread(line)
-        since = ("id", ">", shown[-1:].id or said)
+        since = ("id", ">", shown[-1:].id or 0)
         # noinspection PyProtectedMember
         is_here = bool(line._session_here())  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         return {
