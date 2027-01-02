@@ -601,9 +601,19 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                     open_dialog(claude, "Bash", COMMAND | setting)
                     card = await launchplane.next("approval_request")
                     self.assertEqual(json.loads(card["content_text"])["input"], COMMAND | setting)
+                    self.assertEqual(card["cwd"], "/work/project/sub")
             open_dialog(claude, "Bash", COMMAND | {"run_in_background": False})
             card = await launchplane.next("approval_request")
             self.assertEqual(card["command_text"], COMMAND["command"])
+
+    async def test_half_a_character_in_a_line_still_leaves_a_line_launchplane_can_read(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
+            await claude.initialize()
+            await launchplane.next("hello")
+            await hook(claude, "Stop", last_assistant_message="Look: \ud83d")
+            line = await launchplane.next("turn_complete")
+
+        self.assertEqual(line["assistant_message"], "Look: ?")
 
     async def test_a_denial_in_the_chat_denies_the_call(self) -> None:
         async with running_channel(features=FEATURES) as (claude, launchplane):
@@ -721,6 +731,8 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         for features, tool_input in (
             (FEATURES, {"command": "x" * (TEXT_LIMIT + 1)}),
             (FEATURES, {"file_path": "/work/big.txt", "content": "x" * TEXT_LIMIT}),
+            (FEATURES, {"command": "echo \ud83d"}),
+            (FEATURES, {"file_path": "/work/half.txt", "content": "\ud83d"}),
             # A server that predates tool cards.
             (["command_text", "approval_content"], {"url": "https://example.com"}),
         ):

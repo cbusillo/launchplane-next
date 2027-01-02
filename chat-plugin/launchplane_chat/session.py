@@ -53,6 +53,7 @@ from launchplane_chat.limits import (
     REPLY_LIMIT,
     TEXT_LIMIT,
     TURN_DONE,
+    can_be_sent_whole,
     command_argv,
 )
 from launchplane_chat.pictures import FEATURE, PASTED, SEND_TOOL, SentFile, Upload, Uploads, files_sent, name_of, read_sent
@@ -390,9 +391,9 @@ class ClaudeSession(AgentSessionClient):
         off = {name for name in COMMAND_SWITCHES if tool_input.get(name) is False}
         is_plain = set(tool_input) <= COMMAND_FIELDS | off
         if dialog.tool_name == "Bash" and is_plain and isinstance(command, str):
-            if len(command) > TEXT_LIMIT:
-                return None
             description = tool_input.get("description")
+            if not can_be_sent_whole(f"{command}{description}"):
+                return None
             return self.event(
                 "approval_request",
                 approval_id=key,
@@ -404,7 +405,7 @@ class ClaudeSession(AgentSessionClient):
                 reason=description if isinstance(description, str) else None,
             )
         text = json.dumps({"tool": dialog.tool_name, "input": tool_input}, indent=2, ensure_ascii=False)
-        if len(text) > TEXT_LIMIT:
+        if not can_be_sent_whole(text):
             return None
         return self.event(
             "approval_request",
@@ -413,6 +414,7 @@ class ClaudeSession(AgentSessionClient):
             turn_id=turn_id,
             approval_kind="tool",
             content_text=text,
+            cwd=fields.get("cwd") or self.identity.cwd,
         )
 
     def shows(self, prompt: Json) -> bool:
