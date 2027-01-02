@@ -40,6 +40,7 @@ class Edit(BaseModel):
 
 class Waiting(BaseModel):
     version: str
+    baseline: int
 
 
 def edits_of(folder: Path) -> dict[str, Edit]:
@@ -63,9 +64,9 @@ def edit_of(root: Path, version: str, name: str) -> Edit | None:
 
 def files_in(folder: Path, names: Iterable[str]) -> dict[str, bytes]:
     found: dict[str, bytes] = {}
-    for name in names:
+    for name in sorted(names):
         path = folder / name
-        if path.resolve() != path.absolute() or not path.is_file() or not (data := path.read_bytes()):
+        if path.resolve() != path.absolute() or not path.is_file() or not (data := path.read_bytes().rstrip(b"\r\n")):
             reason = f"The key {name} is missing from its files."
             raise CannotOpen(reason)
         found[name] = data
@@ -113,21 +114,24 @@ class TakeOver:
             name, description = str(sets.set_name(release)), product_description(release["accepted_description"] or {})
             if sets.named(name):
                 continue
-            if description.odoo_bundle:
+            # Saving the first change put the files it replaced into a folder of this name.
+            if description.odoo_bundle or (root / name).is_dir():
                 folder = folder_of(root, name)
-                self.version(product, name, files_in(folder, names_in(folder)), root)
+                declared = description.private_names if description.odoo_bundle else frozenset[str]()
+                self.version(product, name, files_in(folder, declared | set(names_in(folder))), root)
             elif names := description.operator_names:
-                files = files_in(private_files("production") / str(product.name) / "production", sorted(names))
-                self.version(product, name, {key: data.rstrip(b"\r\n") for key, data in files.items()}, None)
+                files = files_in(private_files("production") / str(product.name) / "production", names)
+                self.version(product, name, files, None)
         self.waiting_change(product, root)
 
     def waiting_change(self, product: Product, root: Path) -> None:
         selection, sets = root / WAITING, sets_of(product)
         if not selection.is_file():
             return
-        name = Waiting.model_validate_json(selection.read_bytes()).version
-        folder = folder_of(root, name)
-        if not sets.named(name):
+        saved = Waiting.model_validate_json(selection.read_bytes())
+        name, folder = saved.version, folder_of(root, saved.version)
+        # A change saved for an earlier release had to be discarded, so it isn't brought along.
+        if saved.baseline == sets.source().id and not sets.named(name):
             self.version(product, name, files_in(folder, names_in(folder)), root, pending=True, based_on_id=sets.live().id)
 
     # Each of Launchplane's own keys has a row, also before anyone has entered it.

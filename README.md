@@ -199,7 +199,7 @@ The Director adds a sending-only Resend key under **Keys**, in **Resend, billing
 
 ### Send the release email
 
-The Director adds a sending-only Resend key under **Keys**, in **Resend, release emails**. Only the worker opens it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
+The Director adds a sending-only Resend key under **Keys**, in **Resend, release emails**. Only the worker opens it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. Without a key nothing is sent. A failed delivery is tried again while the release still waits. To stop these emails, tick **Stop using it** on the key.
 
 A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
@@ -309,7 +309,7 @@ Testing for a website with a database gets its own values for the same names. Th
 
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
-When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. It says **Next release** until a version that takes it is live. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
+When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
 
 
 ### The root key

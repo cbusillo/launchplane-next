@@ -19,7 +19,7 @@
                 <field name="name"/>
                 <field name="purpose" optional="show"/>
                 <field name="field_name" optional="show"/>
-                <field name="replaced" widget="date" width="130px"/>
+                <field name="replaced" options="{'show_time': false}"/>
                 <field name="end_date" decoration-danger="renew"/>
                 <field name="renew" column_invisible="1"/>
                 <field name="state" widget="badge" decoration-success="state == 'used'" decoration-warning="state == 'waiting'" decoration-danger="state == 'missing'"/>
@@ -50,10 +50,12 @@
                         <field name="new_value" string="New key" password="True" invisible="state == 'server'"
                                placeholder="Paste it here. It's never shown again." options="{'autocomplete': 'new-password'}"/>
                         <field name="end_date" invisible="state == 'server'"/>
+                        <field name="product_id" invisible="1"/>
+                        <field name="stopped" invisible="product_id or state == 'server'"/>
                     </group>
                     <field name="value_ids" nolabel="1" invisible="state == 'server' or not value_ids">
                         <list>
-                            <field name="saved" string="Saved keys" widget="date"/>
+                            <field name="saved" string="Saved keys" options="{'show_time': false}"/>
                             <field name="standing"/>
                             <field name="saved_by_id" string="By" optional="hide"/>
                             <field name="used" column_invisible="1"/>

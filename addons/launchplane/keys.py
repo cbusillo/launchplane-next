@@ -31,6 +31,7 @@ from .store import RequestStore
 _logger = logging.getLogger(__name__)
 PUBLIC_HALF: Final = "launchplane.keys.public"
 MAX_VALUE: Final = 4096
+SHORTEST_HIDDEN: Final = 8
 RENEW_BEFORE: Final = timedelta(days=30)
 IN_PROGRESS: Final = (Stands.WAITING, Stands.WORKING)
 NOT_SET, IN_USE, NOT_APPLIED, ON_SERVER = "missing", "used", "waiting", "server"
@@ -71,8 +72,10 @@ def require_director() -> None:
 
 
 def value_bytes(text: str) -> bytes:
-    # From here on the value is hidden wherever Launchplane writes text, as the worker does with one it opens.
-    process_secrets.note([text])
+    # From here on the value is hidden wherever Launchplane writes text, as the worker does with one it opens. A slip of a
+    # few characters is no key, and hiding it would tear holes into ordinary words.
+    if len(text) >= SHORTEST_HIDDEN:
+        process_secrets.note([text])
     if re.search(r"[\r\n\0]", text):
         raise UserError("The key must be one line.")
     data = text.encode()
@@ -94,6 +97,8 @@ class Key(models.Model):
     # The name the site asks for, or the one Launchplane uses for a key of its own.
     field_name = fields.Char("Name on the site", required=True, readonly=True)
     on_server = fields.Boolean(readonly=True)
+    # For a key of Launchplane's own. What needs it stays off until this is taken back.
+    stopped = fields.Boolean("Stop using it")
     end_date = fields.Date("Ends")
     value_ids = fields.One2many("launchplane.key.value", "key_id", "Saved keys", readonly=True)
     replaced = fields.Datetime(compute="_compute_state")
@@ -122,7 +127,7 @@ class Key(models.Model):
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         if not self.env.su:
             require_director()
-            if fixed := vals.keys() - {"name", "purpose", "maker", "end_date", "new_value"}:
+            if fixed := vals.keys() - {"name", "purpose", "maker", "end_date", "new_value", "stopped"}:
                 raise AccessError(f"{', '.join(sorted(fixed))} of a key can't be changed.")
         # A date belongs to the value it was entered for.
         if vals.get("new_value"):
@@ -144,19 +149,19 @@ class Key(models.Model):
         if not public:
             raise UserError("Launchplane isn't ready to save keys yet. Try again in a minute.")
         sealed = {"key_id": self.id, "sealed": lock(value, public), "saved_by_id": self.env.uid}
-        saved = records(self.env(su=True), KeyValue).create(sealed)
+        saved = records(self.env(su=True, context={}), KeyValue).create(sealed)
         if self["product_id"]:
             sets_of(self["product_id"]).stage(saved)
         forget_use(self.env)
 
-    @api.depends("value_ids", "value_ids.used", "value_ids.waiting", "on_server")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends("value_ids", "value_ids.used", "value_ids.waiting", "on_server", "stopped")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_state(self) -> None:
         for key in self:
             used = key["value_ids"].filtered("used")
             key["replaced"] = used[:1]["saved"]
-            key.state = (
-                ON_SERVER if key.on_server else NOT_APPLIED if key["value_ids"].filtered("waiting") else IN_USE if used else NOT_SET
-            )
+            waiting = key["value_ids"].filtered("waiting")
+            settled = IN_USE if used and not key.stopped else NOT_SET
+            key.state = ON_SERVER if key.on_server else NOT_APPLIED if waiting else settled
 
     @api.depends("end_date")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_renew(self) -> None:
@@ -197,7 +202,7 @@ class ProductKeys(models.Model):
 
     # Every key the product asks for has a row, so the Director sees what is missing and can add it.
     def _list_keys(self) -> None:
-        keys = records(self.env(su=True), Key)
+        keys = records(self.env(su=True, context={}), Key)
         for product in self:
             description = product_description(product["description"])
             known = set(keys.search([("product_id", "=", product.id)]).mapped("field_name"))
@@ -240,6 +245,7 @@ class KeyValue(models.Model):
     def action_use_again(self) -> None:
         self.ensure_one()
         require_director()
+        self["key_id"].sudo()["end_date"] = False
         if self["key_id"]["product_id"]:
             sets_of(self["key_id"]["product_id"]).stage(self)
         else:
@@ -303,9 +309,10 @@ class SetsOf:
     def live(self) -> KeySet:
         return self.named(self.set_name(self.source()))
 
+    # Only the newest set can wait. An applied one keeps its mark, and later sets stand before it.
     def waiting(self) -> KeySet:
-        saved = self.sets.search([("product_id", "=", self.product.id), ("pending", "=", True)], limit=1)
-        return self.sets if saved == self.live() else saved
+        newest = self.sets.search([("product_id", "=", self.product.id)], limit=1)
+        return newest if newest.pending and newest != self.live() else self.sets
 
     def changing(self) -> bool:
         return bool(
@@ -395,10 +402,14 @@ def may_open() -> bool:
     return not is_test_copy() and os.getenv("LAUNCHPLANE_PRIVATE_WORKER_CHECK") != "1"
 
 
-def open_values(values: KeyValue) -> dict[str, bytes]:
+def require_live() -> None:
     if not may_open():
         reason = "Only the live Launchplane opens saved keys."
         raise CannotOpen(reason)
+
+
+def open_values(values: KeyValue) -> dict[str, bytes]:
+    require_live()
     root = read_root_key(odoo_bundle_root())
     opened = {str(value["key_id"].field_name): unlock(str(value.sudo()["sealed"]), root) for value in values}
     process_secrets.note([value.decode() for value in opened.values()])
@@ -407,6 +418,7 @@ def open_values(values: KeyValue) -> dict[str, bytes]:
 
 # The keys a release names, or None for a set that is still only in its folder.
 def open_set(database: str, product: str, name: str) -> dict[str, bytes] | None:
+    require_live()
     # noinspection PyUnnecessaryCast
     registry = cast(Registry, Registry(database))
     with registry.cursor() as cr:
@@ -423,10 +435,14 @@ def open_own(registry: Registry, field_name: str) -> str:
         with registry.cursor() as cr:
             keys = records(api.Environment(cr, SUPERUSER_ID, {}), Key)
             key = keys.search([("product_id", "=", False), ("field_name", "=", field_name)], limit=1)
+            if key.stopped:
+                return ""
             if key["value_ids"]:
                 return open_values(key.newest())[field_name].decode()
         file = OWN_KEYS[field_name][0]
-        return file.read_text().strip() if file.is_file() else ""
+        value = file.read_text().strip() if file.is_file() else ""
+        process_secrets.note([value] if value else [])
+        return value
     except (CannotOpen, OSError, UnicodeError) as error:
         _logger.warning("Could not open a key of Launchplane's own. %s", type(error).__name__)
         return ""

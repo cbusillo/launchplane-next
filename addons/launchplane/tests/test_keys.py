@@ -97,9 +97,9 @@ class TestKeys(TransactionCase):
         saved = datetime(2026, 12, 22, 15, tzinfo=UTC)
         edit = {"saved": saved.isoformat(), "actor": self.env.uid, "end_date": "2027-03-01"}
         self.folder("live", {"mail-key": "invented mail", "store-key": "invented store"}, {"mail-key": edit})
+        live = self.release("live")
         self.folder("waiting", {"mail-key": "invented-unused-mail", "store-key": "invented store"})
-        (self.root / "keyed-site" / ".waiting.json").write_text(json.dumps({"version": "waiting", "baseline": 1}))
-        self.release("live")
+        (self.root / "keyed-site" / ".waiting.json").write_text(json.dumps({"version": "waiting", "baseline": live.ids[0]}))
         key_files.TakeOver(self.env).product(self.product)
         key = self.key("mail-key")
         self.assertEqual(key.state, "waiting")
@@ -151,6 +151,8 @@ class TestKeys(TransactionCase):
         sender.new_value = "invented-pasted-sender"
         self.assertEqual(keys.open_values(sender.newest()), {"release-mail": b"invented-pasted-sender"})
         self.assertEqual([value.used for value in sender.newest() | sender["value_ids"]], [True, False])
+        sender.stopped = True
+        self.assertEqual(sender.state, "missing")
 
     def test_a_key_changes_only_for_the_signed_in_director_and_never_moves(self) -> None:
         key = self.key("mail-key").with_user(self.env.ref("base.user_admin"))
@@ -160,13 +162,34 @@ class TestKeys(TransactionCase):
         with patch.object(keys, "signed_in_director", return_value=False), cast(TestCase, self).assertRaises(AccessError):
             key.write({"new_value": "invented-by-a-program"})
 
-    def test_a_folder_with_a_missing_key_is_not_taken_over(self) -> None:
-        self.folder("live", {"mail-key": "invented mail", "store-key": ""})
-        self.release("live")
-        with cast(TestCase, self).assertRaises(keys.CannotOpen):
-            key_files.TakeOver(self.env).product(self.product)
+    def test_a_folder_with_a_missing_or_empty_key_is_not_taken_over(self) -> None:
+        for number, values in enumerate(({"mail-key": "invented mail"}, {"mail-key": "invented mail", "store-key": "\n"})):
+            self.folder(f"live{number}", values)
+            release = self.release(f"live{number}")
+            with cast(TestCase, self).assertRaises(keys.CannotOpen):
+                key_files.TakeOver(self.env).product(self.product)
+            release.unlink()
+
+    def test_an_applied_change_never_waits_again_after_a_later_one_was_discarded(self) -> None:
+        self.folder("first", {"mail-key": "invented-first-mail", "store-key": "invented store"})
+        self.release("first")
+        key_files.TakeOver(self.env).product(self.product)
+        key = self.key("mail-key")
+        key.new_value = "invented-second-mail"
+        self.release(str(sets_of(self.product).waiting().name))
+        keys.forget_use(self.env)
+        key.new_value = "invented-third-mail"
+        key.action_discard()
+        self.release("first")
+        keys.forget_use(self.env)
+        self.assertEqual(key.state, "used")
 
     def test_a_test_copy_opens_nothing(self) -> None:
         self.key("mail-key").new_value = "invented-live-mail"
         with patch.object(keys, "is_test_copy", return_value=True), cast(TestCase, self).assertRaises(keys.CannotOpen):
             keys.open_values(self.key("mail-key")["value_ids"])
+
+    def test_a_slip_of_a_few_characters_is_not_hidden_from_ordinary_words(self) -> None:
+        before = keys.process_secrets.secrets_seen()
+        self.key("mail-key").new_value = "old"
+        self.assertEqual(keys.process_secrets.secrets_seen(), before)
