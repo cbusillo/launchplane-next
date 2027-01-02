@@ -213,12 +213,12 @@ def test_every_test_server_number_always_starts_with_its_own_address_and_card_cl
 
 
 # The first rule that fits decides, as in Proxmox.
-def lets_through(pool: PretendPool, guest: int, way: str, other: str, port: int) -> bool:
+def lets_through(pool: PretendPool, guest: int, way: str, other: str, port: int, proto: str = "tcp") -> bool:
     end = "dest" if way == "out" else "source"
     for rule in pool.rules[guest]:
         network = ip_network(str(rule[end]), strict=False) if end in rule else None
-        fits = rule["type"] == way and network and ip_address(other) in network and rule.get("dport", port) == port
-        if fits:
+        fits = (rule["type"], rule.get("proto", proto), rule.get("dport", port)) == (way, proto, port)
+        if fits and network and ip_address(other) in network:
             return rule["action"] == "ACCEPT"
     return way == "out"
 
@@ -236,7 +236,8 @@ def test_a_test_server_starts_behind_walls_of_its_own_even_as_a_copy_of_another(
     for guest, partner in (pair.guests, pair.guests[::-1]):
         beside = pool.address(partner)
         assert lets_through(pool, guest, "out", beside, 2376) and lets_through(pool, guest, "in", beside, 2376)
-        assert lets_through(pool, guest, "out", "10.1.2.1", 53) and lets_through(pool, guest, "out", "140.82.112.3", 443)
+        assert all(lets_through(pool, guest, "out", "10.1.2.1", 53, proto) for proto in ("udp", "tcp"))
+        assert lets_through(pool, guest, "out", "140.82.112.3", 443)
         assert lets_through(pool, guest, "in", pool.runner, 22)
         private = ("10.1.2.1", "10.9.9.9", "172.20.0.1", "192.168.1.1", "100.64.0.1", "fe80::1")
         strangers = (pool.address(other.control), pool.runner, *private)
@@ -244,20 +245,25 @@ def test_a_test_server_starts_behind_walls_of_its_own_even_as_a_copy_of_another(
         assert not lets_through(pool, guest, "in", pool.address(other.control), 22)
 
 
+OPENS, REFUSED, AWAY = "exit 0", "echo Connection refused; exit 1", "echo No route to host; exit 1"
+
+
 @pytest.mark.parametrize(
-    ("outside", "partner", "stands"),
+    ("outside", "first", "second", "unfit"),
     [
-        pytest.param(124, 0, True, id="only the partner answers"),
-        pytest.param(0, 0, False, id="something outside answers"),
-        pytest.param(1, 0, False, id="something outside refuses, so it was reached"),
-        pytest.param(124, 124, False, id="the partner is walled off too"),
+        pytest.param(REFUSED, OPENS, OPENS, None, id="each reaches only the other"),
+        pytest.param(OPENS, OPENS, OPENS, 412, id="something outside answers"),
+        pytest.param(AWAY, OPENS, OPENS, 412, id="something outside is away, which proves nothing"),
+        pytest.param(REFUSED, REFUSED, OPENS, 413, id="the second cannot reach the first"),
     ],
 )
 def test_a_pair_is_used_only_when_each_server_reaches_the_other_and_nothing_else_private(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outside: int, partner: int, *, stands: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, outside: str, first: str, second: str, unfit: int | None
 ) -> None:
     pool, pair = PretendPool(), bed_host.Pair(412)
-    (tmp_path / "timeout").write_text(f'#!/bin/sh\ncase "$*" in *192.0.2.77*) exit {outside};; esac\nexit {partner}\n')
+    answers = {"192.0.2.77": outside, pool.address(412): first, pool.address(413): second}
+    cases = "\n".join(f"*/{address}/*) {answer};;" for address, answer in answers.items())
+    (tmp_path / "timeout").write_text(f'#!/bin/sh\ncase "$*" in\n{cases}\nesac\n')
     (tmp_path / "sleep").write_text("#!/bin/sh\n")
     for command in tmp_path.iterdir():
         command.chmod(0o755)
@@ -272,11 +278,11 @@ def test_a_pair_is_used_only_when_each_server_reaches_the_other_and_nothing_else
     monkeypatch.setattr(pool, "ready_guest", ready_guest)
     pool.hold(pair)
     sources = [Guest(number, "source", pool.address(number), "key") for number in (410, 411)]
-    if stands:
+    if unfit is None:
         pair.clone(pool, sources)
         assert told.called and pool.runner == "192.0.2.77"
     else:
-        with pytest.raises(RuntimeError, match="firewall of CT 412"):
+        with pytest.raises(RuntimeError, match=f"firewall of CT {unfit}"):
             pair.clone(pool, sources)
         assert not told.called
 

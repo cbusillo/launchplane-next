@@ -46,13 +46,12 @@ PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "16
 WALLS = {"enable": 1, "policy_in": "DROP", "policy_out": "ACCEPT", "macfilter": 1}
 LOCK = Path.home() / ".launchplane-test-pool.lock"
 GUEST_SECONDS = 300
-# A wall lets a try run out of time, while an open way answers or refuses at once.
+# A wall refuses at once. Silence proves nothing, because the other end may keep silent by itself.
 WALLS_STAND = """
 partner=$1 runner=${SSH_CONNECTION%% *}
-try() { timeout 3 bash -c "</dev/tcp/$1/22" 2>/dev/null; }
+try() { timeout 3 bash -c "</dev/tcp/$1/22" 2>&1; }
 for _ in $(seq 20); do
-    try "$runner"
-    if [ $? = 124 ] && try "$partner"; then echo "$runner"; exit 0; fi
+    if try "$runner" | grep -q refused && try "$partner" >&2; then echo "$runner"; exit 0; fi
     sleep 1
 done
 exit 1
@@ -95,7 +94,7 @@ class Pool:
         token = subprocess.check_output(settings.token_command, text=True, timeout=30).strip()  # noqa: S603
         self.session.headers["Authorization"] = f"PVEAPIToken={token.removeprefix('PVEAPIToken=')}"
         self.host = GuestBackup(self.session, settings.origin, settings.node, settings.storage, PAIR_NUMBERS.start)
-        # Where this run's sign-ins come from, once a guest has seen one. Until then any address of the test network may sign in.
+        # Where this run comes from, once a guest has seen a sign-in. Until then the whole test network may try to sign in.
         self.runner = ""
 
     def ask(self, method: str, path: str, **fields: str | int) -> Any:  # noqa: ANN401 the reply depends on the path
@@ -182,12 +181,15 @@ class Pool:
     def wall_in(self, guest: int, partner: int) -> None:
         firewall = f"{self.node}/lxc/{guest}/firewall"
         beside, names = self.address(partner), str(self.settings.gateway.ip)
+        ours: dict[str, str | int] = (
+            {"source": self.runner} if self.runner else {"source": str(self.settings.gateway.network), "dport": 22}
+        )
         rules: list[dict[str, str | int]] = [
             {"type": "out", "action": "ACCEPT", "dest": beside},
             *({"type": "out", "action": "ACCEPT", "dest": names, "proto": proto, "dport": 53} for proto in ("udp", "tcp")),
-            *({"type": "out", "action": "DROP", "dest": network} for network in PRIVATE),
+            *({"type": "out", "action": "REJECT", "dest": network} for network in PRIVATE),
             {"type": "in", "action": "ACCEPT", "source": beside},
-            {"type": "in", "action": "ACCEPT", "source": self.runner or str(self.settings.gateway.network), "proto": "tcp"},
+            {"type": "in", "action": "ACCEPT", "proto": "tcp", **ours},
         ]
         for rule in sorted(self.ask("GET", f"{firewall}/rules"), key=lambda rule: -rule["pos"]):
             self.ask("DELETE", f"{firewall}/rules/{rule['pos']}")
