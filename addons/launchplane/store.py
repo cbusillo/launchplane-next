@@ -529,7 +529,9 @@ def testing_switch(product: ProductRecord) -> MoveRequest:
     requests = records(product.env, MoveRequest)
     switched = fields.Domain([("work", "=", Work.MOVE), ("release_verdict", "=", Verdict.COMMITTED)])
     switched |= fields.Domain([("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)])
-    last = requests.search(lane_request_domain(product.ids[0], "testing") & switched, order="ended_at desc, id desc", limit=1)
+    last = requests.search(
+        lane_request_domain(product.ids[0], "testing") & switched, order="ended_at desc nulls last, id desc", limit=1
+    )
     return last if last.work == Work.MOVE else requests
 
 

@@ -41,6 +41,8 @@ export class SeatCard extends Component {
         const found = await this.orm.call("discuss.channel", "seat_updates", [[this.props.channel.id], this.limit]);
         if (load === this.loads) {
             Object.assign(this.state, found);
+            // A picture may have arrived in one that stands open.
+            Object.keys(this.state.whole).filter((id) => this.state.whole[id]).forEach((id) => this.read(Number(id)));
             if (this.state.isOpen && this.shows === "updates") {
                 this.see();
             }
@@ -68,10 +70,15 @@ export class SeatCard extends Component {
     }
 
     async show(update) {
-        const { whole } = this.state;
-        whole[update.id] = whole[update.id]
-            ? ""
-            : markup(await this.orm.call("discuss.channel", "read_seat_update", [[this.props.channel.id], update.id]));
+        if (this.state.whole[update.id]) {
+            this.state.whole[update.id] = "";
+        } else {
+            await this.read(update.id);
+        }
+    }
+
+    async read(id) {
+        this.state.whole[id] = markup(await this.orm.call("discuss.channel", "read_seat_update", [[this.props.channel.id], id]));
     }
 
     showMore() {

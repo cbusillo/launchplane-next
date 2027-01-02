@@ -40,7 +40,7 @@ from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddr
 from launchplane.outside_watch import HISTORY as OUTSIDE_HISTORY
 from launchplane.proxy import BACK_SOON_BODY, public_lane_url
 from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Result, public_url
-from launchplane.record import Gate
+from launchplane.record import Gate, Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 from launchplane.steps import Outcome as MoveOutcome
 from launchplane.telling import Witness
@@ -293,7 +293,7 @@ class TestHome(TransactionCase):
         admin = self.env.ref("base.user_admin")
         return records(self.env, Product).create({"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
 
-    def _move(self, product: Product, **values: str | datetime | bool) -> MoveRequest:
+    def _move(self, product: Product, **values: str | datetime | int | bool) -> MoveRequest:
         return records(self.env(context={"self_release": SELF_RELEASE}), MoveRequest).create(
             {
                 "product_id": product.id,
@@ -508,10 +508,35 @@ class TestHome(TransactionCase):
         self._move(failed, ended_at=now.replace(tzinfo=None), release_verdict=Verdict.COMMITTED)
         self.assertEqual(home.updates_today(products, now), {"sites": 3, "failed": 0}, "A later version settled it.")
 
+    def test_testing_lookups_choose_the_dated_move_over_an_undated_one(self) -> None:
+        product = self._product("testing-move-history")
+        lane = records(self.env, LaneRegistration).create([{"product_id": product.id, "name": "testing"}])
+        self._move(
+            product,
+            lane="testing",
+            lane_id=lane.ids[0],
+            ended_at=False,
+            release_verdict=Verdict.COMMITTED,
+            testing_settings_move=True,
+        )
+        moved = self._move(
+            product,
+            lane="testing",
+            lane_id=lane.ids[0],
+            ended_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1),
+            release_verdict=Verdict.COMMITTED,
+            testing_settings_move=True,
+        )
+        refreshed = self._move(product, lane="testing", lane_id=lane.ids[0], work=Work.REFRESH)
+        self.assertEqual(home.serving_name(refreshed), home.serving_name(moved))
+        self.assertEqual(store.testing_switch(product), moved)
+        self.assertEqual(requests.last_settings_request(lane), moved)
+
     def test_the_control_update_date_and_tile_agree_with_outside_watch_history(self) -> None:
         product = self._product(PRODUCT)
         product.public_address = "https://launchplane.example.com"
         now = datetime.now(UTC).replace(microsecond=0)
+        self._move(product, ended_at=False)
         earlier = now - timedelta(hours=2)
         for minutes in (60, 45, 30, 15):
             self._move(product, ended_at=(earlier + timedelta(minutes=minutes)).replace(tzinfo=None))
@@ -2239,6 +2264,76 @@ class TestHome(TransactionCase):
             self._director()
             request.httprequest.headers["Authorization"] = "Bearer fixture"
             self.assertIsNone(self._dashboard()["questions"])
+
+    def test_a_preview_opening_for_the_first_time_has_progress_before_it_answers(self) -> None:
+        product = self._product("preview-opening")
+        host = cast(HostRecord, self._external_host())
+        lane = "preview-7"
+        records(self.env, LaneRegistration).create([{"product_id": product.id, "name": lane, "host_id": host.id}])
+        opening = self._move(product, lane=lane, stands="working")
+        now = datetime.now(UTC)
+        name, number = str(product.name), product.ids[0]
+        address = WebAddressJudged(
+            web_address=web_address_of(name, lane),
+            product=name,
+            lane=lane,
+            sends_to_container=None,
+            answers=False,
+            shows_back_soon_page=False,
+            error=None,
+            says="",
+            standing=Standing.WRONG,
+        )
+        reading = RunningAnswer(
+            read_at=now,
+            instances=[],
+            background_services=[],
+            data_sets=[],
+            networks=[],
+            web_addresses=[address],
+            lanes=[
+                LaneAnswer(
+                    product=name,
+                    lane=lane,
+                    condition=Condition.WRONG,
+                    work=Work.MOVE,
+                    a_move_is_at_work=True,
+                    in_maintenance=False,
+                    in_maintenance_since=None,
+                    findings=[],
+                    problems=[],
+                    release_under_way=[],
+                    left_unfinished=[],
+                    parts={},
+                )
+            ],
+            requests=[],
+            cancels=[],
+        )
+        snapshot = Snapshot(reading.model_dump_json().encode(), {}, {(name, lane): number}, {}, {}, {})
+        [first] = home.host_rows(product, host, snapshot)[0]["previews"]
+
+        self.assertEqual((first["label"], first["reason"]), ("Deploying", ""))
+        opening.record_end(Stands.REPLACED)
+        opening.flush_recordset(["stands", "ended_at"])
+        retry = self._move(product, lane=lane, stands="working")
+        [replacement] = home.host_rows(product, host, snapshot)[0]["previews"]
+        with self.subTest(step="an earlier request never opened"):
+            self.assertEqual((replacement["label"], replacement["reason"]), ("Deploying", ""))
+
+        retry.record_end(Stands.DONE, {"attempt_ids": [fields.Command.clear()]})
+        retry.flush_recordset(["stands", "ended_at"])
+        update = self._move(product, lane=lane, stands="working")
+        [down] = home.host_rows(product, host, snapshot)[0]["previews"]
+        self.assertEqual((down["label"], down["reason"]), ("Down", home.SITE_UNREACHABLE))
+
+        update.record_end(Stands.CANCELLED)
+        update.flush_recordset(["stands", "ended_at"])
+        self._move(product, lane=lane, work=Work.RETIRE)
+        self._move(product, lane=lane, stands="working")
+        [reopened] = home.host_rows(product, host, snapshot)[0]["previews"]
+        with self.subTest(step="after removal"):
+            self.assertEqual((reopened["label"], reopened["reason"]), ("Deploying", ""))
 
     def test_paused_preview_keeps_its_wake_link_and_shows_a_stuck_wake(self) -> None:
         product = self._product("idle-preview")

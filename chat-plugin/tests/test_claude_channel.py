@@ -81,8 +81,9 @@ async def running_channel(
     *, configured: bool = True, identity: Identity = IDENTITY, features: list[str] | None = None
 ) -> AsyncIterator[tuple[FakeClaudeCode, FakeLaunchplane]]:
     launchplane = FakeLaunchplane(features)
-    app = web.Application()
+    app = web.Application(client_max_size=20 * 1024 * 1024)
     app.router.add_get("/agent-session/connect", launchplane.connect)
+    app.router.add_post("/session-pictures/{session}/{name}", launchplane.take_picture)
     async with TestServer(app, host="127.0.0.1") as server:
         url = f"ws://127.0.0.1:{server.port}/agent-session/connect"
         config = ChatConfig(server_url=url, token=TOKEN, host_label="Claude Code on test", reconnect_seconds=0.05)
