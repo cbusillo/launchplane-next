@@ -3,23 +3,24 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from os import environ
-from pathlib import Path
 from threading import Event
 from typing import Any, Final, cast
 
 from odoo import api, fields
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
+from odoo.tools import email_normalize, formataddr  # pyright: ignore[reportUnknownVariableType]
 
 from .client import client_address
+from .keys import open_own
 from .release_reviews import listed_changes, own_origin
 from .release_start import is_unchanged
 from .requests import records
 from .reviews import ReleaseReview, uses_standing_acceptance, was_emailed
 
 # This key sends the release email and nothing else. Launchplane has no mail server, so Odoo's other mail stays off. Each
-# kind of email has its own key file beside this one, so putting one there never starts another kind.
-MAIL_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/resend-key")
+# kind of email has its own key in the list, so adding one never starts another kind.
+MAIL_KEY: Final = "release-mail"
 RESEND: Final = {"smtp_server": "smtp.resend.com", "smtp_port": 587, "smtp_user": "resend", "smtp_encryption": "starttls_strict"}
 _logger = logging.getLogger(__name__)
 
@@ -28,14 +29,8 @@ _logger = logging.getLogger(__name__)
 OTHER_SENDERS: Final[list[Callable[[Registry, Event], None]]] = []
 
 
-def read_mail_key(file: Path | None = None) -> str:
-    try:
-        return (file or MAIL_KEY_FILE).read_text().strip()
-    except FileNotFoundError:
-        return ""
-    except OSError, UnicodeError:
-        _logger.warning("Could not read a key for sending emails.")
-        return ""
+def read_mail_key(registry: Registry, name: str = MAIL_KEY) -> str:
+    return open_own(registry, name)
 
 
 def is_due(review: ReleaseReview) -> bool:
@@ -47,10 +42,19 @@ def is_private_check() -> bool:
     return environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
 
 
-def hand_to_resend(env: api.Environment, address: str, subject: str, body: str, key: str, **more: Any) -> None:  # noqa: ANN401 Odoo's own options
-    sender = env.company["email_formatted"]
+# Launchplane writes from a mailbox of its own at the company's domain. Replies come in beside that domain's ordinary mail.
+def own_addresses(env: api.Environment, mailbox: str) -> tuple[str, str]:
+    company = env.company
+    domain = str(cast(object, email_normalize(company["email"])) or "").rpartition("@")[2]
+    if not domain:
+        return "", ""
+    return formataddr((company["name"], f"{mailbox}@{domain}")), f"{mailbox}@in.{domain}"
+
+
+def hand_to_resend(env: api.Environment, mailbox: str, address: str, subject: str, body: str, key: str, **more: Any) -> None:  # noqa: ANN401 Odoo's own options
+    sender, more["reply_to"] = own_addresses(env, mailbox)
     if not sender:
-        problem = "Launchplane's company has no email address to send from."
+        problem = "Launchplane's company has no email address, so there is no domain to send from."
         raise ValueError(problem)
     server = cast(Any, env["ir.mail_server"])
     message = server._build_email__(sender, [address], subject, body, subtype="html", **more)
@@ -62,11 +66,11 @@ def send_release_email(review: ReleaseReview, address: str, key: str) -> None:
     shown = {"changes": listed_changes(review), "link": f"{own_origin(env)}/release-reviews/{review.ids[0]}/testing"}
     body = env["ir.qweb"]._render("launchplane.release_email", shown)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
     subject = f"New version ready for {review['product_id'].display_name}"
-    hand_to_resend(env, address, subject, str(body), key)  # pyright: ignore[reportUnknownArgumentType]
+    hand_to_resend(env, "launchplane", address, subject, str(body), key)  # pyright: ignore[reportUnknownArgumentType]
 
 
 def send_waiting_emails(registry: Registry, stopped: Event) -> None:
-    if is_private_check() or not (key := read_mail_key()):
+    if is_private_check() or not (key := read_mail_key(registry)):
         return
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})

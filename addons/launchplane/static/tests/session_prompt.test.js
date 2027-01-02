@@ -24,9 +24,9 @@ async function press(button, ready) {
 async function openWith(...prompts) {
     const pyEnv = await startServer();
     const chat = pyEnv["discuss.channel"].create({ name: "Fix the door", channel_type: "group" });
-    const ids = prompts.map(({ words }) => {
+    const ids = prompts.map(({ words, boxes }) => {
         const escaped = words.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-        const body = `<div class="lp_prompt"><strong>Fix the door asks for your permission</strong><pre class="lp_prompt_words">${escaped}</pre></div>`;
+        const body = `<div class="lp_prompt"><strong>Fix the door asks for your permission</strong>${boxes ?? `<pre class="lp_prompt_words">${escaped}</pre>`}</div>`;
         return pyEnv["mail.message"].create({ body, model: "discuss.channel", res_id: chat, message_type: "comment" });
     });
     stands = Object.fromEntries(ids.map((id, index) => [id, { id, ...WAITING, ...prompts[index].prompt }]));
@@ -56,6 +56,14 @@ test("a press counts once the card has stood still, and sends the words that sta
     await advanceTime(1200);
     await press(".lp_prompt_answer .btn-secondary", 1);
     await expect.waitForSteps([[1, 3, false, "rm -r build"]]);
+});
+
+test("a press sends every part that stands on the card, just as it stands there", async () => {
+    const part = (name, words) =>
+        `<div class="lp_prompt_part"><span class="lp_prompt_name">${name}</span> <code class="lp_prompt_words lp_box">${words}</code></div>`;
+    await openWith({ words: "", boxes: part("Tool", "Edit") + part("Old", "\n\n  old &amp; &lt;b&gt;\n") + part("New (empty)", "") });
+    await press(ALLOW, 1);
+    await expect.waitForSteps([[0, 3, true, "Tool\x1fEdit\x1eOld\x1f\n\n  old & <b>\n\x1eNew (empty)\x1f"]]);
 });
 
 test("a card that has just moved takes no press, also between two looks", async () => {

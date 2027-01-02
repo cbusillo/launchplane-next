@@ -36,11 +36,14 @@ VIEWPORTS: dict[str, ViewportSize] = {
 SEED = """
 from datetime import datetime, timedelta
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from odoo import Command
+from odoo.addons.launchplane.keys import OWN_KEYS, PUBLIC_HALF
 from odoo.addons.launchplane.requests import SELF_RELEASE
 
 from launchplane.judge import Work
 from launchplane.public_check import Outcome
+from launchplane.sealed import lock, public_half
 
 viewer = env["res.users"].create({
     "name": "Screenshot Fixture",
@@ -220,6 +223,35 @@ asks.create([{
     ],
     "senior": "Give each their own, and delete a bucket when its tester leaves.",
 }])
+# Shop uses both of its keys and has a new one waiting. Parts still misses one.
+root = X25519PrivateKey.generate()
+env["ir.config_parameter"].set_str(PUBLIC_HALF, public_half(root))
+on_production = [("product_id", "=", shop.id), ("lane", "=", "production")]
+release = env["launchplane.request"].search(on_production, order="id desc", limit=1)
+shop.description = {"health_path": "/", "production_settings": {"STORE": "STORE_TOKEN", "PRINT": "PRINT_KEY"}}
+parts.description = {"health_path": "/", "production_settings": {"STORE": "STORE_TOKEN"}}
+release.write({"release_verdict": "committed", "accepted_description": shop.description | {"odoo_bundle": "first"}})
+about = {"STORE_TOKEN": ("Store", "Orders and stock"), "PRINT_KEY": ("Label printer", "Prints the shipping labels")}
+saved = env["launchplane.key.value"]
+for key in (shop | parts).key_ids:
+    key.name, key.purpose = about[key.field_name]
+    if key.product_id == shop:
+        saved |= saved.create({
+            "key_id": key.id, "sealed": lock(b"invented", public_half(root)), "saved": now - timedelta(days=40),
+            "saved_by_id": viewer.id,
+        })
+first = env["launchplane.key.set"].create({"product_id": shop.id, "name": "first", "value_ids": [Command.set(saved.ids)]})
+store = shop.key_ids.filtered(lambda key: key.field_name == "STORE_TOKEN")
+store.maker, store.end_date = "You, in the store's account", now.date() + timedelta(days=20)
+newer = saved.create({"key_id": store.id, "sealed": lock(b"invented", public_half(root)), "saved_by_id": viewer.id})
+others = saved.filtered(lambda value: value.key_id != store)
+env["launchplane.key.set"].create({
+    "product_id": shop.id, "name": "second", "value_ids": [Command.set((others | newer).ids)],
+    "pending": True, "based_on_id": first.id,
+})
+for slot, (_, label, purpose) in OWN_KEYS.items():
+    own = env["launchplane.key"].create({"name": label, "purpose": purpose, "field_name": slot})
+    saved.create({"key_id": own.id, "sealed": lock(b"invented", public_half(root)), "saved": now - timedelta(days=12)})
 env.cr.commit()
 """
 

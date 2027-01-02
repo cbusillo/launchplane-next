@@ -6,7 +6,6 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from os import environ
-from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Any, cast
@@ -28,7 +27,7 @@ from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.docker_limits import RUN_ONCE_DEADLINE_SECONDS
 from launchplane.down_alert import EASTERN, confirm_outcome, eastern_time, post_notice, production_notice
 from launchplane.host_backup import control_backup_subject, read_status
-from launchplane.instance import InstanceState, background_service_container_of, is_test_copy, web_address_of
+from launchplane.instance import InstanceState, Verdict, background_service_container_of, is_test_copy, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import SITE_UNREACHABLE, Outcome, Result, Target, check_products
@@ -50,6 +49,7 @@ from .event_intake import stuck_since
 from .executor import executor_running
 from .holds import product_holds
 from .hosts import HostRecord, default_host_record, host_connection
+from .keys import open_own
 from .merges import note_title
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_seat, visible_products, who_acts, who_is_needed
@@ -93,7 +93,6 @@ REQUEST_NUMBER = re.compile(r"(?i)\brequest #?\d+")
 RELEASE_IDENTIFIER = re.compile(
     r"(?i)\b(?:sha256:[a-f0-9]+|[a-f0-9]{7,64}|(?:request|PR|commit)\s+#?\d+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\b"
 )
-ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
 
@@ -327,14 +326,8 @@ def save_public_checks(
     return downtime
 
 
-def read_alert_webhook() -> str:
-    try:
-        return ALERT_WEBHOOK_FILE.read_text().strip()
-    except FileNotFoundError:
-        return ""
-    except OSError, UnicodeError:
-        _logger.warning("Could not read the public check webhook file.")
-        return ""
+def read_alert_webhook(registry: Registry) -> str:
+    return open_own(registry, "alerts")
 
 
 def production_is_still_paused(product: Product) -> bool:
@@ -379,7 +372,7 @@ def record_check_gap_notice(registry: Registry, number: int, notified: bool) -> 
 
 
 def report_check_gaps(registry: Registry, stopped: Event, started: datetime, now: datetime) -> None:
-    if stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook()):
+    if stopped.is_set() or environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1" or not (webhook := read_alert_webhook(registry)):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as lock:
@@ -498,7 +491,7 @@ def deliver_second_notice(row: PublicCheck, target: Target, webhook: str, origin
 def send_public_notices(
     registry: Registry, results: Mapping[int, Result], stopped: Event, downtime: Mapping[int, timedelta] | None = None
 ) -> None:
-    if not (webhook := read_alert_webhook()):
+    if not (webhook := read_alert_webhook(registry)):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as cursor:
@@ -901,10 +894,29 @@ def address_down(check: LaneCheck | None) -> bool:
     )
 
 
+def is_opening_preview(move: MoveRequest) -> bool:
+    lane = move.lane or ""
+    if (
+        move.stands != Stands.WORKING
+        or move.work != Work.MOVE
+        or move.release_verdict == Verdict.COMMITTED
+        or not PREVIEW.fullmatch(lane)
+    ):
+        return False
+    opened = fields.Domain(
+        [("work", "=", Work.MOVE), "|", ("stands", "=", Stands.DONE), ("release_verdict", "=", Verdict.COMMITTED)]
+    )
+    removed = fields.Domain([("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)])
+    changed = opened | removed
+    earlier = fields.Domain([("id", "<", move.ids[0]), ("product_id", "=", move["product_id"].id), ("lane", "=", lane)])
+    last = move.search(earlier & changed, order="id desc", limit=1)
+    return last.work != Work.MOVE
+
+
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
     if check and check.paused and not failed:
         return Surface("Paused")
-    if address_down(check):
+    if address_down(check) and not is_opening_preview(move):
         return Surface("Down", SITE_UNREACHABLE)
     surface = move_surface(move)
     if surface and surface.label != "Scheduled":
@@ -1020,16 +1032,25 @@ def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
 
 # Whoever reads this got it from Launchplane, and no server answers for it.
 def own_live_card(product: Product, card: dict[str, Any]) -> dict[str, Any]:
-    if product.name != CONTROL_PRODUCT or is_test_copy() or card["label"] not in ("", CHECKING):
+    if product.name != CONTROL_PRODUCT or is_test_copy():
         return card
     now = datetime.now(UTC)
     running = records(product.env, MoveRequest).search(
-        [("product_id", "=", product.ids[0]), ("lane", "=", "production"), ("work", "=", Work.MOVE.value), ("stands", "=", "done")],
+        [
+            ("product_id", "=", product.ids[0]),
+            ("lane", "=", "production"),
+            ("work", "=", Work.MOVE.value),
+            ("stands", "=", "done"),
+            ("ended_at", "!=", False),
+        ],
         order="ended_at desc",
         limit=1,
     )
-    seen = now.isoformat()
-    return card | {"label": Outcome.HEALTHY.value, "checked": seen, "observed": seen, "updated": updated_line(running, now)}
+    details = {"updated": updated_line(running, now)}
+    if card["label"] in ("", CHECKING):
+        seen = now.isoformat()
+        details.update(label=Outcome.HEALTHY.value, checked=seen, observed=seen)
+    return card | details
 
 
 def product_row(

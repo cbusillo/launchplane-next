@@ -8,6 +8,8 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
+from typing import cast
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
@@ -32,9 +34,10 @@ class TestSourceEvents(HttpCase):
             executor,
             home,
             hosts,
+            key_files,
             late_releases,
+            operations,
             preview_idle,
-            production_secrets,
             proxy_updates,
             snapshot_retention,
         )
@@ -71,6 +74,10 @@ class TestSourceEvents(HttpCase):
             allow_second.set()
 
         watchdog = Timer(10, stop_worker)
+        # The other threads can't open a database connection while this test holds its own.
+        for module in (client_email, home):
+            cast(TestCase, self).enterContext(patch.object(module, "open_own", return_value=""))
+        cast(TestCase, self).enterContext(patch.object(key_files, "take_over_keys"))
         with (
             patch.object(lane_worker, "Event", return_value=stopped),
             patch.object(lane_worker, "Registry", return_value=self.env.registry),
@@ -79,7 +86,7 @@ class TestSourceEvents(HttpCase):
             patch.object(hosts, "discover_hosts", return_value=[]),
             patch.object(client_email, "OTHER_SENDERS", []),
             patch.object(home, "run_public_checks") as public_checks,
-            patch.object(production_secrets, "serve_private_settings") as private_settings,
+            patch.object(operations, "serve_private_settings") as private_settings,
             patch.object(event_intake, "run_testing_updates", side_effect=wait_for_end),
             patch.object(event_intake, "WAKE_INTERVAL", 0),
             patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
@@ -106,7 +113,7 @@ class TestSourceEvents(HttpCase):
         private_settings.assert_called_once()
 
     def test_private_worker_does_not_start_public_checks_or_serve_production_settings(self) -> None:
-        from .. import executor, home, production_secrets
+        from .. import executor, home, key_files, operations
         from ..cli import lane_worker
 
         cancelled = Event()
@@ -115,6 +122,7 @@ class TestSourceEvents(HttpCase):
         def wait_for_shutdown(_registry: object, stopped: Event) -> None:
             stopped.wait()
 
+        cast(TestCase, self).enterContext(patch.object(key_files, "take_over_keys"))
         with (
             patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}),
             patch.object(lane_worker, "Registry", return_value=self.env.registry),
@@ -123,7 +131,7 @@ class TestSourceEvents(HttpCase):
             patch.object(event_intake, "run_housekeeping", side_effect=wait_for_shutdown),
             patch.object(event_intake, "run_testing_updates") as testing_updates,
             patch.object(home, "run_public_checks") as public_checks,
-            patch.object(production_secrets, "serve_private_settings") as private_settings,
+            patch.object(operations, "serve_private_settings") as private_settings,
         ):
             lane_worker.LaneWorker.serve(self.env.registry.db_name, cancelled)
 

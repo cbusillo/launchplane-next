@@ -195,11 +195,20 @@ If GitHub can't be reached, the tool uses the suite results and images already o
 
 ### Send billing papers
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from the company's name and address in Odoo's company settings, and replies go there too. That address needs a domain verified in Resend. Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+The Director adds a sending-only Resend key under **Keys**, in **Resend, billing emails**. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from `billing@` at the domain of the company's email address in Odoo, under the company's name. That domain must be verified in Resend. Replies go to `billing@in.` at the same domain, see [Receive replies](#receive-replies). Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+
+### Receive replies
+
+Replies come in through the shared add-on `mail_resend_inbound`. Before the first paper goes out, do both of these, or replies are returned to the sender or wait at Resend:
+
+1. In Resend, add `in.` at the company's domain with **Receiving** on, and publish the records it shows.
+2. Put the key in `deploy/odoo/private/receiving.env` as one line, `RESEND_INBOUND_API_KEY=` and the key. It needs Resend's full access. Root owns the file, and nobody else can read it. Launchplane takes it at its next update.
+
+Odoo asks Resend every five minutes. There is no webhook, so nothing opens past the sign-in. Without the key nothing is fetched, and Resend keeps the mail for 30 days. Testing and previews never fetch. [What happens to a reply](docs/odoo.md#billing)
 
 ### Send the release email
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
+The Director adds a sending-only Resend key under **Keys**, in **Resend, release emails**. Only the worker opens it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from `launchplane@` at the domain of the company's email address in Odoo, so that domain must be verified in Resend. Replies go to `launchplane@in.` at the same domain. Without a key nothing is sent. A failed delivery is tried again while the release still waits. To stop these emails, tick **Stop using it** on the key.
 
 A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
@@ -214,7 +223,7 @@ Add the key only when the Director has named every Client on that list and each 
 
 ### Send Down and recovery alerts
 
-Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run. A release that fails sends one message to the same channel. It names the site, links to it and says which version is running, or that Launchplane can't tell. That covers going back, hotfixes and Prelaunch sites too. A release someone cancelled sends none, and a site that went down after the failure sends only its Down message.
+The Director adds the Discord webhook URL under **Keys**, in **Discord, alerts**. Without it, delivery stays off. The files that held these three keys before are read once, when the worker starts and the key has no value yet. Changing such a file later has no effect. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run. A release that fails sends one message to the same channel. It names the site, links to it and says which version is running, or that Launchplane can't tell. That covers going back, hotfixes and Prelaunch sites too. A release someone cancelled sends none, and a site that went down after the failure sends only its Down message.
 
 The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`. Beside it, `history.json` keeps what visitors got for eight days. prox-main copies it every minute to `deploy/odoo/private/host-backups/launchplane-watch.json`, and Home draws Launchplane's own line from it. A broken or missing history never stops an alert.
 
@@ -283,19 +292,17 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 ## Move production settings
 
 For Odoo, declare the web part's private file names under `odoo.production_secrets` and the jobs part's under `odoo.production_jobs.settings`.
-On a serving product, the signed-in Director opens **Keys** on the site's page and presses **Edit keys** to see which keys are present and when each replacement was saved.
-Open **Add** for a missing key or **Replace** for an existing one, then save. The saved change waits in the worker. It also appears on the product page until applied or discarded.
+Each name has a row under **Keys** in the menu and on the site's page. The Director opens it, pastes the key and saves. The change waits there as **New one not applied** until **Apply to the site** or **Discard**.
 
-**Apply** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
-Launchplane checks the candidate before switching. The web and jobs parts receive their declared files from the same saved version.
-**Restore previous** returns to the preceding complete set through the same backup and check. The confirmation names the affected keys.
-The form never displays a value. The worker keeps previous versions and supplies private read-only files at `/run/launchplane-secrets/<name>`.
+**Apply to the site** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
+Launchplane checks the candidate before switching. The web and jobs parts receive their keys from the same saved set.
+**Use again** takes an earlier value of one key, and is applied the same way. A release names its set of keys, and the set stays as long as the site does. Going back to an earlier version keeps the keys the site has now.
 
-A replacement can have an optional end date. The page shows it beside the saved key, including when it has expired.
-Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **End date** updates the date without changing the key.
-Clear the date to remove the reminder. The reminder follows the saved key, so saving a replacement can clear it while the site still uses the old key.
+The list never shows a value. Launchplane locks it as soon as it is saved, and [only the worker can open it](#the-root-key). The site gets its keys as private read-only files at `/run/launchplane-secrets/<name>`.
 
-A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+A key can have an end date. Replacing the key clears it, unless you enter a new one. Starting 30 days before it, **Needs you** shows a line that links to the key.
+
+A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. The worker takes them over when it starts. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
 
 A key that leads somewhere, such as a mail service, a payment account or another database, is a destination. List its file under `production_destinations` with a check:
 
@@ -311,7 +318,20 @@ Testing for a website with a database gets its own values for the same names. Th
 
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
-When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. It says **Next release** until a version that takes it is live. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
+When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
+
+
+### The root key
+
+Saved keys are in Launchplane's database, [locked](https://github.com/cbusillo/direction/issues/194#issuecomment-8294079262). Anyone with the database can add a key, and only the worker can open one. It uses the root key, a file the worker makes when it first starts: `.root-key` in the volume `odoo-private-settings`, which no other part mounts. The worker never makes a second one. If the file is missing later, saved keys stay locked until it is back. The sites keep running, because each has its keys in its own container.
+
+Keep a second copy of the root key outside the server. To compare the two, run `python -m launchplane.sealed` with each as its input. It prints a fingerprint and never the key. On the server, in the worker's container:
+
+```bash
+/venv/bin/python -m launchplane.sealed < /run/launchplane/odoo-private-settings/.root-key
+```
+
+Launchplane's own keys for email and alerts are in the same list. The ones it needs to start, to update or to rescue itself show **Kept on the server**.
 
 ## Request a release
 
@@ -504,7 +524,9 @@ This opens one private chat between the Director and the seat. Point the client'
 - Known limit: a turn stopped in the terminal isn't reported, so the seat seems to work until its next turn ends.
 - The seat's open questions stand beside the chat with their buttons. Where there is no room, a waiting question takes the card's place and leads to them, and the list of chats folds away. A numbered answer written in the chat counts by the same rules as one typed in the terminal. The choice alone doesn't count there. An answer pressed on a question, here or on its page, is written into the chat in the Director's name, so the session hears it.
 - The Director's seats have their own tab, **Seats**, in Discuss and in the chat menu, in a fixed order by name. They no longer stand under **Chats**. The blue mark beside a seat counts its questions that wait for him, also where he muted the chat.
-- **All**, beside **Open** at the top of that list, shows every question of the seat, newest first, with its answer and when, or why it was withdrawn. An answer can be changed or retracted there. The list starts at **Open** each time.
+- Two switches stand at the top of that list. **All seats** shows the questions of every seat, newest first, each with its seat's name; **This seat** is the other way. **All** shows every question, newest first, or why it was withdrawn; **Open** only what waits. The list starts at **This seat** and **Open** each time.
+- An answered question becomes one line with its answer, in the same place. What the answer leaves for the Director to do stays below it. A press opens the question again, where the answer can be changed or retracted.
+- A picture that the session sends with Claude Code's `SendUserFile` shows in the chat where it was sent, with its caption, and one he pastes in the terminal shows at his own line. In a turn he didn't start, it belongs to that turn's update. PNG, JPEG, WebP and GIF show, by what is in the file, up to 10 MB each. Anything else, and a picture that didn't arrive, shows its name and that it can be opened in the terminal. Each is deleted after 30 days; the words stay. **No client sends them yet.**
 - The Director can add pictures to a message: PNG, JPEG, WebP or GIF, up to 10 MB each. The session gets the words and, for each picture, a line that says where to fetch it. Launchplane can't check a picture for secrets, and it deletes each one after 30 days; the words stay.
 - A question's number in a seat's answer, such as `Q2001`, leads to the question. **In the chat** on the question's page, and the small button beside each question in the list, lead back: to the first line that names it, or else to where the chat was when it was asked.
 - Questions in Launchplane start at 2001, so no number is also that of a decision recorded on GitHub.
@@ -522,10 +544,12 @@ Known limits of the client: it cuts a line at 32,000 characters. A client that o
 
 When a seat's session or one of the Director's own asks for permission, its chat shows the session, the folder and the whole command, with **Don't allow** and **Allow once**. The prompt stands in the terminal at the same time, and the first answer counts. So nothing waits for Launchplane.
 
+- For an edit, the file, the old lines and the new lines each stand by themselves. Another tool shows its name and everything it gets, each part by its own name. A number, a yes or no, a list, a group and an empty part say what they are.
+- A shell command that is to run in the background, without the sandbox or with a time limit says so. With a setting that Launchplane doesn't know, it's left to the terminal, and so is an edit.
 - One press answers that one prompt, for exactly the words on the page. There is no "always allow". Several prompts each have their own buttons.
 - Only the Director can press, signed in on the live site. No key can, and words written in the chat or typed in the terminal never count. Testing and previews don't offer prompts.
 - The buttons take a press once the card has stood still for a second.
-- A prompt is left to the terminal when it is too long to show whole, may have a secret in it, or would change how the session goes on, such as leaving plan mode. So is an edit of several lines, which is hard to read here. So is one with characters that could mislead: only plain ones and accented letters can be allowed here. The chat then says so and why.
+- A prompt is left to the terminal when it is too long to show whole, may have a secret in it, or would change how the session goes on, such as leaving plan mode. So is one that could be read in two ways, or with characters that could mislead: only plain ones and accented letters can be allowed here. The chat then says so and why.
 - Nothing is allowed by waiting. A press goes to the session once, within 30 seconds or not at all. If the connection breaks, the session offers again what it got no answer to, and the buttons come back. If it got the answer and only its confirmation was lost, the chat says that it doesn't know, and the terminal does.
 - A prompt that comes back with other words under the same number is closed.
 - The card stays, with who answered and when.
@@ -546,7 +570,9 @@ Point the client's `server_url` and `token_file` at the same address and at this
 - Any agent on that computer could use the key, so it can only hold these conversations. It reads no record and files or settles no question, and every other address refuses it.
 - The launcher says who started a session with `DISCORD_BLUE_SESSION_KIND=director`. Any other label, or none, is refused and makes no chat. This tells sessions apart; it doesn't stop an agent that lies.
 - A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
-- These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
+- These chats stand below the seats in the **Seats** tab, the newest first. After `/clear` the same chat goes on, and a line says so.
+- When a session ends, or after a day without a sign of it, its chat moves to **Ended** below them. That line is folded, without a number, until the Director opens it. It holds the last ten, the newest first; search still finds the older ones. One in which neither the Director nor the session said a word takes no place there.
+- An ended chat can be read but not written to, and says so. Resuming the session brings the chat back up.
 - A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
 - Turns, updates, Markdown, pictures, waiting messages and permission prompts work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
 - A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
@@ -604,6 +630,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | `GET /lanes/<product>/changes/<number>` | Whether a pull request has a preview, and if not, why. A number that is no pull request gets a 404. |
 | `GET /lanes/<product>/requests/<number>` | Where one request stands. |
 | `POST /people` | [Looks a person up.](#look-a-person-up) |
+| `POST /session-pictures/<session>/<name>` | The content of a picture that this session has named in its conversation within the last 10 minutes, as the body. Anything else gets a 404, what is no picture a 415, and more than 10 MB a 413. |
 | `GET /agent-session/connect` | [The live conversation](#a-live-conversation-with-one-seat) of a seat that is switched on, or of one of [the Director's own sessions](#the-directors-own-sessions). |
 | `POST /json/2/launchplane.question/…` | `create`, `read`, `search_read`, `fields_get`, `message_post` and `withdraw`. A seat reads every question, and writes on and withdraws only its own. |
 | `POST /json/2/launchplane.turn/…` | `read` and `search_read`: what the Director wrote on questions. |

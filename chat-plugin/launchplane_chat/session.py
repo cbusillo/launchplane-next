@@ -6,12 +6,12 @@ which Claude Code queues as the next prompt.
 
 Every terminal dialog, a permission prompt or a question Claude asks, reaches
 this server as the plugin's PermissionRequest hook call, with the tool's exact
-input, before Claude Code shows it: the terminal shows nothing until the call
-returns. While a card in the chat is open the call waits: an answer in the chat becomes
+input. While a card in the chat is open the call waits, and the terminal shows its own
+dialog meanwhile; the first answer counts. An answer in the chat becomes
 the hook's decision, so it can only apply to that dialog, and an allow carries
 the exact input the chat showed. A spawned worker's dialog nobody answers is
-denied after two minutes. Anything the chat cannot show whole returns at
-once, so Claude Code shows it in the terminal or applies its own settings.
+denied after two minutes. Launchplane says what it does not show and why; only what
+is too long to send returns at once.
 Claude Code tells no hook when the terminal rejected a call, so an answer in the chat
 first checks the transcript for the call's result.
 
@@ -33,22 +33,31 @@ import re
 import subprocess
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from launchplane_chat.agent_client import PROMPT_EVENTS, SESSION_END_TIMEOUT_SECONDS, AgentSessionClient, Json, Rejected
+import aiohttp
+
+from launchplane_chat.agent_client import (
+    EVENT_RECEIPTS,
+    PROMPT_EVENTS,
+    SESSION_END_TIMEOUT_SECONDS,
+    AgentSessionClient,
+    Json,
+    Rejected,
+)
 from launchplane_chat.config import ChatConfig
 from launchplane_chat.launch import ancestry, loaded_as_channel
 from launchplane_chat.limits import (
     REPLY_LIMIT,
     TEXT_LIMIT,
     TURN_DONE,
+    can_be_sent_whole,
     command_argv,
-    command_text_displayable,
-    tool_content_displayable,
 )
-from launchplane_chat.transcript import TranscriptTitles, Titles
+from launchplane_chat.pictures import FEATURE, PASTED, SEND_TOOL, SentFile, Upload, Uploads, files_sent, name_of, read_sent
+from launchplane_chat.transcript import HUMAN, TranscriptTitles, Titles
 from launchplane_chat.session_titles import SessionLabel, typed_prompt
 
 logger = logging.getLogger(__name__)
@@ -57,6 +66,9 @@ logger = logging.getLogger(__name__)
 CAPABILITIES = ["reply", "status_request", "approval_decision", "request_user_input_response"]
 DIALOG_CAPABILITIES = ["status_request", "approval_decision", "request_user_input_response"]
 CHANNEL = "notifications/claude/channel"
+# Ending a session must not wait long for a picture, or its goodbye would be late.
+LAST_PICTURES_SECONDS = 1
+READ_FILES_SECONDS = 1
 WAITING_LOCALLY = "Claude Code is waiting on you in the terminal"
 ANSWERED_IN_TERMINAL = "That was already answered in the Claude Code terminal."
 CONTINUING = "Answered; continuing the turn."
@@ -69,9 +81,10 @@ UNANSWERED = (
 )
 UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told no"
 QUESTION_TOOL = "AskUserQuestion"
-# Bash fields a command card leaves unshown: Claude's own description is shown as the reason, and a timeout or
-# running in the background changes how the command runs, not what it does. Any other field shows the whole input.
-COMMAND_FIELDS = frozenset({"command", "description", "timeout", "run_in_background"})
+# A card for a plain command shows just these. Anything else that is set changes how it runs, so the whole call is shown.
+COMMAND_FIELDS = frozenset({"command", "description"})
+# Switches that change nothing while they are off.
+COMMAND_SWITCHES = frozenset({"run_in_background", "dangerouslyDisableSandbox"})
 # PreToolUse calls remembered so a dialog can be tied to its tool call; dialogs follow their PreToolUse at once.
 TOOL_CALL_MEMORY = 64
 # Tool names the chat may show: built-in names and MCP names such as mcp__server__tool.
@@ -155,6 +168,14 @@ def json_object(text: str | None) -> Json | None:
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def json_list(text: str | None) -> list[object] | None:
+    try:
+        value = json.loads(text) if text else None
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
 
 
 def question_cards(questions: object) -> list[Json] | None:
@@ -242,6 +263,9 @@ class ClaudeSession(AgentSessionClient):
         # Open terminal dialogs by prompt key; the ones the chat can answer are also in self.prompts.
         self.dialogs: dict[str, Dialog] = {}
         self.tool_calls: deque[tuple[str, Json | None, str]] = deque(maxlen=TOOL_CALL_MEMORY)
+        # Files Claude is sending, by tool call; they show once the call has succeeded.
+        self.sending: OrderedDict[str, Json | None] = OrderedDict()
+        self.uploads = Uploads(config.server_url, config.token)
         # Hooks run one at a time, as Claude Code sends them; only a dialog's wait for its answer runs alongside.
         self.hook_lock = asyncio.Lock()
         self.pending_stop: asyncio.Task[None] | None = None
@@ -315,7 +339,7 @@ class ClaudeSession(AgentSessionClient):
             self.dialogs[key] = dialog
             prompt = None if tool_input is None else self.dialog_prompt(key, dialog, fields)
             if prompt is None or not self.shows(prompt):
-                # Holding the call would keep the dialog out of the terminal too; its tool call still closes it.
+                # Nobody can answer it in the chat, so nothing waits for that; its tool call still closes it.
                 dialog.answer.set_result(None)
                 self.wait_locally(tool_name)
                 return ""
@@ -364,10 +388,12 @@ class ClaudeSession(AgentSessionClient):
                 return None
             return self.event("request_user_input", call_id=key, turn_id=turn_id, questions=questions)
         command = tool_input.get("command")
-        if dialog.tool_name == "Bash" and set(tool_input) <= COMMAND_FIELDS and isinstance(command, str):
-            if not command_text_displayable(command):
-                return None
+        off = {name for name in COMMAND_SWITCHES if tool_input.get(name) is False}
+        is_plain = set(tool_input) <= COMMAND_FIELDS | off
+        if dialog.tool_name == "Bash" and is_plain and isinstance(command, str):
             description = tool_input.get("description")
+            if not can_be_sent_whole(f"{command}{description}"):
+                return None
             return self.event(
                 "approval_request",
                 approval_id=key,
@@ -379,7 +405,7 @@ class ClaudeSession(AgentSessionClient):
                 reason=description if isinstance(description, str) else None,
             )
         text = json.dumps({"tool": dialog.tool_name, "input": tool_input}, indent=2, ensure_ascii=False)
-        if not tool_content_displayable(text):
+        if not can_be_sent_whole(text):
             return None
         return self.event(
             "approval_request",
@@ -388,6 +414,7 @@ class ClaudeSession(AgentSessionClient):
             turn_id=turn_id,
             approval_kind="tool",
             content_text=text,
+            cwd=fields.get("cwd") or self.identity.cwd,
         )
 
     def shows(self, prompt: Json) -> bool:
@@ -400,6 +427,8 @@ class ClaudeSession(AgentSessionClient):
         return ("command_text" if prompt.get("command_text") is not None else "tool_content") in self.server_features
 
     def on_server_features(self) -> None:
+        if not self.takes_pictures():
+            self.uploads.drop(*self.uploads.unconfirmed)
         for key, prompt in list(self.prompts.items()):
             if not self.shows(prompt):
                 del self.prompts[key]
@@ -465,7 +494,14 @@ class ClaudeSession(AgentSessionClient):
             self.publish("status_changed", message="Turn started")
         elif event == "PreToolUse" and (tool_use_id := fields.get("tool_use_id")):
             self.tool_calls.append((fields.get("tool_name", ""), json_object(fields.get("tool_input")), tool_use_id))
+            if fields.get("tool_name") == SEND_TOOL and not fields.get("agent_id"):
+                self.sending[tool_use_id] = json_object(fields.get("tool_input"))
+                if len(self.sending) > TOOL_CALL_MEMORY:
+                    self.sending.popitem(last=False)
         elif event in {"PostToolUse", "PostToolUseFailure"} and (tool_use_id := fields.get("tool_use_id")):
+            sent = self.sending.pop(tool_use_id, None)
+            if sent is not None and event == "PostToolUse" and self.takes_pictures():
+                await self.show_sent(tool_use_id, *files_sent(sent, json_list(fields.get("attachments"))))
             # A finished call can no longer open a dialog; if it had one, the terminal answered it.
             for call in [call for call in self.tool_calls if call[2] == tool_use_id]:
                 self.tool_calls.remove(call)
@@ -558,9 +594,41 @@ class ClaudeSession(AgentSessionClient):
             # Only what the record names a person for may be shown, or count, as theirs.
             typed_by = titles.typed_by(fields["prompt_id"], fields.get("prompt", ""), arrived)
             self.publish("user_message", message=clip(typed), **({"typed_by": typed_by} if typed_by else {}))
+            if typed_by == HUMAN and PASTED in typed and self.takes_pictures():
+                prompt_id, path = fields["prompt_id"], fields.get("transcript_path", "")
+                pasted = await self.transcript.pasted(path, prompt_id, fields.get("prompt", ""), arrived)
+                self.show_files(prompt_id, pasted or [], "", typed_by=HUMAN, are_pictures=True)
+
+    def takes_pictures(self) -> bool:
+        """Until Launchplane has answered, assume it does; an older one leaves these events out."""
+        return self.server_features is None or {FEATURE, EVENT_RECEIPTS} <= self.server_features
+
+    async def show_sent(self, source: str, files: list[tuple[str, str]], caption: str) -> None:
+        # A file on a slow disk must not hold up the hooks that follow.
+        reading = asyncio.to_thread(read_sent, files, self.identity.cwd, self.uploads.room)
+        try:
+            read = await asyncio.wait_for(reading, READ_FILES_SECONDS)
+        except TimeoutError:
+            read = [SentFile(os.path.basename(file), b"") for file, _checksum in files]
+        self.show_files(source, read, caption)
+
+    def show_files(self, source: str, files: list[SentFile], caption: str, *, are_pictures: bool = False, **more: object) -> None:
+        for number, (file_name, content) in enumerate(files):
+            name = name_of(source, number) if content or are_pictures else None
+            words = {"message": clip(caption)} if caption and not number else {}
+            self.publish("picture", picture=name, file_name=file_name, **words, **more)
+            if name and content and len(content) <= self.uploads.room:
+                self.uploads.add(self.last_seq, Upload(self.session_id, name, content))
+
+    def on_dropped(self, event: Json) -> None:
+        self.uploads.drop(event["event_seq"])
+
+    def on_start(self, http: aiohttp.ClientSession) -> None:
+        self.uploads.start(http)
 
     def mark_delivered(self, event_seq: int) -> None:
         super().mark_delivered(event_seq)
+        self.uploads.confirm(event_seq)
         if self.ending is not None and event_seq >= self.ending[0]:
             self.ending[1].set()
 
@@ -568,6 +636,7 @@ class ClaudeSession(AgentSessionClient):
         if self.prompt_watch is not None:
             self.prompt_watch.cancel()
             await asyncio.gather(self.prompt_watch, return_exceptions=True)
+        await self.uploads.stop()
         await super().stop()
 
     async def end(self) -> None:
@@ -577,6 +646,7 @@ class ClaudeSession(AgentSessionClient):
                 async with self.hook_lock:
                     await self.flush_pending_input()
                 await self.settle_turns()
+                await self.uploads.finish(LAST_PICTURES_SECONDS)
                 if self.websocket is not None and not self.websocket.closed and not self.stopped.is_set():
                     self.enqueue(self.event("session_end"))
                     delivered = asyncio.Event()

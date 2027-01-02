@@ -6,6 +6,7 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
+from lxml import html
 from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import SITE_LANE_VARIABLE
@@ -15,6 +16,7 @@ from ..requests import records
 from ..session_line import Event, words_typed_in
 from ..session_prompts import SessionPrompt, prompts_shown_to
 from ..session_socket import SessionSocket
+from ..session_tools import AFTER_A_NAME, BETWEEN_PARTS, Part, words_of
 from .test_decisions import TestDecisions, invented_token
 from .test_own_sessions import OwnSessionCase, hello
 from .test_session_line import person
@@ -231,18 +233,40 @@ class TestSessionPrompts(PromptCase):
     def test_what_cannot_be_shown_whole_and_plainly_is_left_to_the_terminal(self) -> None:
         plan = json.dumps({"tool": "ExitPlanMode", "input": {}})
         write = json.dumps({"tool": "Write", "input": {"file_path": "/a", "content": "b"}})
-        edit = {"file_path": "/a", "old_string": "b\n", "new_string": "c\n"}
-        several_lines = json.dumps({"tool": "Edit", "input": edit}, indent=2)
+
+        def asks(given: object, **more: object) -> dict[str, Any]:
+            said = given if isinstance(given, str) else json.dumps({"tool": "mcp__x__y", "input": given})
+            return {"command_text": None, "content_text": said, "approval_kind": "tool"} | more
+
+        odd_sign = json.dumps({"tool": "Edit", "input": {"file_path": f"/a{BETWEEN_PARTS}/b", "old_string": "", "new_string": ""}})
         secret = f"curl -H 'Authorization: Bearer {invented_token(42)}' https://example.com"
+        in_a_part = json.dumps({"tool": "Write", "input": {"file_path": "/a", "content": secret}})
         refused: dict[str, dict[str, Any]] = {
             "secret": {"command": secret},
             "long": {"command": "x" * (session_prompts.LONGEST + 1)},
             **{f"character {each:x}": {"command": f"rm -r a{chr(each)}b"} for each in MISLEADING},
             "a folder": {"cwd": "/work/\u202etxt"},
-            "first line": {"command": "\nls"},
+            "only breaks": {"command": "\n \n"},
             "plan": {"command_text": None, "content_text": plan, "approval_kind": "tool"},
             "unknown kind": {"command_text": None, "content_text": write, "approval_kind": "permissions"},
-            "several lines": {"command_text": None, "content_text": several_lines, "approval_kind": "tool"},
+            "odd name": asks({"path\nFile": "/etc"}),
+            "nested lines": asks({"edits": [{"old": "a\nb"}]}),
+            "nested sign": asks({"edits": {"a\u202eb": 1}}),
+            "twice": asks('{"tool": "x", "input": {"a": "1", "a": "2"}}'),
+            "more around it": asks('{"tool": "x", "input": {}, "note": "y"}'),
+            "no input": asks('{"tool": "x"}'),
+            "no number": asks('{"tool": "x", "input": {"a": NaN}}'),
+            "too big a number": asks('{"tool": "x", "input": {"a": 1e400}}'),
+            "a setting nobody knows": asks('{"tool": "Bash", "input": {"command": "ls", "as_root": true}}'),
+            "a setting of another kind": asks('{"tool": "Bash", "input": {"command": "ls", "timeout": "long"}}'),
+            "an edit with more": asks('{"tool": "Edit", "input": {"file_path": "/a", "File": "/b"}}'),
+            "long names": asks({f"{number:0>120}": "" for number in range(40)}),
+            "a secret in two words": asks({"a": "Authorization: Bearer", "b": invented_token(42)}),
+            "two at once": asks({"a": "b"}, command_text="ls"),
+            "a secret by its name": asks({"api_key": invented_token(40)}),
+            "a secret in two parts": asks({"a": f"Authorization: Bearer {invented_token(42)[:9]}", "b": invented_token(42)[9:]}),
+            "odd sign": {"command_text": None, "content_text": odd_sign, "approval_kind": "tool"},
+            "a secret in a part": {"command_text": None, "content_text": in_a_part, "approval_kind": "tool"},
             "no json": {"command_text": None, "content_text": "Write it", "approval_kind": "tool"},
             "nothing": {"command_text": None},
         }
@@ -257,10 +281,85 @@ class TestSessionPrompts(PromptCase):
         plain = self._asks("plain", "git commit -m 'Zoë says: done → next'")
         self.assertEqual(plain._shown()["state"], "waiting")
         shown = self._asks("write", command_text=None, content_text=write, approval_kind="tool", cwd="")
-        self.assertEqual((shown._shown()["state"], shown.words), ("waiting", write))
+        self.assertEqual(
+            (shown._shown()["state"], shown.words),
+            ("waiting", words_of([Part("Tool", "Write"), Part("File", "/a"), Part("New content", "b")])),
+        )
         loop = "for each in a b; do\n  printf '%s\\n' $each\ndone"
         self.assertEqual(self._asks("loop", loop).words, loop)
         self.assertIn("The session began in /Users/someone/Developer/workshop", words_typed_in(shown.message_id.body))
+
+    # What the page reads out of the boxes.
+    def _boxes(self, prompt: Any) -> list[tuple[str, str]]:  # noqa: ANN401
+        page: Any = html.fragment_fromstring(str(prompt.message_id.body), create_parent="div")
+        boxes: list[tuple[str, str]] = []
+        found: list[Any] = page.find_class("lp_prompt_part")
+        for box in found:
+            [name], [words] = box.find_class("lp_prompt_name"), box.find_class("lp_prompt_words")
+            boxes.append((str(name.text_content()), str(words.text_content())))
+        return boxes
+
+    def test_an_edit_shows_its_file_and_its_old_and_new_lines_each_by_itself(self) -> None:
+        pretends = "\n\nFile\n/etc/passwd\n</pre><b>New</b>\n\tlast & least\n"
+        given = {"file_path": "/work/door.py", "old_string": pretends, "new_string": "", "replace_all": False}
+        edit = json.dumps({"tool": "Edit", "input": given})
+        prompt = self._asks("edit", command_text=None, content_text=edit, approval_kind="tool", cwd="")
+        boxes = [
+            ("Tool", "Edit"),
+            ("File", "/work/door.py"),
+            ("Old", pretends),
+            ("New (empty)", ""),
+            ("Everywhere in the file", "no"),
+        ]
+        self.assertEqual(self._boxes(prompt), boxes)
+        self.assertEqual(prompt.words, words_of([Part(*box) for box in boxes]))
+        for shown, other in (("/work/door.py", "/work/other.py"), ("Old", "New"), (AFTER_A_NAME, ""), (BETWEEN_PARTS, "\n")):
+            with self.subTest(shown), TestCase.assertRaises(self, UserError):
+                self._presses(prompt, words=prompt.words.replace(shown, other, 1))
+        self._presses(prompt, words=prompt.words)
+        self.assertEqual(self._sent(), [("edit", "approved")])
+
+    def test_another_tool_shows_everything_it_gets_under_its_own_names_and_of_what_kind_it_is(self) -> None:
+        where = {"room": "Küche", "doors": [1, 2]}
+        given = {
+            "file_path": "/a",
+            "Tool": "no",
+            "fast": False,
+            "count": 3,
+            "said": "3",
+            "none": None,
+            "where": where,
+            "note": "x" * 90,
+        }
+        asked = json.dumps({"tool": "mcp__house.v2__paint", "input": given})
+        prompt = self._asks("tool", command_text=None, content_text=asked, approval_kind="tool")
+        boxes = [
+            ("Tool", "mcp__house.v2__paint"),
+            ("file_path:", "/a"),
+            ("Tool:", "no"),
+            ("fast (yes or no):", "no"),
+            ("count (number):", "3"),
+            ("said:", "3"),
+            ("none (nothing):", "null"),
+            ("where (group):", json.dumps(where, ensure_ascii=False, indent=2)),
+            ("note:", "x" * 90),
+        ]
+        self.assertEqual(self._boxes(prompt), boxes)
+
+    def test_a_command_says_how_it_runs(self) -> None:
+        given = {"command": "make\nmake door", "description": "Build it", "timeout": 600000}
+        given |= {"run_in_background": True, "dangerouslyDisableSandbox": True}
+        asked = json.dumps({"tool": "Bash", "input": given})
+        prompt = self._asks("settings", command_text=None, content_text=asked, approval_kind="tool")
+        boxes = [
+            ("Tool", "Bash"),
+            ("Command", "make\nmake door"),
+            ("The session says", "Build it"),
+            ("Time limit in milliseconds", "600000"),
+            ("Goes on in the background", "yes"),
+            ("Runs without the sandbox", "yes"),
+        ]
+        self.assertEqual(self._boxes(prompt), boxes)
 
     def test_a_question_window_shows_that_the_terminal_waits(self) -> None:
         self._hears("request_user_input", call_id="q1", questions=[])

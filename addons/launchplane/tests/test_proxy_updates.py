@@ -159,7 +159,7 @@ class TestProxyUpdates(TransactionCase):
             patch.object(proxy_updates, "post_notice", side_effect=[False, True]) as post,
         ):
             for _ in range(3):
-                proxy_updates.tell_failure(target, failed)
+                proxy_updates.tell_failure(self.env.registry, target, failed)
         self.assertEqual((post.call_count, failed.name), (2, FAILED))
         self.assertIn("live-one", post.call_args.kwargs["message"])
 

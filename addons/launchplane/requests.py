@@ -495,7 +495,7 @@ def last_settings_request(lane: LaneRegistration, *, is_preview: bool = False) -
     elif lane.name == "testing":
         source |= fields.Domain("testing_settings_move", "=", True)
     committed = fields.Domain([("lane_id", "=", lane.id), ("release_verdict", "=", Verdict.COMMITTED)])
-    return records(lane.env, MoveRequest).search(committed & source, order="ended_at desc, id desc", limit=1)
+    return records(lane.env, MoveRequest).search(committed & source, order="ended_at desc nulls last, id desc", limit=1)
 
 
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:

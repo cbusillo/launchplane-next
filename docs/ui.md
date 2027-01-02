@@ -105,7 +105,7 @@ The Director set the first four on December 26, 2026.
 8. **Never green without a fresh check.** A stale check shows Unknown with its age. A copy shows every site as it was when copied, and says once when that was.
 9. **Names and human times.** An update has a title and a version has a date. Hashes and request numbers stay behind **Details**. Times read 40 min ago, 9 hours ago, Since Nov 24. On Home a time under a minute says nothing, because fresh is what it should always be. Truncate the title, never the age or the reason.
 
-Every live site says Up while it answers, and under it when its version went live: **Updated 3:30 PM** today, **Updated yesterday**, then **Updated Dec 27**, in Eastern time. New keys on the same version don't count as an update. The opened row's **History** names the version. Testing says the date of the version it runs. More than one preview shows as a count, and the opened row lists each one; a preview in trouble shows in place of the count. A site that hasn't moved here says **Not moved** and has no **Updated** line, because Launchplane doesn't know its version. Launchplane itself says Up, since whoever reads Home got it from there. On a copy the line is empty, because only the server knows which version runs. After a failed update the site says **Still up**, with that line for the version that serves. **Updated today** counts the live sites that got a version since midnight Eastern, each once. While an update that failed today is unsolved, it says only **1 failed**, in red.
+Every live site says Up while it answers, and under it when its version went live: **Updated 3:30 PM** today, **Updated yesterday**, then **Updated Dec 27**, in Eastern time. New keys on the same version don't count as an update. The opened row's **History** names the version. Testing says the date of the version it runs. More than one preview shows as a count, and the opened row lists each one; a preview in trouble shows in place of the count. A preview still opening for the first time says **Updating**. A site that hasn't moved here says **Not moved** and has no **Updated** line, because Launchplane doesn't know its version. Launchplane itself says Up, since whoever reads Home got it from there. On a copy the line is empty, because only the server knows which version runs. After a failed update the site says **Still up**, with that line for the version that serves. **Updated today** counts the live sites that got a version since midnight Eastern, each once. While an update that failed today is unsolved, it says only **1 failed**, in red.
 
 Home mentions a GitHub change only when it has waited half an hour for Launchplane itself. A new change is looked at within 30 seconds and a failed look is tried again every five minutes, so by then about six tries failed. A sleeping preview and an approved change wait for something else, so they never count, and a change with no build yet isn't kept waiting.
 
@@ -120,7 +120,8 @@ With the worker's Discord sender configured, two consecutive Down results send o
 Home shows the open issue count and any seven-day change. It also shows
 finished changes if merging is on hold or a finished change has waited over
 a day. Launchplane uses the readiness and check times it can verify for the
-current head.
+current head. Sites with no known source repository have no work-count line on
+Home.
 
 The site page lists issues that name the Director next, then issues that name
 the Client. Each title opens its specific GitHub issue. The oldest known wait

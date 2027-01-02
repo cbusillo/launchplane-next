@@ -9,8 +9,9 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import DEFAULT, patch
 
+from markupsafe import Markup
 from odoo import http, models
-from odoo.exceptions import AccessDenied
+from odoo.exceptions import AccessDenied, AccessError, UserError
 from odoo.tests import HttpCase
 
 from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY
@@ -29,7 +30,7 @@ from .test_seats import api_key
 from .test_session_line import YES_NO, SessionLineCase, director, person
 
 OWN = "launchplane.group_own_sessions"
-OPEN = {"/agent-session/connect", "/agent-session/line", "/seat-files/<name>"}
+OPEN = {"/agent-session/connect", "/agent-session/line", "/seat-files/<name>", "/session-pictures/<session>/<name>"}
 
 
 def hello(session: str, **more: Any) -> Event:  # noqa: ANN401
@@ -89,10 +90,65 @@ class TestOwnSessions(OwnSessionCase):
         self.assertNotIn(chat, self._listed("chat"))
         self._hears("turn_complete", assistant_message="Done.")
         self._hears("session_end")
-        self.assertEqual(self._listed(), {self.seats_chat.id})
+        self.assertEqual(self._tells(self.line), (True, True))
         self.assertIn("Done.", str(self._shown()))
         begun(self.own, "first", session_epoch="two")
+        self.assertEqual(self._tells(self.line), (False, False))
         self.assertIn(chat, self._listed())
+
+    # What a page is told: whether it has ended, and whether it stands among the ended ones.
+    def _tells(self, line: Any) -> tuple[bool, bool]:  # noqa: ANN401
+        told = line._end()
+        return told["is_ended_session"], bool(told["session_ended_at"])
+
+    def test_the_last_ten_that_ended_stay_listed_and_one_without_a_word_takes_no_place(self) -> None:
+        self._hears("session_end")
+        self.assertEqual((self._listed(), self._tells(self.line)), ({self.seats_chat.id}, (True, False)))
+        ended: list[int] = []
+        for number in range(own_sessions.ENDED_SHOWN + 1):
+            line = begun(self.own, f"more-{number}")
+            here: dict[str, Any] = {"session_id": f"more-{number}", "session_epoch": "one"}
+            line._hear(Event(type="turn_complete", assistant_message="Done.", **here), "now")
+            line._hear(Event(type="session_end", **here), "now")
+            line.write({"heard_at": session_line.now() - timedelta(minutes=number)})
+            line.chat_id.last_interest_dt = line["heard_at"]
+            ended.append(line.chat_id.id)
+        self.assertEqual(self._listed(), {self.seats_chat.id, *ended[:-1]})
+        self.assertNotIn(ended[0], self._listed("chat"))
+
+    def test_an_ended_session_takes_no_words_until_it_is_resumed(self) -> None:
+        self._writes("Go on")
+        self._hears("session_end")
+        with TestCase.assertRaisesRegex(self, UserError, "has ended"), self.env.cr.savepoint():
+            self._writes("Are you there?")
+        # Nobody else learns that it has ended.
+        with TestCase.assertRaisesRegex(self, AccessError, "Only the Director"), self.env.cr.savepoint():
+            self.line.chat_id.with_user(person(self.env, "guest", "base.group_user")).message_post(body="Hello?")
+        begun(self.own, "first", session_epoch="two")
+        self._writes("Welcome back")
+        self.assertIn("Welcome back", str(self._shown()))
+
+    def test_a_goodbye_that_comes_twice_ends_a_session_that_seemed_to_be_back(self) -> None:
+        numbered = {"event_stream": "run"}
+        self.line._begin(hello("first", **numbered), "now")
+        self._hears("session_end", event_seq=1)
+        # Its confirmation was lost, so the client connects again and sends it once more.
+        self.line._begin(hello("first", **numbered), "later")
+        self.assertFalse(self.line._has_ended())
+        self._hears("session_end", "later", event_seq=1)
+        self.assertTrue(self.line._has_ended())
+
+    def test_an_open_page_hears_at_once_that_a_session_ended_and_that_it_is_back(self) -> None:
+        told: list[Any] = []
+
+        def send(_partner: object, kind: str, said: Any, **_more: object) -> None:  # noqa: ANN401
+            if kind == "mail.record/insert" and "discuss.channel" in dict(said):
+                told.append([(chat["id"], chat["is_ended_session"]) for chat in said["discuss.channel"]])
+
+        with patch.object(type(self.director["partner_id"]), "_bus_send", send):
+            self._hears("session_end")
+            begun(self.own, "first", session_epoch="two")
+        self.assertEqual(told, [[(self.line.chat_id.id, True)], [(self.line.chat_id.id, False)]])
 
     def test_the_tab_is_there_before_the_first_session_starts(self) -> None:
         (self.line | self.seats_line).unlink()
@@ -131,8 +187,19 @@ class TestOwnSessions(OwnSessionCase):
         self.line._hide_sessions_that_vanished()
         self.assertIn(self.line.chat_id.id, self._listed())
         self.line.chat_id.last_interest_dt = long_ago
+        self.assertEqual(self._tells(self.line), (True, False))
         self.line._hide_sessions_that_vanished()
         self.assertEqual(self._listed(), {self.seats_chat.id})
+        self.assertFalse(self.seats_line._has_ended())
+        # His own word to it was the last sign, so it counts from then.
+        self.line.chat_id.last_interest_dt = long_ago + timedelta(minutes=30)
+        self._said_something()
+        self.assertEqual(self.line._end()["session_ended_at"], str(long_ago + timedelta(minutes=30)))
+
+    def _said_something(self) -> None:
+        body = Markup('<div class="lp_formatted"><p>Done.</p></div>')
+        about = {"model": "discuss.channel", "res_id": self.line.chat_id.id, "message_type": "comment"}
+        self.env["mail.message"].create([about | {"body": body}])
 
     def test_an_answer_typed_or_written_there_settles_no_question_and_leaves_no_mark_on_it(self) -> None:
         asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
@@ -235,7 +302,7 @@ class TestTheSharedKey(HttpCase):
             also = {} if asked is None else {"X-Asked-For": asked}
             return self.url_open("/launchplane/seat", headers=self.headers | also).status_code  # pyright: ignore[reportUnknownMemberType]
 
-        for asked in ("/agent-session/connect", "/seat-files/chat-1-2"):
+        for asked in ("/agent-session/connect", "/seat-files/chat-1-2", "/session-pictures/one/p-1"):
             self.assertEqual(answer(asked), 204)
         for asked in (None, "/decisions", "/people", "/json/2/launchplane.question/create", "/seat-files/person-1-2"):
             with self.subTest(asked=asked):
@@ -281,6 +348,38 @@ class TestTheSharedKey(HttpCase):
             self.assertEqual(answer.status_code, status)
         said = {name: "Here." in str([message.body for message in line.chat_id.message_ids]) for name, line in lines.items()}
         self.assertEqual(said, {"one": True, "two": False})
+
+    def test_it_hands_over_a_picture_only_for_a_session_of_its_own_that_has_just_named_it(self) -> None:
+        seat = person(self.env, "seat", "launchplane.group_agent")
+        lines = {name: begun(self.own, name) for name in ("one", "two", "gone", "late", "agents")}
+        all_lines: Any = records(self.env, SessionLine)
+        lines["seats"] = all_lines._open_for(seat)
+        lines["seats"]._begin(hello("seats"), "now")
+        lines["agents"]["is_an_agents_trial"] = True
+        for name, line in lines.items():
+            here: dict[str, Any] = {"session_id": name, "session_epoch": "one"}
+            line._hear(Event(type="user_message", message="Show me", typed_by="human", **here), "now")
+            line._hear(Event(type="picture", picture=f"of-{name}", file_name="a.png", **here), "now")
+        lines["gone"]._hear(Event(type="session_end", session_id="gone", session_epoch="one"), "now")
+        self.env.flush_all()
+        ago = "UPDATE launchplane_session_picture SET create_date = create_date - interval '11 minutes' WHERE name = 'of-late'"
+        self.env.cr.execute(ago)  # pyright: ignore[reportUnknownMemberType]
+        for address, status in (
+            ("seats/of-seats", 404),
+            ("one/of-two", 404),
+            ("one/never-named", 404),
+            ("never-began/of-one", 404),
+            ("gone/of-gone", 404),
+            ("late/of-late", 404),
+            ("agents/of-agents", 404),
+            ("one/of-one", 200),
+        ):
+            with self.subTest(address):
+                answer = self.url_open(f"/session-pictures/{address}", data=PNG, headers=self.headers)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(answer.status_code, status)
+        self.env.invalidate_all()
+        arrived = {name for name, line in lines.items() if line.chat_id.message_ids.attachment_ids}
+        self.assertEqual(arrived, {"one"})
 
     def test_it_fetches_a_picture_only_by_the_name_its_own_session_was_told(self) -> None:
         line, seat = begun(self.own, "one"), person(self.env, "seat", "launchplane.group_agent")

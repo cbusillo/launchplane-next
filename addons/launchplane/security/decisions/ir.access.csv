@@ -7,3 +7,6 @@ agent_questions,Seat reads every question,launchplane.question,launchplane.group
 agent_propose,Seat submits a reading,launchplane.decision,launchplane.group_agent,c,
 agent_decisions,Seat reads every answer,launchplane.decision,launchplane.group_agent,r,
 agent_turns,Seat reads what the Director wrote on questions,launchplane.turn,launchplane.group_agent,r,"[('question_id', '!=', False)]"
+director_keys,Director reads keys,launchplane.key,launchplane.group_director,r,
+director_edit_keys,Director changes a key,launchplane.key,launchplane.group_director,u,
+director_saved_keys,Director reads when a key was saved,launchplane.key.value,launchplane.group_director,r,

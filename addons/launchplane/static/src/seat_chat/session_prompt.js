@@ -11,6 +11,14 @@ const { DateTime } = luxon;
 const STANDS_STILL = 1000;
 const LOOKS = 100;
 const ASKS_AGAIN = 15_000;
+// The same signs stand in what Launchplane keeps.
+const BETWEEN_PARTS = "\x1e";
+const AFTER_A_NAME = "\x1f";
+
+function asItStands(words) {
+    const name = words.closest(".lp_prompt_part")?.querySelector(".lp_prompt_name");
+    return name ? `${name.textContent}${AFTER_A_NAME}${words.textContent}` : words.textContent;
+}
 
 export class SessionPrompt extends Component {
     static template = "launchplane.SessionPrompt";
@@ -94,9 +102,10 @@ export class SessionPrompt extends Component {
         }
         this.state.isBusy = true;
         const { id, offer } = this.prompt;
-        const words = this.buttons().closest(".o-mail-Message").querySelector(".lp_prompt_words").textContent;
+        const words = this.buttons().closest(".o-mail-Message").querySelectorAll(".lp_prompt_words");
+        const shown = [...words].map(asItStands).join(BETWEEN_PARTS);
         try {
-            await this.orm.call("launchplane.session.prompt", "answer_it", [id, offer, allow, words]);
+            await this.orm.call("launchplane.session.prompt", "answer_it", [id, offer, allow, shown]);
         } finally {
             this.state.isBusy = false;
             this.ask();

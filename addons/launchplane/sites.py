@@ -43,7 +43,6 @@ from .models import data_health
 from .moves import Moves, cancel_request
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import is_director, who_is_needed
-from .production_secrets import worker_settings
 from .release_box import failed_build, is_going
 from .release_reviews import bullets
 from .release_start import RELEASE_LANES, is_unchanged, read_release
@@ -165,7 +164,6 @@ class Site(models.Model):
     site_update_check = fields.Boolean(compute="_compute_update", groups="base.group_system")
     site_alias = fields.Char(compute="_compute_check", groups="base.group_system")
     site_alias_problem = fields.Char(compute="_compute_check", groups="base.group_system")
-    site_keys = fields.Text(compute="_compute_check", groups="base.group_system")
     site_director = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_can_restart = fields.Boolean(compute="_compute_check", groups="base.group_system")
     site_restart = fields.Char(compute="_compute_check", groups="base.group_system")
@@ -190,7 +188,6 @@ class Site(models.Model):
     site_backup = fields.Char(compute="_compute_site")
     site_age = fields.Char(compute="_compute_site")
     site_refresh = fields.Boolean(compute="_compute_site")
-    site_pending_key = fields.Boolean(compute="_compute_site")
 
     def _compute_hold(self) -> None:
         holds = product_holds(cast(Product, self))
@@ -207,16 +204,6 @@ class Site(models.Model):
             site.site_unread = False
             site.site_alias_problem = site._alias_problem() if director and site.id else False
             site.site_alias = f"https://{description.production_alias}" if description.production_alias else False
-            keys: list[str] = []
-            for key in sorted(description.private_names) if director else ():
-                usage = ""
-                if odoo := description.odoo:
-                    service = odoo.production_destinations.get(key)
-                    usage = service.endpoint.hostname if service and service.endpoint else ""
-                    if odoo.production_jobs and key in odoo.production_jobs.settings.values():
-                        usage = usage or "Scheduled jobs"
-                keys.append(f"{key} · {usage}" if usage else key)
-            site.site_keys = "\n".join(keys)
             product = cast(Product, site)
             site.site_can_restart = bool(
                 director and product.production_use == LIVE and description.odoo and production_backup_host(product)
@@ -335,9 +322,6 @@ class Site(models.Model):
             result["site_progress"] = result["site_progress"].replace(recovery.SITE_OFFLINE, recovery.BOT_OFFLINE)
         result["site_age"] = data_health(product, snapshot)[self.ids[0]].backup_age
         result["site_refresh"] = bool(product_description(self["description"]).database)
-        if self.site_keys:
-            pending = worker_settings(self.env, str(self["name"]), "pending").body
-            result["site_pending_key"] = isinstance(pending, dict) and pending.get("pending") is True
         return result
 
     def _activity(self) -> dict[str, Any]:
