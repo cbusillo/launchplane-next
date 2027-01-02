@@ -230,7 +230,7 @@ on_production = [("product_id", "=", shop.id), ("lane", "=", "production")]
 release = env["launchplane.request"].search(on_production, order="id desc", limit=1)
 shop.description = {"health_path": "/", "production_settings": {"STORE": "STORE_TOKEN", "PRINT": "PRINT_KEY"}}
 parts.description = {"health_path": "/", "production_settings": {"STORE": "STORE_TOKEN"}}
-release.accepted_description = shop.description | {"odoo_bundle": "first"}
+release.write({"release_verdict": "committed", "accepted_description": shop.description | {"odoo_bundle": "first"}})
 about = {"STORE_TOKEN": ("Store", "Orders and stock"), "PRINT_KEY": ("Label printer", "Prints the shipping labels")}
 saved = env["launchplane.key.value"]
 for key in (shop | parts).key_ids:
@@ -240,12 +240,14 @@ for key in (shop | parts).key_ids:
             "key_id": key.id, "sealed": lock(b"invented", public_half(root)), "saved": now - timedelta(days=40),
             "saved_by_id": viewer.id,
         })
-env["launchplane.key.set"].create({"product_id": shop.id, "name": "first", "value_ids": [Command.set(saved.ids)]})
+first = env["launchplane.key.set"].create({"product_id": shop.id, "name": "first", "value_ids": [Command.set(saved.ids)]})
 store = shop.key_ids.filtered(lambda key: key.field_name == "STORE_TOKEN")
 store.maker, store.end_date = "You, in the store's account", now.date() + timedelta(days=20)
 newer = saved.create({"key_id": store.id, "sealed": lock(b"invented", public_half(root)), "saved_by_id": viewer.id})
 others = saved.filtered(lambda value: value.key_id != store)
-env["launchplane.key.set"].create({"product_id": shop.id, "name": "second", "value_ids": [Command.set((others | newer).ids)]})
+env["launchplane.key.set"].create({
+    "product_id": shop.id, "name": "second", "value_ids": [Command.set((others | newer).ids)], "pending": True, "based_on_id": first.id,
+})
 for slot, (_, label, purpose) in OWN_KEYS.items():
     own = env["launchplane.key"].create({"name": label, "purpose": purpose, "field_name": slot})
     saved.create({"key_id": own.id, "sealed": lock(b"invented", public_half(root)), "saved": now - timedelta(days=12)})

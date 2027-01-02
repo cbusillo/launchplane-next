@@ -19,7 +19,7 @@
                 <field name="name"/>
                 <field name="purpose" optional="show"/>
                 <field name="field_name" optional="show"/>
-                <field name="replaced" widget="date"/>
+                <field name="replaced" widget="date" width="130px"/>
                 <field name="end_date" decoration-danger="renew"/>
                 <field name="renew" column_invisible="1"/>
                 <field name="state" widget="badge" decoration-success="state == 'used'" decoration-warning="state == 'waiting'" decoration-danger="state == 'missing'"/>
@@ -53,8 +53,9 @@
                     </group>
                     <field name="value_ids" nolabel="1" invisible="state == 'server' or not value_ids">
                         <list>
-                            <field name="saved" string="Saved keys"/>
-                            <field name="saved_by_id" string="By"/>
+                            <field name="saved" string="Saved keys" widget="date"/>
+                            <field name="standing"/>
+                            <field name="saved_by_id" string="By" optional="hide"/>
                             <field name="used" column_invisible="1"/>
                             <field name="waiting" column_invisible="1"/>
                             <button name="action_use_again" type="object" string="Use again" invisible="used or waiting"/>

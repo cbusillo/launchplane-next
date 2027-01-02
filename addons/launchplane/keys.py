@@ -61,7 +61,7 @@ def saved_now(_values: models.BaseModel) -> datetime:
 
 # Which value is in use follows from the releases and the sets, so Odoo can't tell by itself that it changed.
 def forget_use(env: api.Environment) -> None:
-    records(env, KeyValue).invalidate_model(["used", "waiting"])
+    records(env, KeyValue).invalidate_model(["used", "waiting", "standing"])
     records(env, Key).invalidate_model(["replaced", "state"])
 
 
@@ -218,6 +218,7 @@ class KeyValue(models.Model):
     set_ids = fields.Many2many("launchplane.key.set", readonly=True)
     used = fields.Boolean(compute="_compute_use")
     waiting = fields.Boolean(compute="_compute_use")
+    standing = fields.Char("State", compute="_compute_standing")
 
     def _compute_use(self) -> None:
         for product in self["key_id"]["product_id"]:
@@ -230,6 +231,11 @@ class KeyValue(models.Model):
         for value in self.filtered_domain([("key_id.product_id", "=", False)]):
             value.used = value.ids == cast(Key, value["key_id"]).newest().ids
             value.waiting = False
+
+    @api.depends("used", "waiting")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_standing(self) -> None:
+        for value in self:
+            value.standing = "In use" if value.used else "Not applied" if value.waiting else False
 
     def action_use_again(self) -> None:
         self.ensure_one()
