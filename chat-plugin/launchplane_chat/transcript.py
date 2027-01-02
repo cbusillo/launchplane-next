@@ -166,6 +166,10 @@ class TranscriptTitles:
         """The pictures in a prompt, from the same record that says who wrote it."""
         return await self.bounded(pasted_pictures, path, prompt_id, prompt, arrived)
 
+    async def written_after(self, path: str, offset: int) -> "Written | None":
+        """What Claude wrote on the way since `offset`; None when the disk gave no answer in time."""
+        return await self.bounded(written_after, path, offset)
+
     async def bounded[T](self, read: Callable[..., T | None], path: str, *args: object) -> T | None:
         if not path.endswith(".jsonl"):
             return None
@@ -311,6 +315,60 @@ def tool_result_after(path: str, offset: int, tool_use_id: str) -> bool:
             if any(isinstance(part, dict) and part.get("tool_use_id") == tool_use_id for part in content):
                 return True
     return False
+
+
+class Written(NamedTuple):
+    texts: list[tuple[float, str]]
+    offset: int
+
+
+def written_after(path: str, offset: int) -> Written | None:
+    """Each text that Claude followed with a tool, so it isn't how the turn ends, and where to go on from."""
+    try:
+        size = os.stat(path).st_size
+        start = max(offset, size - STOP_READ_LIMIT) if offset <= size else size
+        with open(path, "rb") as transcript:
+            transcript.seek(start)
+            lines = transcript.read(size - start).splitlines(keepends=True)
+    except OSError:
+        return None
+    position = goes_on_at = start
+    texts: list[tuple[float, str]] = []
+    waiting: dict[object, list[tuple[float, str]]] = {}
+    for line in lines:
+        if not line.endswith(b"\n"):
+            break
+        record = json_record(line)
+        message = record.get("message")
+        if record.get("type") == "assistant" and not record.get("isSidechain") and isinstance(message, dict) and message.get("id"):
+            parts = [part for part in message.get("content") or [] if isinstance(part, dict)]
+            if message.get("id") not in waiting:
+                # Only the newest message can still be waiting for its tool.
+                waiting, goes_on_at = {message.get("id"): []}, position
+            waiting[message.get("id")] += [
+                (time_of(record), str(part["text"])) for part in parts if part.get("type") == "text" and part.get("text")
+            ]
+            if any(part.get("type") == "tool_use" for part in parts):
+                texts += waiting[message.get("id")]
+                waiting[message.get("id")] = []
+                goes_on_at = position + len(line)
+        position += len(line)
+    return Written(texts, goes_on_at if any(waiting.values()) else position)
+
+
+def json_record(line: bytes) -> dict[str, object]:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def time_of(record: dict[str, object]) -> float:
+    try:
+        return datetime.fromisoformat(str(record.get("timestamp"))).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def continues(record: dict[str, object], stop: str) -> bool:

@@ -1,0 +1,22 @@
+.lp_seat_dot {
+    width: 0.5rem;
+    height: 0.5rem;
+    background-color: $gray-500;
+
+    &.lp_works {
+        background-color: $success;
+    }
+}
+
+.lp_in_between_time {
+    min-width: 4rem;
+}
+
+// The indent alone tells both kinds apart, also for someone who doesn't see the gray.
+.lp_on_the_way {
+    padding-left: 1.25rem;
+}
+
+.lp_routine_end {
+    font-weight: 500;
+}

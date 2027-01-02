@@ -8,7 +8,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from aiohttp import web
@@ -23,6 +23,7 @@ from launchplane_chat.session import (
     CONTINUING,
     HOOK_TOOL,
     MODEL_CALL,
+    MOST_WAITING,
     ROUTINE,
     ROUTINE_REMINDER,
     UNANSWERED,
@@ -698,6 +699,146 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_turn_counts_by_itself(self) -> None:
         turns = (("prompt", "person"), ("stop", ""), ("prompt", "job"), ("stop", ""), ("chat", "message-1"), ("stop", ""))
         self.assertEqual(await self.ends(*turns), [False, True, False])
+
+
+def wrote(message: str, *parts: Json, **more: object) -> str:
+    """One line for each part, as Claude Code records a message."""
+    at = "2027-01-02T15:00:00.000Z"
+    return "".join(record(type="assistant", timestamp=at, message={"id": message, "content": [part]}, **more) for part in parts)
+
+
+TOOL: Json = {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+
+
+def text(words: str) -> Json:
+    return {"type": "text", "text": words}
+
+
+class InBetweenTests(unittest.IsolatedAsyncioTestCase):
+    async def sent(self, *steps: tuple[str, str], features: tuple[str, ...] = ("in_between",)) -> list[tuple[str, object]]:
+        """Everything of a turn that reaches the chat, in order. A step is a hook, or lines for the record."""
+        with tempfile.TemporaryDirectory() as directory, patch("launchplane_chat.session.WRITTEN_WITHIN_SECONDS", 0.05):
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text(wrote("m0", text("From an earlier run."), TOOL))
+            path = str(transcript)
+            async with running_channel(features=list(features)) as (claude, launchplane):
+                await claude.initialize()
+                await launchplane.next("hello")
+                for kind, value in steps:
+                    if kind == "record":
+                        append(transcript, value)
+                    elif kind == "Stop":
+                        await hook(claude, "Stop", last_assistant_message=value, transcript_path=path)
+                        append(transcript, stopped("s1"))
+                    else:
+                        await hook(
+                            claude,
+                            kind,
+                            tool_name="Bash",
+                            tool_use_id="toolu_1",
+                            prompt="<task-notification/>",
+                            transcript_path=path,
+                        )
+                        await asyncio.sleep(0.15)
+                events = []
+                while (event := await launchplane.next("in_between", "turn_complete"))["type"] != "turn_complete":
+                    events.append((event["message"], event["at"]))
+                return [*events, ("END", event["assistant_message"])]
+
+    async def test_what_claude_writes_on_the_way_goes_out_once_and_before_the_end(self) -> None:
+        at = datetime(2027, 1, 2, 15, tzinfo=UTC).timestamp()
+        got = await self.sent(
+            ("UserPromptSubmit", ""),
+            ("record", wrote("m1", text("I read the code."), TOOL)),
+            ("PreToolUse", ""),
+            ("record", wrote("m2", text("The tests run."), TOOL)),
+            ("PreToolUse", ""),
+            ("record", wrote("m3", text("One last look."), TOOL) + wrote("m4", text("All done."))),
+            ("Stop", "All done."),
+        )
+        self.assertEqual(got, [("I read the code.", at), ("The tests run.", at), ("One last look.", at), ("END", "All done.")])
+
+    async def test_a_helpers_words_and_a_text_without_a_tool_stay_out(self) -> None:
+        got = await self.sent(
+            ("UserPromptSubmit", ""),
+            ("record", wrote("m1", text("A helper says"), TOOL, isSidechain=True) + wrote("m2", text("A rejected end."))),
+            ("PreToolUse", ""),
+            ("record", wrote("m3", TOOL)),
+            ("PreToolUse", ""),
+            ("Stop", "Done."),
+        )
+        self.assertEqual(got, [("END", "Done.")])
+
+    async def test_a_text_waits_for_its_tool_even_when_it_was_looked_at_before(self) -> None:
+        got = await self.sent(
+            ("UserPromptSubmit", ""),
+            ("record", wrote("m1", text("I start it."))),
+            ("PreToolUse", ""),
+            ("record", wrote("m1", TOOL)),
+            ("Stop", "Done."),
+        )
+        self.assertEqual([words for words, _at in got], ["I start it.", "END"])
+
+    async def test_a_new_conversation_has_no_record_yet_at_its_first_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            async with running_channel(features=["in_between"]) as (claude, launchplane):
+                await claude.initialize()
+                await launchplane.next("hello")
+                await hook(claude, "UserPromptSubmit", prompt="Go", transcript_path=str(transcript))
+                transcript.write_text(wrote("m1", text("The first words."), TOOL))
+                await hook(claude, "Stop", last_assistant_message="Done.", transcript_path=str(transcript))
+                self.assertEqual((await launchplane.next("in_between"))["message"], "The first words.")
+
+    async def test_a_text_without_a_time_goes_out_without_one(self) -> None:
+        line = record(type="assistant", message={"id": "m1", "content": [text("No time."), TOOL]})
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text("")
+            async with running_channel(features=["in_between"]) as (claude, launchplane):
+                await claude.initialize()
+                await launchplane.next("hello")
+                await hook(claude, "UserPromptSubmit", prompt="Go", transcript_path=str(transcript))
+                append(transcript, line)
+                await hook(claude, "Stop", last_assistant_message="Done.", transcript_path=str(transcript))
+                event = await launchplane.next("in_between")
+        self.assertEqual((event["message"], "at" in event), ("No time.", False))
+
+    async def test_a_record_that_is_gone_holds_up_no_end(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text("")
+            async with running_channel(features=["in_between"]) as (claude, launchplane):
+                await claude.initialize()
+                await launchplane.next("hello")
+                await hook(claude, "UserPromptSubmit", prompt="Go", transcript_path=str(transcript))
+                transcript.unlink()
+                await hook(claude, "Stop", last_assistant_message="Done.", transcript_path=str(transcript))
+                self.assertEqual((await launchplane.next("turn_complete"))["assistant_message"], "Done.")
+
+    async def test_texts_stay_in_the_record_while_much_waits_to_be_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text("")
+            path = str(transcript)
+            async with aiohttp.ClientSession():
+                session = ClaudeSession(ChatConfig("ws://127.0.0.1:1/agent-session/connect", TOKEN, "test"), IDENTITY, AsyncMock())
+                session.server_features = frozenset({"in_between"})
+                await session.send_what_was_written(path)
+                append(transcript, wrote("m1", text("Hello."), TOOL))
+                for _ in range(MOST_WAITING + 1):
+                    session.publish("notice", message="Waits")
+                await session.send_what_was_written(path)
+                self.assertNotIn("in_between", [event["type"] for event in session.outbox])
+                session.outbox.clear()
+                await session.send_what_was_written(path)
+                self.assertEqual([event["message"] for event in session.outbox], ["Hello."])
+
+    async def test_a_launchplane_that_shows_none_gets_none(self) -> None:
+        got = await self.sent(
+            ("UserPromptSubmit", ""), ("record", wrote("m1", text("Hi"), TOOL)), ("Stop", "Done."), features=("routine",)
+        )
+        self.assertEqual(got, [("END", "Done.")])
 
 
 class DialogTests(unittest.IsolatedAsyncioTestCase):

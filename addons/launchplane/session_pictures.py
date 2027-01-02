@@ -70,7 +70,7 @@ class SessionPicture(models.Model):
         self["attachment_id"] = self.env["ir.attachment"].create([{"name": self.file_name, "raw": content}])
         if message := self["message_id"]:
             self.show_with(message)
-            self["line_id"]._tell_the_card()
+            self["line_id"]._tell_of_the_seat()
         return HTTPStatus.OK
 
     @api.autovacuum
@@ -196,12 +196,11 @@ class ChatWithPictures(models.Model):
             pictures: Callable[[Any], Any] = lambda message: message._session_pictures()  # noqa: E731
             res.attr("session_pictures", pictures)
 
-    # The card shows an update without Odoo's own list of attachments.
-    def read_seat_update(self, message: int) -> str:
+    # A routine end is read without Odoo's own list of attachments.
+    def _read_an_end(self, message: Any) -> Markup:  # noqa: ANN401
         parent: Any = super()
-        body = str(parent.read_seat_update(message))
-        found: Any = records(self.env, SessionPicture).sudo().search([("message_id", "=", message)], order="id") if body else []
-        return body + "".join(str(_drawn(picture)) for picture in found)
+        found: Any = records(self.env, SessionPicture).sudo().search([("message_id", "=", message.id)], order="id")
+        return Markup("").join([parent._read_an_end(message), *(_drawn(picture) for picture in found)])
 
 
 def _drawn(picture: Any) -> Markup:  # noqa: ANN401

@@ -1,34 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <templates xml:space="preserve">
-    <t t-name="launchplane.UpdateList">
-        <div t-foreach="this.props.updates" t-as="update" t-key="update.id" class="lp_seat_update">
-            <button type="button" class="btn rounded-0 border-0 d-flex gap-3 w-100 px-0 py-2 text-start" t-att-aria-expanded="this.state.whole[update.id] ? 'true' : 'false'" t-on-click="() => this.show(update)">
-                <span class="lp_seat_update_time text-muted small text-nowrap flex-shrink-0" t-out="this.time(update)"/>
-                <span class="text-break" t-att-class="{ 'fw-bold': this.isNew(update) }" t-out="update.headline"/>
-                <span t-if="this.isNew(update)" class="visually-hidden">unread</span>
-            </button>
-            <div t-if="this.state.whole[update.id]" class="pb-2 text-break" t-out="this.state.whole[update.id]"/>
-        </div>
-    </t>
-    <t t-name="launchplane.FoldedUpdates">
-        <div class="lp_folded px-3 my-1">
-            <button type="button" class="lp_folded_head btn border-0 d-inline-flex align-items-center gap-1 px-0 small" t-att-aria-expanded="this.state.isOpen ? 'true' : 'false'" t-on-click="() => this.toggle()">
+    <t t-name="launchplane.InBetween">
+        <div class="lp_in_between px-3 my-1">
+            <button type="button" class="btn border-0 d-inline-flex align-items-center gap-1 px-0 small fw-normal text-muted" t-att-aria-expanded="this.state.isOpen ? 'true' : 'false'" t-on-click="() => this.toggle()">
                 <i class="oi" t-att-data-icon="this.state.isOpen ? 'keyboard_arrow_down' : 'chevron_right'" aria-hidden="true"/>
-                <span t-att-class="this.isUnread ? 'fw-bold' : 'text-muted'" t-out="this.text"/>
-                <span t-if="this.isUnread" class="visually-hidden">unread</span>
+                <span>In between · <t t-out="this.span"/></span>
             </button>
-            <div t-if="this.state.isOpen" class="lp_folded_list ms-2 ps-3 border-start border-2">
-                <UpdateList channel="this.props.channel" updates="this.state.updates" showsDay="this.showsDay"/>
+            <div t-if="this.state.isOpen" class="ms-2 ps-3 border-start border-2 small">
+                <div t-foreach="this.state.rows" t-as="row" t-key="row_index" class="d-flex gap-2 py-1" t-att-class="row.end ? 'lp_routine_end' : 'lp_on_the_way text-muted'">
+                    <span class="lp_in_between_time text-muted text-nowrap flex-shrink-0" t-out="this.time(row.at)"/>
+                    <div class="text-break" t-out="row.end or row.text"/>
+                </div>
             </div>
         </div>
     </t>
     <t t-inherit="mail.Thread" t-inherit-mode="extension">
         <xpath expr="//t[@t-foreach='messages']/t[@t-set='prevMsg']" position="after">
-            <t t-set="folded" t-value="this.foldedBefore.get(msg.id)"/>
-            <FoldedUpdates t-if="folded and folded.at(-1).dateDay !== msg.dateDay" isUnderAnEarlierDay="true" channel="this.props.thread.channel" messages="folded"/>
+            <t t-set="gap" t-value="this.gaps.get(msg.id)"/>
+            <InBetween t-if="gap and !gap.to.hasSame(msg.datetime, 'day')" isUnderAnEarlierDay="true" channel="this.props.thread.channel" gap="gap"/>
         </xpath>
         <xpath expr="//div[hasclass('o-mail-Thread-newMessage')]" position="before">
-            <FoldedUpdates t-if="folded and folded.at(-1).dateDay === msg.dateDay" isUnderAnEarlierDay="false" channel="this.props.thread.channel" messages="folded"/>
+            <InBetween t-if="gap and gap.to.hasSame(msg.datetime, 'day')" isUnderAnEarlierDay="false" channel="this.props.thread.channel" gap="gap"/>
+        </xpath>
+        <xpath expr="//t[@t-foreach='messages']" position="after">
+            <InBetween t-if="this.gaps.get('end')" isUnderAnEarlierDay="false" channel="this.props.thread.channel" gap="this.gaps.get('end')"/>
         </xpath>
     </t>
 </templates>

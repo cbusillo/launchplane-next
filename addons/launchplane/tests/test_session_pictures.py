@@ -63,7 +63,7 @@ class TestPicturesFromASession(PictureCase):
         self.assertEqual(len(update.attachment_ids), 2)
         chat: Any = self.line.chat_id.with_user(self.director)
         with patch.object(type(chat), "_seat_for_the_director", return_value=self.line):
-            shown = chat.read_seat_update(update.id)
+            [shown] = [row["end"] for row in chat.read_in_between([update.id])]
         for part in ("The door is painted.", "The new door", "From behind", f"/web/image/{early.attachment_id.id}"):
             self.assertEqual(shown.count(part), 1)
         (early | late).unlink()
