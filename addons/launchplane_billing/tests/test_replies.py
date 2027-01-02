@@ -91,6 +91,7 @@ class TestReplies(BillingCase):
             "nothing-checked": (answers, {"authentication": None}),
             "two-senders": (answers, {"sender": f"{CLIENT}, {STRANGER}"}),
             "two-lines": (answers, {"extra": f"From: {STRANGER}"}),
+            "empty-second-line": (answers, {"extra": "From:"}),
             "dressed-up": (answers, {"sender": f'"{CLIENT}" <{STRANGER}>'}),
             "not-a-paper": (self._sent(elsewhere), {}),
             "new-mail": ("", {}),

@@ -16,11 +16,12 @@ class ProvenSender(str):
     __slots__ = ()
 
 
-# DMARC speaks for the domain in From, so there must be exactly one address there.
+# DMARC speaks for the domain in From, so there must be exactly one such line, with one address.
 def proven_sender(received: models.BaseModel) -> ProvenSender:
     original: Any = received["original"]
     headers: Any = BytesHeaderParser(policy=email.policy.default).parsebytes(original.content)
-    senders = cast(list[str], email_split(", ".join(str(line) for line in headers.get_all("From", []))))
+    lines = headers.get_all("From", [])
+    senders = cast(list[str], email_split(str(lines[0]))) if len(lines) == 1 else []
     proven = len(senders) == 1 and received["dmarc"] == "pass"
     address = cast(object, email_normalize(senders[0])) if proven else ""
     return ProvenSender(address or "")
