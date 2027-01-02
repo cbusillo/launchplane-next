@@ -204,7 +204,9 @@ Replies come in through the shared add-on `mail_resend_inbound`. Before the firs
 1. In Resend, add `in.` at the company's domain with **Receiving** on, and publish the records it shows.
 2. Put the key in `deploy/odoo/private/receiving.env` as one line, `RESEND_INBOUND_API_KEY=` and the key. It needs Resend's full access. Root owns the file, and nobody else can read it. Launchplane takes it at its next update.
 
-Odoo asks Resend every five minutes. There is no webhook, so nothing opens past the sign-in. Without the key nothing is fetched, and Resend keeps the mail for 30 days. Testing and previews never fetch. [What happens to a reply](docs/odoo.md#billing)
+To have replies within seconds, also add a webhook in Resend for the event `email.received`, to `/mail_resend_inbound/webhook` at the address people sign in at. Put its signing secret in the same file as a second line, `RESEND_INBOUND_WEBHOOK_SECRET=` and the secret, which begins with `whsec_`. This is the only address for it past the sign-in. A call without Resend's signature is refused, and a signed one only adds the email to the list. Without the secret the address answers 404.
+
+Odoo also asks Resend every five minutes, so nothing is missed when a call doesn't arrive. Without the key nothing is fetched, and Resend keeps the mail for 30 days. Testing and previews never fetch. [What happens to a reply](docs/odoo.md#billing)
 
 ### Send the release email
 
