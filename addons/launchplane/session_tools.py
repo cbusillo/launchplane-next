@@ -1,7 +1,7 @@
 import json
 import re
 from collections.abc import Iterator
-from typing import Any, Final, NamedTuple, NoReturn, cast
+from typing import Any, Final, NamedTuple, cast
 
 from markupsafe import Markup
 
@@ -59,7 +59,7 @@ def parts_of(event: Event) -> list[Part]:
     if event.approval_kind != "tool":
         return []
     try:
-        call = json.loads(event.content_text or "", object_pairs_hook=_once_each, parse_constant=_refuse)
+        call = json.loads(event.content_text or "", object_pairs_hook=_once_each)
         return _parts_in(call)
     except ValueError, RecursionError:
         return []
@@ -70,10 +70,6 @@ def _once_each(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(found) != len(pairs):
         raise NotPlainError
     return found
-
-
-def _refuse(_text: str) -> NoReturn:
-    raise NotPlainError
 
 
 def _parts_in(call: Any) -> list[Part]:  # noqa: ANN401
@@ -104,7 +100,7 @@ def _as_text(value: Any) -> str:  # noqa: ANN401
     # Inside a list or a group, line breaks would stand as signs in one long line.
     if any(not text.isprintable() for text in _texts_in(value)):
         raise NotPlainError
-    return json.dumps(value, ensure_ascii=False, indent=2)
+    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
 
 
 def _texts_in(value: Any) -> Iterator[str]:  # noqa: ANN401

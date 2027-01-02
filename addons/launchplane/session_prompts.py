@@ -55,10 +55,10 @@ def _why_not_here(event: Event, parts: list[Part]) -> str:
     said = "\n".join(part.text for part in parts)
     named = "\n".join(f"{part.name} {part.text}" for part in parts)
     # As it came, as it's shown, and run together, because a secret can hide from each of these in another way.
-    everything = [event.content_text or "", named, "".join(part.text for part in parts), event.cwd, event.reason or ""]
+    everything = [event.content_text or "", named, said, "".join(part.text for part in parts), event.cwd, event.reason or ""]
     if without_secrets("\n".join(everything)) in (LEFT_OUT, UNCHECKED):
         return KEPT_BACK
-    if len(said) > LONGEST:
+    if len(words_of(parts)) > LONGEST:
         return "It's too long to show whole."
     if could_mislead(said) or could_mislead(event.cwd):
         return "It has characters in it that could mislead."
