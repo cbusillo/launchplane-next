@@ -2,7 +2,7 @@ from typing import Any, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.launchplane.client import client_address, is_client
-from odoo.addons.launchplane.people import is_director_client
+from odoo.addons.launchplane.people import is_director_client, production_id
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
 from odoo.tools import config, email_normalize, format_amount  # pyright: ignore[reportUnknownVariableType]
@@ -28,6 +28,10 @@ def is_billing_file(attachment: models.BaseModel) -> bool:
 def reader_address(contact: models.BaseModel) -> str:
     address = cast(object, email_normalize(contact["email"]))
     return client_address(contact) or (address if is_director_client(contact) and isinstance(address, str) else "")
+
+
+def the_director(env: api.Environment) -> models.BaseModel:
+    return env["res.users"].sudo().search([("id", "=", production_id(env, "admin"))])
 
 
 def require_a_reader(papers: models.BaseModel) -> None:

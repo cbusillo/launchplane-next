@@ -2,10 +2,9 @@ from datetime import date, timedelta
 from typing import Any, cast
 
 from odoo import api, fields, models
-from odoo.addons.launchplane.people import production_id
 from odoo.tools import format_date
 
-from .billing import WEEKS
+from .billing import WEEKS, the_director
 from .emails import context_of
 
 REMINDER = "launchplane_billing.send_invoice"
@@ -89,8 +88,7 @@ class MonthlyInvoice(models.Model):
     # Odoo's clock shows it from the invoice's date on, the first day it can be confirmed.
     @api.private
     def remind_to_send(self) -> None:
-        number = production_id(self.env, "admin")
-        director = self.env["res.users"].sudo().search([("id", "=", number)])
+        director = the_director(self.env)
         if director:
             month = self["invoice_date"]
             quiet: Any = self.with_context(mail_activity_quick_update=True)  # pyright: ignore[reportUnknownMemberType]

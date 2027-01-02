@@ -8,7 +8,7 @@ from typing import Any, Final, cast
 
 from odoo import api, fields, models
 from odoo.addons.launchplane.client import is_client
-from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
+from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, own_addresses, read_mail_key
 from odoo.exceptions import UserError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
@@ -19,6 +19,7 @@ from .billing import BILLING_PAPERS, BILLING_ROLES, SENT, is_billing_paper, read
 
 BILLING_KEY_FILE: Final = Path("/run/secrets/launchplane-mail/billing-key")
 EMAIL: Final = "launchplane.billing.email"
+MAILBOX: Final = "billing"
 PAPER_FIELDS: Final = {"sale.order": "order_id", "account.move": "invoice_id"}
 MOST_TRIES: Final = 3
 NO_ANSWER: Final = "Resend didn't answer, so this may not have gone out. Try again can't send it twice."
@@ -176,7 +177,7 @@ class PaperWithEmails(models.AbstractModel):
                     "message_id": message.ids[0],
                     paper_field(self): self.ids[0],
                     "address": address,
-                    "sender": self.env.company["email_formatted"],
+                    "sender": own_addresses(self.env, MAILBOX)[0],
                     "subject": message["subject"] or f"{self.env.company['name']}: {name}",
                     "body": pages._render("launchplane_billing.paper_email", shown),
                     "is_paper": is_paper,
@@ -343,9 +344,11 @@ def send_one(registry: Registry, number: int, key: str) -> None:
         row = email_in(cursor, number)
         files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
         headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row.resend_name()}"}
-        once = {"message_id": f"<{row.resend_name()}@launchplane>", "headers": headers}
+        # A reply names both, and Odoo finds the paper by either. A mail service may put its own ID in place of the first.
+        known = row["message_id"]["message_id"]
+        once = {"message_id": known, "references": known, "headers": headers}
         try:
-            hand_to_resend(row.env, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
+            hand_to_resend(row.env, MAILBOX, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
         except Exception as error:  # noqa: BLE001
             _logger.warning("Could not send billing email %s (%s).", number, type(error).__name__)
             problem = refusal(error)

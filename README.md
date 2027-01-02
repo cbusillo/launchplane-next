@@ -195,11 +195,20 @@ If GitHub can't be reached, the tool uses the suite results and images already o
 
 ### Send billing papers
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from the company's name and address in Odoo's company settings, and replies go there too. That address needs a domain verified in Resend. Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from `billing@` at the domain of the company's email address in Odoo, under the company's name. That domain must be verified in Resend. Replies go to `billing@in.` at the same domain, see [Receive replies](#receive-replies). Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+
+### Receive replies
+
+Replies come in through the shared add-on `mail_resend_inbound`. Before the first paper goes out, do both of these, or replies are returned to the sender or wait at Resend:
+
+1. In Resend, add `in.` at the company's domain with **Receiving** on, and publish the records it shows.
+2. Put the key in `deploy/odoo/private/receiving.env` as one line, `RESEND_INBOUND_API_KEY=` and the key. It needs Resend's full access. Root owns the file, and nobody else can read it. Launchplane takes it at its next update.
+
+Odoo asks Resend every five minutes. There is no webhook, so nothing opens past the sign-in. Without the key nothing is fetched, and Resend keeps the mail for 30 days. Testing and previews never fetch. [What happens to a reply](docs/odoo.md#billing)
 
 ### Send the release email
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
+Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from `launchplane@` at the domain of the company's email address in Odoo, so that domain must be verified in Resend. Replies go to `launchplane@in.` at the same domain. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
 A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
@@ -547,7 +556,9 @@ Point the client's `server_url` and `token_file` at the same address and at this
 - Any agent on that computer could use the key, so it can only hold these conversations. It reads no record and files or settles no question, and every other address refuses it.
 - The launcher says who started a session with `DISCORD_BLUE_SESSION_KIND=director`. Any other label, or none, is refused and makes no chat. This tells sessions apart; it doesn't stop an agent that lies.
 - A chat is called after the session's title and its folder, such as `Fix the door (workshop)`. Its first line says where the session runs.
-- These chats stand below the seats in the **Seats** tab, the newest first. A chat leaves the list when its session ends, or after a day without a sign of it, and search still finds it. Resuming the session brings the chat back. After `/clear` the same chat goes on, and a line says so.
+- These chats stand below the seats in the **Seats** tab, the newest first. After `/clear` the same chat goes on, and a line says so.
+- When a session ends, or after a day without a sign of it, its chat moves to **Ended** below them. That line is folded, without a number, until the Director opens it. It holds the last ten, the newest first; search still finds the older ones. One in which neither the Director nor the session said a word takes no place there.
+- An ended chat can be read but not written to, and says so. Resuming the session brings the chat back up.
 - A chat is muted from its first line, so it neither rings nor counts on the app's icon. The bell in the chat turns that off, also for when the session is resumed.
 - Turns, updates, Markdown, pictures, waiting messages and permission prompts work [as with a seat](#a-live-conversation-with-one-seat). A picture's name carries a proof, so only the session that was told of it can fetch it.
 - A question's answer written or typed here doesn't count. Answer it in its own seat's chat, in that seat's terminal, or on the question.
