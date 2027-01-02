@@ -19,7 +19,7 @@ from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, t
 from .brief import at_most, brief_html, brief_problems, choices_of, tidy, to_do_html, words_of
 from .controllers import RoutedRequest, bearer_get, json_response
 from .people import can_work_on, has_group, is_seat, production_id
-from .question_pictures import ONLY_A_PICTURE, as_images, names_of, take_back
+from .question_pictures import ONLY_A_PICTURE, WITH_A_PICTURE, as_images, names_of, take_back
 from .reports import product_named
 from .requests import records
 from .seat_files import just_uploaded
@@ -630,6 +630,7 @@ class Question(models.Model):
             return message
         if pictures:
             just_uploaded(self.sudo(False).env, pictures)
+            kwargs["body"] = WITH_A_PICTURE % (kwargs["body"] or "")
         # noinspection PyProtectedMember
         text = text if text.strip() else str(self.env._(ONLY_A_PICTURE))  # pyright: ignore[reportUnknownMemberType]
         with self.env.cr.savepoint():

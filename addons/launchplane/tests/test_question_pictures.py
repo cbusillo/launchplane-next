@@ -9,6 +9,7 @@ from odoo.tests import HttpCase
 from ..decisions import Decision, Question, Turn
 from ..question_pictures import PICTURE
 from ..requests import records
+from ..seat_files import KEPT_FOR
 from ..session_line import SessionLine
 from .test_decisions import TestDecisions
 from .test_seat_files import PNG, SVG, uploaded
@@ -19,7 +20,7 @@ class TestQuestionPictures(HttpCase):
     def setUp(self) -> None:
         super().setUp()
         self.director = director(self.env)
-        self.seat = person(self.env, "asks", "launchplane.group_agent")
+        self.seat, self.other = (person(self.env, name, "launchplane.group_agent") for name in ("asks", "reads"))
         values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
         self.question: Any = records(self.env, Question).with_user(self.seat).create(values)
 
@@ -37,8 +38,8 @@ class TestQuestionPictures(HttpCase):
     def _name(self, picture: Any) -> str:  # noqa: ANN401
         return f"question-{self.question.id}-{picture.id}"
 
-    def _asks_for(self, name: str) -> Any:  # noqa: ANN401
-        keys: Any = self.env["res.users.apikeys"].with_user(self.seat)
+    def _asks_for(self, name: str, seat: models.BaseModel | None = None) -> Any:  # noqa: ANN401
+        keys: Any = self.env["res.users.apikeys"].with_user(seat or self.seat)
         key = keys._generate("launchplane", "invented", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1))
         self.env.flush_all()
         return self.url_open(f"/seat-files/{name}", headers={"Authorization": f"Bearer {key}"})  # pyright: ignore[reportUnknownMemberType]
@@ -84,6 +85,9 @@ class TestQuestionPictures(HttpCase):
         self._sends("This corner", picture)
         missing = self._asks_for("question-999999999-1").content
         beside = (f"question-{self.question.id + 1}-{picture.id}", f"chat-{picture.id}", "question-1", "question-")
+        self.assertTrue(records(self.env, Question).with_user(self.other).search([("id", "=", self.question.id)]))
+        refused = self._asks_for(self._name(picture), self.other)
+        self.assertEqual((refused.status_code, refused.content), (404, missing), "Only the seat that asked gets it.")
         for name in (self._name(loose), *beside):
             with self.subTest(name=name):
                 found = self._asks_for(name)
@@ -100,5 +104,23 @@ class TestQuestionPictures(HttpCase):
         self.assertEqual(self._asks_for(self._name(answer)).status_code, 200)
         self._presses("action_retract")
         self.assertEqual((kept | answer).exists(), kept)
+        self.assertIn("went with the retracted answer", str(self.question.with_user(self.director).conversation))
         self.assertEqual(self._asks_for(self._name(answer)).status_code, 404)
         self.assertEqual(self._asks_for(self._name(kept)).status_code, 200)
+
+    def test_a_picture_goes_after_thirty_days_and_the_question_says_so(self) -> None:
+        old, alone, new = (uploaded(self.director) for _ in range(3))
+        for words, picture in (("Long ago", old), ("", alone)):
+            self._sends(words, picture)["date"] -= KEPT_FOR + timedelta(hours=1)
+        self._sends("Just now", new)
+        self.assertEqual(self._asks_for(self._name(old)).status_code, 404)
+        records(self.env, SessionLine)._delete_old_pictures()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.assertEqual((old | alone | new).exists(), new)
+        self.question.invalidate_recordset()
+        said = [line["text"] for line in self.question.with_user(self.seat).lines]
+        gone = "The picture that was here is gone after 30 days."
+        self.assertEqual(said[:2], [f"Long ago\n\n{gone}", f"(A picture, without words)\n\n{gone}"])
+        shown = str(self.question.with_user(self.director).conversation)
+        self.assertEqual((shown.count(gone), shown.count("<img")), (2, 1))
+        self.assertIn("Long ago", shown)
+        self.assertEqual(self._asks_for(self._name(new)).status_code, 200)

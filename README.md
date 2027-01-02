@@ -626,7 +626,7 @@ seat_call https://launchplane-testing.shinycomputers.com/decisions
 | Call | What it does |
 | --- | --- |
 | `GET /decisions` | Every decision in force, newest first: `id`, `question` (its headline), `answer`, `decided_at`, `product` or `step`, and `replaced`: the question, answer and time it took the place of, and `why` when that was another question. |
-| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. `question-2001-812` is one he added on question 2001, for every seat that may read that question. Retracting an answer deletes the picture that came with its words. One of the Director's own sessions gets a longer name. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
+| `GET /seat-files/…` | A picture for that seat, as a file. `chat-812` is one the Director added in the seat's own chat. `question-2001-812` is one he added on question 2001, only for the seat that asked it. Retracting an answer deletes the picture that came with its words. Each picture goes after 30 days, and the words stay. One of the Director's own sessions gets a longer name. What doesn't exist and what belongs to another seat get the same 404. Anything that is no picture, or is larger than 10 MB, gets a 415. |
 | `GET /lanes` | The products the seat holds. |
 | `GET /lanes/<product>` | [The state of a product the seat holds.](#read-the-state-of-a-product) |
 | `GET /lanes/<product>/release` | Whether a release is offered now, and if not, why. |

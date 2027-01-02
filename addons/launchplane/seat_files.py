@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from datetime import timedelta
 from http import HTTPStatus
 from typing import Any, Final, cast
 
@@ -10,6 +11,8 @@ from .controllers import RoutedRequest, bearer_get, json_response
 from .people import has_only_a_key
 
 LARGEST: Final = 10 * 1024 * 1024
+# A screenshot can show a secret, and nothing here can check a picture for one. A seat fetches it within minutes.
+KEPT_FOR: Final = timedelta(days=30)
 # An SVG can carry a script, so it's no picture here.
 PICTURES: Final = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 ONLY_PICTURES: Final = "Only pictures can reach the session: PNG, JPEG, WebP or GIF, up to 10 MB."
