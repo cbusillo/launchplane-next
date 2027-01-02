@@ -7,4 +7,8 @@
         <field name="icon">send</field>
         <field name="res_model">account.move</field>
     </record>
+    <record id="read_message" model="mail.activity.type">
+        <field name="name">Read message</field>
+        <field name="icon">envelope-open</field>
+    </record>
 </odoo>
