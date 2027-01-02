@@ -206,7 +206,7 @@ class Launchplane(http.Controller):
         if not model.has_access("read"):
             return json_response({"error": "You cannot read Launchplane requests."}, HTTPStatus.FORBIDDEN)
         unfinished = model.search([("stands", "in", ["waiting", "working"])])
-        ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc, id desc", limit=20)
+        ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc nulls last, id desc", limit=20)
         links = readable_links(unfinished | ended)
         checks: HistoryChecks = {}
         body = {
