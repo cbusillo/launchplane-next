@@ -779,6 +779,17 @@ class InBetweenTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([words for words, _at in got], ["I start it.", "END"])
 
+    async def test_a_new_conversation_has_no_record_yet_at_its_first_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            async with running_channel(features=["in_between"]) as (claude, launchplane):
+                await claude.initialize()
+                await launchplane.next("hello")
+                await hook(claude, "UserPromptSubmit", prompt="Go", transcript_path=str(transcript))
+                transcript.write_text(wrote("m1", text("The first words."), TOOL))
+                await hook(claude, "Stop", last_assistant_message="Done.", transcript_path=str(transcript))
+                self.assertEqual((await launchplane.next("in_between"))["message"], "The first words.")
+
     async def test_a_text_without_a_time_goes_out_without_one(self) -> None:
         line = record(type="assistant", message={"id": "m1", "content": [text("No time."), TOOL]})
         with tempfile.TemporaryDirectory() as directory:

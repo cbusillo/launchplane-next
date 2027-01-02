@@ -75,12 +75,16 @@ test("what was written before the first message has its line above it", async ()
     await contains(".lp_in_between ~ .o-mail-Message:contains(An answer)");
 });
 
-test("a session that is lost without a word shows within a minute", async () => {
+test("the line above the box looks again each minute, because a session that is lost tells nobody", async () => {
     await openSeat({ state: "works", since: false });
     await contains(".lp_bottom_line:contains(Working)");
-    onRpc("discuss.channel", "seat_state", () => ({ state: "away", since: at("15:12:00"), notes: [], prompts: [] }));
-    await advanceTime(61_000);
-    await contains(".lp_bottom_line:contains(Not connected since)");
+    let looks = 0;
+    onRpc("discuss.channel", "seat_state", () => ({ looks: ++looks, state: "away", since: at("15:12:00"), notes: [], prompts: [] }));
+    for (let minute = 1; minute <= 5; minute++) {
+        await advanceTime(60_000);
+        await contains(".lp_bottom_line:contains(Not connected since)");
+    }
+    expect(looks).toBeGreaterThan(4);
 });
 
 test("the bottom line is always there and says the state", async () => {

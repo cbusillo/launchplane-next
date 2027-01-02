@@ -674,8 +674,9 @@ class ClaudeSession(AgentSessionClient):
             return
         known, offset = self.read_to
         if known != path:
-            # What stood there before belongs to an earlier time.
-            if (size := await self.transcript.size(path)) is not None:
+            # What stood there before belongs to an earlier time. A new conversation has no record before its first prompt.
+            size = await self.transcript.size(path) if os.path.exists(path) else 0
+            if size is not None:
                 self.read_to = (path, size)
             return
         if (written := await self.transcript.written_after(path, offset)) is not None:
