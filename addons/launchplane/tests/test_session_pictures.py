@@ -38,7 +38,7 @@ class TestPicturesFromASession(PictureCase):
         picture = self._names()
         message = self._newest()
         self.assertEqual((words_typed_in(message.body), message.author_id), ("The new door", self.seat["partner_id"]))
-        self.assertEqual(message._session_pictures(), [{"file": "door.png", "caption": "", "stands": "missing"}])
+        self.assertEqual(message._session_pictures(), [{"file": "door.png", "stands": "missing"}])
         self._hears("turn_complete", assistant_message="There it is.")
         self.assertEqual(picture.take(PNG), 200)
         self.assertEqual((bytes(message.attachment_ids.raw), message.attachment_ids.name), (PNG, "door.png"))
@@ -65,16 +65,48 @@ class TestPicturesFromASession(PictureCase):
         with patch.object(type(chat), "_seat_for_the_director", return_value=self.line):
             shown = chat.read_seat_update(update.id)
         for part in ("The door is painted.", "The new door", "From behind", f"/web/image/{early.attachment_id.id}"):
-            self.assertIn(part, shown)
+            self.assertEqual(shown.count(part), 1)
+        (early | late).unlink()
+        self.assertIn("From behind", words_typed_in(update.body))
+
+    def test_one_that_a_timer_s_turn_brings_is_news(self) -> None:
+        for number in (1, 2):
+            self._hears("turn_complete", assistant_message=f"All sites are healthy, {number}.")
+        self.assertIn("lp_quiet", self._newest().body)
+        self._names()
+        self._hears("turn_complete", assistant_message="All sites are healthy, as you see.")
+        self.assertIn("lp_update", self._newest().body)
+        self.assertNotIn("lp_quiet", self._newest().body)
+
+    def test_what_a_session_left_behind_never_joins_the_next_one(self) -> None:
+        self._update_begins()
+        left = self._names("same-name")
+        self.line.write({"heard_at": session_line.now() - timedelta(hours=1)})
+        self.line._begin(hello("second"), "now")
+        self.assertEqual((left.message_id, words_typed_in(self._newest().body)), (self._newest(), "The new door"))
+        here: dict[str, Any] = {"session_id": "second", "session_epoch": "one"}
+        self.line._hear(session_line.Event(type="picture", picture="same-name", file_name="b.png", message="Another", **here), "now")
+        self.assertEqual(len(self.line._pictures()), 2)
+        self.line._hear(session_line.Event(type="turn_complete", assistant_message="Done.", **here), "now")
+        self.assertEqual(len(left.message_id._session_pictures()), 1)
+        self.assertNotEqual(self._newest(), left.message_id)
+
+    def test_an_update_grows_no_longer_than_it_can_be_read(self) -> None:
+        self._update_begins()
+        for number in range(session_pictures.MOST_IN_ONE_UPDATE):
+            self._names(f"p-{number}")
+        last = self._names("one-more", caption="x" * 3_000)
+        self.assertEqual((len(self.line._waiting()), last.message_id), (session_pictures.MOST_IN_ONE_UPDATE, self._newest()))
+        self.assertEqual(len(words_typed_in(self._newest().body)), session_pictures.LONGEST_CAPTION + 1)
 
     def test_what_no_turn_ends_with_words_still_shows(self) -> None:
         for ends in ("turn_complete", "session_end"):
             with self.subTest(ends):
                 self._update_begins()
-                picture = self._names(ends)
+                both = self._names(f"{ends}-1") | self._names(f"{ends}-2", caption="From behind")
                 self._hears(ends)
-                self.assertEqual(picture.message_id, self._newest())
-                self.assertEqual(words_typed_in(self._newest().body), "The new door")
+                self.assertEqual(both.message_id, self._newest())
+                self.assertEqual(words_typed_in(self._newest().body), "The new door\nFrom behind")
 
     def test_what_he_pasted_stands_at_his_own_line_which_stays_as_he_typed_it(self) -> None:
         self._hears("user_message", message="Look at [Image #1]", typed_by="human")
@@ -84,6 +116,11 @@ class TestPicturesFromASession(PictureCase):
         self.assertEqual((self._newest(), picture.message_id), (line, line))
         picture.take(PNG)
         self.assertEqual((line.body, len(line.attachment_ids)), (body, 1))
+        self._hears("turn_complete", assistant_message="I see.")
+        self._hears("user_message", message=" ", typed_by="human")
+        alone = self._names("alone", "Image #2", "", typed_by="human")
+        self.assertEqual((alone.message_id, self._newest().author_id), (self._newest(), self.director["partner_id"]))
+        self.assertEqual(len(line.attachment_ids), 1)
 
     def test_only_a_picture_is_taken_and_only_while_it_is_new(self) -> None:
         self._he_asks()
@@ -99,7 +136,7 @@ class TestPicturesFromASession(PictureCase):
         self._he_asks()
         self._names(None, "/Users/someone/plans/report.pdf", "")
         self.assertEqual(words_typed_in(self._newest().body), "report.pdf")
-        self.assertEqual(self._newest()._session_pictures(), [{"file": "report.pdf", "caption": "", "stands": "not_a_picture"}])
+        self.assertEqual(self._newest()._session_pictures(), [{"file": "report.pdf", "stands": "not_a_picture"}])
         self.assertNotIn("/Users/someone", str(self._newest().body))
 
     def test_a_secret_in_the_words_is_left_out_and_a_repeat_shows_nothing_twice(self) -> None:
@@ -126,6 +163,22 @@ class TestPicturesFromASession(PictureCase):
         picture._delete_old_ones()
         self.assertFalse(file.exists() or picture.exists())
         self.assertIn("The new door", message.body)
+
+    def test_it_goes_after_thirty_days_also_when_its_chat_was_switched_off(self) -> None:
+        self._he_asks()
+        shown = self._names()
+        shown.take(PNG)
+        self._hears("turn_complete", assistant_message="Here.")
+        self._update_begins()
+        waiting = self._names("waiting")
+        waiting.take(PNG)
+        files, both = (shown | waiting).attachment_id, shown | waiting
+        self.line.unlink()
+        self.assertEqual((files.exists(), both.exists()), (files, both))
+        self.env.cr.execute("UPDATE launchplane_session_picture SET create_date = create_date - interval '31 days'")  # pyright: ignore[reportUnknownMemberType]
+        self.env.invalidate_all()
+        both._delete_old_ones()
+        self.assertFalse(files.exists())
 
 
 class TestThePicturesAddress(HttpCase):
@@ -171,6 +224,14 @@ class TestThePicturesAddress(HttpCase):
         self.assertEqual(self._hands_over("mine/of-mine", self.own, SVG), 415)
         self.mine["heard_at"] = session_line.now() - session_line.AWAY_AFTER - timedelta(seconds=1)
         self.assertEqual(self._hands_over("mine/of-mine", self.own), 404)
+
+    def test_the_seats_next_session_cannot_fill_in_what_an_earlier_one_named(self) -> None:
+        self.seats["heard_at"] = session_line.now() - timedelta(hours=1)
+        self.seats._begin(hello("next"), "now")
+        self.assertEqual(self._hands_over("next/of-seats", self.seat), 404)
+        self.assertEqual(self._hands_over("seats/of-seats", self.seat), 404)
+        self.env.invalidate_all()
+        self.assertFalse(self.seats.chat_id.message_ids.attachment_ids)
 
     def test_nobody_but_the_director_can_open_it(self) -> None:
         self.assertEqual(self._hands_over("mine/of-mine", self.own), 200)
