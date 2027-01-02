@@ -1,3 +1,4 @@
+import re
 from typing import Any, Final, cast
 
 from markupsafe import Markup
@@ -15,6 +16,9 @@ DIRECTOR, UNKNOWN, OTHER, TIMER = "director", "unknown", "other", "timer"
 RANKS: Final = {DIRECTOR: 2, UNKNOWN: 1, OTHER: 0}
 FOLDED = '<div class="lp_formatted lp_update'
 QUIET = f"{FOLDED} lp_quiet"
+# A program that knows this sign tells its session to begin with it what changes nothing for the Director.
+ROUTINE: Final = "routine"
+SIGN: Final = re.compile(r"\s*(?:\*\*routine:\*\*\s+|(\*\*)?routine:\s+)(?=\S)", re.IGNORECASE)
 SHOWN_AT_ONCE = 50
 IS_NEWS: Final = ("body", "not =like", f"{QUIET}%")
 IS_QUIET: Final = ("body", "=like", f"{QUIET}%")
@@ -23,6 +27,10 @@ IS_QUIET: Final = ("body", "=like", f"{QUIET}%")
 # The Director reads in the chat what answers him. What nobody asked for stands in the card above the box.
 def folds(started_by: str, *, owes_a_result: bool) -> bool:
     return started_by in (OTHER, TIMER) and not owes_a_result
+
+
+def without_the_sign(text: str) -> str:
+    return SIGN.sub(r"\1", text, count=1) if SIGN.match(text) else text
 
 
 def who_typed(event: Event) -> str:
@@ -41,6 +49,7 @@ class SeatUpdates(models.Model):
         [(DIRECTOR, "The Director"), (UNKNOWN, "Not known"), (OTHER, "Somebody else")],  # pyright: ignore[reportArgumentType]
         help="Who started or joined the turn that runs. A turn stopped in the terminal isn't reported, so it seems to run on.",
     )
+    knows_the_sign = fields.Boolean(help="Its program asks for a sign on what is routine. Everything else stays in the chat.")
     owes_a_result = fields.Boolean(
         help="The first news after an answer to the Director stays in the chat: it's often what the seat promised."
     )
@@ -51,6 +60,8 @@ class SeatUpdates(models.Model):
         session, epoch = self["session"], self["epoch"]
         parent: Any = super()
         begins = bool(parent._begin(hello, connection))
+        if begins and self.knows_the_sign != (ROUTINE in hello.client_features):
+            self.knows_the_sign = ROUTINE in hello.client_features
         if begins and session != self["session"]:
             self.write({"turn_started_by": False, "owes_a_result": False})
         elif begins and epoch != self["epoch"] and self.turn_started_by:
@@ -61,7 +72,12 @@ class SeatUpdates(models.Model):
     def _copy(self, event: Event) -> None:
         if event.type == "user_message":
             self._start_a_turn(who_typed(event))
-        parent: Any = super()
+        said = event.assistant_message or ""
+        is_routine = bool(event.is_by_nobody and SIGN.match(said)) and folds(self._who_started_it(), owes_a_result=False)
+        if is_routine:
+            event = event.model_copy(update={"assistant_message": without_the_sign(said)})
+        line: Any = self
+        parent: Any = super(SeatUpdates, line.with_context(launchplane_is_routine=True) if is_routine else line)
         parent._copy(event)
         if event.type == "turn_complete":
             self.turn_started_by = False
@@ -104,6 +120,13 @@ class SeatUpdates(models.Model):
 
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
+        if self.knows_the_sign:
+            line: Any = self
+            is_routine = bool(line.env.context.get("launchplane_is_routine"))
+            if not is_routine:
+                self.owes_a_result = started_by == DIRECTOR
+            self._show_or_fold(answer, is_routine=is_routine)
+            return
         shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         is_quiet = started_by == TIMER and not opens_in_bold(shown) and not self._brings_pictures()
         if folds(started_by, owes_a_result=bool(self.owes_a_result) and not is_quiet):
@@ -114,11 +137,19 @@ class SeatUpdates(models.Model):
         self.owes_a_result = started_by == DIRECTOR
         self._show_body(shown)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
+    def _show_or_fold(self, said: str, *, is_routine: bool) -> None:
+        shown = cast(Markup, self._formatted(said))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if is_routine and not self._brings_pictures():
+            shown = Markup(str(shown).replace(FINISHED, FOLDED, 1))  # noqa: S704
+            self._show_body(shown, is_new=False, kind="notification")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        else:
+            self._show_body(shown)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
     # In the terminal the folded question is the last one asked, in the chat it isn't. So a plain choice settles neither.
     def _note_what_it_asks(self, text: str) -> None:
         before = self["just_asked_id"]
         parent: Any = super()
-        parent._note_what_it_asks(text)
+        parent._note_what_it_asks(without_the_sign(text))
         newest = self["chat_id"]["message_ids"][:1]
         if self["just_asked_id"] != before and str(newest["body"]).startswith(FOLDED):
             self["just_asked_id"] = False

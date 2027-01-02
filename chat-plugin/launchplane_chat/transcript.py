@@ -35,6 +35,8 @@ READ_TIMEOUT_SECONDS = 1.0
 
 HUMAN = "human"
 UNKNOWN = "unknown"
+# Another session, and a job in the background.
+NOBODY = frozenset({"peer", "task-notification"})
 QUEUED_BEFORE_ITS_HOOK_SECONDS = 2.0
 
 
@@ -43,6 +45,7 @@ class Queued(NamedTuple):
 
     prompt: str
     by_human: bool
+    by_nobody: bool
     at: float
 
 
@@ -57,7 +60,7 @@ def queued_prompt(attached: object) -> Queued | None:
     if not isinstance(prompt, str) or not isinstance(at, str):
         return None
     try:
-        return Queued(prompt, is_by_human(attached), datetime.fromisoformat(at).timestamp())
+        return Queued(prompt, is_by_human(attached), is_by_nobody(attached), datetime.fromisoformat(at).timestamp())
     except ValueError:
         return None
 
@@ -70,8 +73,16 @@ def words_of(prompt: object) -> object:
 
 
 def is_by_human(record: dict[str, object]) -> bool:
+    return origin_of(record) == HUMAN
+
+
+def is_by_nobody(record: dict[str, object]) -> bool:
+    return origin_of(record) in NOBODY
+
+
+def origin_of(record: dict[str, object]) -> object:
     origin = record.get("origin")
-    return isinstance(origin, dict) and origin.get("kind") == HUMAN
+    return origin.get("kind") if isinstance(origin, dict) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +93,7 @@ class Titles:
     scheduled_prompt_ids: frozenset[str] = frozenset()
     recorded_prompt_ids: frozenset[str] = frozenset()
     human_prompt_ids: frozenset[str] = frozenset()
+    nobodys_prompt_ids: frozenset[str] = frozenset()
     queued: tuple[Queued, ...] = ()
 
     def typed_by(self, prompt_id: str, prompt: str, arrived: float) -> str | None:
@@ -91,6 +103,13 @@ class Titles:
         # The same words from earlier say nothing about this prompt.
         same = [row.by_human for row in self.queued if is_the_same(row, prompt, arrived)]
         return (HUMAN if all(same) else UNKNOWN) if same else None
+
+    def is_by_nobody(self, prompt_id: str, prompt: str, arrived: float) -> bool:
+        """Whether the record proves that no person wrote this prompt."""
+        if prompt_id in self.recorded_prompt_ids | self.scheduled_prompt_ids:
+            return prompt_id in (self.scheduled_prompt_ids | self.nobodys_prompt_ids) - self.human_prompt_ids
+        same = [row.by_nobody for row in self.queued if is_the_same(row, prompt, arrived)]
+        return bool(same) and all(same)
 
 
 class TranscriptTitles:
@@ -164,6 +183,7 @@ class TranscriptTitles:
         scheduled_prompt_ids: set[str] = set()
         recorded_prompt_ids: set[str] = set()
         human_prompt_ids: set[str] = set()
+        nobodys_prompt_ids: set[str] = set()
         queued: list[Queued] = []
         before_first_prompt = not start
         for line in lines:
@@ -190,6 +210,8 @@ class TranscriptTitles:
                 recorded_prompt_ids.add(prompt_id)
                 if is_by_human(record):
                     human_prompt_ids.add(prompt_id)
+                elif is_by_nobody(record):
+                    nobodys_prompt_ids.add(prompt_id)
             if (taken := queued_prompt(record.get("attachment"))) is not None:
                 queued.append(taken)
             if record.get("type") in {"assistant", "user"}:
@@ -205,6 +227,7 @@ class TranscriptTitles:
             scheduled_prompt_ids=frozenset(scheduled_prompt_ids),
             recorded_prompt_ids=frozenset(recorded_prompt_ids),
             human_prompt_ids=frozenset(human_prompt_ids),
+            nobodys_prompt_ids=frozenset(nobodys_prompt_ids),
             queued=tuple(queued),
         )
 
