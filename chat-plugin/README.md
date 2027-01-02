@@ -19,7 +19,7 @@ Connects a Claude Code session with [its chat in Launchplane](../README.md#a-liv
 - `LAUNCHPLANE_CHAT_CONFIG` names a TOML file with `server_url` and `token_file`. Without it the session stays out of the chat.
 - `DISCORD_BLUE_SESSION_KIND` says who started the session, `director` or `spawned`. The name is the same as for Discord Blue's client, so that a session started by an agent never passes for the Director's.
 
-Both clients can be installed at once. Each connects only when its own variable names a file, and Discord Blue's reads `DISCORD_BLUE_CHANNEL_CONFIG`. So a start command sets only the one that belongs to the plugin it names.
+Both clients can be installed at once. This one connects only when its own variable names a file. Discord Blue's reads `DISCORD_BLUE_CHANNEL_CONFIG`, and without it falls back to `~/.config/discord-blue/codex-bridge.toml`. It stays silent there only while that file says `mirror = false`, or while there is none. With that, a start command sets only the variable of the plugin it names, and the other client stays silent.
 
 ## Install
 
@@ -27,7 +27,7 @@ Both clients can be installed at once. Each connects only when its own variable 
 /plugin install chat --marketplace cbusillo/launchplane-next
 ```
 
-It can wake a session only once the computer's managed settings allow it.
+It can wake a session only once the computer's managed settings allow it. The first start of each new version fetches what the program needs, so it needs the network once.
 
 ## A new version
 
