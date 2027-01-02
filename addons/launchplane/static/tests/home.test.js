@@ -199,6 +199,8 @@ test("a preview with data links to its details beside the normal open link", asy
     expect(`.previews a[href="${withData}"]`).toHaveText("PR #7");
     expect(`.previews a[href="${withData}/details"]`).toHaveText("Details");
     expect(`.previews a[href="${withoutData}/details"]`).toHaveCount(0);
+    await click('.lp_home_product[data-product="Quick"] summary');
+    await advanceFrame();
 });
 
 test("Home draws saved checks at once and one slow server holds up nobody else", async () => {
