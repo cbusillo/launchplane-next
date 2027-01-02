@@ -1,8 +1,14 @@
+import { PICTURES } from "@launchplane/seat_chat/pictures";
+import { AttachmentList } from "@mail/core/common/attachment_list";
+import { useAttachmentUploader } from "@mail/core/common/attachment_uploader_hook";
+import { groupAttachments } from "@mail/utils/common/attachments";
 import { Component, markup, onWillDestroy, proxy, signal, t, useProps } from "@odoo/owl";
 import { isMobileOS } from "@web/core/browser/feature_detection";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
+import { useSubEnv } from "@web/owl2/utils";
+import { FileUploader } from "@web/views/fields/file_handler";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
 import { useKeepDraft } from "./keep_draft";
 
@@ -24,6 +30,7 @@ export function isPhone() {
 // without storing a status, and it saves the record before a button runs, which the Director cannot do.
 export class AnswerBox extends Component {
     static template = "launchplane.AnswerBox";
+    static components = { AttachmentList, FileUploader };
     toDoRef = signal.ref();
     props = useProps({ ...standardWidgetProps, part: t.string() });
 
@@ -38,8 +45,13 @@ export class AnswerBox extends Component {
         this.settleTimer = null;
         const resId = this.props.record.resId;
         if (this.props.part !== "answer") {
+            this.store = useService("mail.store");
+            this.uploader = useAttachmentUploader(() => this.thread, { composer: () => this.thread.composer });
+            this.acceptedPictures = PICTURES;
+            // Odoo's list then removes a picture at once, as in its own box.
+            useSubEnv({ inComposer: true });
             // Paging to another question leaves the first one's words here.
-            useKeepDraft(() => Object.values(this.state.drafts).some((text) => text.trim()));
+            useKeepDraft(() => this.pictures.length || Object.values(this.state.drafts).some((text) => text.trim()));
             return;
         }
         this.newestMessage().then((newest) => (this.state.newest[resId] ??= newest), () => {});
@@ -168,13 +180,48 @@ export class AnswerBox extends Component {
         });
     }
 
-    async send() {
-        if (this.state.busy || !this.draft.trim()) {
+    get thread() {
+        return this.store["mail.thread"].insert({ model: this.props.record.resModel, id: this.props.record.resId });
+    }
+
+    get pictures() {
+        return this.thread.composer.attachments;
+    }
+
+    get pictureGroups() {
+        return groupAttachments(this.pictures);
+    }
+
+    get canSend() {
+        const isUploading = this.pictures.some((picture) => picture.uploading);
+        return !this.state.busy && !isUploading && Boolean(this.draft.trim() || this.pictures.length);
+    }
+
+    onPaste(ev) {
+        const files = [...(ev.clipboardData?.files || [])];
+        if (!files.length) {
             return;
         }
-        const [resId, sent] = [this.props.record.resId, this.draft];
-        const left = () => this.state.drafts[resId].slice(sent.length).trimStart();
-        await this.run("action_write_back", { text: sent }, () => (this.state.drafts[resId] = left()));
+        ev.preventDefault();
+        const pictures = files.filter((file) => PICTURES.split(",").includes(file.type));
+        if (pictures.length < files.length) {
+            this.notification.add(_t("Only pictures can go here: PNG, JPEG, WebP or GIF."), { type: "warning" });
+        }
+        pictures.forEach((file) => this.uploader.uploadFile(file));
+    }
+
+    async send() {
+        if (!this.canSend) {
+            return;
+        }
+        const [resId, sent, composer] = [this.props.record.resId, this.draft, this.thread.composer];
+        const pictures = [...composer.attachments];
+        const left = () => this.state.drafts[resId]?.slice(sent.length).trimStart() || "";
+        const kwargs = { text: sent, ...(pictures.length && { pictures: pictures.map((picture) => picture.id) }) };
+        await this.run("action_write_back", kwargs, () => {
+            this.state.drafts[resId] = left();
+            pictures.forEach((picture) => composer.attachments.delete(picture));
+        });
     }
 
     // On a computer or tablet Enter sends and Shift+Enter or Alt+Enter starts a line; on a phone return starts a line.

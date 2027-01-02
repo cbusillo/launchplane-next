@@ -1,8 +1,9 @@
 from collections.abc import Callable
 from http import HTTPStatus
-from typing import Final, cast
+from typing import Any, Final, cast
 
 from odoo import api, http
+from odoo.exceptions import UserError
 from odoo.tools.mimetypes import guess_mimetype
 
 from .controllers import RoutedRequest, bearer_get, json_response
@@ -29,6 +30,20 @@ def source_of_seat_files(kind: str) -> Callable[[Source], Source]:
 
 def is_a_picture(content: bytes) -> bool:
     return len(content) <= LARGEST and guess_mimetype(content) in PICTURES
+
+
+# What the Director has just uploaded himself for one message, so nothing that also stands elsewhere.
+def just_uploaded(env: api.Environment, numbers: object) -> list[int]:
+    sent = cast(list[int], numbers or [])
+    found: Any = env["ir.attachment"].sudo().browse(sent).exists()
+    are_his = all(
+        each.create_uid.id == env.uid and not each.res_id and each.file_size <= LARGEST and is_a_picture(bytes(each.raw))
+        for each in found
+    )
+    if len(found) != len(sent) or not are_his:
+        # noinspection PyProtectedMember
+        raise UserError(env._(ONLY_PICTURES))  # pyright: ignore[reportUnknownMemberType]
+    return found.ids
 
 
 class SeatFiles(http.Controller):

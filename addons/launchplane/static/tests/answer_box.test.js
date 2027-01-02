@@ -1,7 +1,7 @@
 import { expect, test } from "@odoo/hoot";
 import { edit, press } from "@odoo/hoot-dom";
 import { animationFrame, mockMatchMedia, mockUserAgent } from "@odoo/hoot-mock";
-import { defineMailModels } from "@mail/../tests/mail_test_helpers";
+import { contains as holds, defineMailModels, pasteFiles } from "@mail/../tests/mail_test_helpers";
 import { contains, defineModels, fields, mockService, models, mountView, onRpc, patchWithCleanup } from "@web/../tests/web_test_helpers";
 import { location } from "@web/core/browser/browser";
 import { _makeUser, user } from "@web/core/user";
@@ -99,4 +99,35 @@ test("retracting sends the answer it takes back, and asks nothing first", async 
     });
     await contains("button:contains(Retract answer)").click();
     await expect.waitForSteps(["retracts 2"]);
+});
+
+test("a picture pasted into the box goes along, also without words, and another file stays out", async () => {
+    onRpc("launchplane.question", "action_write_back", ({ kwargs }) => {
+        expect.step(`${kwargs.text || "no words"}, ${kwargs.pictures.length} picture`);
+        return true;
+    });
+    await mountView({
+        type: "form",
+        resModel: "launchplane.question",
+        resId: 1,
+        arch: /* language=XML */ `<form><field name="subject"/><widget name="launchplane_answer_box" part="write"/></form>`,
+    });
+    expect("button:contains(Send)").not.toBeEnabled();
+    await pasteFiles("textarea", [new File(["words"], "notes.txt", { type: "text/plain" })]);
+    await holds(".o_notification:text('Only pictures can go here: PNG, JPEG, WebP or GIF.')");
+    expect("button:contains(Send)").not.toBeEnabled();
+
+    const picture = () => new File(["picture"], "corner.png", { type: "image/png" });
+    await pasteFiles("textarea", [picture()]);
+    await holds(".o-mail-AttachmentContainer:not(.o-isUploading)");
+    await contains("button:contains(Send)").click();
+    await expect.waitForSteps(["no words, 1 picture"]);
+    await holds(".o-mail-AttachmentContainer", { count: 0 });
+
+    await pasteFiles("textarea", [picture()]);
+    await holds(".o-mail-AttachmentContainer:not(.o-isUploading)");
+    await contains("textarea").click();
+    await edit("This corner");
+    await contains("button:contains(Send)").click();
+    await expect.waitForSteps(["This corner, 1 picture"]);
 });
