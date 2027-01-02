@@ -246,7 +246,8 @@ store.maker, store.end_date = "You, in the store's account", now.date() + timede
 newer = saved.create({"key_id": store.id, "sealed": lock(b"invented", public_half(root)), "saved_by_id": viewer.id})
 others = saved.filtered(lambda value: value.key_id != store)
 env["launchplane.key.set"].create({
-    "product_id": shop.id, "name": "second", "value_ids": [Command.set((others | newer).ids)], "pending": True, "based_on_id": first.id,
+    "product_id": shop.id, "name": "second", "value_ids": [Command.set((others | newer).ids)],
+    "pending": True, "based_on_id": first.id,
 })
 for slot, (_, label, purpose) in OWN_KEYS.items():
     own = env["launchplane.key"].create({"name": label, "purpose": purpose, "field_name": slot})
