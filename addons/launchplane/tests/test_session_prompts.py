@@ -257,6 +257,9 @@ class TestSessionPrompts(PromptCase):
             "no input": asks('{"tool": "x"}'),
             "no number": asks('{"tool": "x", "input": {"a": NaN}}'),
             "too big a number": asks('{"tool": "x", "input": {"a": 1e400}}'),
+            "a setting nobody knows": asks('{"tool": "Bash", "input": {"command": "ls", "as_root": true}}'),
+            "a setting of another kind": asks('{"tool": "Bash", "input": {"command": "ls", "timeout": "long"}}'),
+            "an edit with more": asks('{"tool": "Edit", "input": {"file_path": "/a", "File": "/b"}}'),
             "long names": asks({f"{number:0>120}": "" for number in range(40)}),
             "a secret in two words": asks({"a": "Authorization: Bearer", "b": invented_token(42)}),
             "two at once": asks({"a": "b"}, command_text="ls"),
@@ -343,12 +346,20 @@ class TestSessionPrompts(PromptCase):
         ]
         self.assertEqual(self._boxes(prompt), boxes)
 
-    def test_a_tool_of_claude_code_called_in_another_way_shows_its_own_names(self) -> None:
-        for number, given in enumerate(({"file_path": "/a", "File": "/b"}, {"file_path": ["/a"]}, {"replace_all": "no"})):
-            asked = json.dumps({"tool": "Edit", "input": given})
-            prompt = self._asks(f"odd-{number}", command_text=None, content_text=asked, approval_kind="tool")
-            with self.subTest(given):
-                self.assertTrue(all(name.endswith(":") for name, _text in self._boxes(prompt)[1:]))
+    def test_a_command_says_how_it_runs(self) -> None:
+        given = {"command": "make\nmake door", "description": "Build it", "timeout": 600000}
+        given |= {"run_in_background": True, "dangerouslyDisableSandbox": True}
+        asked = json.dumps({"tool": "Bash", "input": given})
+        prompt = self._asks("settings", command_text=None, content_text=asked, approval_kind="tool")
+        boxes = [
+            ("Tool", "Bash"),
+            ("Command", "make\nmake door"),
+            ("The session says", "Build it"),
+            ("Time limit in milliseconds", "600000"),
+            ("Goes on in the background", "yes"),
+            ("Runs without the sandbox", "yes"),
+        ]
+        self.assertEqual(self._boxes(prompt), boxes)
 
     def test_a_question_window_shows_that_the_terminal_waits(self) -> None:
         self._hears("request_user_input", call_id="q1", questions=[])

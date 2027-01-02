@@ -15,6 +15,7 @@ from aiohttp.test_utils import TestServer
 
 from launchplane_chat.agent_client import bridge_http_session
 from launchplane_chat.launch import loaded_as_channel
+from launchplane_chat.limits import TEXT_LIMIT
 from launchplane_chat.session import (
     ANSWERED_IN_TERMINAL,
     CHANNEL,
@@ -590,6 +591,20 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("status_changed", early)
         self.assertEqual(status["message"], CONTINUING)
 
+    async def test_a_command_shows_every_setting_that_changes_how_it_runs(self) -> None:
+        settings = ({"timeout": 600000}, {"run_in_background": True}, {"dangerouslyDisableSandbox": True}, {"new": False})
+        async with running_channel(features=FEATURES) as (claude, launchplane):
+            await claude.initialize()
+            await launchplane.next("hello")
+            for setting in settings:
+                with self.subTest(setting=setting):
+                    open_dialog(claude, "Bash", COMMAND | setting)
+                    card = await launchplane.next("approval_request")
+                    self.assertEqual(json.loads(card["content_text"])["input"], COMMAND | setting)
+            open_dialog(claude, "Bash", COMMAND | {"run_in_background": False})
+            card = await launchplane.next("approval_request")
+            self.assertEqual(card["command_text"], COMMAND["command"])
+
     async def test_a_denial_in_the_chat_denies_the_call(self) -> None:
         async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
@@ -704,9 +719,8 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_what_the_chat_cannot_show_whole_goes_back_to_the_terminal_at_once(self) -> None:
         for features, tool_input in (
-            (FEATURES, {"command": "cat <<'EOF'\n```\nEOF"}),
-            (FEATURES, {"file_path": "/work/big.txt", "content": "x" * 5000}),
-            (FEATURES, {"command": "rm -rf build", "dangerouslyDisableSandbox": True, "extra": "x" * 5000}),
+            (FEATURES, {"command": "x" * (TEXT_LIMIT + 1)}),
+            (FEATURES, {"file_path": "/work/big.txt", "content": "x" * TEXT_LIMIT}),
             # A server that predates tool cards.
             (["command_text", "approval_content"], {"url": "https://example.com"}),
         ):
@@ -717,7 +731,6 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                     tool_name = "Bash" if "command" in tool_input else "Write" if "content" in tool_input else "WebFetch"
                     await tool_call(claude, tool_name, tool_input, "toolu_1")
                     request = open_dialog(claude, tool_name, tool_input)
-                    # Claude Code shows the terminal dialog only once the hook call returns.
                     answer = await hook_answer(claude, request)
                     status = await launchplane.next("status_changed")
                     notice = await launchplane.next("notice")
@@ -806,7 +819,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             await launchplane.next("hello")
             open_dialog(claude, "AskUserQuestion", QUESTION)
             await launchplane.next("request_user_input")
-            open_dialog(claude, "Write", {"file_path": "/work/big.txt", "content": "x" * 5000})
+            open_dialog(claude, "Write", {"file_path": "/work/big.txt", "content": "x" * TEXT_LIMIT})
             following = await launchplane.next("status_changed", "notice")
 
         self.assertEqual((following["type"], following["message"]), ("notice", waiting_message("Write")))

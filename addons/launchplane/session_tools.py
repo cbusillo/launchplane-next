@@ -10,8 +10,15 @@ from .session_line import Event
 # No text that may be shown holds one of these signs, so no part can pass for two, and no value for a name.
 BETWEEN_PARTS: Final = "\x1e"
 AFTER_A_NAME: Final = "\x1f"
-# What Claude Code's own tools take, and what it's called here. Called with anything else, a tool shows its own names.
+# What Claude Code's own tools take, and what it's called here. With a setting that isn't known here, the terminal asks.
 KNOWN: Final[dict[str, dict[str, tuple[str, type]]]] = {
+    "Bash": {
+        "command": ("Command", str),
+        "description": ("The session says", str),
+        "timeout": ("Time limit in milliseconds", int),
+        "run_in_background": ("Goes on in the background", bool),
+        "dangerouslyDisableSandbox": ("Runs without the sandbox", bool),
+    },
     "Edit": {
         "file_path": ("File", str),
         "old_string": ("Old", str),
@@ -82,11 +89,12 @@ def _parts_in(call: Any) -> list[Part]:  # noqa: ANN401
     if not all(PLAIN_NAME.fullmatch(name) for name in (tool, *given)):
         raise NotPlainError
     known = KNOWN.get(tool, {})
-    is_known = bool(known) and all(name in known and type(value) is known[name][1] for name, value in given.items())
+    if known and not all(name in known and type(value) is known[name][1] for name, value in given.items()):
+        raise NotPlainError
     parts = [Part("Tool", tool)]
     for name, value in given.items():
         kind = next((said for each, said in KINDS.items() if type(value) is each), "")
-        called = known[name][0] if is_known else f"{name}{kind}:"
+        called = known[name][0] if known else f"{name}{kind}:"
         text = _as_text(value)
         parts.append(Part(called if text else f"{called} (empty)", text))
     return parts
