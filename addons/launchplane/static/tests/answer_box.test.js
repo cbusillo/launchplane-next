@@ -131,3 +131,23 @@ test("a picture pasted into the box goes along, also without words, and another 
     await contains("button:contains(Send)").click();
     await expect.waitForSteps(["This corner, 1 picture"]);
 });
+
+test("a picture waiting on one question keeps the page while another question shows", async () => {
+    mockService("color_scheme", () => ({}));
+    patchWithCleanup(user, _makeUser({ user_settings: { dark_mode_device_dependent: true } }));
+    patchWithCleanup(location, { reload: () => expect.step("reload") });
+    await mountView({
+        type: "form",
+        resModel: "launchplane.question",
+        resId: 1,
+        resIds: [1, 2],
+        arch: /* language=XML */ `<form><field name="subject"/><widget name="launchplane_answer_box" part="write"/></form>`,
+    });
+    await pasteFiles("textarea", [new File(["picture"], "corner.png", { type: "image/png" })]);
+    await holds(".o-mail-AttachmentContainer:not(.o-isUploading)");
+    await contains(".o_pager_next").click();
+    await holds(".o-mail-AttachmentContainer", { count: 0 });
+    mockMatchMedia({ "prefers-color-scheme": "dark" });
+    await animationFrame();
+    expect.verifySteps([]);
+});

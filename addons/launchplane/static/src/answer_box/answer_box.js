@@ -50,8 +50,8 @@ export class AnswerBox extends Component {
             this.acceptedPictures = PICTURES;
             // Odoo's list then removes a picture at once, as in its own box.
             useSubEnv({ inComposer: true });
-            // Paging to another question leaves the first one's words here.
-            useKeepDraft(() => this.pictures.length || Object.values(this.state.drafts).some((text) => text.trim()));
+            // Paging to another question leaves the first one's words and pictures here.
+            useKeepDraft(() => this.threads.some((thread) => thread.composer.attachments.length) || Object.values(this.state.drafts).some((text) => text.trim()));
             return;
         }
         this.newestMessage().then((newest) => (this.state.newest[resId] ??= newest), () => {});
@@ -182,6 +182,10 @@ export class AnswerBox extends Component {
 
     get thread() {
         return this.store["mail.thread"].insert({ model: this.props.record.resModel, id: this.props.record.resId });
+    }
+
+    get threads() {
+        return [...this.store["mail.thread"].records.values()].filter(({ model }) => model === this.props.record.resModel);
     }
 
     get pictures() {

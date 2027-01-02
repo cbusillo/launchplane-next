@@ -631,8 +631,7 @@ class Question(models.Model):
         if pictures:
             just_uploaded(self.sudo(False).env, pictures)
             kwargs["body"] = WITH_A_PICTURE % (kwargs["body"] or "")
-        # noinspection PyProtectedMember
-        text = text if text.strip() else str(self.env._(ONLY_A_PICTURE))  # pyright: ignore[reportUnknownMemberType]
+        text = text if text.strip() else self._only_a_picture()
         with self.env.cr.savepoint():
             message = self._post(kwargs, {*POST_FIELDS, "attachment_ids"})
             self._keep_words(message, text)
@@ -809,6 +808,11 @@ class Question(models.Model):
     def _not_quite(self) -> str:
         # noinspection PyProtectedMember
         return str(self.env._("Not quite."))  # pyright: ignore[reportUnknownMemberType]
+
+    # A seat may say how it reads a picture, and he confirms it. Like the words above, these are not his.
+    def _only_a_picture(self) -> str:
+        # noinspection PyProtectedMember
+        return str(self.env._(ONLY_A_PICTURE))  # pyright: ignore[reportUnknownMemberType]
 
     def action_not_quite(self) -> bool:
         self._lock_for_answer()

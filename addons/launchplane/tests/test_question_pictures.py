@@ -13,7 +13,7 @@ from ..seat_files import KEPT_FOR
 from ..session_line import SessionLine
 from .test_decisions import TestDecisions
 from .test_seat_files import PNG, SVG, uploaded
-from .test_session_line import director, person
+from .test_session_line import SessionLineCase, director, person
 
 
 class TestQuestionPictures(HttpCase):
@@ -124,3 +124,16 @@ class TestQuestionPictures(HttpCase):
         self.assertEqual((shown.count(gone), shown.count("<img")), (2, 1))
         self.assertIn("Long ago", shown)
         self.assertEqual(self._asks_for(self._name(new)).status_code, 200)
+
+
+class TestAPictureIsNoWord(SessionLineCase):
+    def test_a_seat_can_not_close_a_question_with_a_picture_that_had_no_words(self) -> None:
+        values = TestDecisions._question_values()  # pyright: ignore[reportPrivateUsage]
+        question: Any = records(self.env, Question).with_user(self.seat).create(values)
+        with TestDecisions._session(self.director.ids[0]):  # pyright: ignore[reportPrivateUsage]
+            question.with_user(self.director).action_write_back("", uploaded(self.director).ids)
+        for words in ("(A picture, without words)", "picture"):
+            with self.subTest(words=words), TestCase.assertRaises(self, UserError):
+                closes = {"question_id": question.id, "reading": "Use it.", "words": words}
+                records(self.env, Decision).with_user(self.seat).create([closes])
+        self.assertFalse(question.current_id)

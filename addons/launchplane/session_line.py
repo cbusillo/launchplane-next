@@ -410,7 +410,7 @@ class SessionLine(models.Model):
         source = [("harness", "=", "launchplane"), ("question_id", "=", question.ids[0]), ("entry", "=", str(newest))]
         turn = records(self.env, Turn).sudo().search([*source, ("author_id", "=", self._director().ids[0])])
         # noinspection PyProtectedMember
-        is_his = bool(turn) and turn.text != question._not_quite()  # pyright: ignore[reportPrivateUsage]
+        is_his = bool(turn) and turn.text not in (question._not_quite(), question._only_a_picture())  # pyright: ignore[reportPrivateUsage]
         return turn if is_his and _has_whole(str(turn.text), words) else turn.browse()
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:

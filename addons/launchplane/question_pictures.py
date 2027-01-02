@@ -14,6 +14,7 @@ ONLY_A_PICTURE: Final = "(A picture, without words)"
 
 # It says later that a picture was here.
 WITH_A_PICTURE: Final = Markup('<div class="lp_with_a_picture">%s</div>')
+MARK: Final = str(WITH_A_PICTURE).partition("%")[0]
 
 
 def _is_too_old(message: models.BaseModel) -> bool:
@@ -21,7 +22,7 @@ def _is_too_old(message: models.BaseModel) -> bool:
 
 
 def _what_became_of_it(message: models.BaseModel) -> str:
-    if message["attachment_ids"] or "lp_with_a_picture" not in str(message["body"]):
+    if message["attachment_ids"] or not str(message["body"]).startswith(MARK):
         return ""
     if _is_too_old(message):
         return str(message.env._("The picture that was here is gone after %s days.", KEPT_FOR.days))  # pyright: ignore[reportUnknownMemberType]
