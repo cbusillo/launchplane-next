@@ -15,7 +15,7 @@
         <field name="name">launchplane.key.list</field>
         <field name="model">launchplane.key</field>
         <field name="arch" type="xml">
-            <list create="false" delete="false">
+            <list create="false" delete="false" expand="1">
                 <field name="name"/>
                 <field name="purpose" optional="show"/>
                 <field name="field_name" optional="show"/>
@@ -33,10 +33,10 @@
             <form create="false" delete="false" duplicate="false">
                 <header>
                     <button name="action_apply" type="object" string="Apply to the site" class="btn-primary" invisible="state != 'waiting'"
-                            confirm-title="Apply the new key?" confirm="The site is backed up first and shows Back soon for a moment."
+                            confirm-title="Apply the new key?" confirm="Every new key saved for this site is applied. The site is backed up first, and a site with a database shows Back soon for a moment."
                             confirm-label="Apply" cancel-label="Cancel"/>
                     <button name="action_discard" type="object" string="Discard" invisible="state != 'waiting'"
-                            confirm-title="Discard the new key?" confirm="Every saved key that this site doesn't use yet is deleted."
+                            confirm-title="Discard the new key?" confirm="The site keeps the keys it uses now. This takes back every new key saved for it."
                             confirm-label="Discard" cancel-label="Cancel"/>
                     <field name="state" widget="statusbar" statusbar_visible="state"/>
                 </header>

@@ -3994,6 +3994,7 @@ class TestReleaseReviews(HttpCase):
             TemporaryDirectory() as directory,
             patch.object(Host, "prepared", return_value=target) as prepared,
             patch.object(keys, "odoo_bundle_root", return_value=Path(directory)),
+            patch.object(keys, "signed_in_director", return_value=True),
         ):
             keys.ready_root_key(self.env)
             key = self._key(env, "account")
@@ -7421,6 +7422,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": str(root / "operator")}),
             patch.object(keys, "odoo_bundle_root", return_value=root / "versions"),
+            patch.object(keys, "signed_in_director", return_value=True),
             patch.object(key_files, "odoo_bundle_root", return_value=root / "versions"),
             patch.object(keys, "lane_host", return_value=Mock(id=False, is_default=True)),
         ):

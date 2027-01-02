@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Final, cast
@@ -11,14 +12,16 @@ from typing import Final, cast
 from odoo import api, fields
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
+from psycopg2 import Error as DatabaseError
 from pydantic import BaseModel, TypeAdapter
 
 from launchplane.container_host import odoo_bundle_root, private_files
-from launchplane.instance import BOT_SETTINGS_NAME, is_test_copy
+from launchplane.instance import BOT_SETTINGS_NAME
+from launchplane.product import ProductError
 from launchplane.sealed import CannotOpen, lock, public_half
 
 from .description import product_description
-from .keys import OWN_KEYS, Key, KeySet, KeyValue, ProductKeys, open_values, ready_root_key, sets_of
+from .keys import OWN_KEYS, Key, KeySet, KeyValue, ProductKeys, may_open, open_values, ready_root_key, sets_of
 from .moves import SLUG
 from .reports import Product
 from .requests import records
@@ -44,15 +47,29 @@ def edits_of(folder: Path) -> dict[str, Edit]:
     return TypeAdapter(dict[str, Edit]).validate_json(path.read_bytes()) if path.is_file() else {}
 
 
+def folder_of(root: Path, version: str) -> Path:
+    folder = root / version
+    if not re.fullmatch(BOT_SETTINGS_NAME, version) or folder.resolve() != folder.absolute():
+        reason = "A saved version of keys has an unexpected name or place."
+        raise CannotOpen(reason)
+    return folder
+
+
 # An edit copied into a later version names the version it was made in, which keeps the details.
 def edit_of(root: Path, version: str, name: str) -> Edit | None:
     edit = edits_of(root / version).get(name)
-    return edits_of(root / edit.origin).get(name) if edit and edit.origin else edit
+    return edits_of(folder_of(root, edit.origin)).get(name) if edit and edit.origin else edit
 
 
-def files_in(folder: Path, names: frozenset[str] | None = None) -> dict[str, bytes]:
-    paths = [folder / name for name in sorted(names)] if names is not None else sorted(folder.iterdir())
-    return {path.name: data for path in paths if path.is_file() and not path.name.startswith(".") and (data := path.read_bytes())}
+def files_in(folder: Path, names: Iterable[str]) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    for name in names:
+        path = folder / name
+        if path.resolve() != path.absolute() or not path.is_file() or not (data := path.read_bytes()):
+            reason = f"The key {name} is missing from its files."
+            raise CannotOpen(reason)
+        found[name] = data
+    return found
 
 
 class TakeOver:
@@ -75,38 +92,43 @@ class TakeOver:
         sealed = {"key_id": key.id, "sealed": lock(data, self.public), "saved": saved, "saved_by_id": actor.id}
         return records(self.env, KeyValue).create(sealed)
 
-    def version(self, product: Product, name: str, files: dict[str, bytes], root: Path | None) -> None:
-        sets = records(self.env, KeySet)
-        if not files or sets.search_count([("product_id", "=", product.id), ("name", "=", name)], limit=1):
-            return
+    def version(self, product: Product, name: str, files: dict[str, bytes], root: Path | None, **more: object) -> None:
         values = records(self.env, KeyValue)
         for field_name, data in files.items():
             key, edit = self.key(product, field_name), edit_of(root, name, field_name) if root else None
             values |= self.value(key, data, edit)
             if edit:
                 key["end_date"] = edit.end_date
-        made = sets.create({"product_id": product.id, "name": name, "value_ids": [fields.Command.set(values.ids)]})
+        made = records(self.env, KeySet).create(
+            {"product_id": product.id, "name": name, "value_ids": [fields.Command.set(values.ids)], **more}
+        )
         if open_values(made["value_ids"]) != files:
             reason = f"The saved keys of {product.name} don't match their files."
             raise CannotOpen(reason)
 
+    # Each set once. Oldest first, so the newest dates stand on the key.
     def product(self, product: Product) -> None:
         sets, root = sets_of(product), odoo_bundle_root() / str(product.name)
-        # Oldest first, so the newest dates stand on the key. A change that was discarded has a folder and no release.
         for release in reversed(sets.releases()):
-            name = str(sets.set_name(release))
-            if re.fullmatch(BOT_SETTINGS_NAME, name) and (root / name).is_dir():
-                self.version(product, name, files_in(root / name), root)
-            elif name.startswith("original-"):
-                names = product_description(release["accepted_description"] or {}).operator_names
-                self.version(product, name, files_in(private_files("production") / str(product.name) / "production", names), None)
-        waiting = root / WAITING
-        if waiting.is_file():
-            name = Waiting.model_validate_json(waiting.read_bytes()).version
-            live = sets.live()
-            if name not in {sets.set_name(release) for release in sets.releases()} and (root / name).is_dir():
-                self.version(product, name, files_in(root / name), root)
-                sets.named(name)["based_on_id"] = live
+            name, description = str(sets.set_name(release)), product_description(release["accepted_description"] or {})
+            if sets.named(name):
+                continue
+            if description.odoo_bundle:
+                folder = folder_of(root, name)
+                self.version(product, name, files_in(folder, names_in(folder)), root)
+            elif names := description.operator_names:
+                files = files_in(private_files("production") / str(product.name) / "production", sorted(names))
+                self.version(product, name, {key: data.rstrip(b"\r\n") for key, data in files.items()}, None)
+        self.waiting_change(product, root)
+
+    def waiting_change(self, product: Product, root: Path) -> None:
+        selection, sets = root / WAITING, sets_of(product)
+        if not selection.is_file():
+            return
+        name = Waiting.model_validate_json(selection.read_bytes()).version
+        folder = folder_of(root, name)
+        if not sets.named(name):
+            self.version(product, name, files_in(folder, names_in(folder)), root, pending=True, based_on_id=sets.live().id)
 
     # Each of Launchplane's own keys has a row, also before anyone has entered it.
     def own(self) -> None:
@@ -118,25 +140,35 @@ class TakeOver:
                 raise CannotOpen(reason)
 
 
-def take_over_keys(registry: Registry) -> None:
-    with registry.cursor() as cr:
-        env = api.Environment(cr, SUPERUSER_ID, {})
-        moving = TakeOver(env)
-        moving.own()
-        for product in records(env, Product).search([]):
+def names_in(folder: Path) -> list[str]:
+    return sorted(path.name for path in folder.iterdir() if not path.name.startswith("."))
+
+
+# Each part in a transaction of its own, so a bad file of one site stops neither another nor Launchplane's own keys. The
+# releases still read the files of a site that couldn't be taken over.
+def take_over(registry: Registry, number: int | None) -> None:
+    try:
+        with registry.cursor() as cr:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            if number is None:
+                TakeOver(env).own()
+                return
+            product = records(env, Product).browse(number)
             cast(ProductKeys, product)._list_keys()  # pyright: ignore[reportPrivateUsage]
             if SLUG.fullmatch(str(product.name)):
-                with cr.savepoint():
-                    moving.product(product)
+                TakeOver(env).product(product)
+    except (CannotOpen, ProductError, DatabaseError, OSError, ValueError) as error:
+        # A badly formed file is named by its kind only, because the message could quote it.
+        why = error if isinstance(error, CannotOpen) else type(error).__name__
+        _logger.warning(
+            "Could not take the keys of %s over from their files. %s", f"site {number}" if number else "Launchplane", why
+        )
 
 
-# A test copy must never open what the live site saved.
-def take_over_or_say_why(registry: Registry) -> None:
-    if is_test_copy():
+def take_over_keys(registry: Registry) -> None:
+    if not may_open():
         return
-    try:
-        take_over_keys(registry)
-    except (CannotOpen, OSError, ValueError) as error:
-        # The releases still read the files, so nothing stops for it. A badly formed file is named by its kind only.
-        why = type(error).__name__ if isinstance(error, ValueError) else error
-        _logger.warning("Could not take the keys over from their files. %s", why)
+    with registry.cursor() as cr:
+        products = records(api.Environment(cr, SUPERUSER_ID, {}), Product).with_context(active_test=False).search([]).ids
+    for number in (None, *products):
+        take_over(registry, number)

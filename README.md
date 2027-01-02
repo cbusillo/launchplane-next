@@ -287,11 +287,11 @@ Each name has a row under **Keys** in the menu and on the site's page. The Direc
 
 **Apply to the site** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
 Launchplane checks the candidate before switching. The web and jobs parts receive their keys from the same saved set.
-**Use again** takes an earlier value of one key, and is applied the same way. A release names its set of keys, so going back to an earlier release finds the keys it ran with.
+**Use again** takes an earlier value of one key, and is applied the same way. A release names its set of keys, and the set stays as long as the site does. Going back to an earlier version keeps the keys the site has now.
 
 The list never shows a value. Launchplane locks it as soon as it is saved, and [only the worker can open it](#the-root-key). The site gets its keys as private read-only files at `/run/launchplane-secrets/<name>`.
 
-A key can have an end date. Starting 30 days before it, **Needs you** shows a line that links to the key.
+A key can have an end date. Replacing the key clears it, unless you enter a new one. Starting 30 days before it, **Needs you** shows a line that links to the key.
 
 A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. The worker takes them over when it starts. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
 

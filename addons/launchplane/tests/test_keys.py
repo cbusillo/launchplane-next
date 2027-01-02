@@ -30,7 +30,7 @@ class TestKeys(TransactionCase):
             cast(TestCase, self).enterContext(patch.object(module, "odoo_bundle_root", return_value=self.root))
         keys.parameters_of(self.env).set_str(PUBLIC_HALF, "")
         keys.ready_root_key(self.env)
-        director = patch.object(keys, "is_director", return_value=True)
+        director = patch.object(keys, "signed_in_director", return_value=True)
         cast(TestCase, self).enterContext(director)
         people = {"client_id": self.env.user["partner_id"].id, "responsible_id": self.env.uid}
         self.product = records(self.env, Product).create({"name": "keyed-site", "description": WEBSITE, **people})
@@ -75,7 +75,7 @@ class TestKeys(TransactionCase):
         self.assertNotIn("example-pasted-value", "".join(row[0] for row in self.env.cr.fetchall()))
         answer = cast(Any, key).web_save({"new_value": "example-second-value"}, {"new_value": {}, "state": {}})
         self.assertNotIn("example", str(answer))
-        self.assertEqual(keys.open_values(key["value_ids"]), {"mail-key": b"example-second-value"})
+        self.assertEqual(keys.open_values(key.newest()), {"mail-key": b"example-second-value"})
         with cast(TestCase, self).assertRaises(AccessError):
             key["value_ids"].with_user(self.env.ref("base.user_admin")).read(["sealed"])
 
@@ -97,24 +97,29 @@ class TestKeys(TransactionCase):
         saved = datetime(2026, 12, 22, 15, tzinfo=UTC)
         edit = {"saved": saved.isoformat(), "actor": self.env.uid, "end_date": "2027-03-01"}
         self.folder("live", {"mail-key": "invented mail", "store-key": "invented store"}, {"mail-key": edit})
-        self.folder("discarded", {"mail-key": "invented-unused-mail", "store-key": "invented store"})
+        self.folder("waiting", {"mail-key": "invented-unused-mail", "store-key": "invented store"})
+        (self.root / "keyed-site" / ".waiting.json").write_text(json.dumps({"version": "waiting", "baseline": 1}))
         self.release("live")
-        for _ in range(2):
-            key_files.TakeOver(self.env).product(self.product)
+        key_files.TakeOver(self.env).product(self.product)
         key = self.key("mail-key")
-        self.assertEqual((len(key["value_ids"]), key.state, str(key["end_date"])), (1, "used", "2027-03-01"))
+        self.assertEqual(key.state, "waiting")
+        key.action_discard()
+        key_files.TakeOver(self.env).product(self.product)
+        self.assertEqual((len(key["value_ids"]), key.state, str(key["end_date"])), (2, "used", "2027-03-01"))
         self.assertEqual(key["replaced"], saved.replace(tzinfo=None))
         self.assertEqual(self.opened("live"), {"mail-key": b"invented mail", "store-key": b"invented store"})
 
-    def test_a_discarded_key_is_deleted_and_the_used_one_stays(self) -> None:
+    def test_a_discarded_key_is_taken_back_and_its_set_stays_for_a_request_that_names_it(self) -> None:
         self.folder("live", {"mail-key": "invented mail", "store-key": "invented store"})
         self.release("live")
         key_files.TakeOver(self.env).product(self.product)
         key = self.key("mail-key")
         key.new_value = "invented-mistyped-mail"
         self.assertEqual(key.state, "waiting")
+        named = str(sets_of(self.product).waiting().name)
         key.action_discard()
-        self.assertEqual((key.state, len(key["value_ids"])), ("used", 1))
+        self.assertEqual(key.state, "used")
+        self.assertEqual(self.opened(named), {"mail-key": b"invented-mistyped-mail", "store-key": b"invented store"})
 
     def test_a_change_saved_for_other_keys_is_refused_after_the_site_went_back(self) -> None:
         for name, mail in (("first", "invented-first-mail"), ("second", "invented-second-mail")):
@@ -146,3 +151,22 @@ class TestKeys(TransactionCase):
         sender.new_value = "invented-pasted-sender"
         self.assertEqual(keys.open_values(sender.newest()), {"release-mail": b"invented-pasted-sender"})
         self.assertEqual([value.used for value in sender.newest() | sender["value_ids"]], [True, False])
+
+    def test_a_key_changes_only_for_the_signed_in_director_and_never_moves(self) -> None:
+        key = self.key("mail-key").with_user(self.env.ref("base.user_admin"))
+        self.env.ref("base.user_admin").write({"group_ids": [(4, self.env.ref("launchplane.group_director").id)]})
+        with cast(TestCase, self).assertRaises(AccessError):
+            key.write({"field_name": "store-key"})
+        with patch.object(keys, "signed_in_director", return_value=False), cast(TestCase, self).assertRaises(AccessError):
+            key.write({"new_value": "invented-by-a-program"})
+
+    def test_a_folder_with_a_missing_key_is_not_taken_over(self) -> None:
+        self.folder("live", {"mail-key": "invented mail", "store-key": ""})
+        self.release("live")
+        with cast(TestCase, self).assertRaises(keys.CannotOpen):
+            key_files.TakeOver(self.env).product(self.product)
+
+    def test_a_test_copy_opens_nothing(self) -> None:
+        self.key("mail-key").new_value = "invented-live-mail"
+        with patch.object(keys, "is_test_copy", return_value=True), cast(TestCase, self).assertRaises(keys.CannotOpen):
+            keys.open_values(self.key("mail-key")["value_ids"])

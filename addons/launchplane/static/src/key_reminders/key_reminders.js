@@ -16,6 +16,7 @@ class KeyReminders extends Component {
             try {
 const fields = ["name", "site", "end_date"];
                 this.state.reminders = await orm.searchRead("launchplane.key", [["renew", "=", true]], fields, { order: "end_date" });
+                this.state.unavailable = false;
             } catch {
                 this.state.unavailable = true;
             }
