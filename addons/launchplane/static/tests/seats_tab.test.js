@@ -121,6 +121,8 @@ test("a page that stays open shows only the last ten that ended, and none withou
     await contains(`${ROW}:contains(Session 10)`);
     await contains(`${ROW}:contains(Session 21)`, { count: 0 });
     chats.slice(1, 11).forEach((chat, index) => ends(chat, index + 1));
+    // A page may hear that a chat ended which it never loaded.
+    getService("mail.store")["discuss.channel"].insert({ id: 9999, is_ended_session: true, session_ended_at: "2027-01-01 13:00:00" });
     await contains(ROW, { count: 12 });
     await contains(`${ROW}:eq(2):contains(Session 20)`);
     await contains(`${ROW}:eq(11):contains(Session 11)`);

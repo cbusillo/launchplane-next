@@ -8,6 +8,7 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools.misc import hmac  # pyright: ignore[reportUnknownVariableType]
 
+from .decisions import is_director_session
 from .people import seat_scope
 from .session_line import FINISHED, LEFT_OUT, UNCHECKED, Event, now, without_secrets
 
@@ -96,11 +97,13 @@ class OwnSessions(models.Model):
     def _has_ended(self) -> bool:
         if not self["own_session"] or not self["heard_at"]:
             return False
-        last_sign = max(self["heard_at"], self["chat_id"]["last_interest_dt"] or self["heard_at"])
-        return not self["session"] or last_sign < now() - GONE_AFTER
+        return not self["session"] or self._last_sign() < now() - GONE_AFTER
+
+    def _last_sign(self) -> datetime:
+        return max(self["heard_at"], self["chat_id"]["last_interest_dt"] or self["heard_at"])
 
     def _last_ended(self) -> Self:
-        ended = self.filtered(lambda line: line._has_ended()).sorted(lambda line: (line["heard_at"], line.id), reverse=True)
+        ended = self.filtered(lambda line: line._has_ended()).sorted(lambda line: (line._last_sign(), line.id), reverse=True)
         return self.browse([line.ids[0] for line in islice((line for line in ended if line._has_words()), ENDED_SHOWN)])
 
     # Claude Code opens a conversation for a moment before it resumes another. Nobody looks for that one.
@@ -114,7 +117,7 @@ class OwnSessions(models.Model):
     # Without a word in it, it has no time and so no place among the ended ones.
     def _end(self) -> dict[str, object]:
         has_ended = self._has_ended()
-        at = fields.Datetime.to_string(self["heard_at"]) if has_ended and self._has_words() else False
+        at = fields.Datetime.to_string(self._last_sign()) if has_ended and self._has_words() else False
         return {"is_ended_session": has_ended, "session_ended_at": at}
 
     def _tell_whether_it_ended(self) -> None:
@@ -149,7 +152,8 @@ class OwnSessionChat(models.Model):
     def message_post(self, **kwargs: object) -> models.BaseModel:
         here: Any = self
         line = here._line()
-        if line and line._has_ended() and kwargs.get("message_type") != "notification":
+        is_his = is_director_session(self.sudo(False).env)
+        if line and is_his and line._has_ended() and kwargs.get("message_type") != "notification":
             # noinspection PyProtectedMember
             raise UserError(self.env._("This session has ended. Resume it in the terminal to write to it."))  # pyright: ignore[reportUnknownMemberType]
         parent: Any = super()

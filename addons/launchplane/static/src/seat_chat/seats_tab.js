@@ -42,7 +42,7 @@ function inFixedOrder(one, other) {
 
 // A page that stays open while more sessions end still shows only the last ones.
 function isAmongTheLastEnded(channel) {
-    const ended = [...channel.store["discuss.channel"].records.values()].filter((each) => each.session_ended_at);
+    const ended = [...channel.store["discuss.channel"].records.values()].filter((each) => each.session_seat && each.session_ended_at);
     return ended.sort(endedLastFirst).slice(0, ENDED_SHOWN).includes(channel);
 }
 

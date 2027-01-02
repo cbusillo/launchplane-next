@@ -9,8 +9,9 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import DEFAULT, patch
 
+from markupsafe import Markup
 from odoo import http, models
-from odoo.exceptions import AccessDenied, UserError
+from odoo.exceptions import AccessDenied, AccessError, UserError
 from odoo.tests import HttpCase
 
 from launchplane.instance import SITE_LANE_VARIABLE, TEST_KEY
@@ -109,7 +110,8 @@ class TestOwnSessions(OwnSessionCase):
             here: dict[str, Any] = {"session_id": f"more-{number}", "session_epoch": "one"}
             line._hear(Event(type="turn_complete", assistant_message="Done.", **here), "now")
             line._hear(Event(type="session_end", **here), "now")
-            line["heard_at"] = session_line.now() - timedelta(minutes=number)
+            line.write({"heard_at": session_line.now() - timedelta(minutes=number)})
+            line.chat_id.last_interest_dt = line["heard_at"]
             ended.append(line.chat_id.id)
         self.assertEqual(self._listed(), {self.seats_chat.id, *ended[:-1]})
         self.assertNotIn(ended[0], self._listed("chat"))
@@ -119,9 +121,22 @@ class TestOwnSessions(OwnSessionCase):
         self._hears("session_end")
         with TestCase.assertRaisesRegex(self, UserError, "has ended"), self.env.cr.savepoint():
             self._writes("Are you there?")
+        # Nobody else learns that it has ended.
+        with TestCase.assertRaisesRegex(self, AccessError, "Only the Director"), self.env.cr.savepoint():
+            self.line.chat_id.with_user(person(self.env, "guest", "base.group_user")).message_post(body="Hello?")
         begun(self.own, "first", session_epoch="two")
         self._writes("Welcome back")
         self.assertIn("Welcome back", str(self._shown()))
+
+    def test_a_goodbye_that_comes_twice_ends_a_session_that_seemed_to_be_back(self) -> None:
+        numbered = {"event_stream": "run"}
+        self.line._begin(hello("first", **numbered), "now")
+        self._hears("session_end", event_seq=1)
+        # Its confirmation was lost, so the client connects again and sends it once more.
+        self.line._begin(hello("first", **numbered), "later")
+        self.assertFalse(self.line._has_ended())
+        self._hears("session_end", "later", event_seq=1)
+        self.assertTrue(self.line._has_ended())
 
     def test_an_open_page_hears_at_once_that_a_session_ended_and_that_it_is_back(self) -> None:
         told: list[Any] = []
@@ -176,6 +191,15 @@ class TestOwnSessions(OwnSessionCase):
         self.line._hide_sessions_that_vanished()
         self.assertEqual(self._listed(), {self.seats_chat.id})
         self.assertFalse(self.seats_line._has_ended())
+        # His own word to it was the last sign, so it counts from then.
+        self.line.chat_id.last_interest_dt = long_ago + timedelta(minutes=30)
+        self._said_something()
+        self.assertEqual(self.line._end()["session_ended_at"], str(long_ago + timedelta(minutes=30)))
+
+    def _said_something(self) -> None:
+        body = Markup('<div class="lp_formatted"><p>Done.</p></div>')
+        about = {"model": "discuss.channel", "res_id": self.line.chat_id.id, "message_type": "comment"}
+        self.env["mail.message"].create([about | {"body": body}])
 
     def test_an_answer_typed_or_written_there_settles_no_question_and_leaves_no_mark_on_it(self) -> None:
         asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
