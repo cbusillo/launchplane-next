@@ -64,7 +64,7 @@ def ask_door(tmp_path: Path, site: str, ask: str, *, closed: bool = False) -> su
     # The limit gives calls back so slowly here that a slow machine can't earn one during a test. Above ten a second, the
     # real one would no longer slow a guesser.
     door, limits = re.subn(r"rate=(?:[1-9]|10)r/s", "rate=1r/m", door)
-    assert limits == 1
+    assert limits == 2
     config.write_text(door.replace("https://127.0.0.1:19443", "http://127.0.0.1:9000") + site)
     return subprocess.run(  # noqa: S603
         [
@@ -348,6 +348,44 @@ def test_a_phone_gets_the_app_files_without_a_sign_in_and_nothing_beside_them(tm
     assert "set-cookie" not in door.stderr.lower()
 
 
+MAIL = "/mail_resend_inbound/webhook"
+
+
+def test_only_a_call_about_new_mail_passes_without_a_sign_in_and_nothing_that_looks_like_it(tmp_path: Path) -> None:
+    spelled = [MAIL, f"{MAIL}?db=other", f"/{MAIL}", f"/running/..{MAIL}", "/mail%5fresend_inbound/webhook"]
+    beside = [
+        *(f"{MAIL}/", f"{MAIL}x", f"{MAIL}/x", f"{MAIL}/../../running", f"{MAIL}%2f..", f"{MAIL}%00", f"{MAIL};x", f"/x{MAIL}"),
+        *("/Mail_Resend_Inbound/webhook", "/mail_resend_inbound", "/mail_resend_inbound/", "/mail_resend_inbound/other"),
+        *("/mail-resend-inbound/webhook", "/web/dataset/call_kw", "/my/orders/1/accept"),
+    ]
+    other_ways = [("GET", MAIL), ("PUT", MAIL), ("DELETE", MAIL), ("OPTIONS", MAIL)]
+    asked = [*(("POST", path) for path in spelled + beside), *other_ways]
+    said = ask_door(tmp_path, SEAT_ROUTE, "\n".join(from_everywhere(asked, ""))).stdout
+    (tmp_path / "known").mkdir()
+    known = [call_door("POST", MAIL, cookie="session_id=person"), call_door("POST", MAIL, key="seat-key")]
+    from_known = ask_door(tmp_path / "known", SEAT_ROUTE, "\n".join(known)).stdout
+
+    heard = f"POST {MAIL} host={SITE} cookie=[] key=[] 200"
+    assert said.splitlines()[: len(spelled)] == [heard] * len(spelled)
+    assert said.count(" host=") == len(spelled)
+    assert set(re.findall(r" (\d{3})$", said.partition(f"{heard}\n" * len(spelled))[2], re.MULTILINE)) <= {"400", "401", "404"}
+    # The site never learns who is signed in, or a caller's key.
+    assert "session_id" not in from_known and "seat-key" not in from_known
+    assert from_known.splitlines()[0] == heard
+
+
+def test_calls_about_new_mail_are_small_and_few(tmp_path: Path) -> None:
+    large = call_door("POST", MAIL, caller="203.0.113.1").replace("curl -s", "head -c 300000 /dev/zero | curl -s --data-binary @-")
+    call = call_door("POST", MAIL, caller="203.0.113.2")
+    other = call_door("POST", MAIL, caller="203.0.113.3")
+    said = ask_door(tmp_path, SEAT_ROUTE, f"{large}\nfor n in $(seq 40); do {call}; done\n{other}").stdout
+    codes = re.findall(r" (\d{3})$", said, re.MULTILINE)
+
+    assert codes[0] == "413"
+    assert (codes[1], codes[-2], codes[-1]) == ("200", "429", "200")
+    assert codes.count("200") < 30
+
+
 # It answers with the address it was given, and says which one the sign-in check was given.
 ADDRESS_ROUTE = """
 log_format visitor "$uri checked $http_x_forwarded_for";
@@ -369,6 +407,7 @@ def test_the_site_gets_the_address_the_front_proxy_wrote_and_never_the_one_a_cal
             ("GET", "/websocket", ""),
             ("GET", "/client-bar", ""),
             ("POST", "/house-assistant", ""),
+            ("POST", MAIL, ""),
             ("GET", "/authentik/login", ""),
             ("GET", "/launchplane/release-status?revision=1", ""),
             ("GET", "/decisions", "seat-key"),
