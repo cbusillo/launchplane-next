@@ -10,6 +10,7 @@ from launchplane.act import Work
 from launchplane.docker_answers import NO_PRIVATE_NETWORK, ContainerHostError
 from launchplane.git_host import GitHostError, PublishedCommits, Standing, change_standing, published_commits
 from launchplane.instance import Verdict
+from launchplane.own_words import own_words
 from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, Stands
 from launchplane.secret_boundary import JsonValue
@@ -130,7 +131,16 @@ def explain_failure(row: MoveRequest) -> tuple[str, str]:
     return (told[0], STEP_BACK) if row["rollback_to_id"] else told
 
 
-# These read the record as it was kept, because they give out only fixed sentences.
+# Only what a check of ours said. Every other reason may quote the site, so it stays on the page.
+def tell_reason(row: MoveRequest) -> str:
+    if row.stands != Stands.FAILED:
+        return ""
+    answer = cast(dict[str, Any], row["saved_answer"] or {})
+    kept = f"{answer.get('error') or ''}\n{row['saved_error'] or ''}"
+    return own_words(kept) or CANT_TELL
+
+
+# These read the record as it was kept, because they give out only fixed sentences and what a check of ours said.
 def describe_request(row: MoveRequest) -> dict[str, JsonValue]:
     kept = row.sudo()
     waits_for, (failed, solve) = explain_wait(kept), explain_failure(kept)
@@ -151,6 +161,7 @@ def describe_request(row: MoveRequest) -> dict[str, JsonValue]:
         "expected_by": iso(kept.expected_by),
         "late": bool(kept.overdue),
         "failed": failed,
+        "reason": tell_reason(kept),
         "solve": solve,
         "ended_at": iso(row.ended_at),
     }
