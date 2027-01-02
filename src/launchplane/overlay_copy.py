@@ -626,6 +626,22 @@ def save_preview(folder: Path, owner: str, receipt: str) -> None:
     run("sync", "-f", str(folder))
 
 
+def preview_origin_file(folder: Path, testing: str) -> Path:
+    return folder / f"source-restore-{testing}.json"
+
+
+def carry_preview_origin(source: Path, folder: Path) -> None:
+    try:
+        origin = restore_marker(source / "restore.json")
+        if origin:
+            with TemporaryDirectory(prefix=".preview-origin-", dir=folder) as directory:
+                receipt = Path(directory) / "restore.json"
+                receipt.write_text(origin)
+                receipt.replace(preview_origin_file(folder, source.name))
+    except OSError, UnicodeError:
+        return
+
+
 def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> None:
     require_owner(folder, owner)
     require_owner(source, f"{owner.partition('/')[0]}/testing")
@@ -636,6 +652,7 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
     run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
     if json.loads(receipt)["facts"]["files"]:
         check_file_copy(saved / "plain", folder / "incoming" / "plain")
+    carry_preview_origin(source, folder)
 
 
 def start_adoption(folder: Path, owner: str, generation: str, receipt: str) -> str:
@@ -693,6 +710,7 @@ class FolderRead:
     state: str | None
     receipt: str
     error: str | None = None
+    source_receipt: str = ""
 
 
 def folder_owner(folder: Path) -> str:
@@ -708,16 +726,36 @@ def uses_restore_receipt(source: str) -> bool:
     return source.startswith(("refresh-", "preview-"))
 
 
+def preview_source_receipt(directory: Path, source: str, receipt: str) -> str:
+    if not source.startswith("preview-") or not receipt:
+        return ""
+    try:
+        saved = json.loads(receipt)
+        facts = saved["facts"]
+        testing = facts["data_set"]
+        if facts["lane"] != "testing" or not testing.startswith("refresh-") or not DATA_SET_NAME.fullmatch(testing):
+            return ""
+        if origin := restore_marker(preview_origin_file(directory / source, testing)):
+            return origin
+        folder = directory / testing
+        if kind_of(folder) != "folder" or folder_owner(folder).strip() != f"{facts['product']}/testing":
+            return ""
+        return restore_marker(folder / "restore.json")
+    except AttributeError, KeyError, OSError, TypeError, ValueError:
+        return ""
+
+
 def read_folder(directory: Path, source: str, destination: str | None) -> FolderRead:
     if not DATA_SET_NAME.fullmatch(source) or (destination is not None and not DATA_SET_NAME.fullmatch(destination)):
         raise CopyError("The overlay needs valid data set names.")
     folder = directory / source
     receipt = restore_marker(folder / "restore.json") if uses_restore_receipt(source) else ""
+    origin = preview_source_receipt(directory, source, receipt)
     if destination is None:
-        return FolderRead(folder_owner(folder).strip(), None, receipt)
+        return FolderRead(folder_owner(folder).strip(), None, receipt, source_receipt=origin)
     if source == destination:
         raise CopyError("The overlay cannot copy a data set onto itself.")
-    return FolderRead("", copy_state(Overlay(folder / "plain", directory / destination)), receipt)
+    return FolderRead("", copy_state(Overlay(folder / "plain", directory / destination)), receipt, source_receipt=origin)
 
 
 def read_inventory_folder(directory: Path, source: str, destination: str | None) -> FolderRead:

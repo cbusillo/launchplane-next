@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from cryptography import x509
 from docker.errors import DockerException
@@ -19,9 +20,11 @@ from pydantic import BaseModel, ValidationError
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, attempting, inventory_time_left
+from launchplane.down_alert import EASTERN
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
 from launchplane.instance import TEST_COPY_ONLY, InstanceState, LaneReading, OnHost, Reading, Unread, is_test_copy
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
+from launchplane.product import Product as ProductSpec
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy
 from launchplane.proxy_swap import proxy_version
 from launchplane.record import Gate, RecordError
@@ -35,7 +38,7 @@ from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
 from .provenance import resolve
 from .reports import PRELAUNCH, Product
-from .requests import MoveRequest, records
+from .requests import PREVIEW, MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
 from .store import RequestStore
 
@@ -46,6 +49,7 @@ class InventoryUnavailable(Exception):
 
 INVENTORY_ATTEMPTS = 3
 SERVER_WARNING_BEFORE = timedelta(days=3)
+type CopyAges = dict[tuple[str, str], datetime | None]
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,7 @@ class Snapshot:
     testing: dict[int, TestingObservation]
     lane_read_at: dict[tuple[str, str], datetime] = field(default_factory=dict[tuple[str, str], datetime])
     production_subjects: dict[int, str] = field(default_factory=dict[int, str])
+    copy_ages: CopyAges = field(default_factory=dict[tuple[str, str], datetime | None])
 
 
 class TestingObservation(BaseModel):
@@ -84,6 +89,7 @@ class InventoryAnswer(BaseModel):
     testing: dict[int, TestingObservation]
     lane_read_at: list[tuple[tuple[str, str], datetime]] = []
     production_subjects: dict[int, str] = {}
+    copy_ages: list[tuple[tuple[str, str], datetime | None]] = []
 
     def snapshot(self) -> Snapshot:
         return Snapshot(
@@ -95,6 +101,7 @@ class InventoryAnswer(BaseModel):
             self.testing,
             dict(self.lane_read_at),
             self.production_subjects,
+            dict(self.copy_ages),
         )
 
     @classmethod
@@ -108,6 +115,7 @@ class InventoryAnswer(BaseModel):
             testing=snapshot.testing,
             lane_read_at=list(snapshot.lane_read_at.items()),
             production_subjects=snapshot.production_subjects,
+            copy_ages=list(snapshot.copy_ages.items()),
         )
 
 
@@ -349,6 +357,7 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
         {key: value for answer in answers for key, value in answer.testing.items()},
         {key: at for answer in answers for key, at in answer.lane_read_at.items() if answer.lanes.get(key) is not None},
         {key: subject for answer in answers for key, subject in answer.production_subjects.items()},
+        {key: at for answer in answers for key, at in answer.copy_ages.items() if lanes.get(key) == answer.lanes.get(key)},
     )
 
 
@@ -506,6 +515,7 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             else {},
             dict.fromkeys(registrations, status.reading.read_at),
             production_subjects(status, registrations, target.storage_root) if products is None else {},
+            serving_copy_ages(status, registrations, owners, settings),
         )
 
 
@@ -535,6 +545,38 @@ def site_inventory(status: Status, owners: dict[tuple[str, str], int | None], st
             answer.lanes = [row for row in answer.lanes if (row.product, row.lane) != (lane.product, lane.lane)]
             answer.web_addresses = [row for row in answer.web_addresses if row.web_address != lane.web_address]
     return answer
+
+
+def serving_copy_ages(
+    status: Status, lanes: dict[tuple[str, str], int | None], owners: Owners, settings: dict[tuple[str, str], LaneDescription]
+) -> CopyAges:
+    data = {(row.product, row.lane, row.data_set): row for row in status.reading.parts.data_sets}
+    ages: CopyAges = {}
+    for judged in status.lanes:
+        lane = judged.lane
+        key = lane.product, lane.lane
+        if (owner := lanes.get(key)) is None or (lane.lane != "testing" and not PREVIEW.fullmatch(lane.lane)):
+            continue
+        product = settings[key].product
+        if isinstance(product, ProductSpec) and product.guest_backup_only:
+            continue
+        selected = serving_data_set(lane)
+        if selected is None or (lane.route.file is None and lane.route.loaded is None):
+            continue
+        pair = data.get((*key, selected)) if isinstance(selected, str) else None
+        ages[key] = pair.live_backup_at if pair is not None and part_owner(owners, pair) == owner else None
+    return ages
+
+
+def copy_age_line(ages: CopyAges, key: tuple[str, str], now: datetime) -> str:
+    if key not in ages:
+        return ""
+    captured = ages[key]
+    if captured is None or captured.utcoffset() is None or captured > now:
+        return "Data age unknown"
+    eastern = ZoneInfo(EASTERN)
+    days = (now.astimezone(eastern).date() - captured.astimezone(eastern).date()).days
+    return "Data from today" if days == 0 else "Data 1 day old" if days == 1 else f"Data {days} days old"
 
 
 def production_subjects(status: Status, owners: dict[tuple[str, str], int | None], root: str) -> dict[int, str]:

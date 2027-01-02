@@ -27,7 +27,7 @@ from pydantic import TypeAdapter, ValidationError
 from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
-from launchplane.backup import BackupFacts
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_roles import BACKGROUND_ROLES, ComposeHealth, ControlRoleName, ControlRoles, control_background_name
 from launchplane.data_set import (
@@ -448,6 +448,28 @@ def was_interrupted(code: int, log: str) -> bool:
     return code == 0 or 128 <= code < 255 or (code == 255 and any(error in log for error in DATABASE_LOST))
 
 
+def live_backup_at(data: DataSet, restored: Snapshot | None, source_receipt: str) -> datetime | None:
+    if restored is None or restored.facts.product != data.product:
+        return None
+    if restored.facts.lane in ("production", LEGACY_SOURCE) and restored.received:
+        return restored.created
+    if restored.facts.lane != "testing":
+        return None
+    try:
+        source = read_snapshot(source_receipt)
+    except ContainerHostError:
+        return None
+    if (
+        source
+        and source.received
+        and source.facts.lane in ("production", LEGACY_SOURCE)
+        and source.facts.product == data.product
+        and source.facts.registration == restored.facts.registration
+    ):
+        return source.created
+    return None
+
+
 class ContainerHost:
     def __init__(
         self,
@@ -758,16 +780,18 @@ class ContainerHost:
         if observed.error is not None:
             return unread(observed.error)
         try:
-            restored = read_snapshot(observed.receipt) is not None
+            restored = read_snapshot(observed.receipt)
         except ContainerHostError as error:
             return unread(str(error))
-        ready = observed.owner == f"{data.product}/{data.lane}" if data.copy_of is None else observed.state in ("mounted", "plain")
+        owned = observed.owner == f"{data.product}/{data.lane}" if data.copy_of is None else observed.state in ("mounted", "plain")
+        ready = owned and self.volumes_match(data, options)
         return data.model_copy(
             update={
-                "storage_ready": ready and self.volumes_match(data, options),
+                "storage_ready": ready,
                 "storage_error": None,
                 "overlay_state": observed.state,
-                "testing_copy": restored,
+                "testing_copy": restored is not None,
+                "live_backup_at": live_backup_at(data, restored, observed.source_receipt) if ready else None,
             }
         )
 

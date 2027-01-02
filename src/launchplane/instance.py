@@ -198,6 +198,7 @@ class DataSet(BaseModel, frozen=True):
     storage_error: str | None = None
     overlay_state: str | None = Field(default=None, exclude=True)
     testing_copy: bool = Field(default=False, exclude=True)
+    live_backup_at: datetime | None = Field(default=None, exclude=True)
 
     commit_seen: bool | Unread | None = None
 
