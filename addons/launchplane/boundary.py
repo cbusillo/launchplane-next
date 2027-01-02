@@ -501,7 +501,7 @@ def asked_through_the_door(incoming: Request) -> str:
 
 
 def opens_to_own_sessions(path: str) -> bool:
-    return path in {"/agent-session/connect", "/agent-session/line"} or path.startswith("/seat-files/chat-")
+    return path in {"/agent-session/connect", "/agent-session/line"} or path.startswith(("/seat-files/chat-", "/session-pictures/"))
 
 
 # Launchplane calls itself too, and no door sees that. The proxy in front always says whom it asks for.
@@ -590,6 +590,7 @@ class IrHttp(models.AbstractModel):
             "requests",
             "running",
             "seat-files",
+            "session-pictures",
         }
         key = bearer_key(incoming.headers.get("Authorization", "")) if ours or incoming.path.startswith("/json/2/") else ""
         if key and isinstance(exception, Unauthorized):

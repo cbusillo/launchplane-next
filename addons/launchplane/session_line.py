@@ -53,10 +53,20 @@ NOT_COUNTED = {
     "unclear": "the line has other words too, so none of it counts.",
 }
 RECEIPTS = "event_receipts"
+PICTURES = "pictures"
 WORDED_FIELDS = {"question_id", "reading", "words", "replaces"}
 ANSWERS = {"command_ack", "command_reject"}
 # A title is often taken from the first thing that was typed, so it is checked for secrets like a line.
-TRANSCRIPT = {"user_message", "turn_complete", "notice", "error", "title_changed", "approval_request", "request_user_input"}
+TRANSCRIPT = {
+    "user_message",
+    "turn_complete",
+    "notice",
+    "error",
+    "title_changed",
+    "picture",
+    "approval_request",
+    "request_user_input",
+}
 
 
 def now() -> datetime:
@@ -83,6 +93,8 @@ class Event(BaseModel):
     command_text: str | None = None
     content_text: str | None = None
     reason: str | None = None
+    picture: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    file_name: str | None = None
     delivery_unconfirmed: bool = False
     capabilities: list[str] = []
     client_features: list[str] = []
