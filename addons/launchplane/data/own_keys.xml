@@ -12,6 +12,12 @@
         <field name="purpose">Proves that a message comes from GitHub</field>
         <field name="on_server" eval="True"/>
     </record>
+    <record id="key_mail_receiving" model="launchplane.key">
+        <field name="name">Resend, replies</field>
+        <field name="field_name">mail-receiving</field>
+        <field name="purpose">Fetches the replies to Launchplane's emails</field>
+        <field name="on_server" eval="True"/>
+    </record>
     <record id="key_image_registry" model="launchplane.key">
         <field name="name">Image registry</field>
         <field name="field_name">image-registry</field>

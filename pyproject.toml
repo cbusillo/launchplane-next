@@ -76,6 +76,8 @@ markers = [
 ]
 
 [tool.pyright]
+# The chat's client has its own project, which mypy checks.
+exclude = ["**/node_modules", "**/__pycache__", "**/.*", "chat-plugin"]
 typeCheckingMode = "strict"
 pythonVersion = "3.14"
 

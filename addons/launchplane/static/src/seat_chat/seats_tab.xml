@@ -10,6 +10,11 @@
             <WaitingQuestions t-if="this.waitingQuestions" count="this.waitingQuestions"/>
         </xpath>
     </t>
+    <t t-inherit="mail.MessagingMenu" t-inherit-mode="extension">
+        <xpath expr="//span[@t-out='section.channels.length']" position="attributes">
+            <attribute name="t-if">!section.hasNoCount</attribute>
+        </xpath>
+    </t>
     <t t-inherit="mail.MessagingMenu-navigation" t-inherit-mode="extension">
         <xpath expr="//span[@t-out='tab.label']" position="after">
             <t t-set="waitingQuestions" t-value="this.waitingQuestionsIn(tab)"/>

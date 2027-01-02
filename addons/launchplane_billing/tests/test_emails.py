@@ -47,9 +47,11 @@ class TestBillingEmails(BillingCase):
         link = self._email_button(self.invoice)
         self.assertEqual((self.invoice.launchplane_email_stands, self.invoice.is_move_sent), ("waiting", False))
         (message,) = self._work()
-        self.assertEqual((message["To"], message["Reply-To"]), ("billing-first@example.test", message["From"]))
-        self.assertIn("office@launchplane.example", message["From"])
+        self.assertEqual((message["To"], message["Reply-To"]), ("billing-first@example.test", "billing@in.launchplane.example"))
+        self.assertIn("<billing@launchplane.example>", message["From"])
         self.assertTrue(message["Resend-Idempotency-Key"])
+        known = self.invoice.launchplane_email_id.sudo().message_id.message_id
+        self.assertEqual((message["Message-ID"], message["References"]), (known, known), "Odoo finds the paper of a reply by this.")
         self.assertIn(f"{self.invoice.name.replace('/', '_')}.pdf", [part.get_filename() for part in message.walk()])
         self.assertTrue(link.endswith(f"/my/invoices/{self.invoice.id}"))
         self.assertEqual((self.invoice.launchplane_email_stands, self.invoice.is_move_sent), ("sent", True))
@@ -175,9 +177,9 @@ class TestBillingEmails(BillingCase):
 
     def test_nothing_goes_out_that_was_not_sent_by_hand(self) -> None:
         before = self.env["mail.mail"].search_count([])
-        agreement = self.papers["first"]["agreement"]
+        agreement, by_hand = (self.papers[name]["agreement"] for name in ("first", "second"))
+        by_hand.with_context(send_email=True).action_confirm()
         self._sign_in("first")
-        self.assertNotIn("error", self._sign(agreement)["result"])
         said = {"thread_model": "account.move", "thread_id": self.invoice.id}
         words = {"body": "A question", "message_type": "comment", "subtype_xmlid": "mail.mt_comment"}
         self.assertNotIn("error", self._call("/mail/message/post", said | {"post_data": words}))
@@ -189,6 +191,44 @@ class TestBillingEmails(BillingCase):
         composer: Any = self.env["mail.compose.message"].with_context(**agreement.action_quotation_send()["context"])  # pyright: ignore[reportUnknownMemberType]
         with TestCase.assertRaisesRegex(self, UserError, "planned for later"):
             composer.create([{}]).action_schedule_message()
+
+    def test_a_signature_sends_the_signed_copy_once(self) -> None:
+        before = self.env["mail.mail"].search_count([])
+        agreement = self.papers["first"]["agreement"]
+        self._sign_in("first")
+        self.assertNotIn("error", self._sign(agreement)["result"])
+        self.assertIn("error", self._sign(agreement)["result"])
+        (message,) = self._work()
+        self.assertEqual(message["To"], "billing-first@example.test")
+        self.assertEqual(len([name for part in message.walk() if (name := part.get_filename())]), 1)
+        text = str(agreement.launchplane_email_id.body)
+        self.assertIn("The signed copy is attached.", text)
+        self.assertNotIn("<img", text, "A picture from here opens only after a sign-in.")
+        self.assertEqual((agreement.launchplane_email_stands, self._work()), ("sent", []))
+        agreement.action_lock()
+        agreement.message_post(body="Thanks", message_type="comment", subtype_xmlid="mail.mt_comment")
+        self.assertEqual((self._work(), self.env["mail.mail"].search_count([])), ([], before))
+
+    def test_a_signature_on_a_copy_sends_nothing(self) -> None:
+        agreement = self.papers["first"]["agreement"]
+        self._sign_in("first")
+        with patch.dict(os.environ, {SITE_LANE_VARIABLE: "testing"}):
+            self.assertNotIn("error", self._sign(agreement)["result"])
+        self.assertEqual((agreement.launchplane_email_stands, self._work()), ("copy", []))
+
+    def test_a_signature_stands_when_its_email_can_not_go_out(self) -> None:
+        biller = self.env.ref("base.user_admin")
+        for name, address, key in (("first", "billing-first@example.test", ""), ("second", "", "fixture-key")):
+            agreement = self.papers[name]["agreement"]
+            agreement.user_id = biller
+            self._sign_in(name)
+            self.clients[name]["partner_id"]["email"] = address
+            with self.subTest(key=key):
+                self.assertNotIn("error", self._sign(agreement)["result"])
+                self.assertEqual(self._work(key), [])
+                self.assertEqual((agreement.state, bool(agreement.signature)), ("sale", True))
+                self.assertEqual(agreement.launchplane_email_stands, "refused")
+                self.assertEqual(agreement.launchplane_email_id.create_uid, biller, "Nobody would hear of it.")
 
     def _pdf(self) -> list[int]:
         file = {"name": "January statement.pdf", "raw": b"%PDF-1.4", "res_model": "account.move", "res_id": self.invoice.id}

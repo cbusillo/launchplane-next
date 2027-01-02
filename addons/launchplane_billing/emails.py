@@ -8,7 +8,7 @@ from typing import Any, Final, cast
 
 from odoo import api, fields, models
 from odoo.addons.launchplane.client import is_client
-from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, read_mail_key
+from odoo.addons.launchplane.client_email import OTHER_SENDERS, hand_to_resend, is_private_check, own_addresses, read_mail_key
 from odoo.addons.launchplane.keys import OWN_KEYS
 from odoo.exceptions import UserError
 from odoo.orm.registry import Registry
@@ -25,6 +25,7 @@ OWN_KEYS[BILLING_KEY] = (
     "Sends the agreements and invoices you send by hand",
 )
 EMAIL: Final = "launchplane.billing.email"
+MAILBOX: Final = "billing"
 PAPER_FIELDS: Final = {"sale.order": "order_id", "account.move": "invoice_id"}
 MOST_TRIES: Final = 3
 NO_ANSWER: Final = "Resend didn't answer, so this may not have gone out. Try again can't send it twice."
@@ -169,17 +170,20 @@ class PaperWithEmails(models.AbstractModel):
             raise UserError(f"This can't be sent: {contact['display_name']} can't sign in here.")
         if (message["partner_ids"] or contact) != contact or message["outgoing_email_to"]:
             raise UserError(f"This can only go to {contact['display_name']}. Take everyone else out of To, then send it again.")
+        self._keep_email(message, address)
+
+    def _keep_email(self, message: models.BaseModel, address: str) -> None:
         name = self["display_name"]
         shown = {"message": message["body"], "link": f"{self.get_base_url()}{self['access_url']}", "name": self["name"]}
         pages: Any = self.env["ir.qweb"]
-        is_paper = context_of(self)["billing_sends"] == "paper"
+        is_paper = context_of(self).get("billing_sends") == "paper"
         self.env[EMAIL].sudo().create(
             [
                 {
                     "message_id": message.ids[0],
                     paper_field(self): self.ids[0],
                     "address": address,
-                    "sender": self.env.company["email_formatted"],
+                    "sender": own_addresses(self.env, MAILBOX)[0],
                     "subject": message["subject"] or f"{self.env.company['name']}: {name}",
                     "body": pages._render("launchplane_billing.paper_email", shown),
                     "is_paper": is_paper,
@@ -218,6 +222,20 @@ class EmailedPaper(models.AbstractModel):
 class AgreementEmails(models.Model):
     _name = "sale.order"
     _inherit = ["sale.order", "launchplane.billing.emailed"]  # noqa: RUF012 Odoo reads it once
+
+    # Only this goes out without a press of Send. What's wrong with an address shows on the paper, and the signature stands.
+    def _send_order_confirmation_mail(self) -> None:
+        for order in self:
+            known = order["message_ids"]
+            odoo: Any = super(AgreementEmails, order)
+            odoo._send_order_confirmation_mail()
+            note = (order["message_ids"] - known).filtered("attachment_ids")[:1]
+            if order["signature"] and note:
+                contact = order["partner_id"]
+                # Odoo signs as its own user, which nobody reads. The person who bills must hear of a problem.
+                biller = order["user_id"].ids or [SUPERUSER_ID]
+                paper: Any = order.with_user(biller[0]).sudo()
+                paper._keep_email(note, reader_address(contact) or contact["display_name"])
 
 
 class InvoiceEmails(models.Model):
@@ -332,9 +350,11 @@ def send_one(registry: Registry, number: int, key: str) -> None:
         row = email_in(cursor, number)
         files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
         headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row.resend_name()}"}
-        once = {"message_id": f"<{row.resend_name()}@launchplane>", "headers": headers}
+        # A reply names both, and Odoo finds the paper by either. A mail service may put its own ID in place of the first.
+        known = row["message_id"]["message_id"]
+        once = {"message_id": known, "references": known, "headers": headers}
         try:
-            hand_to_resend(row.env, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
+            hand_to_resend(row.env, MAILBOX, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
         except Exception as error:  # noqa: BLE001
             _logger.warning("Could not send billing email %s (%s).", number, type(error).__name__)
             problem = refusal(error)

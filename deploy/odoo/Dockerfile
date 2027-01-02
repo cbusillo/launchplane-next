@@ -17,6 +17,7 @@ COPY --from=shared /house_standard /opt/extra_addons/house_standard
 COPY --from=shared /environment_banner /opt/extra_addons/environment_banner
 COPY --from=shared /external_ids /opt/extra_addons/external_ids
 COPY --from=shared /launchplane_readonly /opt/extra_addons/launchplane_readonly
+COPY --from=shared /mail_resend_inbound /opt/extra_addons/mail_resend_inbound
 ENV PYTHONPATH=/opt/project/src:/opt/extra_addons
 ENV ODOO_SERVER_WIDE_MODULES=base,web,launchplane
 ARG LAUNCHPLANE_REVISION=development

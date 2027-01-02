@@ -1,0 +1,14 @@
+{
+  "name": "launchplane",
+  "description": "Claude Code plugins that connect sessions to Launchplane",
+  "owner": {
+    "name": "Chris Busillo"
+  },
+  "plugins": [
+    {
+      "name": "chat",
+      "source": "./chat-plugin",
+      "description": "Shows a Claude Code session in its chat in Launchplane"
+    }
+  ]
+}

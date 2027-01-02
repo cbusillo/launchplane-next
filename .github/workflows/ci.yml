@@ -63,6 +63,8 @@ jobs:
       - run: uv sync --locked --python 3.14
       - run: uv run playwright install chromium --only-shell
       - run: uv run pytest --ignore=tests/test_bed_dns.py
+      - name: Test the chat's client
+        run: uv run --locked --directory chat-plugin python -m unittest discover -s tests -t .
       - name: Test the bed DNS wrapper
         run: uv run pytest tests/test_bed_dns.py --report-log "$RUNNER_TEMP/reports.jsonl"
       - id: bed-report
@@ -86,6 +88,7 @@ jobs:
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: ./scripts/check-types
+      - run: uv run --locked --directory chat-plugin mypy .
 
   publish:
     # Launchplane's own release finds the main build by this name.

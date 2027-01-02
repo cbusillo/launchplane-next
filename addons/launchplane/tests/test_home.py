@@ -37,6 +37,7 @@ from launchplane.host_backup import BackupStatus
 from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, Verdict, web_address_of
 from launchplane.judge import Condition, Finding, Kind, Shown, Standing, WebAddressJudged, Work
+from launchplane.outside_watch import HISTORY as OUTSIDE_HISTORY
 from launchplane.proxy import BACK_SOON_BODY, public_lane_url
 from launchplane.public_check import REFERENCE, Outcome, PublicAddressError, Result, public_url
 from launchplane.record import Gate
@@ -161,6 +162,23 @@ class TestHome(TransactionCase):
     def test_a_said_ready_change_stays_finished_when_the_worker_will_update_it(self) -> None:
         self.assertFalse(work_counts.change_still_needs_work(work_counts.BEHIND, "Change author"))
         self.assertTrue(work_counts.change_still_needs_work(work_counts.CHECKS_PENDING, "CI"))
+
+    def test_home_has_no_work_line_without_a_source_repository(self) -> None:
+        product = self._product("without-a-source-repository")
+        self.assertIsNone(self._work_on_home(product, {}))
+
+    def test_home_shows_a_work_read_failure_for_a_known_repository(self) -> None:
+        product = self._product("github-read-failed")
+        product.description = {
+            "publisher": {
+                "repository": "example/shop",
+                "workflow": ".github/workflows/build.yml",
+                "image": "ghcr.io/example/shop",
+            }
+        }
+        failed_read = work_counts.CachedWork(newest=WorkCounts(at=datetime.now(UTC), changes=0))
+        shown = self._work_on_home(product, {"example/shop": failed_read})
+        self.assertTrue(shown and shown.get("issue_note"))
 
     def test_unreadable_github_keeps_recent_counts_with_one_age(self) -> None:
         now = datetime.now(UTC)
@@ -292,6 +310,15 @@ class TestHome(TransactionCase):
     def _dashboard(self) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
+
+    def _work_on_home(self, product: Product, cache: dict[str, work_counts.CachedWork]) -> dict[str, Any] | None:
+        director = self._director()
+        request = SimpleNamespace(session=SimpleNamespace(uid=director.id), httprequest=SimpleNamespace(headers=Headers()))
+        with (
+            patch.object(decisions, "http", SimpleNamespace(request=request)),
+            patch.object(work_counts, "load_counts", return_value=cache),
+        ):
+            return next(row["work"] for row in self._dashboard()["rows"] if row["id"] == product.id)
 
     def _host(self, host: models.BaseModel) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
@@ -480,6 +507,57 @@ class TestHome(TransactionCase):
         self.assertEqual(home.updates_today(products, now), {"sites": 2, "failed": 1})
         self._move(failed, ended_at=now.replace(tzinfo=None), release_verdict=Verdict.COMMITTED)
         self.assertEqual(home.updates_today(products, now), {"sites": 3, "failed": 0}, "A later version settled it.")
+
+    def test_the_control_update_date_and_tile_agree_with_outside_watch_history(self) -> None:
+        product = self._product(PRODUCT)
+        product.public_address = "https://launchplane.example.com"
+        now = datetime.now(UTC).replace(microsecond=0)
+        earlier = now - timedelta(hours=2)
+        for minutes in (60, 45, 30, 15):
+            self._move(product, ended_at=(earlier + timedelta(minutes=minutes)).replace(tzinfo=None))
+        serving = self._move(product, ended_at=now.replace(tzinfo=None))
+        target = home.production_targets(self.env)[product.ids[0]]
+        checked = (now - timedelta(seconds=5)).replace(tzinfo=None)
+        down_since = checked - timedelta(minutes=5)
+        public = records(self.env, home.PublicCheck).create(
+            [
+                {
+                    "product_id": product.id,
+                    "address": target.address,
+                    "health_path": target.health_path,
+                    "observed": checked,
+                    "checked": checked,
+                    "previous_observed": down_since,
+                    "outcome": Outcome.HEALTHY,
+                    "latest": True,
+                }
+            ]
+        )
+        expected = home.updated_line(serving, now)
+        at = int(now.timestamp())
+        with TemporaryDirectory() as folder, patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)):
+            history = Path(folder) / OUTSIDE_HISTORY
+            for outcome, label, watched in (
+                (Outcome.HEALTHY, Outcome.HEALTHY, "up"),
+                (Outcome.DOWN, Outcome.DOWN, "down"),
+                (Outcome.STUCK, home.UNKNOWN, "unknown"),
+            ):
+                with self.subTest(watched=watched):
+                    reason = home.HOST_UNREAD if outcome == Outcome.STUCK else ""
+                    public.write({"outcome": outcome, "reason": reason})
+                    history.write_text(json.dumps({"looked": at, "seen": [[at - 3600, "up"], [at - 120, watched]]}))
+                    dashboard = self._dashboard()
+                    row = next(row for row in dashboard["rows"] if row["id"] == product.id)
+                    self.assertEqual(dashboard["today"]["sites"], 1)
+                    production = row["production"]
+                    self.assertEqual(production["label"], label)
+                    self.assertEqual(production["reason"], reason)
+                    self.assertEqual(production["observed"], checked.replace(tzinfo=UTC).isoformat())
+                    last_checked = down_since if outcome == Outcome.DOWN else checked
+                    self.assertEqual(production["checked"], last_checked.replace(tzinfo=UTC).isoformat())
+                    self.assertTrue(row["week"]["line"])
+                    self.assertEqual(row["week"]["unsure"], watched != "up")
+                    self.assertEqual(production.get("updated"), expected)
 
     def test_a_preview_that_was_taken_away_is_not_listed(self) -> None:
         product = self._product("site")

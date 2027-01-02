@@ -1,16 +1,20 @@
 from collections.abc import Callable, Collection
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import PurePath
 from typing import Any, Final, Self
 
 from odoo import api, fields, models
+from odoo.exceptions import UserError
 from odoo.tools.misc import hmac  # pyright: ignore[reportUnknownVariableType]
 
+from .decisions import is_director_session
 from .people import seat_scope
-from .session_line import LEFT_OUT, UNCHECKED, Event, now, without_secrets
+from .session_line import FINISHED, LEFT_OUT, UNCHECKED, Event, now, without_secrets
 
 GONE_AFTER: Final = timedelta(days=1)
 LONGEST_TITLE: Final = 80
+ENDED_SHOWN: Final = 10
 
 
 class OwnSessions(models.Model):
@@ -49,6 +53,7 @@ class OwnSessions(models.Model):
         begins = bool(parent._begin(hello, connection))
         if begins and self["own_session"]:
             self._membership()["unpin_dt"] = False
+            self._tell_whether_it_ended()
         return begins
 
     def _copy(self, event: Event) -> None:
@@ -86,6 +91,39 @@ class OwnSessions(models.Model):
     def _leave_the_list(self) -> None:
         # Odoo keeps a chat whose last message came in the same second.
         self._membership().write({"unpin_dt": now() + timedelta(seconds=1)})
+        self._tell_whether_it_ended()
+
+    # A session that says goodbye has ended. One that vanished has after a day without a sign of it or a word to it.
+    def _has_ended(self) -> bool:
+        if not self["own_session"] or not self["heard_at"]:
+            return False
+        return not self["session"] or self._last_sign() < now() - GONE_AFTER
+
+    def _last_sign(self) -> datetime:
+        return max(self["heard_at"], self["chat_id"]["last_interest_dt"] or self["heard_at"])
+
+    def _last_ended(self) -> Self:
+        ended = self.filtered(lambda line: line._has_ended()).sorted(lambda line: (line._last_sign(), line.id), reverse=True)
+        return self.browse([line.ids[0] for line in islice((line for line in ended if line._has_words()), ENDED_SHOWN)])
+
+    # Claude Code opens a conversation for a moment before it resumes another. Nobody looks for that one.
+    def _has_words(self) -> bool:
+        here: Any = self
+        his: Any = ["&", ("message_type", "=", "comment"), ("author_id", "=", here._director().partner_id.id)]
+        chat = [("model", "=", "discuss.channel"), ("res_id", "=", self["chat_id"].id)]
+        said: Any = [*chat, "|", *his, ("body", "=like", f"{FINISHED}%")]
+        return bool(self.env["mail.message"].sudo().search(said, limit=1))
+
+    # Without a word in it, it has no time and so no place among the ended ones.
+    def _end(self) -> dict[str, object]:
+        has_ended = self._has_ended()
+        at = fields.Datetime.to_string(self._last_sign()) if has_ended and self._has_words() else False
+        return {"is_ended_session": has_ended, "session_ended_at": at}
+
+    def _tell_whether_it_ended(self) -> None:
+        here: Any = self
+        told = {"id": self["chat_id"].id} | self._end()
+        here._director().partner_id._bus_send("mail.record/insert", {"discuss.channel": [told]})
 
     @api.autovacuum
     def _hide_sessions_that_vanished(self) -> None:
@@ -105,3 +143,18 @@ class OwnSessionChat(models.Model):
         parent._store_channel_fields(res)
         is_own: Callable[[Any], bool] = lambda chat: bool(chat._line()["own_session"])  # noqa: E731
         res.attr("is_own_session", is_own)
+        ends: Callable[[Any], Any] = lambda chat: chat._line()._end()["is_ended_session"]  # noqa: E731
+        ended_at: Callable[[Any], Any] = lambda chat: chat._line()._end()["session_ended_at"]  # noqa: E731
+        res.attr("is_ended_session", ends)
+        res.attr("session_ended_at", ended_at)
+
+    # Nobody would hear it. What Odoo writes itself, such as a new name, still counts.
+    def message_post(self, **kwargs: object) -> models.BaseModel:
+        here: Any = self
+        line = here._line()
+        is_his = is_director_session(self.sudo(False).env)
+        if line and is_his and line._has_ended() and kwargs.get("message_type") != "notification":
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("This session has ended. Resume it in the terminal to write to it."))  # pyright: ignore[reportUnknownMemberType]
+        parent: Any = super()
+        return parent.message_post(**kwargs)

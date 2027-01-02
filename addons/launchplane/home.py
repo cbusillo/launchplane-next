@@ -1013,7 +1013,7 @@ def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
 
 # Whoever reads this got it from Launchplane, and no server answers for it.
 def own_live_card(product: Product, card: dict[str, Any]) -> dict[str, Any]:
-    if product.name != CONTROL_PRODUCT or is_test_copy() or card["label"] not in ("", CHECKING):
+    if product.name != CONTROL_PRODUCT or is_test_copy():
         return card
     now = datetime.now(UTC)
     running = records(product.env, MoveRequest).search(
@@ -1021,8 +1021,11 @@ def own_live_card(product: Product, card: dict[str, Any]) -> dict[str, Any]:
         order="ended_at desc",
         limit=1,
     )
-    seen = now.isoformat()
-    return card | {"label": Outcome.HEALTHY.value, "checked": seen, "observed": seen, "updated": updated_line(running, now)}
+    details = {"updated": updated_line(running, now)}
+    if card["label"] in ("", CHECKING):
+        seen = now.isoformat()
+        details.update(label=Outcome.HEALTHY.value, checked=seen, observed=seen)
+    return card | details
 
 
 def product_row(

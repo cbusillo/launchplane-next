@@ -2,7 +2,7 @@ from typing import Any, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.launchplane.client import client_address, is_client
-from odoo.addons.launchplane.people import is_director_client
+from odoo.addons.launchplane.people import is_director_client, production_id
 from odoo.addons.mail.controllers.attachment import AttachmentController  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.exceptions import UserError
 from odoo.tools import config, email_normalize, format_amount  # pyright: ignore[reportUnknownVariableType]
@@ -28,6 +28,10 @@ def is_billing_file(attachment: models.BaseModel) -> bool:
 def reader_address(contact: models.BaseModel) -> str:
     address = cast(object, email_normalize(contact["email"]))
     return client_address(contact) or (address if is_director_client(contact) and isinstance(address, str) else "")
+
+
+def the_director(env: api.Environment) -> models.BaseModel:
+    return env["res.users"].sudo().search([("id", "=", production_id(env, "admin"))])
 
 
 def require_a_reader(papers: models.BaseModel) -> None:
@@ -105,6 +109,15 @@ class Agreement(models.Model):
         if self["state"] == "sale":
             return cast(models.BaseModel, super()._find_mail_template())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         return self.env.ref("launchplane_billing.agreement_email_text")
+
+    # Odoo writes today's prices into every PDF as a hidden file. A signed one stays as it was signed.
+    def _get_edi_builders(self) -> list[models.BaseModel]:
+        odoo: Any = super()
+        return [] if self.filtered("signature") else odoo._get_edi_builders()
+
+    # Odoo's own text shows a logo that only opens after a sign-in.
+    def _get_confirmation_template(self) -> models.BaseModel:
+        return self.env.ref("launchplane_billing.signed_email_text")
 
     def action_quotation_send(self) -> dict[str, Any]:
         require_a_reader(self)
