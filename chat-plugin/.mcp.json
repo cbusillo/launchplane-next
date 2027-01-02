@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "chat": {
-      "command": "uv",
-      "args": ["run", "--quiet", "--locked", "--no-dev", "--project", "${CLAUDE_PLUGIN_ROOT}", "launchplane-chat"]
-    }
-  }
-}
