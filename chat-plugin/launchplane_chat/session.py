@@ -36,6 +36,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import ClassVar
 
 import aiohttp
 
@@ -57,7 +58,7 @@ from launchplane_chat.limits import (
     command_argv,
 )
 from launchplane_chat.pictures import FEATURE, PASTED, SEND_TOOL, SentFile, Upload, Uploads, files_sent, name_of, read_sent
-from launchplane_chat.transcript import HUMAN, TranscriptTitles, Titles
+from launchplane_chat.transcript import HUMAN, QUEUED_BEFORE_ITS_HOOK_SECONDS, TranscriptTitles, Titles
 from launchplane_chat.session_titles import SessionLabel, typed_prompt
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,16 @@ UNANSWERED = (
 )
 UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told no"
 QUESTION_TOOL = "AskUserQuestion"
+# Launchplane folds a turn's end that starts with this word, unless the session's owner started or joined the turn.
+ROUTINE = "routine"
+# How long a turn's end waits for the record of a prompt that came just before it.
+PROOF_SECONDS = 1.0
+ROUTINE_REMINDER = (
+    "About this turn's last message in the Launchplane chat: when a timer, a background job or another session started the "
+    "turn, and its outcome changes nothing for the person this session belongs to, the message is one short sentence that "
+    'starts with "Routine:". Launchplane then folds it away. What they asked for, have to do or would want to know goes '
+    "without that word and stays in full."
+)
 # A card for a plain command shows just these. Anything else that is set changes how it runs, so the whole call is shown.
 COMMAND_FIELDS = frozenset({"command", "description"})
 # Switches that change nothing while they are off.
@@ -246,6 +257,8 @@ def clip(text: str) -> str:
 
 
 class ClaudeSession(AgentSessionClient):
+    knows: ClassVar[list[str]] = [ROUTINE]
+
     def __init__(self, config: ChatConfig, identity: Identity, notify: Notify) -> None:
         super().__init__(config, identity.session_id)
         self.identity = identity
@@ -272,6 +285,11 @@ class ClaudeSession(AgentSessionClient):
         self.settle = asyncio.Event()
         # Replies this server injected; their prompts are already in the chat.
         self.injected: deque[str] = deque(maxlen=64)
+        # What took part in the turn that runs, and whether Claude Code's record proves that no person did it. A turn may
+        # run already when this program starts.
+        self.taking_part: dict[str, bool] = {"before this program": False}
+        self.proving: set[asyncio.Task[None]] = set()
+        self.turn_began = 0.0
         if not identity.channel:
             self.publish("notice", message=unflagged_notice(identity.session_id))
 
@@ -303,20 +321,29 @@ class ClaudeSession(AgentSessionClient):
         self.hooks_in_hand.add(handling)
         handling.add_done_callback(self.hooks_in_hand.discard)
         await asyncio.shield(handling)
-        # Hook output text becomes context for the model, so return none but the line that is only for the person.
-        return self.connection_notice() if fields.get("event") == "UserPromptSubmit" else ""
+        # What a hook returns can become context for the model, so each event but this one returns nothing.
+        if fields.get("event") != "UserPromptSubmit":
+            return ""
+        answer = self.connection_notice() | self.routine_reminder()
+        return json.dumps(answer) if answer else ""
 
     async def take_hook(self, fields: dict[str, str]) -> None:
         async with self.hook_lock:
             await self.on_hook(fields)
 
-    def connection_notice(self) -> str:
+    def routine_reminder(self) -> Json:
+        """Ask for the sign on what is routine. Who started the turn isn't always known yet, so the words say when it counts."""
+        if ROUTINE not in (self.server_features or ()):
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ROUTINE_REMINDER}}
+
+    def connection_notice(self) -> Json:
         """Say once when the chat stops being connected, and once when it is back; Claude Code itself says neither."""
         if (self.problem is not None) == self.told_of_a_problem:
-            return ""
+            return {}
         self.told_of_a_problem = self.problem is not None
         lost = f"The chat isn't connected: {self.problem} What you type waits here and is sent once it's connected."
-        return json.dumps({"systemMessage": lost if self.problem else "The chat is connected again."})
+        return {"systemMessage": lost if self.problem else "The chat is connected again."}
 
     async def on_dialog(self, fields: dict[str, str]) -> str:
         """Wait while a terminal dialog is open; return the chat's decision, or nothing to leave it to the terminal."""
@@ -337,6 +364,8 @@ class ClaudeSession(AgentSessionClient):
                 answer=asyncio.get_running_loop().create_future(),
             )
             self.dialogs[key] = dialog
+            # A person answers it, here or in the terminal.
+            self.takes_part(key)
             prompt = None if tool_input is None else self.dialog_prompt(key, dialog, fields)
             if prompt is None or not self.shows(prompt):
                 # Nobody can answer it in the chat, so nothing waits for that; its tool call still closes it.
@@ -515,6 +544,11 @@ class ClaudeSession(AgentSessionClient):
             echo = prompt.lstrip().startswith("<channel") and any(f'command_id="{c}"' in prompt for c in self.injected)
             # Claude Code also fires this hook for prompts it injects itself, such as task notifications.
             typed = None if echo else typed_prompt(prompt)
+            self.takes_part(key := fields.get("prompt_id") or uuid.uuid4().hex)
+            proof = self.prove(self.taking_part, key, fields, time.time())
+            proving = asyncio.create_task(proof, name=f"claude-proof-{self.session_id}")
+            self.proving.add(proving)
+            proving.add_done_callback(self.proving.discard)
             titles = await self.retitle(fields, prompt=None if fields.get("prompt_id") else typed)
             if typed is not None and typed.strip() and fields.get("prompt_id") not in titles.scheduled_prompt_ids:
                 if fields.get("prompt_id"):
@@ -528,17 +562,29 @@ class ClaudeSession(AgentSessionClient):
             # Another plugin's Stop hook can reject this answer and send Claude back to rewrite it. Its verdict is
             # written only after every Stop hook returns, this one included, so it is read afterwards, in Stop order.
             offset = await self.transcript.size(fields.get("transcript_path", ""))
+            if self.proving:
+                await asyncio.wait(self.proving, timeout=PROOF_SECONDS)
+            await self.note_who_joined(fields.get("transcript_path", ""))
+            took_part, self.taking_part = self.taking_part, {}
             self.pending_stop = asyncio.create_task(
-                self.finish_turn(fields, offset, self.pending_stop), name=f"claude-stop-{self.session_id}"
+                self.finish_turn(fields, offset, self.pending_stop, took_part),
+                name=f"claude-stop-{self.session_id}",
             )
             # Claude Code writes its own title for the session as it answers.
             await self.retitle(fields)
         elif event == "StopFailure":
+            self.taking_part = {}
             self.publish("error", message="Claude Code ended the turn with an error; check the terminal.")
         elif event == "SessionStart":
             await self.retitle(fields)
 
-    async def finish_turn(self, fields: dict[str, str], offset: int | None, previous: asyncio.Task[None] | None) -> None:
+    async def finish_turn(
+        self,
+        fields: dict[str, str],
+        offset: int | None,
+        previous: asyncio.Task[None] | None,
+        took_part: dict[str, bool],
+    ) -> None:
         if previous is not None:
             await asyncio.wait({previous})
         path = fields.get("transcript_path", "")
@@ -554,10 +600,12 @@ class ClaudeSession(AgentSessionClient):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.settle.wait(), poll)
             blocked = await self.transcript.stop_blocked(path, offset)
-        if not blocked:
-            self.publish(
-                "turn_complete", message=TURN_DONE, assistant_message=clip(fields.get("last_assistant_message", "")) or None
-            )
+        if blocked:
+            self.taking_part = {**took_part, **self.taking_part}  # The same turn goes on.
+        else:
+            said = clip(fields.get("last_assistant_message", "")) or None
+            is_by_nobody = bool(took_part) and all(took_part.values())
+            self.publish("turn_complete", message=TURN_DONE, assistant_message=said, is_by_nobody=is_by_nobody)
 
     async def settle_turns(self) -> None:
         """Post any answer still awaiting its verdict now, before a new turn, conversation or session end follows it."""
@@ -599,6 +647,30 @@ class ClaudeSession(AgentSessionClient):
                 pasted = await self.transcript.pasted(path, prompt_id, fields.get("prompt", ""), arrived)
                 self.show_files(prompt_id, pasted or [], "", typed_by=HUMAN, are_pictures=True)
 
+    def takes_part(self, what: str) -> None:
+        if not self.taking_part:
+            self.turn_began = time.time()
+        self.taking_part[what] = False
+
+    async def prove(self, turn: dict[str, bool], what: str, fields: dict[str, str], arrived: float) -> None:
+        """Wait for a prompt's record. Without one that names a timer, a job or another session, a person may have written it."""
+        path, prompt_id, prompt = fields.get("transcript_path", ""), fields.get("prompt_id", ""), fields.get("prompt", "")
+        deadline = time.monotonic() + PROMPT_RECORD_SECONDS
+        while path and time.monotonic() < deadline:
+            titles = await self.transcript.read(path)
+            if titles.is_by_nobody(prompt_id, prompt, arrived):
+                turn[what] = True
+                return
+            if titles.typed_by(prompt_id, prompt, arrived) is not None:
+                return
+            await asyncio.sleep(PROMPT_RECORD_POLL_SECONDS)
+
+    async def note_who_joined(self, path: str) -> None:
+        """A person's words that Claude took in the middle of a turn, in case their hook didn't run."""
+        queued = (await self.transcript.read(path)).queued
+        if any(row.by_human and row.at >= self.turn_began - QUEUED_BEFORE_ITS_HOOK_SECONDS for row in queued):
+            self.takes_part("queued words")
+
     def takes_pictures(self) -> bool:
         """Until Launchplane has answered, assume it does; an older one leaves these events out."""
         return self.server_features is None or {FEATURE, EVENT_RECEIPTS} <= self.server_features
@@ -633,9 +705,10 @@ class ClaudeSession(AgentSessionClient):
             self.ending[1].set()
 
     async def stop(self) -> None:
-        if self.prompt_watch is not None:
-            self.prompt_watch.cancel()
-            await asyncio.gather(self.prompt_watch, return_exceptions=True)
+        watching = [*self.proving, *([self.prompt_watch] if self.prompt_watch is not None else [])]
+        for task in watching:
+            task.cancel()
+        await asyncio.gather(*watching, return_exceptions=True)
         await self.uploads.stop()
         await super().stop()
 
@@ -686,6 +759,7 @@ class ClaudeSession(AgentSessionClient):
 
     async def inject(self, command_id: str, text: str) -> None:
         self.injected.append(command_id)
+        self.takes_part(command_id)
         await self.notify(CHANNEL, {"content": text, "meta": {"command_id": command_id}})
 
     async def run_command(self, message: Json) -> object:

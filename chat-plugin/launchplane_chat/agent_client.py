@@ -77,6 +77,8 @@ class HelloRefused(Exception):
 
 class AgentSessionClient:
     capabilities: ClassVar[list[str]] = []
+    # What a subclass knows beyond the connection itself.
+    knows: ClassVar[list[str]] = []
     # Errors a command may raise besides Rejected; `failure_reason` turns them into text for the chat.
     command_errors: ClassVar[tuple[type[Exception], ...]] = ()
 
@@ -224,7 +226,7 @@ class AgentSessionClient:
                     self.config.server_url, headers=headers, heartbeat=self.config.heartbeat_seconds, max_msg_size=1024 * 1024
                 ) as websocket:
                     self.websocket = websocket
-                    offered = ["hello_pending", EVENT_RECEIPTS]
+                    offered = ["hello_pending", EVENT_RECEIPTS, *self.knows]
                     await self.send(websocket, {**self.hello(first=first), "client_features": offered, "event_stream": self.stream})
                     while True:
                         # A pending reply renews the inactivity deadline, rather than restarting the connection.

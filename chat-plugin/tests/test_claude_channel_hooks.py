@@ -5,6 +5,7 @@ import dataclasses
 import json
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -22,6 +23,8 @@ from launchplane_chat.session import (
     CONTINUING,
     HOOK_TOOL,
     MODEL_CALL,
+    ROUTINE,
+    ROUTINE_REMINDER,
     UNANSWERED,
     ClaudeSession,
     waiting_message,
@@ -232,11 +235,11 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                         while session.problem != words:
                             await asyncio.sleep(0.01)
                     session.told_of_a_problem = False
-                    notice = json.loads(session.connection_notice())["systemMessage"]
+                    notice = session.connection_notice()["systemMessage"]
                     self.assertEqual(
                         notice, f"The chat isn't connected: {words} What you type waits here and is sent once it's connected."
                     )
-                    self.assertEqual(session.connection_notice(), "")
+                    self.assertEqual(session.connection_notice(), {})
                     session.stopped.set()
                     await mirror
                 answers.clear()
@@ -246,18 +249,18 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(2):
                     while session.problem is not None:
                         await asyncio.sleep(0.01)
-                self.assertEqual(json.loads(session.connection_notice()), {"systemMessage": "The chat is connected again."})
-                self.assertEqual(session.connection_notice(), "")
+                self.assertEqual(session.connection_notice(), {"systemMessage": "The chat is connected again."})
+                self.assertEqual(session.connection_notice(), {})
                 answers[:] = [500]
                 await launchplane.close()
                 async with asyncio.timeout(2):
                     while session.problem is None:
                         await asyncio.sleep(0.01)
-                self.assertIn("The chat isn't connected", session.connection_notice())
+                self.assertIn("The chat isn't connected", session.connection_notice()["systemMessage"])
                 async with asyncio.timeout(2):
                     while session.problem != "the server answers with HTTP 500.":
                         await asyncio.sleep(0.01)
-                self.assertEqual(session.connection_notice(), "", "one outage is said once, whatever its reason becomes")
+                self.assertEqual(session.connection_notice(), {}, "one outage is said once, whatever its reason becomes")
                 mirror.cancel()
                 await asyncio.gather(mirror, return_exceptions=True)
 
@@ -564,6 +567,137 @@ async def tool_call(claude: FakeClaudeCode, tool_name: str, tool_input: Json, to
 async def hook_answer(claude: FakeClaudeCode, request_id: int) -> Json | None:
     text = (await claude.take(lambda message: message.get("id") == request_id))["result"]["content"][0]["text"]
     return json.loads(text)["hookSpecificOutput"]["decision"] if text else None
+
+
+class RoutineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_prompt_brings_the_reminder_where_launchplane_folds_what_is_routine(self) -> None:
+        prompts = (
+            "Go on",
+            "<task-notification>done</task-notification>",
+            '<cross-session-message from="x">Hi</cross-session-message>',
+        )
+        async with running_channel(features=[*FEATURES, ROUTINE]) as (claude, launchplane):
+            await claude.initialize()
+            hello = await launchplane.next("hello")
+            for prompt in prompts:
+                answer = json.loads(await hook(claude, "UserPromptSubmit", prompt=prompt))["hookSpecificOutput"]
+                with self.subTest(prompt=prompt):
+                    self.assertEqual(answer, {"hookEventName": "UserPromptSubmit", "additionalContext": ROUTINE_REMINDER})
+            other = await hook(claude, "Stop", last_assistant_message="Done")
+
+        self.assertIn(ROUTINE, hello["client_features"])
+        self.assertEqual(other, "")
+
+    async def test_an_older_launchplane_gets_no_sign_it_would_only_show(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
+            await claude.initialize()
+            await launchplane.next("hello")
+            self.assertEqual(await hook(claude, "UserPromptSubmit", prompt="Go on"), "")
+
+
+class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
+    """Only a turn that is proven to be nobody's may fold in the chat."""
+
+    async def ends(self, *parts: tuple[str, str], starts_in_a_turn: bool = False) -> list[bool]:
+        """What the client says at the end of each turn. A part is a kind of prompt, or something that happens in the turn."""
+        ends = []
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text("")
+            path = str(transcript)
+            async with running_channel(features=[*FEATURES, ROUTINE]) as (claude, launchplane):
+                await claude.initialize()
+                hello = await launchplane.next("hello")
+                if not starts_in_a_turn:
+                    await hook(claude, "Stop", last_assistant_message="Before")
+                    await launchplane.next("turn_complete")
+                for number, (kind, name) in enumerate(parts):
+                    prompt, prompt_id = f"Words {number}", f"prompt-{number}"
+                    if kind in {"prompt", "recorded later", "recorded just after the end"}:
+                        rows: dict[str, Json] = {
+                            "timer": {"isMeta": True, "promptSource": "system", "turnOrigin": "scheduled"},
+                            "session": {"origin": {"kind": "peer"}},
+                            "job": {"origin": {"kind": "task-notification"}},
+                            "pasted job": {"origin": {"kind": "human"}},
+                            "person": {"origin": {"kind": "human"}},
+                            "somebody": {},
+                        }
+                        if name in rows and kind == "prompt":
+                            append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
+                        prompt = "<task-notification>done</task-notification>" if name.endswith("job") else prompt
+                        await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id=prompt_id, transcript_path=path)
+                        if kind == "recorded just after the end":
+                            line = record(type="user", promptId=prompt_id, **rows[name])
+                            asyncio.get_running_loop().call_later(0.4, append, transcript, line)
+                        if kind == "recorded later":
+                            append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
+                    elif kind == "queued":
+                        at = datetime.now(UTC).isoformat()
+                        queued = {"type": "queued_command", "prompt": prompt, "timestamp": at, "origin": {"kind": name}}
+                        append(transcript, record(type="attachment", attachment=queued))
+                    elif kind == "dialog":
+                        request = open_dialog(claude, "Bash", COMMAND, transcript_path=path)
+                        card = await launchplane.next("approval_request")
+                        await launchplane.control(decision(hello, card["approval_id"], name))
+                        await hook_answer(claude, request)
+                    elif kind == "chat":
+                        identity = {key: hello[key] for key in ("session_id", "session_epoch")}
+                        await launchplane.control({"type": "command", **identity, "command_id": name, "kind": "reply", "text": "Hi"})
+                    elif kind == "forget the queue":
+                        kept = [line for line in transcript.read_text().splitlines(True) if "queued_command" not in line]
+                        transcript.write_text("".join(kept))
+                    elif kind == "sent back":
+                        await hook(claude, "Stop", last_assistant_message="Not yet", transcript_path=path)
+                        append(transcript, stopped(f"stop-{number}", "hook_blocking_error"), said("Rewritten."))
+                        await asyncio.sleep(0.5)
+                    elif kind == "stop":
+                        await hook(claude, "Stop", last_assistant_message="Done", transcript_path=path)
+                        append(transcript, stopped(f"stop-{number}"))
+                        ends.append((await launchplane.next("turn_complete"))["is_by_nobody"])
+        return ends
+
+    async def test_a_timer_a_job_and_another_session_are_nobody(self) -> None:
+        for name in ("timer", "session", "job"):
+            with self.subTest(name):
+                self.assertEqual(await self.ends(("prompt", name), ("stop", "")), [True])
+        self.assertEqual(await self.ends(("prompt", "job"), ("prompt", "session"), ("stop", "")), [True])
+        for kind in ("recorded later", "recorded just after the end"):
+            with self.subTest(kind):
+                self.assertEqual(await self.ends((kind, "timer"), ("stop", "")), [True])
+
+    async def test_an_end_that_is_sent_back_belongs_to_the_same_turn(self) -> None:
+        for name, expected in (("job", True), ("person", False)):
+            with self.subTest(name):
+                self.assertEqual(await self.ends(("prompt", name), ("sent back", ""), ("prompt", "job"), ("stop", "")), [expected])
+
+    async def test_whoever_else_starts_or_joins_a_turn_makes_it_theirs(self) -> None:
+        for joins in (
+            ("prompt", "person"),
+            ("prompt", "somebody"),
+            ("prompt", "not recorded"),
+            ("prompt", "pasted job"),
+            ("queued", "human"),
+            ("dialog", "approved"),
+            ("dialog", "denied"),
+            ("chat", "message-1"),
+        ):
+            with self.subTest(joins):
+                self.assertEqual(await self.ends(("prompt", "job"), joins, ("stop", "")), [False])
+
+    async def test_a_turn_that_nothing_was_seen_to_start_proves_nothing(self) -> None:
+        self.assertEqual(await self.ends(("stop", "")), [False])
+
+    async def test_a_program_that_starts_in_the_middle_of_a_turn_proves_nothing_about_it(self) -> None:
+        turns = (("prompt", "job"), ("stop", ""), ("prompt", "job"), ("stop", ""))
+        self.assertEqual(await self.ends(*turns, starts_in_a_turn=True), [False, True])
+
+    async def test_a_person_who_joined_before_an_end_was_sent_back_still_counts(self) -> None:
+        turn = (("prompt", "job"), ("queued", "human"), ("sent back", ""), ("forget the queue", ""), ("stop", ""))
+        self.assertEqual(await self.ends(*turn), [False])
+
+    async def test_each_turn_counts_by_itself(self) -> None:
+        turns = (("prompt", "person"), ("stop", ""), ("prompt", "job"), ("stop", ""), ("chat", "message-1"), ("stop", ""))
+        self.assertEqual(await self.ends(*turns), [False, True, False])
 
 
 class DialogTests(unittest.IsolatedAsyncioTestCase):
