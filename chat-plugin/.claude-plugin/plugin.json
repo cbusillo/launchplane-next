@@ -1,9 +1,0 @@
-{
-  "name": "chat",
-  "description": "Shows a Claude Code session in its chat in Launchplane, with what the Director writes there and his answers to permission prompts. Load it as a channel with --channels plugin:chat@launchplane once it is approved in managed settings.",
-  "version": "1.0.0",
-  "keywords": ["launchplane", "channel", "mcp"],
-  "author": {
-    "name": "Chris Busillo"
-  }
-}
