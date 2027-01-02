@@ -115,9 +115,12 @@ class AgentSessionClient:
     def enqueue(self, event: Json) -> None:
         if len(self.outbox) >= OUTBOX_LIMIT:
             logger.warning("Dropping the oldest queued event for session %s", self.session_id)
-            self.outbox.popleft()
+            self.on_dropped(self.outbox.popleft())
         self.outbox.append(self.numbered(event))
         self.wakeup.set()
+
+    def on_dropped(self, event: Json) -> None:
+        """Called for an event that had to go before it was sent or confirmed."""
 
     def numbered(self, event: Json) -> Json:
         self.last_seq += 1

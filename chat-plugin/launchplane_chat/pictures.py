@@ -11,6 +11,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import hashlib
 import logging
 import re
 from collections import OrderedDict
@@ -28,9 +29,10 @@ FEATURE = "pictures"
 LARGEST = 10 * 1024 * 1024
 # What waits for its turn stays in memory. A picture beyond this is named, and the chat says that it's missing.
 MOST_WAITING = 50 * 1024 * 1024
-TRIES = (0, 2, 10)
+# An update of Launchplane takes a few minutes. It takes a picture up to ten minutes after its line.
+TRIES = (0, 2, 10, 30, 60, 120)
 UPLOAD_SECONDS = 60
-PASTED = re.compile(r"\[(Image #[0-9]+)\]")
+PASTED = "[Image #"
 NOT_IN_A_NAME = re.compile(r"[^A-Za-z0-9_-]")
 
 
@@ -51,39 +53,58 @@ def is_a_picture(content: bytes) -> bool:
     return content.startswith(signatures) or (content[:4] == b"RIFF" and content[8:12] == b"WEBP")
 
 
-def files_sent(tool_input: Json | None) -> tuple[list[str], str]:
-    files = (tool_input or {}).get("files")
-    caption = (tool_input or {}).get("caption")
-    named = [file for file in files if isinstance(file, str) and file] if isinstance(files, list) else []
-    return named, caption if isinstance(caption, str) else ""
+def files_sent(tool_input: Json | None, attached: object) -> tuple[list[tuple[str, str]], str]:
+    """Each file of a finished call with its checksum, and the caption. An older Claude Code reports no checksum."""
+    given = tool_input or {}
+    caption = given.get("caption")
+    files = given.get("files")
+    found = [(each, "") for each in files if isinstance(each, str) and each] if isinstance(files, list) else []
+    if isinstance(attached, list):
+        found = [
+            (str(each["path"]), str(each.get("content_sha256") or ""))
+            for each in attached
+            if isinstance(each, dict) and each.get("path")
+        ]
+    return found, caption if isinstance(caption, str) else ""
 
 
-def read_sent(files: list[str], cwd: str) -> list[SentFile]:
-    return [SentFile(Path(file).name, read_picture(Path(cwd, Path(file).expanduser()))) for file in files]
+def read_sent(files: list[tuple[str, str]], cwd: str, room: int) -> list[SentFile]:
+    """Reads what still fits into the memory for pictures. A file that has changed since it was sent isn't read."""
+    sent = []
+    for file, checksum in files:
+        content = read_picture(Path(cwd, file), min(room, LARGEST))
+        if checksum and content and hashlib.sha256(content).hexdigest() != checksum:
+            content = b""
+        room -= len(content)
+        sent.append(SentFile(Path(file).name, content))
+    return sent
 
 
-def read_picture(path: Path) -> bytes:
+def read_picture(path: Path, most: int) -> bytes:
     try:
         if not path.is_file():
             return b""
         with path.open("rb") as file:
-            content = file.read(LARGEST + 1)
-    except OSError:
+            content = file.read(most + 1)
+    except (OSError, ValueError):
         return b""
-    return content if len(content) <= LARGEST and is_a_picture(content) else b""
+    return content if len(content) <= most and is_a_picture(content) else b""
 
 
-def pictures_in(content: object) -> list[bytes]:
+def pictures_in(content: object, numbers: object) -> list[SentFile]:
     """The pictures of a prompt as Claude Code records it; empty bytes for one that can't be sent."""
-    found = []
+    found: list[SentFile] = []
+    named = numbers if isinstance(numbers, list) else []
     for part in content if isinstance(content, list) else []:
         source = part.get("source") if isinstance(part, dict) and part.get("type") == "image" else None
         if isinstance(source, dict):
-            try:
-                picture = base64.b64decode(str(source.get("data") or ""), validate=True)
-            except (binascii.Error, ValueError):
-                picture = b""
-            found.append(picture if len(picture) <= LARGEST and is_a_picture(picture) else b"")
+            data = str(source.get("data") or "")
+            picture = b""
+            if len(data) <= LARGEST * 4 // 3 + 4:
+                with contextlib.suppress(binascii.Error, ValueError):
+                    picture = base64.b64decode(data, validate=True)
+            number = named[len(found)] if len(found) < len(named) else len(found) + 1
+            found.append(SentFile(f"Image #{number}", picture if is_a_picture(picture) else b""))
     return found
 
 
@@ -108,16 +129,23 @@ class Uploads:
         self.waiting = 0
         self.task: asyncio.Task[None] | None = None
 
+    @property
+    def room(self) -> int:
+        return MOST_WAITING - self.waiting
+
     def add(self, event_seq: int, upload: Upload) -> None:
-        if self.waiting + len(upload.content) > MOST_WAITING:
-            logger.warning("Too many pictures wait for Launchplane; %s stays in the terminal", upload.name)
-            return
         self.waiting += len(upload.content)
         self.unconfirmed[event_seq] = upload
 
     def confirm(self, event_seq: int) -> None:
         for number in [number for number in self.unconfirmed if number <= event_seq]:
             self.ready.put_nowait(self.unconfirmed.pop(number))
+
+    def drop(self, *event_seqs: int) -> None:
+        """Lines that never reach Launchplane need no picture."""
+        for number in event_seqs:
+            if (upload := self.unconfirmed.pop(number, None)) is not None:
+                self.waiting -= len(upload.content)
 
     def start(self, http: aiohttp.ClientSession) -> None:
         if self.task is None:
@@ -155,10 +183,11 @@ class Uploads:
         logger.warning("Launchplane didn't take the picture %s: %s", upload.name, said)
 
     async def finish(self, seconds: float) -> None:
-        """What is confirmed gets a moment; once the session has ended, Launchplane takes nothing more."""
-        if self.task is not None and not self.task.done():
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.ready.join(), seconds)
+        """What is on its way gets a moment; once the session has ended, Launchplane takes nothing more."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(seconds):
+                while self.waiting:
+                    await asyncio.sleep(0.02)
 
     async def stop(self) -> None:
         if self.task is not None:

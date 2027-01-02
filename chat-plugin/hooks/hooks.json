@@ -87,7 +87,8 @@
             "input": {
               "event": "PostToolUse",
               "session_id": "${session_id}",
-              "tool_use_id": "${tool_use_id}"
+              "tool_use_id": "${tool_use_id}",
+              "attachments": "${tool_response.attachments}"
             },
             "timeout": 3
           }

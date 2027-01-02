@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import BinaryIO, NamedTuple
 
-from launchplane_chat.pictures import pictures_in
+from launchplane_chat.pictures import SentFile, pictures_in
 
 TAIL_BYTES = 256 * 1024
 # Hook output, such as a failing test report, can be large; read whole records around a stop.
@@ -44,6 +44,10 @@ class Queued(NamedTuple):
     prompt: str
     by_human: bool
     at: float
+
+
+def is_the_same(row: Queued, prompt: str, arrived: float) -> bool:
+    return row.prompt == prompt and row.at >= arrived - QUEUED_BEFORE_ITS_HOOK_SECONDS
 
 
 def queued_prompt(attached: object) -> Queued | None:
@@ -85,7 +89,7 @@ class Titles:
         if prompt_id in self.recorded_prompt_ids:
             return HUMAN if prompt_id in self.human_prompt_ids else UNKNOWN
         # The same words from earlier say nothing about this prompt.
-        same = [row.by_human for row in self.queued if row.prompt == prompt and row.at >= arrived - QUEUED_BEFORE_ITS_HOOK_SECONDS]
+        same = [row.by_human for row in self.queued if is_the_same(row, prompt, arrived)]
         return (HUMAN if all(same) else UNKNOWN) if same else None
 
 
@@ -139,9 +143,9 @@ class TranscriptTitles:
         """Whether the tool call has a result written after offset: it ran, failed, or was rejected in the terminal."""
         return await self.bounded(tool_result_after, path, offset, tool_use_id)
 
-    async def pasted(self, path: str, prompt_id: str, prompt: str) -> list[bytes] | None:
-        """The pictures in a prompt, in order, once it is recorded."""
-        return await self.bounded(pasted_pictures, path, prompt_id, prompt)
+    async def pasted(self, path: str, prompt_id: str, prompt: str, arrived: float) -> list[SentFile] | None:
+        """The pictures in a prompt, from the same record that says who wrote it."""
+        return await self.bounded(pasted_pictures, path, prompt_id, prompt, arrived)
 
     async def bounded[T](self, read: Callable[..., T | None], path: str, *args: object) -> T | None:
         if not path.endswith(".jsonl"):
@@ -254,7 +258,8 @@ def stop_verdict(path: str, offset: int) -> bool | None:
     return any(continues(record, stop) for record in [*before, *after])
 
 
-def pasted_pictures(path: str, prompt_id: str, prompt: str) -> list[bytes] | None:
+def pasted_pictures(path: str, prompt_id: str, prompt: str, arrived: float) -> list[SentFile] | None:
+    taken_in_the_turn = None
     for line in reversed(last_lines(path, transcript_size(path) or 0)[1]):
         # Most lines hold no picture, and reading one that does takes a while.
         if b'"image"' not in line:
@@ -263,12 +268,16 @@ def pasted_pictures(path: str, prompt_id: str, prompt: str) -> list[bytes] | Non
             record = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(record, dict):
+            continue
         message, queued = record.get("message"), record.get("attachment")
         if record.get("type") == "user" and record.get("promptId") == prompt_id and isinstance(message, dict):
-            return pictures_in(message.get("content"))
-        if isinstance(queued, dict) and queued.get("type") == "queued_command" and words_of(queued.get("prompt")) == prompt:
-            return pictures_in(queued.get("prompt"))
-    return None
+            return pictures_in(message.get("content"), record.get("imagePasteIds"))
+        row = queued_prompt(queued)
+        if taken_in_the_turn is None and row is not None and isinstance(queued, dict) and is_the_same(row, prompt, arrived):
+            if row.by_human:
+                taken_in_the_turn = pictures_in(queued.get("prompt"), queued.get("imagePasteIds"))
+    return taken_in_the_turn
 
 
 def tool_result_after(path: str, offset: int, tool_use_id: str) -> bool:

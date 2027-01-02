@@ -33,13 +33,20 @@ import re
 import subprocess
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import aiohttp
 
-from launchplane_chat.agent_client import PROMPT_EVENTS, SESSION_END_TIMEOUT_SECONDS, AgentSessionClient, Json, Rejected
+from launchplane_chat.agent_client import (
+    EVENT_RECEIPTS,
+    PROMPT_EVENTS,
+    SESSION_END_TIMEOUT_SECONDS,
+    AgentSessionClient,
+    Json,
+    Rejected,
+)
 from launchplane_chat.config import ChatConfig
 from launchplane_chat.launch import ancestry, loaded_as_channel
 from launchplane_chat.limits import (
@@ -62,6 +69,7 @@ DIALOG_CAPABILITIES = ["status_request", "approval_decision", "request_user_inpu
 CHANNEL = "notifications/claude/channel"
 # Ending a session must not wait long for a picture, or its goodbye would be late.
 LAST_PICTURES_SECONDS = 1
+READ_FILES_SECONDS = 1
 WAITING_LOCALLY = "Claude Code is waiting on you in the terminal"
 ANSWERED_IN_TERMINAL = "That was already answered in the Claude Code terminal."
 CONTINUING = "Answered; continuing the turn."
@@ -162,6 +170,14 @@ def json_object(text: str | None) -> Json | None:
     return value if isinstance(value, dict) else None
 
 
+def json_list(text: str | None) -> list[object] | None:
+    try:
+        value = json.loads(text) if text else None
+    except ValueError:
+        return None
+    return value if isinstance(value, list) else None
+
+
 def question_cards(questions: object) -> list[Json] | None:
     """AskUserQuestion's questions as question cards; a multi-select question offers only its options."""
     if not isinstance(questions, list) or not questions:
@@ -248,7 +264,7 @@ class ClaudeSession(AgentSessionClient):
         self.dialogs: dict[str, Dialog] = {}
         self.tool_calls: deque[tuple[str, Json | None, str]] = deque(maxlen=TOOL_CALL_MEMORY)
         # Files Claude is sending, by tool call; they show once the call has succeeded.
-        self.sending: dict[str, Json | None] = {}
+        self.sending: OrderedDict[str, Json | None] = OrderedDict()
         self.uploads = Uploads(config.server_url, config.token)
         # Hooks run one at a time, as Claude Code sends them; only a dialog's wait for its answer runs alongside.
         self.hook_lock = asyncio.Lock()
@@ -408,6 +424,8 @@ class ClaudeSession(AgentSessionClient):
         return ("command_text" if prompt.get("command_text") is not None else "tool_content") in self.server_features
 
     def on_server_features(self) -> None:
+        if not self.takes_pictures():
+            self.uploads.drop(*self.uploads.unconfirmed)
         for key, prompt in list(self.prompts.items()):
             if not self.shows(prompt):
                 del self.prompts[key]
@@ -459,7 +477,6 @@ class ClaudeSession(AgentSessionClient):
             for key in list(self.dialogs):
                 self.close_dialog(key)
             self.tool_calls.clear()
-            self.sending.clear()
         if event == "SessionEnd":
             # /clear or /resume ends this conversation; the next hook names the one that follows.
             await self.switch_conversation(None)
@@ -476,12 +493,12 @@ class ClaudeSession(AgentSessionClient):
             self.tool_calls.append((fields.get("tool_name", ""), json_object(fields.get("tool_input")), tool_use_id))
             if fields.get("tool_name") == SEND_TOOL and not fields.get("agent_id"):
                 self.sending[tool_use_id] = json_object(fields.get("tool_input"))
+                if len(self.sending) > TOOL_CALL_MEMORY:
+                    self.sending.popitem(last=False)
         elif event in {"PostToolUse", "PostToolUseFailure"} and (tool_use_id := fields.get("tool_use_id")):
             sent = self.sending.pop(tool_use_id, None)
-            if sent is not None and event == "PostToolUse":
-                files, caption = files_sent(sent)
-                read = await asyncio.to_thread(read_sent, files, self.identity.cwd)
-                self.show_files(tool_use_id, read, caption)
+            if sent is not None and event == "PostToolUse" and self.takes_pictures():
+                await self.show_sent(tool_use_id, *files_sent(sent, json_list(fields.get("attachments"))))
             # A finished call can no longer open a dialog; if it had one, the terminal answered it.
             for call in [call for call in self.tool_calls if call[2] == tool_use_id]:
                 self.tool_calls.remove(call)
@@ -574,25 +591,34 @@ class ClaudeSession(AgentSessionClient):
             # Only what the record names a person for may be shown, or count, as theirs.
             typed_by = titles.typed_by(fields["prompt_id"], fields.get("prompt", ""), arrived)
             self.publish("user_message", message=clip(typed), **({"typed_by": typed_by} if typed_by else {}))
-            if typed_by == HUMAN and (marks := PASTED.findall(typed)) and self.takes_pictures():
-                prompt_id = fields["prompt_id"]
-                found = await self.transcript.pasted(fields.get("transcript_path", ""), prompt_id, fields.get("prompt", "")) or []
-                pasted = [SentFile(mark, found[index] if index < len(found) else b"") for index, mark in enumerate(marks)]
-                self.show_files(prompt_id, pasted, "", typed_by=HUMAN, are_pictures=True)
+            if typed_by == HUMAN and PASTED in typed and self.takes_pictures():
+                prompt_id, path = fields["prompt_id"], fields.get("transcript_path", "")
+                pasted = await self.transcript.pasted(path, prompt_id, fields.get("prompt", ""), arrived)
+                self.show_files(prompt_id, pasted or [], "", typed_by=HUMAN, are_pictures=True)
 
     def takes_pictures(self) -> bool:
         """Until Launchplane has answered, assume it does; an older one leaves these events out."""
-        return self.server_features is None or FEATURE in self.server_features
+        return self.server_features is None or {FEATURE, EVENT_RECEIPTS} <= self.server_features
+
+    async def show_sent(self, source: str, files: list[tuple[str, str]], caption: str) -> None:
+        # A file on a slow disk must not hold up the hooks that follow.
+        reading = asyncio.to_thread(read_sent, files, self.identity.cwd, self.uploads.room)
+        try:
+            read = await asyncio.wait_for(reading, READ_FILES_SECONDS)
+        except TimeoutError:
+            read = [SentFile(os.path.basename(file), b"") for file, _checksum in files]
+        self.show_files(source, read, caption)
 
     def show_files(self, source: str, files: list[SentFile], caption: str, *, are_pictures: bool = False, **more: object) -> None:
-        if not self.takes_pictures():
-            return
         for number, (file_name, content) in enumerate(files):
             name = name_of(source, number) if content or are_pictures else None
             words = {"message": clip(caption)} if caption and not number else {}
             self.publish("picture", picture=name, file_name=file_name, **words, **more)
-            if name and content:
+            if name and content and len(content) <= self.uploads.room:
                 self.uploads.add(self.last_seq, Upload(self.session_id, name, content))
+
+    def on_dropped(self, event: Json) -> None:
+        self.uploads.drop(event["event_seq"])
 
     def on_start(self, http: aiohttp.ClientSession) -> None:
         self.uploads.start(http)
