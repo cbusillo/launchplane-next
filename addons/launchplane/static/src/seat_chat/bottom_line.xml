@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="launchplane.BottomLine">
+        <div class="lp_bottom_line d-flex align-items-center gap-2 flex-shrink-0 px-3 pb-2 small">
+            <span class="lp_seat_dot rounded-circle flex-shrink-0" t-att-class="{ lp_works: this.works }" aria-hidden="true"/>
+            <span class="text-nowrap flex-grow-1" role="status" t-out="this.stateText"/>
+            <button t-if="this.prompts.length" type="button" class="btn btn-primary btn-sm rounded-pill flex-shrink-0" t-on-click="() => this.showPrompt()" t-out="this.promptsText"/>
+            <button t-if="this.props.channel.asksQuestions and this.questions.waiting" type="button" class="btn btn-primary btn-sm rounded-pill flex-shrink-0" t-on-click="() => this.props.openQuestions()" t-out="this.questionsText"/>
+            <span t-if="this.props.channel.asksQuestions and this.needsNothing" class="text-muted text-nowrap">No questions for you</span>
+        </div>
+    </t>
+    <t t-inherit="mail.DiscussContent" t-inherit-mode="extension">
+        <xpath expr="//Composer" position="before">
+            <BottomLine t-if="this.thread.channel?.session_seat" t-key="'bottom' + this.thread.localId" channel="this.thread.channel" openQuestions="() => this.openQuestions()"/>
+        </xpath>
+    </t>
+    <t t-inherit="mail.ChatWindow" t-inherit-mode="extension">
+        <xpath expr="//Composer" position="before">
+            <BottomLine t-if="this.channel.session_seat" channel="this.channel" openQuestions="() => this.openQuestions()"/>
+        </xpath>
+    </t>
+</templates>

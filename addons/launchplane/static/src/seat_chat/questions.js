@@ -28,7 +28,7 @@ const SHOWN = {
 
 class SeatQuestions {
     constructor(orm, seat) {
-        Object.assign(this, { orm, seat, loads: 0, readers: new Set(), histories: new Set(), state: proxy({ rows: [] }) });
+        Object.assign(this, { orm, seat, loads: 0, readers: new Set(), histories: new Set(), state: proxy({ rows: [], isLoaded: false }) });
     }
 
     get asked() {
@@ -55,7 +55,7 @@ class SeatQuestions {
         const load = ++this.loads;
         const found = await this.orm.webSearchRead("launchplane.question", domain, { specification: SHOWN, order });
         if (load === this.loads) {
-            this.state.rows = found.records;
+            Object.assign(this.state, { rows: found.records, isLoaded: true });
         }
         if (!fresh) {
             await Promise.all([...this.histories].map((history) => history.load()));
