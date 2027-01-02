@@ -1,4 +1,4 @@
-FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:ca6e21da1f300f68d5c1ea6e9cc2015ddcda0d91fa4b89fc5da18b851fbe343f AS production
+FROM ghcr.io/cbusillo/odoo-docker:20.0-runtime@sha256:87727c5f368c505bf814ed3a966fafb805f1ab5e39ae3bc80e0e46f38d83df12 AS production
 USER root
 WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
