@@ -4040,8 +4040,10 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(key.state, "used")
 
     def _key(self, env: api.Environment, field_name: str) -> keys.Key:
-        self.env["res.users"].browse(env.uid).group_ids |= self.env.ref("launchplane.group_director")
-        return env["launchplane.key"].search([("product_id", "=", self.product.id), ("field_name", "=", field_name)])
+        self.env["res.users"].browse(env.uid).write(
+            {"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]}
+        )
+        return records(env, keys.Key).search([("product_id", "=", self.product.id), ("field_name", "=", field_name)])
 
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
@@ -7427,10 +7429,10 @@ class TestReleaseReviews(HttpCase):
             for name, value in values.items():
                 self._key(env, name).new_value = value
             for name in again:
-                self._key(env, name).value_ids.filtered(lambda value: not value.used)[:1].action_use_again()
+                cast(keys.KeyValue, self._key(env, name)["value_ids"])[-1:].action_use_again()
             self._key(env, next(iter((*values, *again)))).action_apply()
             named = keys.sets_of(self.product).waiting()
-            opened = keys.open_values(named.value_ids)
+            opened = keys.open_values(named["value_ids"])
         request = records(self.env, MoveRequest).search([("settings_source_id", "=", serving.id)]).ensure_one()
         release = self.store.accepted_release(str(request.generation))
         if release is None:

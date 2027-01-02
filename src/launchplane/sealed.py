@@ -1,4 +1,5 @@
 import os
+import sys
 from base64 import b64decode, b64encode
 from hashlib import sha256
 from pathlib import Path
@@ -67,3 +68,8 @@ def unlock(sealed: str, key: X25519PrivateKey) -> bytes:
     except InvalidTag, ValueError:
         reason = "A saved key was locked for another root key, or it is damaged."
         raise CannotOpen(reason) from None
+
+
+# Prints the fingerprint of the root key it's given, for comparing a copy with the one the worker uses.
+if __name__ == "__main__":
+    sys.stdout.write(f"{fingerprint(public_half(root_key_from(sys.stdin.buffer.read())))}\n")

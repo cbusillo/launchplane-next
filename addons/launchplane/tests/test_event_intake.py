@@ -8,6 +8,8 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
+from typing import cast
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
@@ -72,7 +74,10 @@ class TestSourceEvents(HttpCase):
             allow_second.set()
 
         watchdog = Timer(10, stop_worker)
-        self.enterContext(patch.object(key_files, "take_over_keys"))
+        # The other threads can't open a database connection while this test holds its own.
+        for module in (client_email, home):
+            cast(TestCase, self).enterContext(patch.object(module, "open_own", return_value=""))
+        cast(TestCase, self).enterContext(patch.object(key_files, "take_over_keys"))
         with (
             patch.object(lane_worker, "Event", return_value=stopped),
             patch.object(lane_worker, "Registry", return_value=self.env.registry),
@@ -117,7 +122,7 @@ class TestSourceEvents(HttpCase):
         def wait_for_shutdown(_registry: object, stopped: Event) -> None:
             stopped.wait()
 
-        self.enterContext(patch.object(key_files, "take_over_keys"))
+        cast(TestCase, self).enterContext(patch.object(key_files, "take_over_keys"))
         with (
             patch.dict(os.environ, {"LAUNCHPLANE_PRIVATE_WORKER_CHECK": "1"}),
             patch.object(lane_worker, "Registry", return_value=self.env.registry),

@@ -58,6 +58,7 @@
         "security/decisions/ir.access.csv",
         "views/decisions.xml",
         "views/keys.xml",
+        "data/own_keys.xml",
         "views/release_reviews.xml",
         "views/site_changes.xml",
         "views/client_questions.xml",

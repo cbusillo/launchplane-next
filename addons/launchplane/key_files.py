@@ -61,32 +61,32 @@ class TakeOver:
         self.public = public_half(ready_root_key(env))
 
     def key(self, product: Product | None, field_name: str, **details: str) -> Key:
-        keys = self.env["launchplane.key"]
+        keys = records(self.env, Key)
         number = product.id if product else False
         found = keys.search([("product_id", "=", number), ("field_name", "=", field_name)], limit=1)
-        return cast(Key, found or keys.create({"name": field_name, "product_id": number, "field_name": field_name, **details}))
+        return found or keys.create({"name": field_name, "product_id": number, "field_name": field_name, **details})
 
     def value(self, key: Key, data: bytes, edit: Edit | None) -> KeyValue:
-        saved = edit.saved.astimezone(UTC).replace(tzinfo=None) if edit else fields.Datetime.now()
-        for known in key.value_ids:
-            if (edit is None or known.saved == saved) and open_values(known) == {str(key.field_name): data}:
+        saved = edit.saved.astimezone(UTC).replace(tzinfo=None) if edit else datetime.now(UTC).replace(tzinfo=None)
+        for known in key["value_ids"]:
+            if (edit is None or known["saved"] == saved) and open_values(known) == {str(key.field_name): data}:
                 return known
         actor = self.env["res.users"].browse(edit.actor).exists() if edit else self.env["res.users"]
         sealed = {"key_id": key.id, "sealed": lock(data, self.public), "saved": saved, "saved_by_id": actor.id}
-        return cast(KeyValue, self.env["launchplane.key.value"].create(sealed))
+        return records(self.env, KeyValue).create(sealed)
 
     def version(self, product: Product, name: str, files: dict[str, bytes], root: Path | None) -> None:
-        sets = cast(KeySet, self.env["launchplane.key.set"])
+        sets = records(self.env, KeySet)
         if not files or sets.search_count([("product_id", "=", product.id), ("name", "=", name)], limit=1):
             return
-        values = cast(KeyValue, self.env["launchplane.key.value"])
+        values = records(self.env, KeyValue)
         for field_name, data in files.items():
             key, edit = self.key(product, field_name), edit_of(root, name, field_name) if root else None
             values |= self.value(key, data, edit)
             if edit:
-                key.end_date = edit.end_date
+                key["end_date"] = edit.end_date
         made = sets.create({"product_id": product.id, "name": name, "value_ids": [fields.Command.set(values.ids)]})
-        if open_values(made.value_ids) != files:
+        if open_values(made["value_ids"]) != files:
             reason = f"The saved keys of {product.name} don't match their files."
             raise CannotOpen(reason)
 
@@ -106,15 +106,16 @@ class TakeOver:
             live = sets.live()
             if name not in {sets.set_name(release) for release in sets.releases()} and (root / name).is_dir():
                 self.version(product, name, files_in(root / name), root)
-                sets.named(name).based_on_id = live
+                sets.named(name)["based_on_id"] = live
 
+    # Each of Launchplane's own keys has a row, also before anyone has entered it.
     def own(self) -> None:
         for field_name, (file, name, purpose) in OWN_KEYS.items():
-            if file.is_file() and (data := file.read_bytes().strip()):
-                key = self.key(None, field_name, name=name, purpose=purpose)
-                if not key.value_ids and open_values(self.value(key, data, None)) != {field_name: data}:
-                    reason = f"The saved key for {name} doesn't match its file."
-                    raise CannotOpen(reason)
+            key = self.key(None, field_name, name=name, purpose=purpose)
+            data = b"" if key["value_ids"] or not file.is_file() else file.read_bytes().strip()
+            if data and open_values(self.value(key, data, None)) != {field_name: data}:
+                reason = f"The saved key for {name} doesn't match its file."
+                raise CannotOpen(reason)
 
 
 def take_over_keys(registry: Registry) -> None:

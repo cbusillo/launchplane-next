@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,8 +42,12 @@ def test_a_root_key_is_never_replaced_and_only_its_owner_can_read_it(tmp_path: P
 
 def test_a_copy_of_the_root_key_shows_the_same_fingerprint(tmp_path: Path) -> None:
     made = make_root_key(tmp_path)
-    copied = root_key_from((tmp_path / ROOT_KEY_NAME).read_bytes() + b"\n")
-    assert fingerprint(public_half(copied)) == fingerprint(public_half(made))
+    copied = (tmp_path / ROOT_KEY_NAME).read_bytes() + b"\n"
+    said = subprocess.run(
+        [sys.executable, "-m", "launchplane.sealed"], input=copied, capture_output=True, check=True
+    ).stdout.decode()
+    assert said.strip() == fingerprint(public_half(made))
+    assert copied.decode().strip() not in said
 
 
 @pytest.mark.parametrize("damaged", ["", "not base64!", "QUJD"])

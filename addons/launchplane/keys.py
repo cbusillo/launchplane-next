@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal, Self, cast
 from uuid import uuid4
@@ -31,6 +31,7 @@ MAX_VALUE: Final = 4096
 RENEW_BEFORE: Final = timedelta(days=30)
 IN_PROGRESS: Final = (Stands.WAITING, Stands.WORKING)
 NOT_SET, IN_USE, NOT_APPLIED, ON_SERVER = "missing", "used", "waiting", "server"
+STATES: Final = {NOT_SET: "Not set", IN_USE: "In use", NOT_APPLIED: "New one not applied", ON_SERVER: "Kept on the server"}
 # Launchplane's own keys that the worker uses: the file each came from, its name in the list and what it's for. An addon
 # with a key of its own adds it here.
 OWN_KEYS: Final[dict[str, tuple[Path, str, str]]] = {
@@ -41,6 +42,24 @@ OWN_KEYS: Final[dict[str, tuple[Path, str, str]]] = {
     ),
     "alerts": (Path("/run/secrets/launchplane-alerts/discord-webhook"), "Discord, alerts", "Tells you when a site is down"),
 }
+
+
+def parameters_of(env: api.Environment) -> Any:  # noqa: ANN401 Odoo's own model
+    return cast(Any, env["ir.config_parameter"].sudo())
+
+
+def right_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def saved_now(_values: models.BaseModel) -> datetime:
+    return right_now()
+
+
+# Which value is in use follows from the releases and the sets, so Odoo can't tell by itself that it changed.
+def forget_use(env: api.Environment) -> None:
+    records(env, KeyValue).invalidate_model(["used", "waiting"])
+    records(env, Key).invalidate_model(["replaced", "state"])
 
 
 def value_bytes(text: str) -> bytes:
@@ -69,17 +88,17 @@ class Key(models.Model):
     value_ids = fields.One2many("launchplane.key.value", "key_id", "Saved keys", readonly=True)
     replaced = fields.Datetime(compute="_compute_state")
     state = fields.Selection(
-        [(NOT_SET, "Not set"), (IN_USE, "In use"), (NOT_APPLIED, "New one not applied"), (ON_SERVER, "Kept on the server")],
+        list(STATES.items()),  # pyright: ignore[reportArgumentType]
         compute="_compute_state",
     )
     renew = fields.Boolean(compute="_compute_renew", search="_search_renew")
     new_value = fields.Char(compute="_compute_new_value", inverse="_inverse_new_value")
     _one_name = models.UniqueIndex("(COALESCE(product_id, 0), field_name)", "This key is in the list already.")
 
-    @api.depends("product_id.label", "product_id.name")
+    @api.depends("product_id.label", "product_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_site(self) -> None:
         for key in self:
-            key.site = key.product_id.display_name if key.product_id else "Launchplane"
+            key.site = key["product_id"]["display_name"] if key["product_id"] else "Launchplane"
 
     def _compute_new_value(self) -> None:
         self.new_value = False
@@ -96,34 +115,39 @@ class Key(models.Model):
             self.invalidate_recordset(["new_value"])
         return saved
 
+    # Just after a save the list still has the new value at its end.
+    def newest(self) -> KeyValue:
+        return cast(KeyValue, self["value_ids"]).sorted("saved desc, id desc")[:1]
+
     def _save(self, value: bytes) -> None:
         self.ensure_one()
         if not is_director(self.env):
             raise AccessError("Only the Director can replace a key.")
         if self.on_server:
             raise UserError("This key is kept on the server.")
-        public = self.env["ir.config_parameter"].sudo().get_str(PUBLIC_HALF)
+        public = parameters_of(self.env).get_str(PUBLIC_HALF)
         if not public:
             raise UserError("Launchplane isn't ready to save keys yet. Try again in a minute.")
         sealed = {"key_id": self.id, "sealed": lock(value, public), "saved_by_id": self.env.uid}
-        saved = self.env["launchplane.key.value"].sudo().create(sealed)
-        if self.product_id:
-            sets_of(self.product_id).stage(saved)
+        saved = records(self.env(su=True), KeyValue).create(sealed)
+        if self["product_id"]:
+            sets_of(self["product_id"]).stage(saved)
+        forget_use(self.env)
 
-    @api.depends("value_ids", "value_ids.used", "value_ids.waiting", "on_server")
+    @api.depends("value_ids", "value_ids.used", "value_ids.waiting", "on_server")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_state(self) -> None:
         for key in self:
-            used = key.value_ids.filtered("used")
-            key.replaced = used[:1].saved
+            used = key["value_ids"].filtered("used")
+            key["replaced"] = used[:1]["saved"]
             key.state = (
-                ON_SERVER if key.on_server else NOT_APPLIED if key.value_ids.filtered("waiting") else IN_USE if used else NOT_SET
+                ON_SERVER if key.on_server else NOT_APPLIED if key["value_ids"].filtered("waiting") else IN_USE if used else NOT_SET
             )
 
-    @api.depends("end_date")
+    @api.depends("end_date")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_renew(self) -> None:
         soon = fields.Date.context_today(self) + RENEW_BEFORE
         for key in self:
-            key.renew = bool(key.end_date and cast(date, key.end_date) <= soon)
+            key.renew = bool(key["end_date"] and cast(date, key["end_date"]) <= soon)
 
     def _search_renew(self, operator: str, value: object) -> fields.Domain:
         if operator != "in":
@@ -132,11 +156,11 @@ class Key(models.Model):
 
     def action_apply(self) -> dict[str, Any]:
         self.ensure_one()
-        return sets_of(self.product_id).apply(self.env)
+        return sets_of(self["product_id"]).apply(self.env)
 
     def action_discard(self) -> None:
         self.ensure_one()
-        sets_of(self.product_id).discard(self.env)
+        sets_of(self["product_id"]).discard(self.env)
 
 
 class ProductKeys(models.Model):
@@ -158,7 +182,7 @@ class ProductKeys(models.Model):
 
     # Every key the product asks for has a row, so the Director sees what is missing and can add it.
     def _list_keys(self) -> None:
-        keys = self.env["launchplane.key"].sudo()
+        keys = records(self.env(su=True), Key)
         for product in self:
             description = product_description(product["description"])
             known = set(keys.search([("product_id", "=", product.id)]).mapped("field_name"))
@@ -174,30 +198,33 @@ class KeyValue(models.Model):
 
     key_id = fields.Many2one("launchplane.key", required=True, readonly=True, ondelete="cascade", index=True)
     sealed = fields.Text(required=True, readonly=True, groups=fields.NO_ACCESS)
-    saved = fields.Datetime(required=True, readonly=True, default=fields.Datetime.now)
+    saved = fields.Datetime(required=True, readonly=True, default=saved_now)
     saved_by_id = fields.Many2one("res.users", readonly=True, ondelete="set null")
     set_ids = fields.Many2many("launchplane.key.set", readonly=True)
     used = fields.Boolean(compute="_compute_use")
     waiting = fields.Boolean(compute="_compute_use")
 
     def _compute_use(self) -> None:
-        for product in self.key_id.product_id:
-            sets, values = sets_of(product), self.filtered(lambda value, of=product: value.key_id.product_id == of)
-            live, waiting = sets.live().value_ids, sets.waiting().value_ids
+        for product in self["key_id"]["product_id"]:
+            sets = sets_of(product)
+            values = self.filtered_domain([("key_id.product_id", "=", product.id)])
+            live, waiting = sets.live()["value_ids"], sets.waiting()["value_ids"]
             for value in values:
                 value.used, value.waiting = value in live, value in waiting and value not in live
         # Launchplane reads the newest of its own keys each time, so that one is always in use.
-        for value in self.filtered(lambda value: not value.key_id.product_id):
-            value.used, value.waiting = value == value.key_id.value_ids[:1], False
+        for value in self.filtered_domain([("key_id.product_id", "=", False)]):
+            value.used = value.ids == cast(Key, value["key_id"]).newest().ids
+            value.waiting = False
 
     def action_use_again(self) -> None:
         self.ensure_one()
         if not is_director(self.env):
             raise AccessError("Only the Director can change a key.")
-        if self.key_id.product_id:
-            sets_of(self.key_id.product_id).stage(self)
+        if self["key_id"]["product_id"]:
+            sets_of(self["key_id"]["product_id"]).stage(self)
         else:
-            self.sudo().copy({"saved": fields.Datetime.now(), "saved_by_id": self.env.uid})
+            self.sudo().copy({"saved": right_now(), "saved_by_id": self.env.uid})
+        forget_use(self.env)
 
 
 # What a release of a site names: one value for each of its keys. A set never changes once a release has named it, so
@@ -218,7 +245,7 @@ class KeySet(models.Model):
 class SetsOf:
     def __init__(self, product: Product) -> None:
         self.product = product.sudo()
-        self.sets = cast(KeySet, self.product.env["launchplane.key.set"])
+        self.sets = records(self.product.env, KeySet)
 
     def named(self, name: str | None) -> KeySet:
         return self.sets.search([("product_id", "=", self.product.id), ("name", "=", name)], limit=1) if name else self.sets
@@ -276,9 +303,9 @@ class SetsOf:
     def stage(self, value: KeyValue) -> None:
         self.require_change(value.env)
         value, waiting, live = value.sudo(), self.waiting(), self.live()
-        values = (waiting or live).value_ids.filtered(lambda each: each.key_id != value.key_id) | value
+        values = (waiting or live)["value_ids"].filtered_domain([("key_id", "!=", value["key_id"].id)]) | value
         self.drop(waiting, keep=values)
-        if values != live.value_ids:
+        if values != live["value_ids"]:
             self.sets.create(
                 {
                     "product_id": self.product.id,
@@ -291,28 +318,29 @@ class SetsOf:
     def discard(self, env: api.Environment) -> None:
         self.require_change(env)
         self.drop(self.waiting())
+        forget_use(env)
 
     # A value that no release ever named goes with the change it was saved for.
     def drop(self, waiting: KeySet, *, keep: KeyValue | None = None) -> None:
-        values = waiting.value_ids
+        values = waiting["value_ids"]
         waiting.unlink()
-        values.filtered(lambda value: not value.set_ids and not (keep and value in keep)).unlink()
+        (values.filtered_domain([("set_ids", "=", False)]) - (keep or values.browse())).unlink()
 
     def apply(self, env: api.Environment) -> dict[str, Any]:
         self.require_change(env)
         waiting, source = self.waiting(), self.source()
         if not waiting or not source:
             raise UserError("There is no saved change to apply." if source else "Available after the first release.")
-        if waiting.based_on_id != self.live():
+        if waiting["based_on_id"] != self.live():
             raise UserError("The site went back to other keys after you saved this. Discard it and enter the key again.")
         names = product_description(self.product["description"]).private_names
-        if missing := sorted(names - set(waiting.value_ids.key_id.mapped("field_name"))):
+        if missing := sorted(names - set(waiting["value_ids"]["key_id"].mapped("field_name"))):
             raise UserError(f"Add the missing keys first: {', '.join(missing)}.")
         host = lane_host(env, str(self.product.name), "production")
         if host is None:
             raise UserError("This site has no server yet.")
         store = RequestStore(env.registry, Gate(process_secrets), host_id=host.id, default=host.is_default)
-        number, name = source.ids[0], waiting.name
+        number, name = source.ids[0], str(waiting.name)
         try:
             request = store.admit_private_settings(
                 str(self.product.name), number, name, key_digest(uuid4().hex) or "", env.uid, key="odoo_bundle"
@@ -331,7 +359,7 @@ def sets_of(product: Product) -> SetsOf:
 # root key, so the worker makes one. With one, a missing root key is lost or not mounted, and a new one would leave every
 # saved key unreadable.
 def ready_root_key(env: api.Environment) -> X25519PrivateKey:
-    folder, parameters = odoo_bundle_root(), env["ir.config_parameter"].sudo()
+    folder, parameters = odoo_bundle_root(), parameters_of(env)
     public = parameters.get_str(PUBLIC_HALF)
     root = read_root_key(folder) if public or (folder / ROOT_KEY_NAME).exists() else make_root_key(folder)
     if not public:
@@ -344,25 +372,27 @@ def ready_root_key(env: api.Environment) -> X25519PrivateKey:
 
 def open_values(values: KeyValue) -> dict[str, bytes]:
     root = read_root_key(odoo_bundle_root())
-    opened = {str(value.key_id.field_name): unlock(str(value.sudo().sealed), root) for value in values}
+    opened = {str(value["key_id"].field_name): unlock(str(value.sudo()["sealed"]), root) for value in values}
     process_secrets.note([value.decode() for value in opened.values()])
     return opened
 
 
 # The keys a release names, or None for a set that is still only in its folder.
 def open_set(database: str, product: str, name: str) -> dict[str, bytes] | None:
-    with Registry(database).cursor() as cr:
+    # noinspection PyUnnecessaryCast
+    registry = cast(Registry, Registry(database))
+    with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
-        found = env["launchplane.key.set"].search([("product_id.name", "=", product), ("name", "=", name)], limit=1)
-        return open_values(found.value_ids) if found else None
+        found = records(env, KeySet).search([("product_id.name", "=", product), ("name", "=", name)], limit=1)
+        return open_values(found["value_ids"]) if found else None
 
 
 def open_own(registry: Registry, field_name: str) -> str:
     with registry.cursor() as cr:
-        keys = api.Environment(cr, SUPERUSER_ID, {})["launchplane.key"]
+        keys = records(api.Environment(cr, SUPERUSER_ID, {}), Key)
         key = keys.search([("product_id", "=", False), ("field_name", "=", field_name)], limit=1)
         try:
-            return open_values(key.value_ids[:1])[field_name].decode() if key.value_ids else ""
+            return open_values(key.newest())[field_name].decode() if key["value_ids"] else ""
         except CannotOpen as error:
             _logger.warning("Could not open a key of Launchplane's own. %s", error)
             return ""

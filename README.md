@@ -195,11 +195,11 @@ If GitHub can't be reached, the tool uses the suite results and images already o
 
 ### Send billing papers
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/billing-key` as plain text, readable by the worker user and nobody else. It sends only an agreement, invoice or statement that the Director sends by hand. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from the company's name and address in Odoo's company settings, and replies go there too. That address needs a domain verified in Resend. Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+The Director adds a sending-only Resend key under **Keys**, in **Resend, billing emails**. It sends only an agreement, invoice or statement that the Director sends by hand. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from the company's name and address in Odoo's company settings, and replies go there too. That address needs a domain verified in Resend. Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
 
 ### Send the release email
 
-Put a sending-only Resend key in `deploy/odoo/private/mail/resend-key` as plain text. Give the worker user read access to the file and keep it private. Only the worker reads it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
+The Director adds a sending-only Resend key under **Keys**, in **Resend, release emails**. Only the worker opens it, and it sends only the email that a release waits for a Client. Launchplane has no mail server, so Odoo's own mail stays off. The email comes from the company's name and address in Odoo's company settings, so that address needs a domain verified in Resend. A missing file sends nothing. A failed delivery is tried again while the release still waits. Remove the file to stop these emails.
 
 A product's recorded Client gets the email even before their first sign-in, so recording a Client on a live product is enough to email them once the key is there. Before a first sign-in, the email goes only to an address that belongs to one such Client, and never to one whose account was archived. Launchplane can't see the `Launchplane Clients` group, so add them to it first, or the link leads to a refused sign-in. Before adding the key, list who could be emailed in the Odoo shell:
 
@@ -214,7 +214,7 @@ Add the key only when the Director has named every Client on that list and each 
 
 ### Send Down and recovery alerts
 
-Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run. A release that fails sends one message to the same channel. It names the site, links to it and says which version is running, or that Launchplane can't tell. That covers going back, hotfixes and Prelaunch sites too. A release someone cancelled sends none, and a site that went down after the failure sends only its Down message.
+The Director adds the Discord webhook URL under **Keys**, in **Discord, alerts**. Without it, delivery stays off. The files that held these three keys before are read once, when the worker starts and the key has no value yet. Changing such a file later has no effect. Remove the old `private/alerts.env` after moving its URL. With a public Launchplane origin, managed notices open the product's row on Home and public checks link to the product's form. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries failed delivery while fresh checks still support the notice. An interruption after Discord accepts a notice can repeat it on the next run. A release that fails sends one message to the same channel. It names the site, links to it and says which version is running, or that Launchplane can't tell. That covers going back, hotfixes and Prelaunch sites too. A release someone cancelled sends none, and a site that went down after the failure sends only its Down message.
 
 The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`. Beside it, `history.json` keeps what visitors got for eight days. prox-main copies it every minute to `deploy/odoo/private/host-backups/launchplane-watch.json`, and Home draws Launchplane's own line from it. A broken or missing history never stops an alert.
 
@@ -283,19 +283,17 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 ## Move production settings
 
 For Odoo, declare the web part's private file names under `odoo.production_secrets` and the jobs part's under `odoo.production_jobs.settings`.
-On a serving product, the signed-in Director opens **Keys** on the site's page and presses **Edit keys** to see which keys are present and when each replacement was saved.
-Open **Add** for a missing key or **Replace** for an existing one, then save. The saved change waits in the worker. It also appears on the product page until applied or discarded.
+Each name has a row under **Keys** in the menu and on the site's page. The Director opens it, pastes the key and saves. The change waits there as **New one not applied** until **Apply to the site** or **Discard**.
 
-**Apply** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
-Launchplane checks the candidate before switching. The web and jobs parts receive their declared files from the same saved version.
-**Restore previous** returns to the preceding complete set through the same backup and check. The confirmation names the affected keys.
-The form never displays a value. The worker keeps previous versions and supplies private read-only files at `/run/launchplane-secrets/<name>`.
+**Apply to the site** keeps the serving build and takes the production backup before the site briefly goes to the Back soon page.
+Launchplane checks the candidate before switching. The web and jobs parts receive their keys from the same saved set.
+**Use again** takes an earlier value of one key, and is applied the same way. A release names its set of keys, so going back to an earlier release finds the keys it ran with.
 
-A replacement can have an optional end date. The page shows it beside the saved key, including when it has expired.
-Starting 30 days before the date, **Needs you** shows one reminder linking to that key. **End date** updates the date without changing the key.
-Clear the date to remove the reminder. The reminder follows the saved key, so saving a replacement can clear it while the site still uses the old key.
+The list never shows a value. Launchplane locks it as soon as it is saved, and [only the worker can open it](#the-root-key). The site gets its keys as private read-only files at `/run/launchplane-secrets/<name>`.
 
-A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
+A key can have an end date. Starting 30 days before it, **Needs you** shows a line that links to the key.
+
+A website that isn't Odoo names its web part's environment variables under `production_settings`, each with the private file that fills it, for example `{"MAIL_KEY":"mail-key"}`. Its background service names its own under `background_service.production_settings`. Each part gets only what it names. Before the first release, the host operator puts those files in the production settings directory at `<product>/production`. The worker takes them over when it starts. After that, use **Keys**. Launchplane checks that the serving build answers `health_path` with the new values before visitors reach it. With no database, that is a second copy and the site stays up. With one, the site goes to the Back soon page, as an Odoo site does, and keeps its data. Testing and previews never get these values, so a form there with no value of its own should say that it was not sent. Launchplane hides each value wherever it shows text, so keep public settings and short common words in the build.
 
 A key that leads somewhere, such as a mail service, a payment account or another database, is a destination. List its file under `production_destinations` with a check:
 
@@ -312,6 +310,19 @@ Testing for a website with a database gets its own values for the same names. Th
 For Odoo, list destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
 When adding a key to a running product, declare it first. On **Keys**, add the missing key, then save and apply the change before releasing the new build. It says **Next release** until a version that takes it is live. Each build receives only the files it declares. Launchplane checks any newly used destination before opening the new build.
+
+
+### The root key
+
+Saved keys are in Launchplane's database, [locked](https://github.com/cbusillo/direction/issues/194#issuecomment-8294079262). Anyone with the database can add a key, and only the worker can open one. It uses the root key, a file the worker makes when it first starts: `.root-key` in the volume `odoo-private-settings`, which no other part mounts. The worker never makes a second one. If the file is missing later, saved keys stay locked until it is back. The sites keep running, because each has its keys in its own container.
+
+Keep a second copy of the root key outside the server. To compare the two, run `python -m launchplane.sealed` with each as its input. It prints a fingerprint and never the key. On the server, in the worker's container:
+
+```bash
+/venv/bin/python -m launchplane.sealed < /run/launchplane/odoo-private-settings/.root-key
+```
+
+Launchplane's own keys for email and alerts are in the same list. The ones it needs to start, to update or to rescue itself show **Kept on the server**.
 
 ## Request a release
 

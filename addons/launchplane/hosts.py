@@ -115,7 +115,8 @@ class Host:
 def saved_keys(product: str, name: str) -> dict[str, bytes] | None:
     from .keys import open_set
 
-    [database] = config["db_name"]
+    # noinspection PyUnnecessaryCast
+    [database] = cast(list[str], config["db_name"])
     try:
         return open_set(database, product, name)
     except CannotOpen as error:
