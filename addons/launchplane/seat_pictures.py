@@ -1,4 +1,3 @@
-from datetime import timedelta
 from typing import Any, Final
 
 from odoo import api, models
@@ -6,11 +5,9 @@ from odoo.tools.misc import consteq
 
 from .people import seat_scope
 from .requests import records
-from .seat_files import LARGEST, source_of_seat_files
+from .seat_files import KEPT_FOR, LARGEST, source_of_seat_files
 from .session_line import SessionLine, now
 
-# A screenshot can show a secret, and nothing here can check a picture for one. A seat fetches it within minutes.
-KEPT_FOR: Final = timedelta(days=30)
 LONGEST_NUMBER: Final = 9
 SENT_TO_A_SEAT: Final = ("body", "=like", '<div class="lp_written"%')
 
@@ -41,7 +38,7 @@ class SeatPictures(models.Model):
     @api.autovacuum
     def _delete_old_pictures(self) -> None:
         messages: Any = self.env["mail.message"].sudo()
-        pictures: Any = [("model", "=", "discuss.channel"), ("attachment_ids", "!=", False)]
-        old = messages.search([*pictures, SENT_TO_A_SEAT, ("date", "<", now() - KEPT_FOR)])
+        to_a_seat = ["|", ("model", "=", "launchplane.question"), "&", ("model", "=", "discuss.channel"), SENT_TO_A_SEAT]
+        old = messages.search([("attachment_ids", "!=", False), ("date", "<", now() - KEPT_FOR), *to_a_seat])
         elsewhere = messages.search([("attachment_ids", "in", old.attachment_ids.ids), ("id", "not in", old.ids)])
         (old.attachment_ids - elsewhere.attachment_ids).unlink()

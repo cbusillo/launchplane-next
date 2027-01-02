@@ -22,7 +22,7 @@ from .decisions import Decision, Question, Turn, is_director_session, refuse_sec
 from .people import production_id, seat_scope
 from .requests import records
 from .seat_answers import Answer, answers_in, numbers_answered_in, only_label_in, questions_put_in
-from .seat_files import LARGEST, ONLY_PICTURES, is_a_picture
+from .seat_files import ONLY_PICTURES, just_uploaded
 from .session_markdown import formatted
 from .slow_work import SlowWork
 
@@ -412,7 +412,7 @@ class SessionLine(models.Model):
         source = [("harness", "=", "launchplane"), ("question_id", "=", question.ids[0]), ("entry", "=", str(newest))]
         turn = records(self.env, Turn).sudo().search([*source, ("author_id", "=", self._director().ids[0])])
         # noinspection PyProtectedMember
-        is_his = bool(turn) and turn.text != question._not_quite()  # pyright: ignore[reportPrivateUsage]
+        is_his = bool(turn) and turn.text not in (question._not_quite(), question._only_a_picture())  # pyright: ignore[reportPrivateUsage]
         return turn if is_his and _has_whole(str(turn.text), words) else turn.browse()
 
     def _in_the_chat(self, author: models.BaseModel) -> list[tuple[str, str, object]]:
@@ -610,19 +610,12 @@ class SessionChat(models.Model):
         line._settle_what_was_written(text, message)  # pyright: ignore[reportPrivateUsage]
         return message
 
-    # Only what he has just uploaded for this message, so nothing that also stands elsewhere.
     def _pictures_in(self, post: dict[str, object]) -> list[int]:
         env = self.sudo(False).env
-        sent = cast(list[int], post.get("attachment_ids") or [])
-        found: Any = env["ir.attachment"].sudo().browse(sent).exists()
-        are_his = all(
-            each.create_uid.id == env.uid and not each.res_id and each.file_size <= LARGEST and is_a_picture(bytes(each.raw))
-            for each in found
-        )
-        if post.get("attachments") or len(found) != len(sent) or not are_his:
+        if post.get("attachments"):
             # noinspection PyProtectedMember
             raise UserError(env._(ONLY_PICTURES))  # pyright: ignore[reportUnknownMemberType]
-        return found.ids
+        return just_uploaded(env, post.get("attachment_ids"))
 
     def _hand_to_session(self, line: SessionLine, text: str, post: dict[str, object]) -> models.BaseModel:
         parent: Any = super()
@@ -689,18 +682,18 @@ class QuestionInChat(models.Model):
     _inherit = "launchplane.question"
 
     # The answer comes first. Whatever goes wrong here, it counts, and the seat still finds it on the question.
-    def _tell_the_session(self, words: str, kind: str = "") -> None:
+    def _tell_the_session(self, words: str, kind: str = "", pictures: str = "") -> None:
         # noinspection PyBroadException
         try:
             with self.env.cr.savepoint():
-                self._write_it_into_the_chat(words, kind)
+                self._write_it_into_the_chat(words, kind, pictures)
         except OperationalError:
             # Two writes met. Odoo repeats the whole press, the answer with it.
             raise
         except Exception:
             _logger.exception("The seat's session could not be told what the Director did on a question")
 
-    def _write_it_into_the_chat(self, words: str, kind: str) -> None:
+    def _write_it_into_the_chat(self, words: str, kind: str, pictures: str = "") -> None:
         # noinspection PyProtectedMember
         line = records(self.env, SessionLine)._of_seat(self.sudo()["create_uid"].id)  # pyright: ignore[reportPrivateUsage]
         if line:
@@ -711,7 +704,9 @@ class QuestionInChat(models.Model):
                 rest = self.env._("… The rest is on the question.")  # pyright: ignore[reportUnknownMemberType]
                 text = text[: LONGEST_REPLY - len(rest)] + rest
             # noinspection PyProtectedMember
-            chat._hand_to_session(line, text, {"body": text, "message_type": "comment", "subtype_xmlid": "mail.mt_comment"})
+            told = f"{text}\n\n{pictures}".strip()
+            # noinspection PyProtectedMember
+            chat._hand_to_session(line, told, {"body": text, "message_type": "comment", "subtype_xmlid": "mail.mt_comment"})
 
     # The first line that names the question, or else what stood there when it was asked.
     def find_in_chat(self) -> dict[str, int] | bool:
