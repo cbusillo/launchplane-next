@@ -1,3 +1,4 @@
+import re
 from typing import Any, Final, cast
 
 from markupsafe import Markup
@@ -15,6 +16,9 @@ DIRECTOR, UNKNOWN, OTHER, TIMER = "director", "unknown", "other", "timer"
 RANKS: Final = {DIRECTOR: 2, UNKNOWN: 1, OTHER: 0}
 FOLDED = '<div class="lp_formatted lp_update'
 QUIET = f"{FOLDED} lp_quiet"
+# A program that knows this sign tells its session to begin with it what changes nothing for the Director.
+ROUTINE: Final = "routine"
+SIGN: Final = re.compile(r"\s*(?:\*\*routine:\*\*\s*|(\*\*)?routine:\s*)", re.IGNORECASE)
 SHOWN_AT_ONCE = 50
 IS_NEWS: Final = ("body", "not =like", f"{QUIET}%")
 IS_QUIET: Final = ("body", "=like", f"{QUIET}%")
@@ -41,6 +45,7 @@ class SeatUpdates(models.Model):
         [(DIRECTOR, "The Director"), (UNKNOWN, "Not known"), (OTHER, "Somebody else")],  # pyright: ignore[reportArgumentType]
         help="Who started or joined the turn that runs. A turn stopped in the terminal isn't reported, so it seems to run on.",
     )
+    knows_the_sign = fields.Boolean(help="Its program asks for a sign on what is routine. Everything else stays in the chat.")
     owes_a_result = fields.Boolean(
         help="The first news after an answer to the Director stays in the chat: it's often what the seat promised."
     )
@@ -51,6 +56,8 @@ class SeatUpdates(models.Model):
         session, epoch = self["session"], self["epoch"]
         parent: Any = super()
         begins = bool(parent._begin(hello, connection))
+        if begins and self.knows_the_sign != (ROUTINE in hello.client_features):
+            self.knows_the_sign = ROUTINE in hello.client_features
         if begins and session != self["session"]:
             self.write({"turn_started_by": False, "owes_a_result": False})
         elif begins and epoch != self["epoch"] and self.turn_started_by:
@@ -104,6 +111,10 @@ class SeatUpdates(models.Model):
 
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
+        if self.knows_the_sign:
+            said = SIGN.sub(r"\1", answer, count=1) if SIGN.match(answer) else answer
+            self._show_or_fold(said, is_routine=said != answer and folds(started_by, owes_a_result=False))
+            return
         shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         is_quiet = started_by == TIMER and not opens_in_bold(shown) and not self._brings_pictures()
         if folds(started_by, owes_a_result=bool(self.owes_a_result) and not is_quiet):
@@ -113,6 +124,14 @@ class SeatUpdates(models.Model):
             return
         self.owes_a_result = started_by == DIRECTOR
         self._show_body(shown)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    def _show_or_fold(self, said: str, *, is_routine: bool) -> None:
+        shown = cast(Markup, self._formatted(said))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if is_routine and not self._brings_pictures():
+            shown = Markup(str(shown).replace(FINISHED, FOLDED, 1))  # noqa: S704
+            self._show_body(shown, is_new=False, kind="notification")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        else:
+            self._show_body(shown)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
     # In the terminal the folded question is the last one asked, in the chat it isn't. So a plain choice settles neither.
     def _note_what_it_asks(self, text: str) -> None:

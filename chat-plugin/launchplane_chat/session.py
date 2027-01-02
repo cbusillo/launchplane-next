@@ -36,6 +36,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import ClassVar
 
 import aiohttp
 
@@ -81,6 +82,14 @@ UNANSWERED = (
 )
 UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told no"
 QUESTION_TOOL = "AskUserQuestion"
+# Launchplane folds a turn's end that starts with this word, unless the session's owner started or joined the turn.
+ROUTINE = "routine"
+ROUTINE_REMINDER = (
+    "About this turn's last message in the Launchplane chat: when a timer, a background job or another session started the "
+    "turn, and its outcome changes nothing for the person this session belongs to, the message is one short sentence that "
+    'starts with "Routine:". Launchplane then folds it away. What they asked for, have to do or would want to know goes '
+    "without that word and stays in full."
+)
 # A card for a plain command shows just these. Anything else that is set changes how it runs, so the whole call is shown.
 COMMAND_FIELDS = frozenset({"command", "description"})
 # Switches that change nothing while they are off.
@@ -246,6 +255,8 @@ def clip(text: str) -> str:
 
 
 class ClaudeSession(AgentSessionClient):
+    knows: ClassVar[list[str]] = [ROUTINE]
+
     def __init__(self, config: ChatConfig, identity: Identity, notify: Notify) -> None:
         super().__init__(config, identity.session_id)
         self.identity = identity
@@ -303,20 +314,29 @@ class ClaudeSession(AgentSessionClient):
         self.hooks_in_hand.add(handling)
         handling.add_done_callback(self.hooks_in_hand.discard)
         await asyncio.shield(handling)
-        # Hook output text becomes context for the model, so return none but the line that is only for the person.
-        return self.connection_notice() if fields.get("event") == "UserPromptSubmit" else ""
+        # What a hook returns can become context for the model, so each event but this one returns nothing.
+        if fields.get("event") != "UserPromptSubmit":
+            return ""
+        answer = self.connection_notice() | self.routine_reminder()
+        return json.dumps(answer) if answer else ""
 
     async def take_hook(self, fields: dict[str, str]) -> None:
         async with self.hook_lock:
             await self.on_hook(fields)
 
-    def connection_notice(self) -> str:
+    def routine_reminder(self) -> Json:
+        """Ask for the sign on what is routine. Who started the turn isn't always known yet, so the words say when it counts."""
+        if ROUTINE not in (self.server_features or ()):
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ROUTINE_REMINDER}}
+
+    def connection_notice(self) -> Json:
         """Say once when the chat stops being connected, and once when it is back; Claude Code itself says neither."""
         if (self.problem is not None) == self.told_of_a_problem:
-            return ""
+            return {}
         self.told_of_a_problem = self.problem is not None
         lost = f"The chat isn't connected: {self.problem} What you type waits here and is sent once it's connected."
-        return json.dumps({"systemMessage": lost if self.problem else "The chat is connected again."})
+        return {"systemMessage": lost if self.problem else "The chat is connected again."}
 
     async def on_dialog(self, fields: dict[str, str]) -> str:
         """Wait while a terminal dialog is open; return the chat's decision, or nothing to leave it to the terminal."""

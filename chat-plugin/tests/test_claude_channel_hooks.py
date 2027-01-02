@@ -22,6 +22,8 @@ from launchplane_chat.session import (
     CONTINUING,
     HOOK_TOOL,
     MODEL_CALL,
+    ROUTINE,
+    ROUTINE_REMINDER,
     UNANSWERED,
     ClaudeSession,
     waiting_message,
@@ -232,11 +234,11 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                         while session.problem != words:
                             await asyncio.sleep(0.01)
                     session.told_of_a_problem = False
-                    notice = json.loads(session.connection_notice())["systemMessage"]
+                    notice = session.connection_notice()["systemMessage"]
                     self.assertEqual(
                         notice, f"The chat isn't connected: {words} What you type waits here and is sent once it's connected."
                     )
-                    self.assertEqual(session.connection_notice(), "")
+                    self.assertEqual(session.connection_notice(), {})
                     session.stopped.set()
                     await mirror
                 answers.clear()
@@ -246,18 +248,18 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(2):
                     while session.problem is not None:
                         await asyncio.sleep(0.01)
-                self.assertEqual(json.loads(session.connection_notice()), {"systemMessage": "The chat is connected again."})
-                self.assertEqual(session.connection_notice(), "")
+                self.assertEqual(session.connection_notice(), {"systemMessage": "The chat is connected again."})
+                self.assertEqual(session.connection_notice(), {})
                 answers[:] = [500]
                 await launchplane.close()
                 async with asyncio.timeout(2):
                     while session.problem is None:
                         await asyncio.sleep(0.01)
-                self.assertIn("The chat isn't connected", session.connection_notice())
+                self.assertIn("The chat isn't connected", session.connection_notice()["systemMessage"])
                 async with asyncio.timeout(2):
                     while session.problem != "the server answers with HTTP 500.":
                         await asyncio.sleep(0.01)
-                self.assertEqual(session.connection_notice(), "", "one outage is said once, whatever its reason becomes")
+                self.assertEqual(session.connection_notice(), {}, "one outage is said once, whatever its reason becomes")
                 mirror.cancel()
                 await asyncio.gather(mirror, return_exceptions=True)
 
@@ -564,6 +566,32 @@ async def tool_call(claude: FakeClaudeCode, tool_name: str, tool_input: Json, to
 async def hook_answer(claude: FakeClaudeCode, request_id: int) -> Json | None:
     text = (await claude.take(lambda message: message.get("id") == request_id))["result"]["content"][0]["text"]
     return json.loads(text)["hookSpecificOutput"]["decision"] if text else None
+
+
+class RoutineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_prompt_brings_the_reminder_where_launchplane_folds_what_is_routine(self) -> None:
+        prompts = (
+            "Go on",
+            "<task-notification>done</task-notification>",
+            '<cross-session-message from="x">Hi</cross-session-message>',
+        )
+        async with running_channel(features=[*FEATURES, ROUTINE]) as (claude, launchplane):
+            await claude.initialize()
+            hello = await launchplane.next("hello")
+            for prompt in prompts:
+                answer = json.loads(await hook(claude, "UserPromptSubmit", prompt=prompt))["hookSpecificOutput"]
+                with self.subTest(prompt=prompt):
+                    self.assertEqual(answer, {"hookEventName": "UserPromptSubmit", "additionalContext": ROUTINE_REMINDER})
+            other = await hook(claude, "Stop", last_assistant_message="Done")
+
+        self.assertIn(ROUTINE, hello["client_features"])
+        self.assertEqual(other, "")
+
+    async def test_an_older_launchplane_gets_no_sign_it_would_only_show(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
+            await claude.initialize()
+            await launchplane.next("hello")
+            self.assertEqual(await hook(claude, "UserPromptSubmit", prompt="Go on"), "")
 
 
 class DialogTests(unittest.IsolatedAsyncioTestCase):

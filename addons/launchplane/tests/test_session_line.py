@@ -16,14 +16,14 @@ from requests import ConnectionError, HTTPError
 
 from launchplane.secret_scan import SecretScanUnavailable
 
-from .. import session_line, session_socket
+from .. import seat_updates, session_line, session_socket
 from ..decisions import Decision, Question, Turn
 from ..headline import headline_of
 from ..reports import Product
 from ..requests import records
 from ..seat_answers import answers_in
 from ..seats_tab import SeatsTab
-from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine
+from ..session_line import LEFT_OUT, UNCHECKED, Event, SessionLine, words_typed_in
 from ..session_markdown import formatted
 from ..session_socket import SessionHandler, SessionSocket
 from .test_decisions import TestDecisions, invented_token
@@ -486,6 +486,56 @@ class TestSeatUpdates(SessionLineCase):
         self._turn(f"Q{folded.id}: Should I paint it too?", "unknown")
         self._hears("user_message", message="yes", typed_by="human")
         self.assertEqual(questions.sudo().mapped("answer"), [False, False])
+
+    def _knows_the_sign(self) -> None:
+        self.assertTrue(self._begins("first", client_features=["routine"]))
+
+    def _last(self) -> tuple[str, bool]:
+        newest = self.line.chat_id.message_ids[:1]
+        return words_typed_in(newest.body).strip(), str(newest.body).startswith(seat_updates.FOLDED)
+
+    def test_with_the_sign_an_end_folds_and_without_it_every_end_stays_in_full(self) -> None:
+        self._knows_the_sign()
+        for prompts in (["unknown"], []):
+            with self.subTest(prompts=prompts):
+                before = self._reader().message_unread_counter
+                self._turn("Routine: all sites are healthy.", *prompts)
+                self.assertEqual((self._last(), self._reader().message_unread_counter), (("all sites are healthy.", True), before))
+                self._turn("All sites are healthy.", *prompts)
+                self.assertEqual(
+                    (self._last(), self._reader().message_unread_counter), (("All sites are healthy.", False), before + 1)
+                )
+
+    def test_the_sign_never_folds_the_end_of_a_turn_the_director_started_or_joined(self) -> None:
+        self._knows_the_sign()
+        for prompts in (["human"], ["unknown", "human"], ["human", "unknown"], [None]):
+            with self.subTest(prompts=prompts):
+                self._turn("Routine: it's done.", *prompts)
+                self.assertEqual(self._last(), ("it's done.", False))
+        self._writes("And now?")
+        self._turn("Routine: nothing new.")
+        self.assertEqual(self._last(), ("nothing new.", False))
+        self._answers()
+        self._turn("Routine: still nothing.", "unknown")
+        self.assertEqual(self._last(), ("still nothing.", False))
+
+    def test_the_sign_counts_in_bold_too_and_only_at_the_start(self) -> None:
+        self._knows_the_sign()
+        for said, shown in (
+            ("**Routine:** all is well.", ("all is well.", True)),
+            ("**Routine: all is well.** Nothing else.", ("all is well. Nothing else.", True)),
+            ("routine: all is well.", ("all is well.", True)),
+            ("The routine: all is well.", ("The routine: all is well.", False)),
+        ):
+            with self.subTest(said):
+                self._turn(said, "unknown")
+                self.assertEqual(self._last(), shown)
+
+    def test_a_program_that_does_not_know_the_sign_keeps_the_older_way(self) -> None:
+        self._knows_the_sign()
+        self.assertTrue(self._begins("first", session_epoch="two"))
+        self._hears("turn_complete", epoch="two", assistant_message="**One job has ended.** It went well.")
+        self.assertTrue(self._last()[1])
 
     def test_a_line_launchplane_sent_for_somebody_else_never_counts_as_the_directors(self) -> None:
         self._hears("command_ack", command_id="person-5-1")
