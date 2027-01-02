@@ -8,7 +8,6 @@ from unicodedata import normalize
 from markupsafe import Markup
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, UserError
-from pydantic import BaseModel, ValidationError
 
 from launchplane.instance import is_test_copy
 
@@ -16,6 +15,7 @@ from .decisions import is_director_session
 from .people import production_id
 from .requests import records
 from .session_line import LEFT_OUT, UNCHECKED, Event, now, was_started_by_an_agent, without_secrets
+from .session_tools import Part, drawn, parts_of, words_of
 
 # What the Director answers in the terminal within this time never rings.
 RINGS_AFTER: Final = timedelta(seconds=20)
@@ -33,7 +33,6 @@ CARD = Markup(
     '<div class="small text-muted">%s</div></div>'
 )
 KEPT_BACK: Final = "It may have a secret in it, so it isn't shown here."
-WORDS = Markup('<pre class="lp_prompt_words mb-1">%s</pre>')
 
 ALLOWED, DENIED, TERMINAL, GONE, UNSURE = "allowed", "denied", "terminal", "gone", "unsure"
 UNPRESSED: Final = {"answer": False, "is_sent": False, "pressed_by_id": False, "pressed_at": False}
@@ -50,37 +49,20 @@ def could_mislead(words: str) -> bool:
     return not all(" " <= each <= "~" or each in PLAIN_TOO or normalize("NFD", each)[0] in ascii_letters for each in words)
 
 
-class ToolCall(BaseModel):
-    tool: str
-
-
-def _tool_in(event: Event) -> str:
-    if event.command_text is not None:
-        return "Bash"
-    try:
-        return ToolCall.model_validate_json(event.content_text or "").tool if event.approval_kind == "tool" else ""
-    except ValidationError:
-        return ""
-
-
-def _words_of(event: Event) -> str:
-    return (event.content_text if event.command_text is None else event.command_text) or ""
-
-
-def _why_not_here(event: Event, words: str) -> str:
+def _why_not_here(event: Event, parts: list[Part]) -> str:
     if event.type == "request_user_input":
         return "It asks in its own question window."
-    if without_secrets(f"{words}\n{event.cwd}\n{event.reason or ''}") in (LEFT_OUT, UNCHECKED):
+    said = "\n".join(part.text for part in parts)
+    named = "\n".join(f"{part.name} {part.text}" for part in parts)
+    # As it came, as it's shown, and run together, because a secret can hide from each of these in another way.
+    everything = [event.content_text or "", named, said, "".join(part.text for part in parts), event.cwd, event.reason or ""]
+    if without_secrets("\n".join(everything)) in (LEFT_OUT, UNCHECKED):
         return KEPT_BACK
-    if len(words) > LONGEST:
+    if len(words_of(parts)) > LONGEST:
         return "It's too long to show whole."
-    # Outside a command, line breaks arrive as signs in one long line. Nobody should allow what they can't read.
-    if event.command_text is None and "\\n" in words:
-        return "It has several lines in it, which are hard to read here."
-    if could_mislead(words) or could_mislead(event.cwd):
+    if could_mislead(said) or could_mislead(event.cwd):
         return "It has characters in it that could mislead."
-    # A page drops a line break at the very start, so it would show something else.
-    if not words or words[0] == "\n" or not (tool := _tool_in(event)) or tool in CHANGES_THE_SESSION:
+    if not parts or not said.strip() or parts[0].text in CHANGES_THE_SESSION:
         return "It can't be answered here."
     return ""
 
@@ -241,7 +223,7 @@ class SessionPrompts(models.Model):
 
     # After a broken connection the client offers what still waits once more. What was pressed before that never arrived.
     def _take_prompt(self, event: Event) -> None:
-        number, words = event.approval_id or event.call_id, _words_of(event)
+        number, parts = event.approval_id or event.call_id, parts_of(event)
         if not number:
             return
         offered = [event.type, event.approval_kind, event.command_text, event.content_text, event.cwd, event.reason]
@@ -254,16 +236,16 @@ class SessionPrompts(models.Model):
                 known.write({"offered_on": self["connection"], "offer": known.offer + 1})
                 known._void("Your answer didn't reach the session. Nothing was allowed." if known.answer else known.note)
             return
-        why_not = _why_not_here(event, words)
+        why_not = _why_not_here(event, parts)
         new = {"line_id": self.ids[0], "number": number, "fingerprint": fingerprint, "offered_on": self["connection"]}
-        prompt = prompts.create([new | {"why_not_here": why_not, "words": False if why_not else words}])
+        prompt = prompts.create([new | {"why_not_here": why_not, "words": False if why_not else words_of(parts)}])
         self["just_asked_id"] = False
-        card = self._card(event, "" if why_not else words, why_not)
+        card = self._card(event, [] if why_not else parts, why_not)
         # noinspection PyProtectedMember
         prompt.message_id = self["chat_id"]._post_from_session(self["seat_id"], card, is_new=True)
         prompt._tell_the_page()
 
-    def _card(self, event: Event, words: str, why_not: str) -> Markup:
+    def _card(self, event: Event, parts: list[Part], why_not: str) -> Markup:
         who = self["chat_id"]["name"] if self["own_session"] else self["seat_id"]["name"]
         asks = f"{who} asks something" if event.type == "request_user_input" else f"{who} asks for your permission"
         # Only for a shell command does the client say where it runs now.
@@ -273,7 +255,7 @@ class SessionPrompts(models.Model):
         else:
             place = f"In {where}" if event.cwd else f"The session began in {where}"
         said = f"The session says: {event.reason}" if event.reason and not why_not and not could_mislead(event.reason) else ""
-        return CARD % (asks, place, WORDS % words if words else Markup(""), said)
+        return CARD % (asks, place, drawn(parts), said)
 
     def _hear(self, event: Event, connection: str) -> bool:
         # An earlier connection may still add its last lines, but what it offered is offered again on this one.
