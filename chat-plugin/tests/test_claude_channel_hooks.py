@@ -610,17 +610,19 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
                 hello = await launchplane.next("hello")
                 for number, (kind, name) in enumerate(parts):
                     prompt, prompt_id = f"Words {number}", f"prompt-{number}"
-                    if kind == "prompt":
+                    if kind in {"prompt", "recorded later"}:
                         rows: dict[str, Json] = {
                             "timer": {"isMeta": True, "promptSource": "system", "turnOrigin": "scheduled"},
                             "session": {"origin": {"kind": "peer"}},
                             "person": {"origin": {"kind": "human"}},
                             "somebody": {},
                         }
-                        if name in rows:
+                        if name in rows and kind == "prompt":
                             append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
                         prompt = "<task-notification>done</task-notification>" if name == "job" else prompt
                         await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id=prompt_id, transcript_path=path)
+                        if kind == "recorded later":
+                            append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
                     elif kind == "queued":
                         at = datetime.now(UTC).isoformat()
                         queued = {"type": "queued_command", "prompt": prompt, "timestamp": at, "origin": {"kind": name}}
@@ -633,6 +635,10 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
                     elif kind == "chat":
                         identity = {key: hello[key] for key in ("session_id", "session_epoch")}
                         await launchplane.control({"type": "command", **identity, "command_id": name, "kind": "reply", "text": "Hi"})
+                    elif kind == "sent back":
+                        await hook(claude, "Stop", last_assistant_message="Not yet", transcript_path=path)
+                        append(transcript, stopped(f"stop-{number}", "hook_blocking_error"), said("Rewritten."))
+                        await asyncio.sleep(0.5)
                     elif kind == "stop":
                         await hook(claude, "Stop", last_assistant_message="Done", transcript_path=path)
                         append(transcript, stopped(f"stop-{number}"))
@@ -644,6 +650,12 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name):
                 self.assertEqual(await self.ends(("prompt", name), ("stop", "")), [True])
         self.assertEqual(await self.ends(("prompt", "job"), ("prompt", "session"), ("stop", "")), [True])
+        self.assertEqual(await self.ends(("recorded later", "timer"), ("stop", "")), [True])
+
+    async def test_an_end_that_is_sent_back_belongs_to_the_same_turn(self) -> None:
+        for name, expected in (("job", True), ("person", False)):
+            with self.subTest(name):
+                self.assertEqual(await self.ends(("prompt", name), ("sent back", ""), ("prompt", "job"), ("stop", "")), [expected])
 
     async def test_whoever_else_starts_or_joins_a_turn_makes_it_theirs(self) -> None:
         for joins in (
