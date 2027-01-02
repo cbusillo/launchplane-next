@@ -1,4 +1,5 @@
 import email.policy
+import re
 from email.parser import BytesHeaderParser
 from typing import Any, Final, cast
 
@@ -6,9 +7,11 @@ from odoo import api, fields, models
 from odoo.tools import email_normalize, email_split  # pyright: ignore[reportUnknownVariableType]
 
 from .billing import BILLING_PAPERS, SENT, is_billing_paper, reader_address, the_director
-from .emails import context_of
+from .emails import MAILBOX, PAPER_FIELDS, context_of
 
 ANSWER: Final = "launchplane_billing.read_message"
+TAGGED: Final = {field.removesuffix("_id"): model for model, field in PAPER_FIELDS.items()}
+TAG: Final = re.compile(rf"(?:^|,){MAILBOX}[+]({'|'.join(TAGGED)})-([0-9]{{1,9}})@")
 
 
 # Only code here makes one. What a caller sends along is plain text and proves nothing.
@@ -27,18 +30,32 @@ def proven_sender(received: models.BaseModel) -> ProvenSender:
     return ProvenSender(address or "")
 
 
+# Anyone can write to this address. Only the paper's own Client gets past the check on the route.
+def tagged_paper(received: models.BaseModel) -> tuple[str, int] | None:
+    found = TAG.search(received["delivered_to"] or "")
+    return (TAGGED[found[1]], int(found[2])) if found else None
+
+
 class ReceivedEmail(models.Model):
     _inherit = "mail.resend.inbound"
 
     def _hand_to_odoo(self, **options: Any) -> dict[str, Any]:  # noqa: ANN401 The add-on's own options
-        addon: Any = super(ReceivedEmail, self.with_context(received_from=proven_sender(self)))  # pyright: ignore[reportUnknownMemberType]
+        known = {"received_from": proven_sender(self), "answered_paper": tagged_paper(self)}
+        addon: Any = super(ReceivedEmail, self.with_context(**known))  # pyright: ignore[reportUnknownMemberType]
         return addon._hand_to_odoo(**options)
 
 
 class AnsweredPaper(models.AbstractModel):
     _inherit = "mail.thread"
 
-    # Odoo puts a reply on whatever it answers, whoever sent it, and a Client sees their paper. Odoo has just chosen the paper here.
+    def message_route(self, message: Any, message_dict: dict[str, Any], *args: Any, **options: Any) -> Any:  # noqa: ANN401 Odoo's own options
+        if paper := context_of(self).get("answered_paper"):
+            route = self._routing_check_route(message, message_dict, (*paper, None, self.env.uid, None), raise_exception=False)
+            return [route] if route else []
+        odoo: Any = super()
+        return odoo.message_route(message, message_dict, *args, **options)
+
+    # Odoo puts a reply on whatever it answers, whoever sent it, and a Client sees their paper. The paper is chosen by now.
     def _routing_check_route(self, message: Any, message_dict: dict[str, Any], route: Any, raise_exception: bool = True) -> Any:  # noqa: ANN401 Odoo's own options
         model, number = route[:2]
         sender = context_of(self).get("received_from")

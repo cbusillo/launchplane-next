@@ -3,19 +3,21 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from odoo import fields
+from odoo.addons.launchplane.client_email import own_addresses
 from odoo.addons.mail_resend_inbound import resend_api  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.addons.mail_resend_inbound.tests.fixtures.resend import FakeResend  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import file_open, mute_logger
 
 from ..billing import SENT
+from ..emails import MAILBOX, paper_tag
 from ..replies import ANSWER
 from .cases import BillingCase
 
 CLIENT, STRANGER = "billing-first@example.test", "stranger@elsewhere.test"
 ONLY_THE_KEY = {"PLATFORM_INSTANCE": "prod", "RESEND_INBOUND_API_KEY": "fixture-key"}
-# A mail service may have put its own ID on the email that is answered.
-REPLACED = "<replaced@service.test>"
+# Resend's own ID for our email. It is all that a reply names.
+REPLACED = "<010001a2d6b1bcdd-22ef6c09-c06e-4558-8d48-0f834f8297a8-000000@email.amazonses.com>"
 PASSED = {"spf": "pass", "dkim": "pass", "dmarc": "pass"}
 
 
@@ -40,17 +42,27 @@ class TestReplies(BillingCase):
         case.startPatcher(patch.dict(os.environ, ONLY_THE_KEY))
         case.startPatcher(patch.object(requests, "get", side_effect=self.resend.get))
 
-    def _sent(self, paper: Any) -> str:  # noqa: ANN401 Odoo's own record
-        return paper.message_post(body="Here it is", message_type="comment", subtype_xmlid="mail.mt_comment").message_id
+    def _message_on(self, record: Any) -> str:  # noqa: ANN401 Odoo's own record
+        return record.message_post(body="Here it is", message_type="comment", subtype_xmlid="mail.mt_comment").message_id
+
+    def _address(self, paper: Any) -> str:  # noqa: ANN401 Odoo's own record
+        return own_addresses(self.env, MAILBOX, paper_tag(paper))[1]
 
     def _arrives(
-        self, name: str, answers: str, *, sender: str = CLIENT, authentication: dict[str, str] | None = PASSED, extra: str = ""
+        self,
+        name: str,
+        to: str,
+        *,
+        sender: str = CLIENT,
+        authentication: dict[str, str] | None = PASSED,
+        extra: str = "",
+        answers: str = REPLACED,
     ) -> None:
-        lines = [f"From: {sender}", "To: billing@in.launchplane.example", "Subject: Re: a paper", f"Message-ID: <{name}@mail.test>"]
-        lines += [f"In-Reply-To: {REPLACED}", f"References: {answers} {REPLACED}"] if answers else []
+        lines = [f"From: {sender}", f"To: {to}", "Subject: Re: a paper", f"Message-ID: <{name}@mail.test>"]
+        lines += [f"In-Reply-To: {answers}", f"References: {answers}"]
         original = "\r\n".join([*lines, *([extra] if extra else []), "Content-Type: text/plain", "", "I accept, please start.", ""])
         more = {"authentication": authentication} if authentication else {}
-        self.resend.receive(name, original.encode(), **more)
+        self.resend.receive(name, original.encode(), to=[to], **more)
 
     def _fetch(self) -> dict[str, str]:
         with mute_logger("odoo.addons.mail_resend_inbound.models.mail_resend_inbound"):
@@ -68,7 +80,7 @@ class TestReplies(BillingCase):
 
     def test_a_clients_reply_lands_on_its_paper_and_on_the_directors_clock(self) -> None:
         for paper in (self.agreement, self.invoice):
-            self._arrives(paper._name, self._sent(paper))
+            self._arrives(paper._name, self._address(paper))
         self.assertEqual(set(self._fetch().values()), {"done"})
         for paper in (self.agreement, self.invoice):
             with self.subTest(paper=paper._name):
@@ -80,24 +92,27 @@ class TestReplies(BillingCase):
         self.assertFalse(self.env["launchplane.billing.email"].search_count([]))
 
     def test_nobody_else_reaches_a_paper(self) -> None:
-        answers = self._sent(self.invoice)
-        other = self._sent(self.papers["second"]["invoice"])
-        elsewhere = self.env["res.partner"].create({"name": "Not a paper"})
+        address, other = (self._address(self.papers[name]["invoice"]) for name in ("first", "second"))
+        plain = own_addresses(self.env, MAILBOX)[1]
+        elsewhere: Any = self.env["res.partner"].create({"name": "Not a paper"})
         cases: dict[str, tuple[str, dict[str, Any]]] = {
-            "stranger": (answers, {"sender": STRANGER}),
-            "other-client": (answers, {"sender": "billing-second@example.test"}),
+            "stranger": (address, {"sender": STRANGER}),
+            "other-client": (address, {"sender": "billing-second@example.test"}),
             "other-paper": (other, {}),
-            "not-proven": (answers, {"authentication": PASSED | {"dmarc": "fail"}}),
-            "nothing-checked": (answers, {"authentication": None}),
-            "two-senders": (answers, {"sender": f"{CLIENT}, {STRANGER}"}),
-            "two-lines": (answers, {"extra": f"From: {STRANGER}"}),
-            "empty-second-line": (answers, {"extra": "From:"}),
-            "dressed-up": (answers, {"sender": f'"{CLIENT}" <{STRANGER}>'}),
-            "not-a-paper": (self._sent(elsewhere), {}),
-            "new-mail": ("", {}),
+            "not-proven": (address, {"authentication": PASSED | {"dmarc": "fail"}}),
+            "nothing-checked": (address, {"authentication": None}),
+            "two-senders": (address, {"sender": f"{CLIENT}, {STRANGER}"}),
+            "two-lines": (address, {"extra": f"From: {STRANGER}"}),
+            "empty-second-line": (address, {"extra": "From:"}),
+            "dressed-up": (address, {"sender": f'"{CLIENT}" <{STRANGER}>'}),
+            "not-a-paper": (plain, {"answers": self._message_on(elsewhere)}),
+            "a-strangers-known-answer": (plain, {"sender": STRANGER, "answers": self._message_on(self.invoice)}),
+            "no-such-paper": (plain.replace("@", "+order-999999999@"), {}),
+            "no-such-kind": (plain.replace("@", "+partner-1@"), {}),
+            "new-mail": (plain, {}),
         }
-        for name, (message, more) in cases.items():
-            self._arrives(name, message, **more)
+        for name, (to, more) in cases.items():
+            self._arrives(name, to, **more)
         states = self._fetch()
 
         self.assertEqual(set(states), set(cases))
@@ -110,21 +125,25 @@ class TestReplies(BillingCase):
         self.assertIn("error", self._call("/web/dataset/call_kw", asked))
 
     def test_a_caller_can_not_claim_to_be_the_client(self) -> None:
-        raw = f"From: {CLIENT}\r\nTo: x@x.test\r\nMessage-ID: <forged@x.test>\r\nReferences: {self._sent(self.invoice)}\r\n\r\nPaid"
-        for claimed in ({}, {"received_from": CLIENT}):
-            self.env["mail.thread"].with_context(**claimed).message_process(None, raw.encode())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        known = self._message_on(self.invoice)
+        raw = f"From: {CLIENT}\r\nTo: x@x.test\r\nMessage-ID: <forged@x.test>\r\nReferences: {known}\r\n\r\nPaid"
+        claims: list[dict[str, Any]] = [{}, {"received_from": CLIENT}]
+        claims.append(claims[1] | {"answered_paper": ("account.move", self.invoice.id)})
+        gateway: Any = self.env["mail.thread"]
+        for claimed in claims:
+            gateway.with_context(**claimed).message_process(None, raw.encode())
         self.assertFalse(self._replies(self.invoice))
 
     def test_a_reply_to_a_paper_that_is_gone_makes_no_new_one(self) -> None:
         draft = self.agreement.copy()
-        self._arrives("late", self._sent(draft))
+        self._arrives("late", self._address(draft))
         draft.unlink()
         before = self.env["sale.order"].search_count([])
         self.assertNotEqual(self._fetch()["late"], "done")
         self.assertEqual(self.env["sale.order"].search_count([]), before)
 
     def test_an_email_that_is_fetched_twice_lands_once(self) -> None:
-        self._arrives("once", self._sent(self.invoice))
+        self._arrives("once", self._address(self.invoice))
         self._fetch()
         self._fetch()
         # As after a stop between handing it over and saying so.
@@ -132,8 +151,18 @@ class TestReplies(BillingCase):
         self._fetch()
         self.assertEqual(len(self._replies(self.invoice)), 1)
 
+    # As for the first real reply, which came before the address named its paper.
+    def test_an_administrator_can_give_a_waiting_reply_its_paper(self) -> None:
+        self._arrives("early", own_addresses(self.env, MAILBOX)[1])
+        self.assertEqual(self._fetch()["early"], "no_address")
+        waiting: Any = self.env["mail.resend.inbound"].search([])
+        waiting.delivered_to = self._address(self.agreement)
+        waiting.action_process()
+        self.assertEqual(self._fetch()["early"], "done")
+        self.assertEqual(len(self._replies(self.agreement)), 1)
+
     def test_a_cleaned_copy_keeps_no_received_email(self) -> None:
-        self._arrives("private", "", sender=STRANGER)
+        self._arrives("private", own_addresses(self.env, MAILBOX)[1], sender=STRANGER)
         self._fetch()
         files = self.env["ir.attachment"].sudo()
         kept: list[Any] = [("res_model", "=", "mail.resend.inbound"), ("res_field", "!=", False)]
@@ -153,5 +182,5 @@ class TestReplies(BillingCase):
         self.env.invalidate_all()
         reminder = self._reminders(self.invoice)
         self.assertEqual((len(reminder), reminder.date_deadline), (1, fields.Date.context_today(self.invoice)))
-        self._sent(self.papers["second"]["invoice"])
+        self._message_on(self.papers["second"]["invoice"])
         self.assertFalse(self._reminders(self.papers["second"]["invoice"]), "The Director's own words need no reminder.")

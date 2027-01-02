@@ -136,6 +136,10 @@ def paper_field(paper: models.BaseModel) -> str:
     return PAPER_FIELDS[paper._name]  # pyright: ignore[reportPrivateUsage]
 
 
+def paper_tag(paper: models.BaseModel) -> str:
+    return f"{paper_field(paper).removesuffix('_id')}-{paper.ids[0]}"
+
+
 def context_of(records: models.BaseModel) -> dict[str, Any]:
     return dict(cast(Any, records.env).context)
 
@@ -350,9 +354,7 @@ def send_one(registry: Registry, number: int, key: str) -> None:
         row = email_in(cursor, number)
         files = [(file["name"], bytes(file["raw"]), file["mimetype"]) for file in row["message_id"]["attachment_ids"]]
         headers = {"Resend-Idempotency-Key": f"launchplane-billing/{row.resend_name()}"}
-        # A reply names both, and Odoo finds the paper by either. A mail service may put its own ID in place of the first.
-        known = row["message_id"]["message_id"]
-        once = {"message_id": known, "references": known, "headers": headers}
+        once = {"about": paper_tag(row._paper()), "message_id": row["message_id"]["message_id"], "headers": headers}
         try:
             hand_to_resend(row.env, MAILBOX, row["address"], row["subject"], str(row["body"]), key, attachments=files, **once)
         except Exception as error:  # noqa: BLE001
