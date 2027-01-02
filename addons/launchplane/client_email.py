@@ -42,17 +42,18 @@ def is_private_check() -> bool:
     return environ.get("LAUNCHPLANE_PRIVATE_WORKER_CHECK") == "1"
 
 
-# Launchplane writes from a mailbox of its own at the company's domain. Replies come in beside that domain's ordinary mail.
-def own_addresses(env: api.Environment, mailbox: str) -> tuple[str, str]:
+# Launchplane writes from a mailbox of its own at the company's domain. Replies come in beside that domain's ordinary mail. Their
+# address says what they are about, because a mail service puts its own ID in place of ours.
+def own_addresses(env: api.Environment, mailbox: str, about: str = "") -> tuple[str, str]:
     company = env.company
     domain = str(cast(object, email_normalize(company["email"])) or "").rpartition("@")[2]
     if not domain:
         return "", ""
-    return formataddr((company["name"], f"{mailbox}@{domain}")), f"{mailbox}@in.{domain}"
+    return formataddr((company["name"], f"{mailbox}@{domain}")), f"{mailbox}{about and '+'}{about}@in.{domain}"
 
 
 def hand_to_resend(env: api.Environment, mailbox: str, address: str, subject: str, body: str, key: str, **more: Any) -> None:  # noqa: ANN401 Odoo's own options
-    sender, more["reply_to"] = own_addresses(env, mailbox)
+    sender, more["reply_to"] = own_addresses(env, mailbox, more.pop("about", ""))
     if not sender:
         problem = "Launchplane's company has no email address, so there is no domain to send from."
         raise ValueError(problem)

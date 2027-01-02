@@ -195,7 +195,7 @@ If GitHub can't be reached, the tool uses the suite results and images already o
 
 ### Send billing papers
 
-The Director adds a sending-only Resend key under **Keys**, in **Resend, billing emails**. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from `billing@` at the domain of the company's email address in Odoo, under the company's name. That domain must be verified in Resend. Replies go to `billing@in.` at the same domain, see [Receive replies](#receive-replies). Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
+The Director adds a sending-only Resend key under **Keys**, in **Resend, billing emails**. It sends only an agreement, invoice or statement that the Director sends by hand, and the signed copy when a Client signs. It never starts the release email below, and the release email's key never starts this one. The same key may sit in both files. The email comes from `billing@` at the domain of the company's email address in Odoo, under the company's name. That domain must be verified in Resend. Replies go to `billing+` and the paper's number at `in.` the same domain, see [Receive replies](#receive-replies). Without the file, a paper says that it was not sent and why. [What the Director sees](docs/odoo.md#billing)
 
 ### Receive replies
 
