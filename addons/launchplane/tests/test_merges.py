@@ -1240,35 +1240,70 @@ class TestPreviewReview(HttpCase):
             host.change.side_effect = GitHostError("Host unavailable")
             self.assertEqual(self._opens(), f"https://{address}/")
 
-    def test_preview_details_show_the_age_of_that_preview_and_keep_its_open_link(self) -> None:
+    def test_a_starting_or_sleeping_preview_page_shows_the_age_of_its_own_copy(self) -> None:
         login = "preview-age"
         product = self._review_fixture(login)["product_id"]
         lane = f"preview-{CHANGE.number}"
         records(self.env, LaneRegistration).create([{"product_id": product.id, "name": lane}])
+        opening = records(self.env, MoveRequest).create(
+            [
+                {
+                    "product": PRODUCT,
+                    "product_id": product.id,
+                    "lane": lane,
+                    "work": Work.MOVE,
+                    "stands": Stands.WORKING,
+                }
+            ]
+        )
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
-        path = f"{preview_link(PRODUCT, CHANGE.number)}/details"
+        path = preview_link(PRODUCT, CHANGE.number)
         key = PRODUCT, lane
         now = datetime.now(UTC)
-        raw = inventory.LaneInventory(read_at=now, lanes=[], instances=[], web_addresses=[]).model_dump_json().encode()
-        snapshot = inventory.Snapshot(raw, {}, {key: product.id}, {key: BUILD}, {}, {})
-        with patch.object(inventory, "read_from_host") as read, patch.object(hosts, "lane_host"):
+        observed = LaneAnswer(
+            product=PRODUCT,
+            lane=lane,
+            condition=Condition.GOOD,
+            work=None,
+            a_move_is_at_work=False,
+            in_maintenance=True,
+            in_maintenance_since=now,
+            findings=[],
+            problems=[],
+            release_under_way=[],
+            left_unfinished=[],
+            parts={},
+        )
+        raw = inventory.LaneInventory(read_at=now, lanes=[observed], instances=[], web_addresses=[]).model_dump_json().encode()
+        snapshot = inventory.Snapshot(raw, {}, {key: product.id}, {}, {}, {})
+        copying: inventory.CopyAges = {(PRODUCT, "testing"): now, key: now - timedelta(days=6)}
+        with (
+            patch.object(inventory, "read_from_host") as read,
+            patch.object(hosts, "lane_host"),
+            patch.object(preview_idle, "is_paused_preview", return_value=True),
+        ):
             for ages, words in (
-                ({(PRODUCT, "testing"): now, key: now - timedelta(days=6)}, "Data 6 days old"),
-                ({(PRODUCT, "testing"): now, key: None}, "Data age unknown"),
+                (copying, "Data 6 days old"),
+                ({key: None}, "Data age unknown"),
                 ({(PRODUCT, "testing"): now}, ""),
             ):
                 with self.subTest(words=words):
                     read.return_value = replace(snapshot, copy_ages=ages)
                     page = self.url_open(path)  # pyright: ignore[reportUnknownMemberType]
                     self.assertEqual(page.status_code, HTTPStatus.OK)
+                    self.assertIn("Starting. About a minute.", page.text)
                     content = html.fromstring(page.text)
                     self.assertEqual(
                         content.xpath("normalize-space(//div[contains(@class, 'lp_preview_entry')]/p[@class='small text-muted'])"),
                         words,
                     )
-                    self.assertEqual(
-                        content.xpath("//a[normalize-space(.)='Open preview']/@href"), [preview_link(PRODUCT, CHANGE.number)]
-                    )
+            opening.record_end(Stands.DONE)
+            read.return_value = replace(snapshot, copy_ages=copying)
+            sleeping = self.url_open(path)  # pyright: ignore[reportUnknownMemberType]
+            self.assertIn("This preview is asleep.", sleeping.text)
+            self.assertIn("Data 6 days old", sleeping.text)
+            removed = self.url_open(f"{path}/details")  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(removed.status_code, HTTPStatus.NOT_FOUND)
 
     def test_a_preview_that_failed_says_it_waits_for_someone(self) -> None:
         login = "preview-failed"

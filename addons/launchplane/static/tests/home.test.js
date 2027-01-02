@@ -176,7 +176,7 @@ function reading(id, at, testing) {
     };
 }
 
-test("a preview with data links to its details beside the normal open link", async () => {
+test("an expanded Home row puts the data age in the direct preview link", async () => {
     const at = "2026-12-04T18:00:00Z";
     const withData = "/products/quick/previews/7";
     const withoutData = "/products/quick/previews/8";
@@ -195,10 +195,9 @@ test("a preview with data links to its details beside the normal open link", asy
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
     await click('.lp_home_product[data-product="Quick"] summary');
-    await waitFor(`.previews a[href="${withData}/details"]`);
-    expect(`.previews a[href="${withData}"]`).toHaveText("PR #7");
-    expect(`.previews a[href="${withData}/details"]`).toHaveText("Details");
-    expect(`.previews a[href="${withoutData}/details"]`).toHaveCount(0);
+    await waitFor(`.previews a[href="${withData}"]`);
+    expect(`.previews a[href="${withData}"]`).toHaveText("PR #7 · Data age unknown");
+    expect(`.previews a[href="${withoutData}"]`).toHaveText("PR #8");
     await click('.lp_home_product[data-product="Quick"] summary');
     await advanceFrame();
 });

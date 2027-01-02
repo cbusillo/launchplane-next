@@ -102,8 +102,7 @@ class HomeFacts extends Component {
             return site?.week ? [{ text: site.week.label }] : [];
         }
         if (this.props.part === "previews") {
-            return (site?.previews || []).map(({ href, name, data_age: age }) =>
-                href ? { href, link: name, outside: true, details: age && `${href}/details` } : { text: name });
+            return (site?.previews || []).map(({ href, name }) => href ? { href, link: name, outside: true } : { text: name });
         }
         // The form's own release box and hold lines already tell about these.
         const { data } = this.props.record;
@@ -462,7 +461,7 @@ class HomeRows extends KanbanRenderer {
             state,
             tone: ["danger", "warning"].includes(state.tone) ? state.tone : "secondary",
             previews: previews.map(({ name, url, label, text, data_age }) => ({
-                href: url, name: [name, label !== "Healthy" && text].filter(Boolean).join(" · "), data_age,
+                href: url, name: [name, label !== "Healthy" && text, data_age].filter(Boolean).join(" · "),
             })),
             production,
             week: production.label !== "Not live" && row.week,
