@@ -4,6 +4,7 @@ from email.parser import BytesHeaderParser
 from typing import Any, Final, cast
 
 from odoo import api, fields, models
+from odoo.addons.launchplane.client_email import own_addresses
 from odoo.tools import email_normalize, email_split  # pyright: ignore[reportUnknownVariableType]
 
 from .billing import BILLING_PAPERS, SENT, is_billing_paper, reader_address, the_director
@@ -38,6 +39,18 @@ def tagged_paper(received: models.BaseModel) -> tuple[str, int] | None:
         return None
     kind, number = found.pop()
     return TAGGED[kind], int(number)
+
+
+class OwnAddresses(models.Model):
+    _inherit = "mail.alias.domain"
+
+    # Odoo asks here which addresses are its own. It offers none of them as a recipient and makes no contact of one.
+    def _find_aliases(self, email_list: list[str]) -> list[str]:
+        odoo: Any = super()
+        found: list[str] = odoo._find_aliases(email_list)
+        _, replies = own_addresses(self.env, MAILBOX)
+        ours = replies.removeprefix(MAILBOX)
+        return found + [each for each in email_list if ours and each and each.endswith(ours) and each not in found]
 
 
 class ReceivedEmail(models.Model):
