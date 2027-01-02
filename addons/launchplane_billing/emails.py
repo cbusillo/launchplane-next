@@ -163,10 +163,13 @@ class PaperWithEmails(models.AbstractModel):
             raise UserError(f"This can't be sent: {contact['display_name']} can't sign in here.")
         if (message["partner_ids"] or contact) != contact or message["outgoing_email_to"]:
             raise UserError(f"This can only go to {contact['display_name']}. Take everyone else out of To, then send it again.")
+        self._keep_email(message, address)
+
+    def _keep_email(self, message: models.BaseModel, address: str) -> None:
         name = self["display_name"]
         shown = {"message": message["body"], "link": f"{self.get_base_url()}{self['access_url']}", "name": self["name"]}
         pages: Any = self.env["ir.qweb"]
-        is_paper = context_of(self)["billing_sends"] == "paper"
+        is_paper = context_of(self).get("billing_sends") == "paper"
         self.env[EMAIL].sudo().create(
             [
                 {
@@ -212,6 +215,20 @@ class EmailedPaper(models.AbstractModel):
 class AgreementEmails(models.Model):
     _name = "sale.order"
     _inherit = ["sale.order", "launchplane.billing.emailed"]  # noqa: RUF012 Odoo reads it once
+
+    # Only this goes out without a press of Send. What's wrong with an address shows on the paper, and the signature stands.
+    def _send_order_confirmation_mail(self) -> None:
+        for order in self:
+            known = order["message_ids"]
+            odoo: Any = super(AgreementEmails, order)
+            odoo._send_order_confirmation_mail()
+            note = (order["message_ids"] - known).filtered("attachment_ids")[:1]
+            if order["signature"] and note:
+                contact = order["partner_id"]
+                # Odoo signs as its own user, which nobody reads. The person who bills must hear of a problem.
+                biller = order["user_id"].ids or [SUPERUSER_ID]
+                paper: Any = order.with_user(biller[0]).sudo()
+                paper._keep_email(note, reader_address(contact) or contact["display_name"])
 
 
 class InvoiceEmails(models.Model):
