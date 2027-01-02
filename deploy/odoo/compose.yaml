@@ -53,7 +53,7 @@ services:
       dockerfile: deploy/odoo/Dockerfile
       target: ${LAUNCHPLANE_BUILD_TARGET:-bed}
       additional_contexts:
-        shared: https://github.com/cbusillo/odoo-shared-addons.git#86423b66ed8bd542a207d222a2df219aece3351a
+        shared: https://github.com/cbusillo/odoo-shared-addons.git#8d79e432040a78d21bf5829866d12ed0e55f52bf
     env_file:
       - path: ./private/receiving.env
         required: false
