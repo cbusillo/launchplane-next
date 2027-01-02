@@ -115,7 +115,7 @@ class TestReplies(BillingCase):
         }
         for name, (to, more) in cases.items():
             self._arrives(name, to, **more)
-        before = self.env["mail.mail"].search_count([])
+        before: Any = self.env["mail.mail"].search([])
         states = self._fetch()
 
         self.assertEqual(set(states), set(cases))
@@ -124,9 +124,11 @@ class TestReplies(BillingCase):
             self.assertFalse(self._replies(paper))
         self.assertFalse(self._reminders(self.invoice))
         self.assertFalse(self._replies(self.agreement))
-        self.assertEqual(
-            self.env["mail.mail"].search_count([]), before, "Nobody gets an answer that tells a real number from another."
-        )
+        # An answer would tell a guesser which numbers are real. An administrator may be reminded.
+        answers: Any = self.env["mail.mail"].search([]) - before
+        told = " ".join([*(mail.email_to or "" for mail in answers), *answers.recipient_ids.mapped("email")])
+        for writer in (STRANGER, CLIENT, "billing-second@example.test"):
+            self.assertNotIn(writer, told)
         self._sign_in("first")
         asked: dict[str, Any] = {"model": "mail.resend.inbound", "method": "search_read", "args": [], "kwargs": {}}
         self.assertIn("error", self._call("/web/dataset/call_kw", asked))
