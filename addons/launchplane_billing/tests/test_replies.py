@@ -134,8 +134,8 @@ class TestReplies(BillingCase):
     def test_a_cleaned_copy_keeps_no_received_email(self) -> None:
         self._arrives("private", "", sender=STRANGER)
         self._fetch()
-        files = self.env["ir.attachment"].sudo().with_context(active_test=False)
-        kept = [("res_model", "=", "mail.resend.inbound"), ("res_field", "!=", False)]
+        files = self.env["ir.attachment"].sudo()
+        kept: list[Any] = [("res_model", "=", "mail.resend.inbound"), ("res_field", "!=", False)]
         self.assertTrue(files.search_count(kept))
         database: Any = self.env.cr
         with file_open("launchplane_billing/data/neutralize.sql") as cleaning:
