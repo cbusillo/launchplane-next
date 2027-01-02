@@ -29,6 +29,7 @@ class Site extends models.Model {
         </t></templates></kanban>`,
         "form,launchplane.product_quick_look": /* language=XML */ `<form js_class="launchplane_work" edit="0"><field name="site_hold"/><field name="site_release"/><field name="site_release_request"/><field name="site_stop"/>
             <div class="lead"><widget name="launchplane_home_facts"/></div><div class="rest"><widget name="launchplane_home_facts" part="rest"/></div>
+            <div class="previews"><widget name="launchplane_home_facts" part="previews"/></div>
             <button name="action_resume" type="object" string="Resume" invisible="not site_hold"/></form>`,
     };
 }
@@ -174,6 +175,32 @@ function reading(id, at, testing) {
         rows: [{ id, previews: [], testing: { lane: "testing", observed: at, ...testing } }],
     };
 }
+
+test("an expanded Home row puts the data age in the direct preview link", async () => {
+    const at = "2026-12-04T18:00:00Z";
+    const withData = "/products/quick/previews/7";
+    const withoutData = "/products/quick/previews/8";
+    patch(performance, { now: () => 0 });
+    onRpc("launchplane.product", "home_dashboard", () => twoServers(at));
+    onRpc("launchplane.product", "home_host", ({ args: [id] }) => {
+        const read = reading(id / 10, at, { label: "Healthy" });
+        if (id === 10) {
+            read.rows[0].previews = [
+                { lane: "preview-7", name: "PR #7", label: "Healthy", observed: at, url: withData, data_age: "Data age unknown" },
+                { lane: "preview-8", name: "PR #8", label: "Healthy", observed: at, url: withoutData },
+            ];
+        }
+        return read;
+    });
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    await click('.lp_home_product[data-product="Quick"] summary');
+    await waitFor(`.previews a[href="${withData}"]`);
+    expect(`.previews a[href="${withData}"]`).toHaveText("PR #7 · Data age unknown");
+    expect(`.previews a[href="${withoutData}"]`).toHaveText("PR #8");
+    await click('.lp_home_product[data-product="Quick"] summary');
+    await advanceFrame();
+});
 
 test("Home draws saved checks at once and one slow server holds up nobody else", async () => {
     const at = "2026-12-04T18:00:00Z";

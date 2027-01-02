@@ -72,6 +72,7 @@ class PreviewReading:
     address: str = ""
     has_server: bool = True
     generation: str = ""
+    data_age: str = ""
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -436,7 +437,8 @@ def describe_preview(env: api.Environment, product: Product, lane: str, snapshot
         serves = next((each.sends_to_container for each in reading.web_addresses if each.web_address == address), None)
         runs = next((own_generation(each) for each in reading.instances if each.container == serves), "")
         return PreviewReading(build, address=serving_address(reading, address), generation=runs)
-    return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
+    age = inventory.copy_age_line(snapshot.copy_ages, key, datetime.now(UTC))
+    return PreviewReading("", paused_preview(env, reading, product.ids[0], key), data_age=age)
 
 
 # A copy made with another image than its label says tells nothing about the request that made it.
@@ -507,6 +509,7 @@ class PreviewEntry(http.Controller):
                 "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
+                "data_age": preview.data_age,
                 "paused": preview.paused and not pending,
                 "wake_on_visit": not waking,
                 "working": bool(pending),

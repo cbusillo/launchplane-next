@@ -4,6 +4,7 @@
             <div class="lp_preview_entry container py-4">
                 <h1 t-if="title" class="text-break" t-out="title"/>
                 <h1 t-else=""><t t-out="product"/> preview</h1>
+                <p t-if="data_age" class="small text-muted" t-out="data_age"/>
                 <t t-if="paused">
                     <p>This preview is asleep.</p>
                     <form method="post" t-attf-action="#{link}/wake" t-att-data-preview-wake="wake_on_visit">

@@ -633,13 +633,14 @@ class Observed:
     unavailable: bool = False
     pending: bool = False
     production_subjects: dict[int, str] = field(default_factory=dict[int, str])
+    copy_ages: inventory.CopyAges = field(default_factory=dict[tuple[str, str], datetime | None])
 
 
 def observe(snapshot: inventory.Snapshot | None) -> Observed:
     if snapshot is None:
         return Observed(unavailable=True)
     answer = inventory.LaneInventory.model_validate_json(snapshot.body)
-    result = Observed(production_subjects=snapshot.production_subjects)
+    result = Observed(production_subjects=snapshot.production_subjects, copy_ages=snapshot.copy_ages)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
     for lane in answer.lanes:
@@ -1071,6 +1072,7 @@ def product_row(
     current = {name for owner, name in moves if owner == product_id}
     fallback = records(product.env, MoveRequest)
     cards: dict[str, dict[str, Any]] = {}
+    now = datetime.now(UTC)
     lanes: set[str] = {"testing", "production", *checks, *registered, *current}
     for name in sorted(lanes):
         key = product_id, name
@@ -1088,10 +1090,11 @@ def product_row(
             else lane_surface(check, unread, move, lane_data, failed)
         )
         cards[name] = lane_card(product, name, check, surface, private=description.single_instance)
+        cards[name]["data_age"] = inventory.copy_age_line(observed.copy_ages, (str(product.name), name), now)
         if serving and check and check.serving and name == "testing":
             cards[name]["serving"] = serving_name(serving)
         if serving and name == "production" and product.production_use == LIVE:
-            cards[name]["updated"] = updated_line(serving, datetime.now(UTC))
+            cards[name]["updated"] = updated_line(serving, now)
 
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
