@@ -13,6 +13,7 @@ from launchplane.odoo import (
     APPROVED_TEST_JOBS,
     CHECK_REGISTRY,
     CLEAR_TEST_ACCESS,
+    CURRENT_SCHEMA,
     DATABASE_SCAN,
     MODEL_CREDENTIALS,
     TESTING_CHECK,
@@ -21,10 +22,10 @@ from launchplane.odoo import (
 
 CHECKS: Final = (
     *(CHECK_REGISTRY, ANONYMIZATION, APPROVED_TEST_JOBS, APPROVED_SIGN_IN, MODEL_CREDENTIALS, APPLY_TEST_SETTINGS),
-    *(CLEAR_TEST_ACCESS, TESTING_FILES_CHECK, TESTING_CHECK, DATABASE_SCAN),
+    *(CLEAR_TEST_ACCESS, TESTING_FILES_CHECK, TESTING_CHECK, DATABASE_SCAN, CURRENT_SCHEMA),
 )
 # What a sentence may fill in. One that fills in anything else, such as a setting's name, isn't told.
-NAMES_A_CHECK_FILLS_IN: Final = {"models", "table", "column", "model._name", "', '.join(missing)"}
+NAMES_A_CHECK_FILLS_IN: Final = {"models", "table", "column", "model._name", "', '.join(missing)", "', '.join(unread[:20])"}
 NAMES: Final = r"[a-z0-9_.]+(?:, [a-z0-9_.]+)*"
 
 
