@@ -1,24 +1,24 @@
-"""One Claude Code session mirrored as one Discord Blue agent session.
+"""One Claude Code session mirrored as one agent session in Launchplane.
 
 The channel server runs inside the session's own process tree, so every event it
-sees belongs to this session. A Discord reply becomes a channel notification,
+sees belongs to this session. A reply from the chat becomes a channel notification,
 which Claude Code queues as the next prompt.
 
 Every terminal dialog, a permission prompt or a question Claude asks, reaches
 this server as the plugin's PermissionRequest hook call, with the tool's exact
 input, before Claude Code shows it: the terminal shows nothing until the call
-returns. While a Discord card is open the call waits: a Discord answer becomes
+returns. While a card in the chat is open the call waits: an answer in the chat becomes
 the hook's decision, so it can only apply to that dialog, and an allow carries
-the exact input Discord showed. A spawned worker's dialog nobody answers is
-denied after two minutes. Anything Discord cannot show whole returns at
+the exact input the chat showed. A spawned worker's dialog nobody answers is
+denied after two minutes. Anything the chat cannot show whole returns at
 once, so Claude Code shows it in the terminal or applies its own settings.
-Claude Code tells no hook when the terminal rejected a call, so a Discord answer
+Claude Code tells no hook when the terminal rejected a call, so an answer in the chat
 first checks the transcript for the call's result.
 
 The plugin's hooks call ``chat_hook_event`` on this server to mirror typed
-prompts, final answers and titles. A Discord reply goes to Claude Code at once,
+prompts, final answers and titles. A reply from the chat goes to Claude Code at once,
 which queues it like a typed prompt while a turn runs. When the conversation ends or changes, the session
-takes a new epoch, so Discord controls meant for the old conversation are
+takes a new epoch, so controls from the chat meant for the old conversation are
 rejected.
 """
 
@@ -60,11 +60,11 @@ CHANNEL = "notifications/claude/channel"
 WAITING_LOCALLY = "Claude Code is waiting on you in the terminal"
 ANSWERED_IN_TERMINAL = "That was already answered in the Claude Code terminal."
 CONTINUING = "Answered; continuing the turn."
-# A spawned worker has nobody at its terminal: a dialog nobody answers in Discord is denied after this long,
+# A spawned worker has nobody at its terminal: a dialog nobody answers in the chat is denied after this long,
 # so the worker can report what it needed and go on instead of waiting out the hook's day-long timeout.
 UNATTENDED_DIALOG_SECONDS = 120.0
 UNANSWERED = (
-    "Nobody answered this permission request in Discord within two minutes, so it was denied. "
+    "Nobody answered this permission request in the chat within two minutes, so it was denied. "
     "Do not retry it; report what you needed and continue with other work."
 )
 UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told no"
@@ -74,7 +74,7 @@ QUESTION_TOOL = "AskUserQuestion"
 COMMAND_FIELDS = frozenset({"command", "description", "timeout", "run_in_background"})
 # PreToolUse calls remembered so a dialog can be tied to its tool call; dialogs follow their PreToolUse at once.
 TOOL_CALL_MEMORY = 64
-# Tool names Discord may show: built-in names and MCP names such as mcp__server__tool.
+# Tool names the chat may show: built-in names and MCP names such as mcp__server__tool.
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 HOOK_TOOL = {
     "name": "chat_hook_event",
@@ -158,7 +158,7 @@ def json_object(text: str | None) -> Json | None:
 
 
 def question_cards(questions: object) -> list[Json] | None:
-    """AskUserQuestion's questions as Discord question cards; a multi-select question offers only its options."""
+    """AskUserQuestion's questions as question cards; a multi-select question offers only its options."""
     if not isinstance(questions, list) or not questions:
         return None
     cards = []
@@ -184,7 +184,7 @@ def question_cards(questions: object) -> list[Json] | None:
 
 
 def question_answers(questions: list[Json], response: object) -> Json | None:
-    """Discord's answers keyed by question text, as AskUserQuestion takes them; None when any is missing."""
+    """The chat's answers keyed by question text, as AskUserQuestion takes them; None when any is missing."""
     raw = response.get("answers") if isinstance(response, dict) else None
     answers: Json = {}
     for index, question in enumerate(questions):
@@ -202,7 +202,7 @@ def hook_decision(decision: Json) -> str:
 
 @dataclass(slots=True)
 class Dialog:
-    """A terminal dialog whose PermissionRequest hook call waits on `answer`; Discord sets it with a decision."""
+    """A terminal dialog whose PermissionRequest hook call waits on `answer`; the chat sets it with a decision."""
 
     tool_name: str
     tool_input: Json
@@ -214,7 +214,7 @@ class Dialog:
 
 def unflagged_notice(session_id: str) -> str:
     return (
-        "This Claude Code session was started without the chat channel, so Discord replies cannot reach it; "
+        "This Claude Code session was started without the chat channel, so replies from the chat cannot reach it; "
         "prompts and answers are still mirrored here. To enable them, exit and run "
         f"`claude --resume {session_id} --channels plugin:chat@launchplane`."
     )
@@ -239,14 +239,14 @@ class ClaudeSession(AgentSessionClient):
         self.told_of_a_problem = False
         self.hooks_in_hand: set[asyncio.Task[None]] = set()
         self.controls = CAPABILITIES if identity.channel else DIALOG_CAPABILITIES
-        # Open terminal dialogs by prompt key; the ones Discord can answer are also in self.prompts.
+        # Open terminal dialogs by prompt key; the ones the chat can answer are also in self.prompts.
         self.dialogs: dict[str, Dialog] = {}
         self.tool_calls: deque[tuple[str, Json | None, str]] = deque(maxlen=TOOL_CALL_MEMORY)
         # Hooks run one at a time, as Claude Code sends them; only a dialog's wait for its answer runs alongside.
         self.hook_lock = asyncio.Lock()
         self.pending_stop: asyncio.Task[None] | None = None
         self.settle = asyncio.Event()
-        # Replies this server injected; their prompts are already in Discord.
+        # Replies this server injected; their prompts are already in the chat.
         self.injected: deque[str] = deque(maxlen=64)
         if not identity.channel:
             self.publish("notice", message=unflagged_notice(identity.session_id))
@@ -264,7 +264,7 @@ class ClaudeSession(AgentSessionClient):
         optional = {"branch": self.identity.branch, "title": self.label.current}
         return {**hello, **{key: value for key, value in optional.items() if value}}
 
-    # Claude Code -> Discord
+    # Claude Code -> the chat
 
     async def on_hook_call(self, arguments: Json, meta: Json) -> str:
         if MODEL_CALL in meta:
@@ -295,7 +295,7 @@ class ClaudeSession(AgentSessionClient):
         return json.dumps({"systemMessage": lost if self.problem else "The chat is connected again."})
 
     async def on_dialog(self, fields: dict[str, str]) -> str:
-        """Wait while a terminal dialog is open; return Discord's decision, or nothing to leave it to the terminal."""
+        """Wait while a terminal dialog is open; return the chat's decision, or nothing to leave it to the terminal."""
         async with self.hook_lock:
             await self.flush_pending_input()
             conversation = fields.get("session_id")
@@ -356,7 +356,7 @@ class ClaudeSession(AgentSessionClient):
         return None
 
     def dialog_prompt(self, key: str, dialog: Dialog, fields: dict[str, str]) -> Json | None:
-        """The Discord prompt for a dialog Discord can show whole, or None to keep it in the terminal."""
+        """The prompt for a dialog the chat can show whole, or None to keep it in the terminal."""
         tool_input, turn_id = dialog.tool_input, fields.get("prompt_id", "")
         if dialog.tool_name == QUESTION_TOOL:
             questions = question_cards(tool_input.get("questions"))
@@ -391,7 +391,7 @@ class ClaudeSession(AgentSessionClient):
         )
 
     def shows(self, prompt: Json) -> bool:
-        """Whether the connected Discord Blue shows this prompt as sent; until one connects, assume it does."""
+        """Whether the connected Launchplane shows this prompt as sent; until one connects, assume it does."""
         if self.server_features is None:
             return True
         if prompt["type"] == "request_user_input":
@@ -410,14 +410,14 @@ class ClaudeSession(AgentSessionClient):
 
     def wait_locally(self, tool_name: str) -> None:
         message = waiting_message(tool_name)
-        # Discord Blue retires open question cards on any status; an open card already shows the session waiting.
+        # Launchplane retires open question cards on any status; an open card already shows the session waiting.
         if not self.prompts:
             self.publish("status_changed", message=message)
         # The thread also gets it as a message, since a status only changes the reaction.
         self.publish("notice", message=message)
 
     def retire(self, prompt: Json) -> None:
-        """Close a Discord card that was not answered there."""
+        """Close a card in the chat that was not answered there."""
         if prompt["type"] == "approval_request":
             self.publish("approval_resolved", approval_id=prompt["approval_id"])
         else:
@@ -588,19 +588,19 @@ class ClaudeSession(AgentSessionClient):
             await self.stop()
 
     async def switch_conversation(self, conversation: str | None) -> None:
-        """Start a new epoch so Discord controls meant for the previous conversation are rejected."""
+        """Start a new epoch so controls from the chat meant for the previous conversation are rejected."""
         self.epoch = uuid.uuid4().hex
         self.commands.clear()
         self.prompts.clear()
         self.last_status = None
         self.conversation_id, self.label = conversation, SessionLabel()
         if self.websocket is not None:
-            # Reconnect so Discord Blue binds the thread to the new epoch; nothing more goes out on this socket.
+            # Reconnect so Launchplane binds the thread to the new epoch; nothing more goes out on this socket.
             await self.websocket.close()
         # Mirrored events still queued belong in the thread; prompts for the old conversation do not.
         self.outbox = deque({**event, "session_epoch": self.epoch} for event in self.outbox if event["type"] not in PROMPT_EVENTS)
-        ended = "The Claude Code conversation in this thread ended (/clear or /resume)"
-        self.publish("notice", message=f"{ended}; earlier replies from Discord are no longer accepted.")
+        ended = "The Claude Code conversation in this chat ended (/clear or /resume)"
+        self.publish("notice", message=f"{ended}; earlier replies from the chat are no longer accepted.")
 
     async def retitle(self, fields: dict[str, str], prompt: str | None = None) -> Titles:
         """Name first (hook session_title, else the transcript's custom title), then Claude's aiTitle, then the prompt."""
@@ -612,7 +612,7 @@ class ClaudeSession(AgentSessionClient):
             self.publish("title_changed", title=title)
         return titles
 
-    # Discord -> Claude Code
+    # The chat -> Claude Code
 
     async def inject(self, command_id: str, text: str) -> None:
         self.injected.append(command_id)
@@ -639,7 +639,7 @@ class ClaudeSession(AgentSessionClient):
                 raise Rejected("This prompt is no longer pending.")
             answers = question_answers(dialog.tool_input["questions"], message.get("response"))
             if answers is None:
-                self.answer(key, {"behavior": "deny", "message": "The user dismissed the question in Discord."})
+                self.answer(key, {"behavior": "deny", "message": "The user dismissed the question in the chat."})
             else:
                 self.answer(key, {"behavior": "allow", "updatedInput": {**dialog.tool_input, "answers": answers}})
         else:
@@ -661,10 +661,10 @@ class ClaudeSession(AgentSessionClient):
             # Answered or closed while the transcript was read.
             return {**reject, "reason": "This approval is no longer pending."}
         if decision == "approved":
-            # Exactly the input Discord showed, whatever Claude Code would otherwise run.
+            # Exactly the input the chat showed, whatever Claude Code would otherwise run.
             self.answer(key, {"behavior": "allow", "updatedInput": dialog.tool_input})
         else:
-            self.answer(key, {"behavior": "deny", "message": "The user denied this in Discord."})
+            self.answer(key, {"behavior": "deny", "message": "The user denied this in the chat."})
         return self.event("approval_decision_ack", approval_id=key)
 
     async def answered_in_terminal(self, key: str, dialog: Dialog) -> bool:
@@ -678,9 +678,9 @@ class ClaudeSession(AgentSessionClient):
         return True
 
     def answer(self, key: str, decision: Json) -> None:
-        """Hand Discord's decision to the waiting hook call; the card already shows who answered.
+        """Hand the chat's decision to the waiting hook call; the card already shows who answered.
 
-        The dialog stays open until its tool call finishes: a status sent now could reach Discord Blue before this
+        The dialog stays open until its tool call finishes: a status sent now could reach Launchplane before this
         answer's acknowledgement and retire the card as abandoned.
         """
         del self.prompts[key]

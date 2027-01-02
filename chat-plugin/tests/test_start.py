@@ -14,13 +14,13 @@ from pathlib import Path
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tests.fakes import TOKEN, FakeDiscordBlue
+from tests.fakes import TOKEN, FakeLaunchplane
 
 
 @asynccontextmanager
-async def started(**said: str) -> AsyncIterator[tuple[asyncio.subprocess.Process, FakeDiscordBlue]]:
+async def started(**said: str) -> AsyncIterator[tuple[asyncio.subprocess.Process, FakeLaunchplane]]:
     """Runs the program with a settings file, which it finds only through the variable said to name it."""
-    server = FakeDiscordBlue()
+    server = FakeLaunchplane()
     app = web.Application()
     app.router.add_get("/agent-session/connect", server.connect)
     with tempfile.TemporaryDirectory() as folder:

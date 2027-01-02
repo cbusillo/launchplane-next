@@ -14,7 +14,7 @@ from launchplane_chat.__main__ import run_channel
 from launchplane_chat.mcp import METHOD_NOT_FOUND, PROTOCOL_VERSIONS
 from launchplane_chat.session import CAPABILITIES, CHANNEL, WAITING_LOCALLY, Identity, waiting_message
 from launchplane_chat.config import ChatConfig
-from tests.fakes import TOKEN, FakeDiscordBlue
+from tests.fakes import TOKEN, FakeLaunchplane
 
 Json = dict[str, Any]
 IDENTITY = Identity(session_id="433c3568-3ee5-46df-8728-9756255b9028", cwd="/work/project", branch="fix/login", pid=4242)
@@ -79,17 +79,17 @@ class FakeClaudeCode:
 @asynccontextmanager
 async def running_channel(
     *, configured: bool = True, identity: Identity = IDENTITY, features: list[str] | None = None
-) -> AsyncIterator[tuple[FakeClaudeCode, FakeDiscordBlue]]:
-    discord = FakeDiscordBlue(features)
+) -> AsyncIterator[tuple[FakeClaudeCode, FakeLaunchplane]]:
+    launchplane = FakeLaunchplane(features)
     app = web.Application()
-    app.router.add_get("/agent-session/connect", discord.connect)
+    app.router.add_get("/agent-session/connect", launchplane.connect)
     async with TestServer(app, host="127.0.0.1") as server:
         url = f"ws://127.0.0.1:{server.port}/agent-session/connect"
         config = ChatConfig(server_url=url, token=TOKEN, host_label="Claude Code on test", reconnect_seconds=0.05)
         claude = FakeClaudeCode()
         channel = asyncio.create_task(run_channel(claude.stdin, claude, config if configured else None, identity))
         try:
-            yield claude, discord
+            yield claude, launchplane
         finally:
             claude.stdin.feed_eof()
             await asyncio.wait_for(channel, 5)
@@ -107,28 +107,28 @@ def decision(hello: Json, approval_id: str, verdict: str) -> Json:
 
 class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
     async def test_server_restart_reconnects_both_directions_without_restarting_mcp(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            first = await discord.next("hello")
-            await discord.close()
-            reattached = await discord.next("hello")
+            first = await launchplane.next("hello")
+            await launchplane.close()
+            reattached = await launchplane.next("hello")
             self.assertEqual(
                 (reattached["session_id"], reattached["session_epoch"]),
                 (first["session_id"], first["session_epoch"]),
             )
             reply = command(reattached, "after-restart", "reply", text="Still here")
-            self.assertEqual((await discord.control(reply))["type"], "command_ack")
+            self.assertEqual((await launchplane.control(reply))["type"], "command_ack")
             self.assertEqual((await claude.notification(CHANNEL))["content"], "Still here")
             await claude.request(
                 "tools/call",
                 {"name": "chat_hook_event", "arguments": {"event": "Stop", "last_assistant_message": "Reply after restart"}},
             )
-            self.assertEqual((await discord.next("turn_complete"))["assistant_message"], "Reply after restart")
+            self.assertEqual((await launchplane.next("turn_complete"))["assistant_message"], "Reply after restart")
 
     async def test_handshake_registers_a_relaying_channel_and_opens_the_session(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             initialized = await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             newest = (await claude.request("initialize", {"protocolVersion": "2026-07-28"}))["result"]["protocolVersion"]
             unknown = await claude.request("resources/list")
 
@@ -144,43 +144,43 @@ class ClaudeChannelTests(unittest.IsolatedAsyncioTestCase):
             [IDENTITY.session_id, IDENTITY.cwd, IDENTITY.branch, IDENTITY.pid, "Claude Code on test", CAPABILITIES, "claude"],
         )
 
-    async def test_a_discord_reply_is_injected_once_and_other_controls_are_refused(self) -> None:
-        async with running_channel() as (claude, discord):
+    async def test_a_reply_is_injected_once_and_other_controls_are_refused(self) -> None:
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             reply = command(hello, "cmd-1", "reply", text="try again")
-            self.assertEqual((await discord.control(reply))["type"], "command_ack")
+            self.assertEqual((await launchplane.control(reply))["type"], "command_ack")
             injected = await claude.notification(CHANNEL)
-            self.assertEqual((await discord.control(reply))["type"], "command_ack")
+            self.assertEqual((await launchplane.control(reply))["type"], "command_ack")
             for refused in (
                 command(hello, "cmd-2", "pause_current_turn"),
                 command(hello, "cmd-3", "new_session"),
                 command(hello, "cmd-4", "reply", text=""),
                 {**command(hello, "cmd-5", "reply", text="old"), "session_epoch": "stale"},
             ):
-                self.assertEqual((await discord.control(refused))["type"], "command_reject")
+                self.assertEqual((await launchplane.control(refused))["type"], "command_reject")
             leftover = await claude.settle()
 
         self.assertEqual(injected, {"content": "try again", "meta": {"command_id": "cmd-1"}})
         self.assertEqual(leftover, [])
 
-    async def test_ending_the_claude_session_closes_the_discord_session(self) -> None:
-        async with running_channel() as (claude, discord):
+    async def test_ending_the_claude_session_closes_it_in_launchplane(self) -> None:
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             claude.stdin.feed_eof()
-            ended = await discord.next("session_end")  # /exit ends the session, so its thread closes now.
+            ended = await launchplane.next("session_end")  # /exit ends the session, so its thread closes now.
             self.assertEqual(ended["session_epoch"], hello["session_epoch"])
             async with asyncio.timeout(5):
-                while not discord.sockets[-1].closed:
+                while not launchplane.sockets[-1].closed:
                     await asyncio.sleep(0.01)
 
     async def test_without_a_config_the_channel_answers_but_relays_nothing(self) -> None:
-        async with running_channel(configured=False) as (claude, discord):
+        async with running_channel(configured=False) as (claude, launchplane):
             result = (await claude.initialize())["result"]
 
         self.assertEqual(result["capabilities"], {"experimental": {"claude/channel": {}}, "tools": {}})
-        self.assertEqual(discord.sockets, [])
+        self.assertEqual(launchplane.sockets, [])
 
 
 class WaitingMessageTests(unittest.TestCase):

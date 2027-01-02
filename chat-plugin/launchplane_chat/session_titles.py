@@ -1,8 +1,8 @@
-"""How a local bridge labels its session's Discord thread.
+"""How a local bridge labels its session's chat.
 
 Precedence: a name the user gave the session; otherwise the agent's own
 auto-generated title (Claude Code's aiTitle); otherwise the first substantial
-typed prompt; otherwise no label, and Discord Blue falls back to the git branch
+typed prompt; otherwise no label, and Launchplane falls back to the git branch
 and then to the repository alone.
 
 Labels are short: tags such as ``<pasted_content ...>`` and system wrappers are

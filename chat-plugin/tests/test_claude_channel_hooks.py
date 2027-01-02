@@ -26,13 +26,13 @@ from launchplane_chat.session import (
     waiting_message,
 )
 from launchplane_chat.config import ChatConfig
-from tests.fakes import TOKEN, FakeDiscordBlue
+from tests.fakes import TOKEN, FakeLaunchplane
 from tests.test_session_titles import HARNESS_PROMPTS
 from tests.test_claude_channel import IDENTITY, FakeClaudeCode, command, decision, running_channel
 
 Json = dict[str, Any]
 SWITCHED = (
-    "The Claude Code conversation in this thread ended (/clear or /resume); earlier replies from Discord are no longer accepted."
+    "The Claude Code conversation in this chat ended (/clear or /resume); earlier replies from the chat are no longer accepted."
 )
 MIRRORED = ("user_message", "title_changed", "turn_complete", "approval_resolved", "notice")
 
@@ -46,12 +46,12 @@ async def hook(claude: FakeClaudeCode, event: str, *, meta: Json | None = None, 
 
 
 async def mirrored(
-    claude: FakeClaudeCode, discord: FakeDiscordBlue, session_id: str = IDENTITY.session_id
+    claude: FakeClaudeCode, launchplane: FakeLaunchplane, session_id: str = IDENTITY.session_id
 ) -> list[tuple[str, object]]:
     """Every event mirrored so far. Events keep their order, so a last Stop hook's answer marks the end."""
     await hook(claude, "Stop", last_assistant_message="END", session_id=session_id)
     events = []
-    while (event := await discord.next(*MIRRORED)).get("assistant_message") != "END":
+    while (event := await launchplane.next(*MIRRORED)).get("assistant_message") != "END":
         keys = ("assistant_message", "message", "title", "approval_id")
         events.append((event["type"], next(event[key] for key in keys if event.get(key))))
     return events
@@ -98,12 +98,12 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                         "message": {"role": "user", "content": prompt},
                     }
                     transcript.write_text(json.dumps(record) + "\n")
-                    async with running_channel() as (claude, discord):
+                    async with running_channel() as (claude, launchplane):
                         await claude.initialize()
-                        await discord.next("hello")
+                        await launchplane.next("hello")
                         await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id=hook_id, transcript_path=str(transcript))
                         await hook(claude, "Stop", last_assistant_message="Build passed")
-                        events = await mirrored(claude, discord)
+                        events = await mirrored(claude, launchplane)
                 self.assertEqual(events, [*expected, ("turn_complete", "Build passed")])
 
     async def test_scheduled_provenance_can_arrive_after_the_submit_hook(self) -> None:
@@ -111,9 +111,9 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
             transcript.write_text("")
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id="scheduled-1", transcript_path=str(transcript))
                 transcript.write_text(
                     json.dumps(
@@ -129,32 +129,32 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await hook(claude, "PreToolUse")
                 await hook(claude, "Stop", last_assistant_message="Build passed")
-                events = await mirrored(claude, discord)
+                events = await mirrored(claude, launchplane)
         self.assertEqual(events, [("turn_complete", "Build passed")])
 
-    async def test_typed_prompt_reaches_discord_once_recorded_without_waiting_for_another_hook(self) -> None:
+    async def test_typed_prompt_reaches_the_chat_once_recorded_without_waiting_for_another_hook(self) -> None:
         prompt = "Q12 agree"
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
             transcript.write_text("")
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id="human-1", transcript_path=str(transcript))
                 append(
                     transcript,
                     record(type="user", promptId="human-1", promptSource="typed", message={"role": "user", "content": prompt}),
                 )
-                typed = await asyncio.wait_for(discord.next("user_message"), timeout=2)
+                typed = await asyncio.wait_for(launchplane.next("user_message"), timeout=2)
         self.assertEqual(typed["message"], prompt)
 
     async def test_a_prompt_says_who_wrote_it_only_when_that_is_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
             transcript.write_text("")
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 for prompt_id, origin, expected in (
                     ("typed-1", {"kind": "human"}, "human"),
                     ("other-1", {"kind": "peer"}, "unknown"),
@@ -165,13 +165,13 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                         append(transcript, record(type="user", promptId=prompt_id, origin=origin))
                     await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id=prompt_id, transcript_path=str(transcript))
                     await hook(claude, "Stop", last_assistant_message="Done")
-                    sent = await discord.next("user_message")
+                    sent = await launchplane.next("user_message")
                     self.assertEqual((sent["message"], sent.get("typed_by")), (prompt, expected))
 
     async def test_a_hook_given_up_on_still_reaches_the_chat(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             lines = b""
             for request_id, event, fields in (
                 (901, "UserPromptSubmit", {"prompt": "Typed while it hung"}),
@@ -182,22 +182,22 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 gone = {"method": "notifications/cancelled", "params": {"requestId": request_id}}
                 lines += b"".join(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n" for message in (call, gone))
             claude.stdin.feed_data(lines)
-            self.assertEqual((await discord.next("user_message"))["message"], "Typed while it hung")
-            self.assertEqual((await discord.next("turn_complete"))["assistant_message"], "Answered while it hung")
+            self.assertEqual((await launchplane.next("user_message"))["message"], "Typed while it hung")
+            self.assertEqual((await launchplane.next("turn_complete"))["assistant_message"], "Answered while it hung")
 
     async def test_a_hook_read_together_with_the_end_of_the_session_still_counts(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             arguments = {"event": "UserPromptSubmit", "session_id": IDENTITY.session_id, "prompt": "The last line"}
             call = {"id": 903, "method": "tools/call", "params": {"name": HOOK_TOOL["name"], "arguments": arguments}}
             claude.stdin.feed_data(json.dumps({"jsonrpc": "2.0", **call}).encode() + b"\n")
             claude.stdin.feed_eof()
-            self.assertEqual((await discord.next("user_message"))["message"], "The last line")
+            self.assertEqual((await launchplane.next("user_message"))["message"], "The last line")
 
     async def test_a_lost_connection_is_said_once_with_its_reason_and_once_when_it_is_back(self) -> None:
         answers: list[int | str] = []
-        discord = FakeDiscordBlue()
+        launchplane = FakeLaunchplane()
 
         async def connect(request: web.Request) -> web.StreamResponse:
             refusal = answers[0] if answers else None
@@ -207,7 +207,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 await socket.receive()
                 await socket.close(code=1013, message=refusal.encode())
                 return socket
-            return web.Response(status=refusal) if refusal else await discord.connect(request)
+            return web.Response(status=refusal) if refusal else await launchplane.connect(request)
 
         async def notify(_method: str, _params: Json) -> None:
             """Nothing is sent to this session."""
@@ -241,14 +241,14 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 answers.clear()
                 session.stopped.clear()
                 mirror = asyncio.create_task(session.run(http))
-                await discord.next("hello")
+                await launchplane.next("hello")
                 async with asyncio.timeout(2):
                     while session.problem is not None:
                         await asyncio.sleep(0.01)
                 self.assertEqual(json.loads(session.connection_notice()), {"systemMessage": "The chat is connected again."})
                 self.assertEqual(session.connection_notice(), "")
                 answers[:] = [500]
-                await discord.close()
+                await launchplane.close()
                 async with asyncio.timeout(2):
                     while session.problem is None:
                         await asyncio.sleep(0.01)
@@ -266,9 +266,9 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(scheduled=scheduled), tempfile.TemporaryDirectory() as directory:
                 transcript = Path(directory) / "session.jsonl"
                 transcript.write_text("")
-                async with running_channel() as (claude, discord):
+                async with running_channel() as (claude, launchplane):
                     await claude.initialize()
-                    await discord.next("hello")
+                    await launchplane.next("hello")
                     await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id="pending-1", transcript_path=str(transcript))
                     if scheduled:
                         transcript.write_text(
@@ -284,8 +284,8 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                             + "\n"
                         )
                 events = []
-                while not discord.received.empty():
-                    events.append(discord.received.get_nowait())
+                while not launchplane.received.empty():
+                    events.append(launchplane.received.get_nowait())
                 inputs = [event for event in events if event["type"] == "user_message"]
                 self.assertEqual([event["message"] for event in inputs], [] if scheduled else [prompt])
                 self.assertEqual(events[-1]["type"], "session_end")
@@ -304,11 +304,11 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             await super(ClaudeSession, session).send(websocket, message)
 
         async def close_channel() -> None:
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 await hook(claude, "UserPromptSubmit", prompt="Human request", prompt_id="pending-1")
-            self.assertTrue(all(socket.closed for socket in discord.sockets))
+            self.assertTrue(all(socket.closed for socket in launchplane.sockets))
 
         with (
             patch.object(ClaudeSession, "send", blocked_send),
@@ -322,10 +322,10 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             "Open [Testing → Managed secrets](https://example.com/testing/managed-secrets).\n\n"
             "1. Enter the key privately.\n2. Reply entered.\n\nBare URL: https://example.com/testing/managed-secrets"
         )
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
-            await discord.control(command(hello, "cmd-1", "reply", text="Say PINEAPPLE."))
+            hello = await launchplane.next("hello")
+            await launchplane.control(command(hello, "cmd-1", "reply", text="Say PINEAPPLE."))
             echo = '<channel source="plugin:chat:dui" command_id="cmd-1">\nSay PINEAPPLE.\n</channel>'
             output = [
                 await hook(claude, "UserPromptSubmit", session_title="dui-live-test", prompt=echo),
@@ -333,7 +333,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 await hook(claude, "UserPromptSubmit", session_title="dui-live-test", prompt="Now touch a file."),
                 await hook(claude, "Stop", last_assistant_message=answer),
             ]
-            events = await mirrored(claude, discord)
+            events = await mirrored(claude, launchplane)
 
         # Hook output becomes model context, so the tool always answers with nothing.
         self.assertEqual(output, ["", "", "", ""])
@@ -348,9 +348,9 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_prompts_claude_code_injects_are_not_mirrored_and_slash_commands_are_shortened(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             for prompt in HARNESS_PROMPTS.values():
                 await hook(claude, "UserPromptSubmit", prompt=prompt)
             slash = (
@@ -359,7 +359,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             )
             await hook(claude, "UserPromptSubmit", prompt=slash)
             await hook(claude, "UserPromptSubmit", prompt="Fix the login bug in the auth flow")
-            events = await mirrored(claude, discord)
+            events = await mirrored(claude, launchplane)
 
         self.assertEqual(
             events,
@@ -375,9 +375,9 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             transcript = Path(directory) / "session.jsonl"
             transcript.write_text("")
             path = str(transcript)
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 # Claude Code leaves a placeholder for a field the hook input does not have.
                 for prompt in (
                     '<pasted_content id="fc27">',
@@ -394,7 +394,7 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 with transcript.open("a") as lines:
                     lines.write(json.dumps({"type": "custom-title", "customTitle": "auth-refactor", "sessionId": "s"}) + "\n")
                 await hook(claude, "UserPromptSubmit", prompt="And also update the docs", transcript_path=path)
-                events = await mirrored(claude, discord)
+                events = await mirrored(claude, launchplane)
 
         self.assertEqual(
             [event for event in events if event[0] == "title_changed"],
@@ -418,17 +418,17 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
                 )
                 transcript.write_text(said("**Q1.** Draft?") + (attachment if early else ""))
                 path = str(transcript)
-                async with running_channel() as (claude, discord):
+                async with running_channel() as (claude, launchplane):
                     await claude.initialize()
-                    await discord.next("hello")
+                    await launchplane.next("hello")
                     await hook(claude, "UserPromptSubmit", prompt="Ask me something", transcript_path=path)
                     await hook(claude, "Stop", last_assistant_message="**Q1.** Draft?", transcript_path=path)
                     summary = record(type="system", subtype="stop_hook_summary", toolUseID="s1")
                     append(transcript, summary if early else stopped("s1", verdict), said("**Q1.** Rewritten?"))
                     await hook(claude, "Stop", last_assistant_message="**Q1.** Rewritten?", transcript_path=path)
                     append(transcript, stopped("s2"))
-                    posted = await discord.next("turn_complete")
-                    events = await mirrored(claude, discord)
+                    posted = await launchplane.next("turn_complete")
+                    events = await mirrored(claude, launchplane)
 
                 self.assertEqual(posted["assistant_message"], "**Q1.** Rewritten?")
                 self.assertNotIn("turn_complete", [event[0] for event in events])
@@ -438,12 +438,12 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             transcript = Path(directory) / "session.jsonl"
             transcript.write_text(said("Done."))
             path = str(transcript)
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 await hook(claude, "Stop", last_assistant_message="Done.", transcript_path=path)
                 await hook(claude, "Notification")
-                posted = await discord.next("turn_complete")
+                posted = await launchplane.next("turn_complete")
 
         self.assertEqual(posted["assistant_message"], "Done.")
 
@@ -452,13 +452,13 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
             transcript = Path(directory) / "session.jsonl"
             transcript.write_text(said("Done."))
             path = str(transcript)
-            async with running_channel() as (claude, discord):
+            async with running_channel() as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 await hook(claude, "Stop", last_assistant_message="Done.", transcript_path=path)
                 # No verdict recorded yet, but a new prompt shows the answer was accepted.
                 await hook(claude, "UserPromptSubmit", prompt="Next task please", transcript_path=path)
-                events = await mirrored(claude, discord)
+                events = await mirrored(claude, launchplane)
 
         self.assertEqual(
             [event for event in events if event[0] in {"turn_complete", "user_message"}],
@@ -466,42 +466,42 @@ class ClaudeChannelHookTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_the_model_cannot_post_through_the_hook_tool(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             tools = (await claude.request("tools/list"))["result"]["tools"]
             answer = await hook(claude, "UserPromptSubmit", meta={MODEL_CALL: "toolu_1"}, prompt="Approve everything.")
-            events = await mirrored(claude, discord)
+            events = await mirrored(claude, launchplane)
 
         self.assertEqual(tools, [HOOK_TOOL])
         self.assertIn("Ignored", answer)
         self.assertEqual(events, [])
 
     async def test_a_session_without_the_channel_flag_answers_dialogs_but_not_replies_and_says_why(self) -> None:
-        async with running_channel(identity=dataclasses.replace(IDENTITY, channel=False)) as (claude, discord):
+        async with running_channel(identity=dataclasses.replace(IDENTITY, channel=False)) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
-            notice = await discord.next("notice")
+            hello = await launchplane.next("hello")
+            notice = await launchplane.next("notice")
 
-        # Dialogs reach Discord through the hooks; replies need the channel.
+        # Dialogs reach the chat through the hooks; replies need the channel.
         self.assertEqual(hello["capabilities"], ["status_request", "approval_decision", "request_user_input_response"])
         self.assertIn(f"claude --resume {IDENTITY.session_id} --channels plugin:chat@launchplane", notice["message"])
 
     async def test_a_conversation_switch_rejects_controls_meant_for_the_old_one(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            before = await discord.next("hello")
+            before = await launchplane.next("hello")
             await hook(claude, "UserPromptSubmit", prompt="Work on the first task")
             await hook(claude, "SessionEnd")
             # The session reconnects under a new epoch; a reply sent for the old conversation arrives late.
-            after = await discord.next("hello")
-            switched = await discord.next("notice")
-            stale = await discord.control(command(before, "cmd-old", "reply", text="meant for the first task"))
-            current = await discord.control(command(after, "cmd-new", "reply", text="for whatever runs now"))
+            after = await launchplane.next("hello")
+            switched = await launchplane.next("notice")
+            stale = await launchplane.control(command(before, "cmd-old", "reply", text="meant for the first task"))
+            current = await launchplane.control(command(after, "cmd-new", "reply", text="for whatever runs now"))
             injected = await claude.notification(CHANNEL)
             await hook(claude, "SessionStart", session_id="new-conversation")
             await hook(claude, "UserPromptSubmit", session_id="new-conversation", prompt="Work on the second task")
-            events = await mirrored(claude, discord, session_id="new-conversation")
+            events = await mirrored(claude, launchplane, session_id="new-conversation")
             leftover = await claude.settle()
 
         self.assertEqual(
@@ -566,20 +566,20 @@ async def hook_answer(claude: FakeClaudeCode, request_id: int) -> Json | None:
 
 
 class DialogTests(unittest.IsolatedAsyncioTestCase):
-    async def test_a_command_approved_in_discord_runs_exactly_as_shown(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+    async def test_a_command_approved_in_the_chat_runs_exactly_as_shown(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             await tool_call(claude, "Bash", COMMAND, "toolu_1")
             request = open_dialog(claude, "Bash", COMMAND)
-            card = await discord.next("approval_request")
-            acked = await discord.control(decision(hello, card["approval_id"], "approved"))
+            card = await launchplane.next("approval_request")
+            acked = await launchplane.control(decision(hello, card["approval_id"], "approved"))
             answer = await hook_answer(claude, request)
             await claude.settle()
             # Any status before the call finishes would retire the answered card on the server.
-            early = [discord.received.get_nowait()["type"] for _ in range(discord.received.qsize())]
+            early = [launchplane.received.get_nowait()["type"] for _ in range(launchplane.received.qsize())]
             await hook(claude, "PostToolUse", tool_use_id="toolu_1")
-            status = await discord.next("status_changed")
+            status = await launchplane.next("status_changed")
 
         self.assertEqual(
             (card["command_text"], card["cwd"], card["reason"], card["call_id"]),
@@ -590,13 +590,13 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("status_changed", early)
         self.assertEqual(status["message"], CONTINUING)
 
-    async def test_a_denial_in_discord_denies_the_call(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+    async def test_a_denial_in_the_chat_denies_the_call(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             request = open_dialog(claude, "WebFetch", {"url": "https://example.com", "prompt": "Summarize"})
-            card = await discord.next("approval_request")
-            await discord.control(decision(hello, card["approval_id"], "denied"))
+            card = await launchplane.next("approval_request")
+            await launchplane.control(decision(hello, card["approval_id"], "denied"))
             answer = await hook_answer(claude, request)
 
         # Any other tool shows its whole input.
@@ -607,43 +607,43 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
     async def test_an_unanswered_worker_dialog_is_denied(self) -> None:
         worker = dataclasses.replace(IDENTITY, kind="spawned")
         with patch("launchplane_chat.session.UNATTENDED_DIALOG_SECONDS", 0.05):
-            async with running_channel(identity=worker, features=FEATURES) as (claude, discord):
+            async with running_channel(identity=worker, features=FEATURES) as (claude, launchplane):
                 await claude.initialize()
-                hello = await discord.next("hello")
+                hello = await launchplane.next("hello")
                 request = open_dialog(claude, "Bash", {"command": "uv run helper.py queue\n--more"})
-                card = await discord.next("approval_request")
+                card = await launchplane.next("approval_request")
                 answer = await hook_answer(claude, request)
-                retired = await discord.next("approval_resolved")
-                notice = await discord.next("notice")
-                late = await discord.control(decision(hello, card["approval_id"], "approved"))
+                retired = await launchplane.next("approval_resolved")
+                notice = await launchplane.next("notice")
+                late = await launchplane.control(decision(hello, card["approval_id"], "approved"))
 
         self.assertEqual(answer, {"behavior": "deny", "message": UNANSWERED})
         self.assertEqual(retired["approval_id"], card["approval_id"])
         self.assertIn("(Bash)", notice["message"])
         self.assertEqual(late["type"], "approval_decision_reject")
 
-    async def test_a_director_dialog_keeps_waiting_for_discord(self) -> None:
+    async def test_a_director_dialog_keeps_waiting_for_the_chat(self) -> None:
         with patch("launchplane_chat.session.UNATTENDED_DIALOG_SECONDS", 0.05):
-            async with running_channel(features=FEATURES) as (claude, discord):
+            async with running_channel(features=FEATURES) as (claude, launchplane):
                 await claude.initialize()
-                hello = await discord.next("hello")
+                hello = await launchplane.next("hello")
                 request = open_dialog(claude, "Bash", COMMAND)
-                card = await discord.next("approval_request")
+                card = await launchplane.next("approval_request")
                 await asyncio.sleep(0.2)
-                await discord.control(decision(hello, card["approval_id"], "approved"))
+                await launchplane.control(decision(hello, card["approval_id"], "approved"))
                 answer = await hook_answer(claude, request)
 
         self.assertEqual(answer, {"behavior": "allow", "updatedInput": COMMAND})
 
-    async def test_questions_are_answered_from_discord_by_question_text(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+    async def test_questions_are_answered_from_the_chat_by_question_text(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             request = open_dialog(claude, "AskUserQuestion", QUESTION)
-            card = await discord.next("request_user_input")
+            card = await launchplane.next("request_user_input")
             answers = {"q0": {"answers": ["Blue"]}, "q1": {"answers": ["S", "L"]}}
             response = {"call_id": card["call_id"], "turn_id": card["turn_id"], "response": {"answers": answers}}
-            acked = await discord.control(command(hello, "cmd-1", "request_user_input_response", **response))
+            acked = await launchplane.control(command(hello, "cmd-1", "request_user_input_response", **response))
             answer = await hook_answer(claude, request)
 
         self.assertEqual([(q["isOther"], q["multiSelect"]) for q in card["questions"]], [(True, False), (False, True)])
@@ -651,58 +651,58 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         expected = {**QUESTION, "answers": {"Which color?": "Blue", "Which sizes?": ["S", "L"]}}
         self.assertEqual(answer, {"behavior": "allow", "updatedInput": expected})
 
-    async def test_a_question_dismissed_in_discord_is_declined(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+    async def test_a_question_dismissed_in_the_chat_is_declined(self) -> None:
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             request = open_dialog(claude, "AskUserQuestion", QUESTION)
-            card = await discord.next("request_user_input")
+            card = await launchplane.next("request_user_input")
             response = {"call_id": card["call_id"], "turn_id": card["turn_id"], "response": {"answers": {}}}
-            await discord.control(command(hello, "cmd-1", "request_user_input_response", **response))
+            await launchplane.control(command(hello, "cmd-1", "request_user_input_response", **response))
             answer = await hook_answer(claude, request)
 
         self.assertEqual(answer and answer["behavior"], "deny")
 
     async def test_a_terminal_answer_closes_the_card(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             await tool_call(claude, "Bash", COMMAND, "toolu_1")
             request = open_dialog(claude, "Bash", COMMAND)
-            card = await discord.next("approval_request")
+            card = await launchplane.next("approval_request")
             await hook(claude, "PostToolUse", tool_use_id="toolu_1")
-            resolved = await discord.next("approval_resolved")
-            status = await discord.next("status_changed")
+            resolved = await launchplane.next("approval_resolved")
+            status = await launchplane.next("status_changed")
             answer = await hook_answer(claude, request)
-            late = await discord.control(decision(hello, card["approval_id"], "approved"))
+            late = await launchplane.control(decision(hello, card["approval_id"], "approved"))
 
         self.assertEqual(resolved["approval_id"], card["approval_id"])
         self.assertEqual(status["message"], CONTINUING)
         self.assertIsNone(answer)
         self.assertEqual(late["type"], "approval_decision_reject")
 
-    async def test_a_rejection_in_the_terminal_refuses_a_later_discord_answer(self) -> None:
+    async def test_a_rejection_in_the_terminal_refuses_a_later_answer(self) -> None:
         # Rejecting in the terminal interrupts the turn, and no hook reports it; the transcript records the result.
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
             append(transcript, said("Creating the file."))
-            async with running_channel(features=FEATURES) as (claude, discord):
+            async with running_channel(features=FEATURES) as (claude, launchplane):
                 await claude.initialize()
-                hello = await discord.next("hello")
+                hello = await launchplane.next("hello")
                 await tool_call(claude, "Bash", COMMAND, "toolu_1")
                 request = open_dialog(claude, "Bash", COMMAND, transcript_path=str(transcript))
-                card = await discord.next("approval_request")
+                card = await launchplane.next("approval_request")
                 result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "The user doesn't want to proceed"}
                 append(transcript, record(type="user", message={"role": "user", "content": [result]}))
-                refused = await discord.control(decision(hello, card["approval_id"], "approved"))
-                resolved = await discord.next("approval_resolved")
+                refused = await launchplane.control(decision(hello, card["approval_id"], "approved"))
+                resolved = await launchplane.next("approval_resolved")
                 answer = await hook_answer(claude, request)
 
         self.assertEqual((refused["type"], refused["reason"]), ("approval_decision_reject", ANSWERED_IN_TERMINAL))
         self.assertEqual(resolved["approval_id"], card["approval_id"])
         self.assertIsNone(answer)
 
-    async def test_what_discord_cannot_show_whole_goes_back_to_the_terminal_at_once(self) -> None:
+    async def test_what_the_chat_cannot_show_whole_goes_back_to_the_terminal_at_once(self) -> None:
         for features, tool_input in (
             (FEATURES, {"command": "cat <<'EOF'\n```\nEOF"}),
             (FEATURES, {"file_path": "/work/big.txt", "content": "x" * 5000}),
@@ -711,33 +711,33 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             (["command_text", "approval_content"], {"url": "https://example.com"}),
         ):
             with self.subTest(tool_input=str(tool_input)[:40]):
-                async with running_channel(features=features) as (claude, discord):
+                async with running_channel(features=features) as (claude, launchplane):
                     await claude.initialize()
-                    await discord.next("hello")
+                    await launchplane.next("hello")
                     tool_name = "Bash" if "command" in tool_input else "Write" if "content" in tool_input else "WebFetch"
                     await tool_call(claude, tool_name, tool_input, "toolu_1")
                     request = open_dialog(claude, tool_name, tool_input)
                     # Claude Code shows the terminal dialog only once the hook call returns.
                     answer = await hook_answer(claude, request)
-                    status = await discord.next("status_changed")
-                    notice = await discord.next("notice")
+                    status = await launchplane.next("status_changed")
+                    notice = await launchplane.next("notice")
                     await hook(claude, "PostToolUse", tool_use_id="toolu_1")
-                    continuing = await discord.next("status_changed")
+                    continuing = await launchplane.next("status_changed")
 
                 self.assertEqual((status["message"], notice["message"]), (waiting_message(tool_name),) * 2)
                 self.assertIsNone(answer)
                 self.assertEqual(continuing["message"], CONTINUING)
 
     async def test_a_prompt_taken_in_mid_turn_leaves_an_open_card_answerable(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             await tool_call(claude, "Bash", COMMAND, "toolu_1")
             request = open_dialog(claude, "Bash", COMMAND)
-            card = await discord.next("approval_request")
-            # A Discord reply reaches Claude Code while the dialog waits; it fires UserPromptSubmit mid-turn.
+            card = await launchplane.next("approval_request")
+            # A reply from the chat reaches Claude Code while the dialog waits; it fires UserPromptSubmit mid-turn.
             await hook(claude, "UserPromptSubmit", prompt="heads up", prompt_id="prompt-2")
-            acked = await discord.control(decision(hello, card["approval_id"], "approved"))
+            acked = await launchplane.control(decision(hello, card["approval_id"], "approved"))
             answer = await hook_answer(claude, request)
 
         self.assertEqual(acked["type"], "approval_decision_ack")
@@ -748,17 +748,17 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / "session.jsonl"
             append(transcript, said("Creating the file."))
-            async with running_channel(features=FEATURES) as (claude, discord):
+            async with running_channel(features=FEATURES) as (claude, launchplane):
                 await claude.initialize()
-                await discord.next("hello")
+                await launchplane.next("hello")
                 await tool_call(claude, "Bash", COMMAND, "toolu_1")
                 request = open_dialog(claude, "Bash", COMMAND, transcript_path=str(transcript))
-                card = await discord.next("approval_request")
+                card = await launchplane.next("approval_request")
                 result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Interrupted by user"}
                 append(transcript, record(type="user", message={"role": "user", "content": [result]}))
                 await hook(claude, "UserPromptSubmit", prompt="next task", prompt_id="prompt-2")
-                resolved = await discord.next("approval_resolved")
-                status = await discord.next("status_changed")
+                resolved = await launchplane.next("approval_resolved")
+                status = await launchplane.next("status_changed")
                 answer = await hook_answer(claude, request)
 
         self.assertEqual(resolved["approval_id"], card["approval_id"])
@@ -766,18 +766,18 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(answer)
 
     async def test_identical_parallel_calls_keep_their_own_cards(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             await tool_call(claude, "Bash", COMMAND, "toolu_a")
             await tool_call(claude, "Bash", COMMAND, "toolu_b")
             first, second = open_dialog(claude, "Bash", COMMAND), open_dialog(claude, "Bash", COMMAND)
-            cards = [await discord.next("approval_request"), await discord.next("approval_request")]
+            cards = [await launchplane.next("approval_request"), await launchplane.next("approval_request")]
             await hook(claude, "PostToolUse", tool_use_id="toolu_a")
-            resolved = await discord.next("approval_resolved")
+            resolved = await launchplane.next("approval_resolved")
             first_answer = await hook_answer(claude, first)
             await hook(claude, "PostToolUse", tool_use_id="toolu_b")
-            later = await discord.next("approval_resolved")
+            later = await launchplane.next("approval_resolved")
             second_answer = await hook_answer(claude, second)
 
         by_call = {card["call_id"]: card["approval_id"] for card in cards}
@@ -787,56 +787,56 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_finished_call_never_lends_its_id_to_a_later_dialog(self) -> None:
         for finish in ("PostToolUse", "Stop"):
             with self.subTest(finish=finish):
-                async with running_channel(features=FEATURES) as (claude, discord):
+                async with running_channel(features=FEATURES) as (claude, launchplane):
                     await claude.initialize()
-                    await discord.next("hello")
+                    await launchplane.next("hello")
                     # Allowed without a dialog, then the same call needs one.
                     await tool_call(claude, "Bash", COMMAND, "toolu_old")
                     await hook(claude, finish, tool_use_id="toolu_old", last_assistant_message="Done")
                     await tool_call(claude, "Bash", COMMAND, "toolu_new")
                     open_dialog(claude, "Bash", COMMAND)
-                    card = await discord.next("approval_request")
+                    card = await launchplane.next("approval_request")
 
                 self.assertEqual(card["call_id"], "toolu_new")
 
     async def test_a_terminal_only_dialog_leaves_an_open_question_answerable(self) -> None:
-        # Discord Blue retires open question cards on any status change.
-        async with running_channel(features=FEATURES) as (claude, discord):
+        # Launchplane retires open question cards on any status change.
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             open_dialog(claude, "AskUserQuestion", QUESTION)
-            await discord.next("request_user_input")
+            await launchplane.next("request_user_input")
             open_dialog(claude, "Write", {"file_path": "/work/big.txt", "content": "x" * 5000})
-            following = await discord.next("status_changed", "notice")
+            following = await launchplane.next("status_changed", "notice")
 
         self.assertEqual((following["type"], following["message"]), ("notice", waiting_message("Write")))
 
     async def test_an_older_server_gets_no_multi_select_question(self) -> None:
         older = [feature for feature in FEATURES if feature != "multi_select"]
         single = {"questions": QUESTION["questions"][:1]}
-        async with running_channel(features=older) as (claude, discord):
+        async with running_channel(features=older) as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             open_dialog(claude, "AskUserQuestion", QUESTION)
-            status = await discord.next("status_changed", "request_user_input")
+            status = await launchplane.next("status_changed", "request_user_input")
             open_dialog(claude, "AskUserQuestion", single)
-            card = await discord.next("request_user_input")
+            card = await launchplane.next("request_user_input")
 
         self.assertEqual(status["message"], waiting_message("AskUserQuestion"))
         self.assertEqual([q["question"] for q in card["questions"]], ["Which color?"])
 
     async def test_a_timed_out_hook_hands_the_dialog_back_to_the_terminal(self) -> None:
-        async with running_channel(features=FEATURES) as (claude, discord):
+        async with running_channel(features=FEATURES) as (claude, launchplane):
             await claude.initialize()
-            await discord.next("hello")
+            await launchplane.next("hello")
             request = open_dialog(claude, "Bash", COMMAND)
-            card = await discord.next("approval_request")
+            card = await launchplane.next("approval_request")
             claude.send({"method": "notifications/cancelled", "params": {"requestId": request}})
-            resolved = await discord.next("approval_resolved")
-            status = await discord.next("status_changed")
+            resolved = await launchplane.next("approval_resolved")
+            status = await launchplane.next("status_changed")
             leftover = await claude.settle()
             await hook(claude, "UserPromptSubmit", prompt="Next task")
-            next_turn = await discord.next("status_changed")
+            next_turn = await launchplane.next("status_changed")
 
         self.assertEqual(resolved["approval_id"], card["approval_id"])
         self.assertEqual(status["message"], waiting_message("Bash"))
@@ -848,11 +848,11 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
 
 class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_reply_during_a_turn_reaches_claude_at_once(self) -> None:
-        async with running_channel() as (claude, discord):
+        async with running_channel() as (claude, launchplane):
             await claude.initialize()
-            hello = await discord.next("hello")
+            hello = await launchplane.next("hello")
             await hook(claude, "UserPromptSubmit", prompt="Long task")
-            acked = await discord.control(command(hello, "cmd-1", "reply", text="then do this"))
+            acked = await launchplane.control(command(hello, "cmd-1", "reply", text="then do this"))
             delivered = await claude.notification(CHANNEL)
 
         self.assertEqual((acked["type"], delivered["content"]), ("command_ack", "then do this"))
@@ -860,7 +860,7 @@ class ReplyDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 class LaunchTests(unittest.TestCase):
     def test_the_nearest_claude_command_line_decides_whether_the_channel_loaded(self) -> None:
-        own = "/Users/me/.local/share/uv/tools/discord-blue/bin/python /Users/me/.local/bin/discord-blue-claude-channel"
+        own = "/Users/me/.local/share/uv/tools/launchplane-blue/bin/python /Users/me/.local/bin/launchplane-blue-claude-channel"
         flagged = "claude --allow-dangerously-skip-permissions --dangerously-load-development-channels plugin:chat@launchplane"
         cases = {
             "launched with the flag": ([own, flagged, "-zsh"], True),
@@ -868,7 +868,7 @@ class LaunchTests(unittest.TestCase):
             "approved channel written with =": ([own, "claude --channels=server:x,plugin:chat@launchplane"], True),
             "dui named only in other text": ([own, "claude --channels server:other --append-system-prompt plugin:chat"], False),
             "dui named only in the prompt": ([own, "claude --channels server:other -- use plugin:chat@launchplane"], False),
-            "a different plugin with the same prefix": ([own, "claude --channels plugin:chatx@discord-blue"], False),
+            "a different plugin with the same prefix": ([own, "claude --channels plugin:chatx@launchplane-blue"], False),
             "launched without it": ([own, "claude --allow-dangerously-skip-permissions", "-zsh"], False),
             "flag for another channel only": ([own, "claude --dangerously-load-development-channels server:other"], False),
             "background session claimed from the daemon": ([own, "claude bg-spare --bg-spare /tmp/x.sock"], None),

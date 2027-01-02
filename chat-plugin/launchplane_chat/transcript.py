@@ -86,7 +86,7 @@ class TranscriptTitles:
         self.in_flight: asyncio.Future[Titles] | None = None
 
     async def read(self, path: str) -> Titles:
-        """The transcript's titles; a stalled disk must not hold up hooks, Discord controls or heartbeats."""
+        """The transcript's titles; a stalled disk must not hold up hooks, controls from the chat or heartbeats."""
         if not path.endswith(".jsonl"):
             return Titles()
         if self.in_flight is not None and not self.in_flight.done():

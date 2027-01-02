@@ -12,7 +12,7 @@ TOKEN = "test-token"
 RESPONSES = ("command_ack", "command_reject", "approval_decision_ack", "approval_decision_reject")
 
 
-class FakeDiscordBlue:
+class FakeLaunchplane:
     """Stands in for the deployed agent-session server: acks hello and records events."""
 
     def __init__(self, features: list[str] | None = None) -> None:

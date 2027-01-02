@@ -27,7 +27,7 @@ class ChatConfig:
     host_label: str
     heartbeat_seconds: float = 30
     reconnect_seconds: float = 5
-    # How long to wait for hello_ack. Attaching after a Discord Blue restart can take minutes while every session
+    # How long to wait for hello_ack. Attaching after a Launchplane restart can take minutes while every session
     # reattaches at once; giving up early only queues another attach behind the ones still running.
     hello_timeout_seconds: float = 300
 

@@ -1,4 +1,4 @@
-"""The client side of one Discord Blue agent session, shared by the local bridges.
+"""The client side of one agent session in Launchplane, shared by the local bridges.
 
 A client owns one session identity (``session_id`` plus a per-process
 ``session_epoch``), queues events in a bounded outbox, and keeps one WebSocket to
@@ -6,7 +6,7 @@ the agent-session server: hello and hello_ack, heartbeats, controls, and
 reconnects with the same identity. A server that offers event receipts confirms
 what it stored; until then an event stays queued and is sent again. Subclasses
 supply the hello fields and execute controls; ``Rejected`` carries a reason that
-is safe to show in Discord.
+is safe to show in the chat.
 """
 
 from __future__ import annotations
@@ -62,11 +62,11 @@ DEFERRED = object()
 
 
 class Rejected(Exception):
-    """A control that was not executed, with a reason safe to show in Discord."""
+    """A control that was not executed, with a reason safe to show in the chat."""
 
 
 class HelloRefused(Exception):
-    """Discord Blue closed the connection instead of acknowledging the hello; carries its close code and reason."""
+    """Launchplane closed the connection instead of acknowledging the hello; carries its close code and reason."""
 
     def __init__(self, code: int | None, reason: str) -> None:
         super().__init__(f"code {code}: {reason or 'no reason given'}")
@@ -75,7 +75,7 @@ class HelloRefused(Exception):
 
 class AgentSessionClient:
     capabilities: ClassVar[list[str]] = []
-    # Errors a command may raise besides Rejected; `failure_reason` turns them into Discord text.
+    # Errors a command may raise besides Rejected; `failure_reason` turns them into text for the chat.
     command_errors: ClassVar[tuple[type[Exception], ...]] = ()
 
     def __init__(self, config: ConnectionConfig, session_id: str) -> None:
@@ -94,14 +94,14 @@ class AgentSessionClient:
         self.prompts: dict[Any, Json] = {}
         self.commands: OrderedDict[str, Json] = OrderedDict()
         self.last_status: Json | None = None
-        # Features the connected Discord Blue listed in hello_ack; None until one answers.
+        # Features the connected Launchplane listed in hello_ack; None until one answers.
         self.server_features: frozenset[str] | None = None
         # Why there is no connection, in words for a person; None while there is one or the first is still being made.
         self.problem: str | None = None
         self.replies: asyncio.Queue[Json] = asyncio.Queue()
         self.reply_task: asyncio.Task[None] | None = None
 
-    # Events to Discord
+    # Events to the chat
 
     def event(self, kind: str, **fields: object) -> Json:
         return {"type": kind, "session_id": self.session_id, "session_epoch": self.epoch, **fields}
@@ -134,7 +134,7 @@ class AgentSessionClient:
     def on_server_features(self) -> None:
         """Called after each hello_ack, before pending prompts are replayed, to drop what this server cannot show."""
 
-    # Controls from Discord
+    # Controls from the chat
 
     async def handle_control(self, message: Json) -> Json | None:
         if message.get("type") == "approval_decision":
@@ -229,7 +229,7 @@ class AgentSessionClient:
                             logger.info("Agent session %s waiting for a thread", self.session_id)
                             continue
                         if not isinstance(ack, dict) or ack.get("type") != "hello_ack":
-                            raise ValueError("Discord Blue did not acknowledge the session")
+                            raise ValueError("Launchplane did not acknowledge the session")
                         break
                     features = ack.get("features")
                     self.server_features = (
@@ -247,15 +247,15 @@ class AgentSessionClient:
                     if self.epoch == epoch:  # Otherwise the client closed it itself, to go on in a new epoch.
                         self.problem = "the connection was lost."
             except aiohttp.WSServerHandshakeError as exc:
-                logger.error("Discord Blue refused session %s (HTTP %s); check server_url and token", self.session_id, exc.status)
+                logger.error("Launchplane refused session %s (HTTP %s); check server_url and token", self.session_id, exc.status)
                 is_the_key = exc.status in {401, 403}
                 self.problem = "the server doesn't accept its key." if is_the_key else f"the server answers with HTTP {exc.status}."
             except HelloRefused as exc:
-                logger.warning("Discord Blue closed session %s before acknowledging it (%s)", self.session_id, exc)
+                logger.warning("Launchplane closed session %s before acknowledging it (%s)", self.session_id, exc)
                 if self.epoch == epoch:
                     self.problem = exc.reason or "the server refused this session."
             except (aiohttp.ClientError, TimeoutError, OSError, ValueError, TypeError) as exc:
-                logger.warning("Discord Blue connection for session %s ended: %s", self.session_id, type(exc).__name__)
+                logger.warning("Launchplane connection for session %s ended: %s", self.session_id, type(exc).__name__)
                 self.problem = "the server doesn't answer."
             finally:
                 self.websocket = None
@@ -335,7 +335,7 @@ class AgentSessionClient:
             await self.websocket.close()
 
     async def end(self) -> None:
-        """The session itself is over, not just this connection: Discord Blue closes its thread now, not after a grace period."""
+        """The session itself is over, not just this connection: Launchplane closes its thread now, not after a grace period."""
         websocket = self.websocket
         if websocket is not None and not websocket.closed:
             with suppress(Exception):

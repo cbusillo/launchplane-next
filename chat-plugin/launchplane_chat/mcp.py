@@ -6,7 +6,7 @@ stdin/stdout. Only what a channel needs is implemented: ``initialize``,
 channel method (``notifications/claude/channel``) is a Claude Code extension
 described in its channels reference.
 
-Each request runs on its own, since a hook call can wait for a Discord answer
+Each request runs on its own, since a hook call can wait for an answer in the chat
 while other hooks keep arriving; ``notifications/cancelled`` stops it.
 """
 
