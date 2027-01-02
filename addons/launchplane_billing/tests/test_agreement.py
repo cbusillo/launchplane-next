@@ -4,7 +4,7 @@ from typing import Any
 from odoo.fields import Command
 
 from ..billing import WEEKS
-from .cases import BillingCase
+from .cases import SIGNATURE, BillingCase
 
 WEEKLY = "$\N{NO-BREAK SPACE}120.00 a week, billed once a month"
 
@@ -76,6 +76,24 @@ class TestAgreementWords(BillingCase):
             paper, _kind = reports._render_qweb_html("sale.action_report_saleorder", agreement.ids)
             with self.subTest(words=words):
                 self.assertEqual(unescape(paper.decode()).count(words), shown)
+
+    def test_a_signature_only_shows_on_the_paper_that_was_signed(self) -> None:
+        agreement = self._agreement({})
+        reports: Any = self.env["ir.actions.report"].with_context(force_report_rendering=True)  # pyright: ignore[reportUnknownMemberType]
+
+        def paper() -> bytes:
+            content, _kind = reports._render_qweb_pdf("sale.action_report_saleorder", agreement.ids)
+            self.assertTrue(content.startswith(b"%PDF"))
+            return content
+
+        agreement.write({"state": "sale", "signature": SIGNATURE, "signed_by": "Invented", "signed_on": "2027-01-04 12:00:00"})
+        html, _kind = reports._render_qweb_html("sale.action_report_saleorder", agreement.ids)
+        self.assertIn(b'name="signature"', html)
+        signed = paper()
+        agreement.order_line.price_unit = 999
+        self.assertEqual(paper(), signed, "A new price must not look signed.")
+        agreement.signed_on = "2027-01-05 12:00:00"
+        self.assertNotEqual(paper(), signed, "A new signature is for the new paper.")
 
     def test_the_email_the_page_and_the_signing_window_name_the_same_price(self) -> None:
         agreement = self._agreement({})
