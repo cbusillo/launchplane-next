@@ -1,12 +1,14 @@
 import os
 from typing import Any, cast
+from unittest import TestCase
 from unittest.mock import patch
 
 from odoo import fields
 from odoo.addons.launchplane.client_email import own_addresses
 from odoo.addons.mail_resend_inbound import resend_api  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 from odoo.addons.mail_resend_inbound.tests.fixtures.resend import FakeResend  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
-from odoo.tests import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.exceptions import UserError
+from odoo.tests import Form, new_test_user  # pyright: ignore[reportUnknownVariableType]
 from odoo.tools import file_open, mute_logger
 
 from ..billing import SENT
@@ -159,6 +161,45 @@ class TestReplies(BillingCase):
         self.env["mail.resend.inbound"].search([]).write({"state": "waiting", "next_try": False})
         self._fetch()
         self.assertEqual(len(self._replies(self.invoice)), 1)
+
+    def _own_paper(self) -> Any:  # noqa: ANN401 Odoo's own record
+        self.director.partner_id.email = "director@example.test"
+        paper = self.agreement.copy({"partner_id": self.director.partner_id.id})
+        paper.action_quotation_sent()
+        return paper
+
+    def test_the_next_send_after_a_reply_starts_with_the_client_alone(self) -> None:
+        own = self._own_paper()
+        for paper in (self.agreement, self.invoice, own):
+            self._arrives(f"to-{paper._name}-{paper.id}", self._address(paper), sender=paper.partner_id.email)
+        self.assertEqual(set(self._fetch().values()), {"done"})
+        # A reply that came before this rule still carries the address.
+        for paper in (self.agreement, self.invoice, own):
+            self._replies(paper).incoming_email_to = self._address(paper)
+        contacts: Any = self.env["res.partner"]
+        before = contacts.search_count([])
+        for paper in (self.agreement, self.invoice, own):
+            with self.subTest(paper=paper.name):
+                opened = paper.with_user(self.director)
+                if paper == self.invoice:
+                    sending: Any = self.env["account.move.send.wizard"].with_user(self.director)
+                    self.assertEqual(sending.create([{"move_id": paper.id}]).mail_partner_ids, paper.partner_id)
+                window = (opened.action_send_statement if paper == self.invoice else opened.action_quotation_send)()["context"]
+                composer: Any = self.env["mail.compose.message"].with_user(self.director)
+                with Form(composer.with_context(**window)) as form:
+                    self.assertEqual(cast(Any, form).partner_ids.ids, paper.partner_id.ids)
+                offered = opened._message_get_suggested_recipients(reply_discussion=True, no_create=False)
+                self.assertFalse([each for each in offered if "@in." in str(each["email"])])
+        self.assertEqual(contacts.search_count([]), before, "No address of ours may become a contact.")
+
+    def test_a_paper_is_never_sent_to_an_address_of_ours(self) -> None:
+        ours = self.env["res.partner"].create([{"name": "Ours", "email": self._address(self.agreement)}])
+        composer: Any = self.env["mail.compose.message"]
+        window = composer.with_context(**self.agreement.action_quotation_send()["context"]).create([{}])
+        window.partner_ids = ours
+        with TestCase.assertRaisesRegex(self, UserError, "can only go to"):
+            window.action_send_mail()
+        self.assertFalse(self.agreement.launchplane_email_id)
 
     # As for the first real reply, which came before the address named its paper.
     def test_an_administrator_can_give_a_waiting_reply_its_paper(self) -> None:
