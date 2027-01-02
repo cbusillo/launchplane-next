@@ -13,7 +13,7 @@ for (const seat of [5, false]) {
         const channelId = pyEnv["discuss.channel"].create({ name: "Chat", channel_type: "channel" });
         onRpc("launchplane.question", "web_search_read", () => ({ length: 0, records: [] }));
         onRpc("launchplane.question", "formatted_read_group", () => []);
-        onRpc("discuss.channel", "seat_updates", () => ({ works: false, news: [], unseen: 0, quiet: 0, more: false }));
+        onRpc("discuss.channel", "seat_state", () => ({ state: "", since: false, notes: [] }));
         await start();
         getService("mail.store")["discuss.channel"].insert(channelId).session_seat = seat;
         await openDiscuss(channelId);

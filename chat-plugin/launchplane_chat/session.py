@@ -84,6 +84,9 @@ UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told
 QUESTION_TOOL = "AskUserQuestion"
 # Launchplane folds a turn's end that starts with this word, unless the session's owner started or joined the turn.
 ROUTINE = "routine"
+IN_BETWEEN = "in_between"
+# A text stands in the record a second or two after Claude wrote it.
+WRITTEN_WITHIN_SECONDS = 2.0
 # How long a turn's end waits for the record of a prompt that came just before it.
 PROOF_SECONDS = 1.0
 ROUTINE_REMINDER = (
@@ -289,6 +292,9 @@ class ClaudeSession(AgentSessionClient):
         # run already when this program starts.
         self.taking_part: dict[str, bool] = {"before this program": False}
         self.proving: set[asyncio.Task[None]] = set()
+        # Where the texts that Claude writes on the way have been read to, and the next look at them.
+        self.read_to: tuple[str, int] = ("", 0)
+        self.looking: asyncio.Task[None] | None = None
         self.turn_began = 0.0
         if not identity.channel:
             self.publish("notice", message=unflagged_notice(identity.session_id))
@@ -519,8 +525,15 @@ class ClaudeSession(AgentSessionClient):
                 self.publish("notice", message=f"This Claude Code session is now on conversation `{conversation}`.")
             else:
                 await self.switch_conversation(conversation)
+        if event in {"UserPromptSubmit", "Stop"}:
+            await self.send_what_was_written(fields.get("transcript_path", ""))
+        elif event == "PreToolUse" and (self.looking is None or self.looking.done()):
+            self.looking = asyncio.create_task(self.look_later(self.read_to[0]), name=f"claude-written-{self.session_id}")
+        elif event == "Notification":
+            # Claude Code waits at its prompt, also after a turn that was stopped in the terminal.
+            self.publish("status_changed", message="Waiting at the prompt", works=False)
         if event == "UserPromptSubmit" and not mid_turn:
-            self.publish("status_changed", message="Turn started")
+            self.publish("status_changed", message="Turn started", works=True)
         elif event == "PreToolUse" and (tool_use_id := fields.get("tool_use_id")):
             self.tool_calls.append((fields.get("tool_name", ""), json_object(fields.get("tool_input")), tool_use_id))
             if fields.get("tool_name") == SEND_TOOL and not fields.get("agent_id"):
@@ -647,6 +660,24 @@ class ClaudeSession(AgentSessionClient):
                 pasted = await self.transcript.pasted(path, prompt_id, fields.get("prompt", ""), arrived)
                 self.show_files(prompt_id, pasted or [], "", typed_by=HUMAN, are_pictures=True)
 
+    async def look_later(self, path: str) -> None:
+        await asyncio.sleep(WRITTEN_WITHIN_SECONDS)
+        async with self.hook_lock:
+            await self.send_what_was_written(path)
+
+    async def send_what_was_written(self, path: str) -> None:
+        if not path or IN_BETWEEN not in (self.server_features or ()):
+            return
+        known, offset = self.read_to
+        if known != path:
+            # What stood there before belongs to an earlier time.
+            self.read_to = (path, await self.transcript.size(path) or 0)
+            return
+        if (written := await self.transcript.written_after(path, offset)) is not None:
+            self.read_to = (path, written.offset)
+            for at, text in written.texts:
+                self.publish(IN_BETWEEN, message=clip(text), at=at)
+
     def takes_part(self, what: str) -> None:
         if not self.taking_part:
             self.turn_began = time.time()
@@ -705,7 +736,7 @@ class ClaudeSession(AgentSessionClient):
             self.ending[1].set()
 
     async def stop(self) -> None:
-        watching = [*self.proving, *([self.prompt_watch] if self.prompt_watch is not None else [])]
+        watching = [*self.proving, *(task for task in (self.prompt_watch, self.looking) if task is not None)]
         for task in watching:
             task.cancel()
         await asyncio.gather(*watching, return_exceptions=True)
