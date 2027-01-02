@@ -537,6 +537,7 @@ class TestSeatUpdates(SessionLineCase):
     def test_an_older_program_that_takes_over_still_owes_the_promised_result(self) -> None:
         self._knows_the_sign()
         self._turn("I tell you when it's done.", "human")
+        self._turn("Routine: all is well.", is_by_nobody=True)
         self.assertTrue(self._begins("first"))
         self._turn("**The release is out.**", "unknown")
         self.assertFalse(self._last()[1])

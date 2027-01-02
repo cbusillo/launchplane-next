@@ -84,6 +84,8 @@ UNANSWERED_NOTICE = "Nobody answered within two minutes, so Claude Code was told
 QUESTION_TOOL = "AskUserQuestion"
 # Launchplane folds a turn's end that starts with this word, unless the session's owner started or joined the turn.
 ROUTINE = "routine"
+# How long a turn's end waits for the record of a prompt that came just before it.
+PROOF_SECONDS = 1.0
 ROUTINE_REMINDER = (
     "About this turn's last message in the Launchplane chat: when a timer, a background job or another session started the "
     "turn, and its outcome changes nothing for the person this session belongs to, the message is one short sentence that "
@@ -283,8 +285,10 @@ class ClaudeSession(AgentSessionClient):
         self.settle = asyncio.Event()
         # Replies this server injected; their prompts are already in the chat.
         self.injected: deque[str] = deque(maxlen=64)
-        # What took part in the turn that runs, and whether it's proven that no person did it.
-        self.taking_part: dict[str, bool] = {}
+        # What took part in the turn that runs, and whether Claude Code's record proves that no person did it. A turn may
+        # run already when this program starts.
+        self.taking_part: dict[str, bool] = {"before this program": False}
+        self.proving: set[asyncio.Task[None]] = set()
         self.turn_began = 0.0
         if not identity.channel:
             self.publish("notice", message=unflagged_notice(identity.session_id))
@@ -361,7 +365,7 @@ class ClaudeSession(AgentSessionClient):
             )
             self.dialogs[key] = dialog
             # A person answers it, here or in the terminal.
-            self.takes_part(key, by_nobody=False)
+            self.takes_part(key)
             prompt = None if tool_input is None else self.dialog_prompt(key, dialog, fields)
             if prompt is None or not self.shows(prompt):
                 # Nobody can answer it in the chat, so nothing waits for that; its tool call still closes it.
@@ -540,10 +544,12 @@ class ClaudeSession(AgentSessionClient):
             echo = prompt.lstrip().startswith("<channel") and any(f'command_id="{c}"' in prompt for c in self.injected)
             # Claude Code also fires this hook for prompts it injects itself, such as task notifications.
             typed = None if echo else typed_prompt(prompt)
+            self.takes_part(key := fields.get("prompt_id") or uuid.uuid4().hex)
+            proof = self.prove(self.taking_part, key, fields, time.time())
+            proving = asyncio.create_task(proof, name=f"claude-proof-{self.session_id}")
+            self.proving.add(proving)
+            proving.add_done_callback(self.proving.discard)
             titles = await self.retitle(fields, prompt=None if fields.get("prompt_id") else typed)
-            prompt_id = fields.get("prompt_id", "")
-            by_nobody = not echo and (typed is None or titles.is_by_nobody(prompt_id, prompt, time.time()))
-            self.takes_part(prompt_id or uuid.uuid4().hex, by_nobody=by_nobody)
             if typed is not None and typed.strip() and fields.get("prompt_id") not in titles.scheduled_prompt_ids:
                 if fields.get("prompt_id"):
                     pending = self.pending_input = (fields, typed, time.time())
@@ -556,10 +562,12 @@ class ClaudeSession(AgentSessionClient):
             # Another plugin's Stop hook can reject this answer and send Claude back to rewrite it. Its verdict is
             # written only after every Stop hook returns, this one included, so it is read afterwards, in Stop order.
             offset = await self.transcript.size(fields.get("transcript_path", ""))
-            is_by_nobody = await self.was_asked_by_nobody(fields.get("transcript_path", ""))
+            if self.proving:
+                await asyncio.wait(self.proving, timeout=PROOF_SECONDS)
+            await self.note_who_joined(fields.get("transcript_path", ""))
             took_part, self.taking_part = self.taking_part, {}
             self.pending_stop = asyncio.create_task(
-                self.finish_turn(fields, offset, self.pending_stop, took_part, is_by_nobody=is_by_nobody),
+                self.finish_turn(fields, offset, self.pending_stop, took_part),
                 name=f"claude-stop-{self.session_id}",
             )
             # Claude Code writes its own title for the session as it answers.
@@ -576,8 +584,6 @@ class ClaudeSession(AgentSessionClient):
         offset: int | None,
         previous: asyncio.Task[None] | None,
         took_part: dict[str, bool],
-        *,
-        is_by_nobody: bool,
     ) -> None:
         if previous is not None:
             await asyncio.wait({previous})
@@ -598,6 +604,7 @@ class ClaudeSession(AgentSessionClient):
             self.taking_part = {**took_part, **self.taking_part}  # The same turn goes on.
         else:
             said = clip(fields.get("last_assistant_message", "")) or None
+            is_by_nobody = bool(took_part) and all(took_part.values())
             self.publish("turn_complete", message=TURN_DONE, assistant_message=said, is_by_nobody=is_by_nobody)
 
     async def settle_turns(self) -> None:
@@ -631,8 +638,6 @@ class ClaudeSession(AgentSessionClient):
         fields, typed, arrived = pending
         titles = await self.retitle(fields, prompt=typed)
         self.pending_input = None  # Only now: a dialog that ends during that read leaves the line for the next hook.
-        by_nobody = titles.is_by_nobody(fields["prompt_id"], fields.get("prompt", ""), arrived)
-        self.takes_part(fields["prompt_id"], by_nobody=by_nobody)
         if fields["prompt_id"] not in titles.scheduled_prompt_ids:
             # Only what the record names a person for may be shown, or count, as theirs.
             typed_by = titles.typed_by(fields["prompt_id"], fields.get("prompt", ""), arrived)
@@ -642,16 +647,29 @@ class ClaudeSession(AgentSessionClient):
                 pasted = await self.transcript.pasted(path, prompt_id, fields.get("prompt", ""), arrived)
                 self.show_files(prompt_id, pasted or [], "", typed_by=HUMAN, are_pictures=True)
 
-    def takes_part(self, what: str, *, by_nobody: bool) -> None:
+    def takes_part(self, what: str) -> None:
         if not self.taking_part:
             self.turn_began = time.time()
-        self.taking_part[what] = by_nobody
+        self.taking_part[what] = False
 
-    async def was_asked_by_nobody(self, path: str) -> bool:
-        """Whether each part of the turn is proven to come from a timer, a job or another session."""
+    async def prove(self, turn: dict[str, bool], what: str, fields: dict[str, str], arrived: float) -> None:
+        """Wait for a prompt's record. Without one that names a timer, a job or another session, a person may have written it."""
+        path, prompt_id, prompt = fields.get("transcript_path", ""), fields.get("prompt_id", ""), fields.get("prompt", "")
+        deadline = time.monotonic() + PROMPT_RECORD_SECONDS
+        while path and time.monotonic() < deadline:
+            titles = await self.transcript.read(path)
+            if titles.is_by_nobody(prompt_id, prompt, arrived):
+                turn[what] = True
+                return
+            if titles.typed_by(prompt_id, prompt, arrived) is not None:
+                return
+            await asyncio.sleep(PROMPT_RECORD_POLL_SECONDS)
+
+    async def note_who_joined(self, path: str) -> None:
+        """A person's words that Claude took in the middle of a turn, in case their hook didn't run."""
         queued = (await self.transcript.read(path)).queued
-        joined = any(row.by_human and row.at >= self.turn_began - QUEUED_BEFORE_ITS_HOOK_SECONDS for row in queued)
-        return bool(self.taking_part) and all(self.taking_part.values()) and not joined
+        if any(row.by_human and row.at >= self.turn_began - QUEUED_BEFORE_ITS_HOOK_SECONDS for row in queued):
+            self.takes_part("queued words")
 
     def takes_pictures(self) -> bool:
         """Until Launchplane has answered, assume it does; an older one leaves these events out."""
@@ -687,9 +705,10 @@ class ClaudeSession(AgentSessionClient):
             self.ending[1].set()
 
     async def stop(self) -> None:
-        if self.prompt_watch is not None:
-            self.prompt_watch.cancel()
-            await asyncio.gather(self.prompt_watch, return_exceptions=True)
+        watching = [*self.proving, *([self.prompt_watch] if self.prompt_watch is not None else [])]
+        for task in watching:
+            task.cancel()
+        await asyncio.gather(*watching, return_exceptions=True)
         await self.uploads.stop()
         await super().stop()
 
@@ -740,7 +759,7 @@ class ClaudeSession(AgentSessionClient):
 
     async def inject(self, command_id: str, text: str) -> None:
         self.injected.append(command_id)
-        self.takes_part(command_id, by_nobody=False)
+        self.takes_part(command_id)
         await self.notify(CHANNEL, {"content": text, "meta": {"command_id": command_id}})
 
     async def run_command(self, message: Json) -> object:

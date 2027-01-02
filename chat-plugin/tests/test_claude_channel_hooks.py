@@ -598,7 +598,7 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
 class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
     """Only a turn that is proven to be nobody's may fold in the chat."""
 
-    async def ends(self, *parts: tuple[str, str]) -> list[bool]:
+    async def ends(self, *parts: tuple[str, str], starts_in_a_turn: bool = False) -> list[bool]:
         """What the client says at the end of each turn. A part is a kind of prompt, or something that happens in the turn."""
         ends = []
         with tempfile.TemporaryDirectory() as directory:
@@ -608,19 +608,27 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
             async with running_channel(features=[*FEATURES, ROUTINE]) as (claude, launchplane):
                 await claude.initialize()
                 hello = await launchplane.next("hello")
+                if not starts_in_a_turn:
+                    await hook(claude, "Stop", last_assistant_message="Before")
+                    await launchplane.next("turn_complete")
                 for number, (kind, name) in enumerate(parts):
                     prompt, prompt_id = f"Words {number}", f"prompt-{number}"
-                    if kind in {"prompt", "recorded later"}:
+                    if kind in {"prompt", "recorded later", "recorded just after the end"}:
                         rows: dict[str, Json] = {
                             "timer": {"isMeta": True, "promptSource": "system", "turnOrigin": "scheduled"},
                             "session": {"origin": {"kind": "peer"}},
+                            "job": {"origin": {"kind": "task-notification"}},
+                            "pasted job": {"origin": {"kind": "human"}},
                             "person": {"origin": {"kind": "human"}},
                             "somebody": {},
                         }
                         if name in rows and kind == "prompt":
                             append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
-                        prompt = "<task-notification>done</task-notification>" if name == "job" else prompt
+                        prompt = "<task-notification>done</task-notification>" if name.endswith("job") else prompt
                         await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id=prompt_id, transcript_path=path)
+                        if kind == "recorded just after the end":
+                            line = record(type="user", promptId=prompt_id, **rows[name])
+                            asyncio.get_running_loop().call_later(0.4, append, transcript, line)
                         if kind == "recorded later":
                             append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
                     elif kind == "queued":
@@ -635,6 +643,9 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
                     elif kind == "chat":
                         identity = {key: hello[key] for key in ("session_id", "session_epoch")}
                         await launchplane.control({"type": "command", **identity, "command_id": name, "kind": "reply", "text": "Hi"})
+                    elif kind == "forget the queue":
+                        kept = [line for line in transcript.read_text().splitlines(True) if "queued_command" not in line]
+                        transcript.write_text("".join(kept))
                     elif kind == "sent back":
                         await hook(claude, "Stop", last_assistant_message="Not yet", transcript_path=path)
                         append(transcript, stopped(f"stop-{number}", "hook_blocking_error"), said("Rewritten."))
@@ -650,7 +661,9 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name):
                 self.assertEqual(await self.ends(("prompt", name), ("stop", "")), [True])
         self.assertEqual(await self.ends(("prompt", "job"), ("prompt", "session"), ("stop", "")), [True])
-        self.assertEqual(await self.ends(("recorded later", "timer"), ("stop", "")), [True])
+        for kind in ("recorded later", "recorded just after the end"):
+            with self.subTest(kind):
+                self.assertEqual(await self.ends((kind, "timer"), ("stop", "")), [True])
 
     async def test_an_end_that_is_sent_back_belongs_to_the_same_turn(self) -> None:
         for name, expected in (("job", True), ("person", False)):
@@ -662,6 +675,7 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
             ("prompt", "person"),
             ("prompt", "somebody"),
             ("prompt", "not recorded"),
+            ("prompt", "pasted job"),
             ("queued", "human"),
             ("dialog", "approved"),
             ("dialog", "denied"),
@@ -672,6 +686,14 @@ class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_turn_that_nothing_was_seen_to_start_proves_nothing(self) -> None:
         self.assertEqual(await self.ends(("stop", "")), [False])
+
+    async def test_a_program_that_starts_in_the_middle_of_a_turn_proves_nothing_about_it(self) -> None:
+        turns = (("prompt", "job"), ("stop", ""), ("prompt", "job"), ("stop", ""))
+        self.assertEqual(await self.ends(*turns, starts_in_a_turn=True), [False, True])
+
+    async def test_a_person_who_joined_before_an_end_was_sent_back_still_counts(self) -> None:
+        turn = (("prompt", "job"), ("queued", "human"), ("sent back", ""), ("forget the queue", ""), ("stop", ""))
+        self.assertEqual(await self.ends(*turn), [False])
 
     async def test_each_turn_counts_by_itself(self) -> None:
         turns = (("prompt", "person"), ("stop", ""), ("prompt", "job"), ("stop", ""), ("chat", "message-1"), ("stop", ""))

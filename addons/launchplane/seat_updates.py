@@ -121,9 +121,11 @@ class SeatUpdates(models.Model):
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
         if self.knows_the_sign:
-            self.owes_a_result = started_by == DIRECTOR
             line: Any = self
-            self._show_or_fold(answer, is_routine=bool(line.env.context.get("launchplane_is_routine")))
+            is_routine = bool(line.env.context.get("launchplane_is_routine"))
+            if not is_routine:
+                self.owes_a_result = started_by == DIRECTOR
+            self._show_or_fold(answer, is_routine=is_routine)
             return
         shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         is_quiet = started_by == TIMER and not opens_in_bold(shown) and not self._brings_pictures()
