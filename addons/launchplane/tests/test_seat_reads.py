@@ -10,6 +10,7 @@ from odoo.tests import HttpCase
 from launchplane.act import Work
 from launchplane.git_host import GitHostError, Standing
 from launchplane.instance import Verdict
+from launchplane.product import Product as ProductDescription
 from launchplane.record import RELEASE_HELD, Stands
 
 from .. import inventory, requests, seat_reads
@@ -21,6 +22,7 @@ from ..seat_reads import NOT_SEEN, UNKNOWN
 from ..store import ROOM_WAIT
 from .test_assistant_waits import AssistantCase
 from .test_home import TestHome
+from .test_release_reviews import ODOO_DESCRIPTION
 from .test_seats import api_key
 
 
@@ -125,6 +127,26 @@ class TestSeatReads(AssistantCase):
                 for body in (*shown, self._read("/bikes"), self._change(PreviewReading(""))):
                     for line in text.splitlines():
                         self.assertNotIn(line, str(body))
+
+    def test_a_seat_reads_what_stopped_our_own_check_and_nothing_else_of_the_log(self) -> None:
+        odoo: Any = ProductDescription.model_validate(ODOO_DESCRIPTION).odoo
+        script = odoo.check_testing_data({})[-1].split("<<'ODOO'\n", 1)[1].rsplit("\nODOO", 1)[0]
+        parameters: Any = self.env["ir.config_parameter"].sudo()
+        parameters.set_str("database.is_neutralized", False)
+        with TestCase.assertRaises(cast(TestCase, self), SystemExit) as stopped:
+            exec(script, {"env": self.env})  # noqa: S102 the worker runs this script on the copy
+        private = "Pat Example, 12 Main Street"
+        log = f"It ended with code 1.\nIts last log lines:\n{private}\n{stopped.exception.code}\nprofiling: {private}"
+        both: tuple[dict[str, Any], ...] = ({"saved_answer": {"outcome": "not updated", "error": log}}, {"saved_error": log})
+        for kept in both:
+            with self.subTest(kept=list(kept)):
+                told = self._read(f"/bikes/requests/{self._request(**kept).id}")
+                self.assertEqual(told["reason"], "The restored database has not been neutralized.")
+                self.assertNotIn(private, str(told))
+        quoted = self._request(saved_answer={"outcome": "not updated", "error": f"It stopped.\n{private}"})
+        self.assertEqual(self._read(f"/bikes/requests/{quoted.id}")["reason"], seat_reads.CANT_TELL)
+        running = self._request(stands=Stands.WORKING, saved_error=log)
+        self.assertEqual(self._read(f"/bikes/requests/{running.id}")["reason"], "")
 
     def test_what_launchplane_has_a_sentence_for_is_told_apart_from_what_it_cannot_tell(self) -> None:
         def failed(**kept: Any) -> tuple[str, str]:  # noqa: ANN401
