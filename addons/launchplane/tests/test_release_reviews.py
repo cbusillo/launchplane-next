@@ -234,6 +234,12 @@ class SignsIn(Protocol):
     def _check_credentials(self, credential: dict[str, str], env: dict[str, bool]) -> object: ...
 
 
+def check_credentials(env: api.Environment, pattern: str) -> None:
+    scope: dict[str, Any] = {"env": env, "re": re}
+    exec(MODEL_CREDENTIALS, scope)  # noqa: S102 run the independent check, just as on the copy
+    scope["check_model_credentials"](re.compile(pattern, re.IGNORECASE), restored=False)
+
+
 class TestReleaseReviews(HttpCase):
     @classmethod
     def _user(cls, login: str) -> models.BaseModel:
@@ -5431,18 +5437,13 @@ class TestReleaseReviews(HttpCase):
         with patch.object(self.env.cr, "commit", side_effect=self.env.cr.flush):
             exec(script, {"env": self.env})  # noqa: S102 the worker runs this script on the private copy
         self.env.invalidate_all()
-        self._check_credentials(CREDENTIAL)
-
-    def _check_credentials(self, pattern: str) -> None:
-        scope: dict[str, Any] = {"env": self.env, "re": re}
-        exec(MODEL_CREDENTIALS, scope)  # noqa: S102 run the independent check, just as on the copy
-        scope["check_model_credentials"](re.compile(pattern, re.IGNORECASE), restored=False)
+        check_credentials(self.env, CREDENTIAL)
 
     def test_a_link_to_another_row_never_passes_for_a_credential_but_a_text_does(self) -> None:
         self._apply_testing_update()
-        self._check_credentials("^company_id$")
+        check_credentials(self.env, "^company_id$")
         with cast(TestCase, self).assertRaisesRegex(SystemExit, "res.users"):
-            self._check_credentials("^login$")
+            check_credentials(self.env, "^login$")
 
     def test_a_testing_update_still_refuses_an_unrecognized_credential(self) -> None:
         self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
