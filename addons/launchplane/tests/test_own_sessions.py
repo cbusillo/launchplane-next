@@ -29,7 +29,7 @@ from .test_seats import api_key
 from .test_session_line import YES_NO, SessionLineCase, director, person
 
 OWN = "launchplane.group_own_sessions"
-OPEN = {"/agent-session/connect", "/agent-session/line", "/seat-files/<name>"}
+OPEN = {"/agent-session/connect", "/agent-session/line", "/seat-files/<name>", "/session-pictures/<session>/<name>"}
 
 
 def hello(session: str, **more: Any) -> Event:  # noqa: ANN401
@@ -235,7 +235,7 @@ class TestTheSharedKey(HttpCase):
             also = {} if asked is None else {"X-Asked-For": asked}
             return self.url_open("/launchplane/seat", headers=self.headers | also).status_code  # pyright: ignore[reportUnknownMemberType]
 
-        for asked in ("/agent-session/connect", "/seat-files/chat-1-2"):
+        for asked in ("/agent-session/connect", "/seat-files/chat-1-2", "/session-pictures/one/p-1"):
             self.assertEqual(answer(asked), 204)
         for asked in (None, "/decisions", "/people", "/json/2/launchplane.question/create", "/seat-files/person-1-2"):
             with self.subTest(asked=asked):
@@ -281,6 +281,38 @@ class TestTheSharedKey(HttpCase):
             self.assertEqual(answer.status_code, status)
         said = {name: "Here." in str([message.body for message in line.chat_id.message_ids]) for name, line in lines.items()}
         self.assertEqual(said, {"one": True, "two": False})
+
+    def test_it_hands_over_a_picture_only_for_a_session_of_its_own_that_has_just_named_it(self) -> None:
+        seat = person(self.env, "seat", "launchplane.group_agent")
+        lines = {name: begun(self.own, name) for name in ("one", "two", "gone", "late", "agents")}
+        all_lines: Any = records(self.env, SessionLine)
+        lines["seats"] = all_lines._open_for(seat)
+        lines["seats"]._begin(hello("seats"), "now")
+        lines["agents"]["is_an_agents_trial"] = True
+        for name, line in lines.items():
+            here: dict[str, Any] = {"session_id": name, "session_epoch": "one"}
+            line._hear(Event(type="user_message", message="Show me", typed_by="human", **here), "now")
+            line._hear(Event(type="picture", picture=f"of-{name}", file_name="a.png", **here), "now")
+        lines["gone"]._hear(Event(type="session_end", session_id="gone", session_epoch="one"), "now")
+        self.env.flush_all()
+        ago = "UPDATE launchplane_session_picture SET create_date = create_date - interval '11 minutes' WHERE name = 'of-late'"
+        self.env.cr.execute(ago)  # pyright: ignore[reportUnknownMemberType]
+        for address, status in (
+            ("seats/of-seats", 404),
+            ("one/of-two", 404),
+            ("one/never-named", 404),
+            ("never-began/of-one", 404),
+            ("gone/of-gone", 404),
+            ("late/of-late", 404),
+            ("agents/of-agents", 404),
+            ("one/of-one", 200),
+        ):
+            with self.subTest(address):
+                answer = self.url_open(f"/session-pictures/{address}", data=PNG, headers=self.headers)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(answer.status_code, status)
+        self.env.invalidate_all()
+        arrived = {name for name, line in lines.items() if line.chat_id.message_ids.attachment_ids}
+        self.assertEqual(arrived, {"one"})
 
     def test_it_fetches_a_picture_only_by_the_name_its_own_session_was_told(self) -> None:
         line, seat = begun(self.own, "one"), person(self.env, "seat", "launchplane.group_agent")
