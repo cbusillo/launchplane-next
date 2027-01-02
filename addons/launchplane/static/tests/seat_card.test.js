@@ -1,19 +1,29 @@
 import { expect, test } from "@odoo/hoot";
-import { click, contains, defineMailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
-import { getService, MockServer, onRpc, serverState } from "@web/../tests/web_test_helpers";
+import { click, contains, defineMailModels, mailModels, openDiscuss, start, startServer } from "@mail/../tests/mail_test_helpers";
+import { Command, getService, MockServer, onRpc, patchWithCleanup, serverState } from "@web/../tests/web_test_helpers";
 import "@launchplane/seat_chat/seat_card";
 
 defineMailModels();
 
 const update = (id, headline, more) => ({ id, at: "2027-01-01T01:00:00Z", headline, is_new: true, ...more });
 
-async function openSeat({ works = false, news = [], unseen = 0, quiet = 0 }) {
+async function openSeat({ works = false, news = [], unseen = 0, quiet = 0, between = 0, readUpTo = 0 }) {
     const pyEnv = await startServer();
-    const channelId = pyEnv["discuss.channel"].create({ name: "Seat", channel_type: "channel" });
+    const channelId = pyEnv["discuss.channel"].create({
+        name: "Seat",
+        channel_type: "channel",
+        channel_member_ids: [Command.create({ partner_id: serverState.partnerId, new_message_separator: readUpTo })],
+    });
     const author_id = pyEnv["res.partner"].create({ name: "Workshop" });
     const write = (body, message_type, more) =>
         pyEnv["mail.message"].create({ author_id, body, message_type, model: "discuss.channel", res_id: channelId, ...more });
     write("<p>An answer</p>", "comment", { author_id: serverState.partnerId });
+    for (let count = 0; count < between; count++) {
+        write('<div class="lp_formatted lp_update"><p>In between</p></div>', "notification");
+    }
+    if (between) {
+        write("<p>The newest answer</p>", "comment");
+    }
     const folded = write('<div class="lp_formatted lp_update"><p>Folded</p></div>', "notification");
     write('<div class="lp_formatted lp_update"><p>Another</p></div>', "notification");
     const seen = [];
@@ -73,3 +83,23 @@ test("a picture that arrives in an update which stands open shows at once", asyn
     MockServer.env["bus.bus"]._sendone(director, "launchplane.updates", { seat: 5 });
     await contains(".lp_seat_update:contains(With its picture)");
 });
+
+for (const [where, readUpTo] of [["its first unread message", 0], ["its end", 10_000]]) {
+    test(`a chat that opens at ${where} loads past a hundred updates to what was said beyond them`, async () => {
+        // Odoo's server hands out the next messages. The one for tests hands out the newest and leaves a hole.
+        patchWithCleanup(mailModels.MailMessage.prototype, {
+            _message_fetch(asked) {
+                const { after, limit = 30 } = asked;
+                if (!after) {
+                    return super._message_fetch(...arguments);
+                }
+                asked.limit = 10_000;
+                const found = super._message_fetch(asked);
+                return { ...found, messages: found.messages.slice(-limit) };
+            },
+        });
+        await openSeat({ between: 100, readUpTo });
+        await contains(".o-mail-Message:contains(An answer)");
+        await contains(".o-mail-Message:contains(The newest answer)");
+    });
+}
