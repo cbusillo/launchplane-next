@@ -53,6 +53,8 @@ from odoo.addons.launchplane.hosts import default_host_record, host_connection
 
 names, build, description = payload
 host_row, plain = default_host_record(env), Product.model_validate(description)
+# A release names its set of keys. The product itself doesn't.
+description = {name: value for name, value in description.items() if name != "odoo_bundle"}
 people = {}
 for name in names:
     password = secrets.token_urlsafe()

@@ -29,6 +29,7 @@ from tests.test_bed_emergency import (
 
 __all__ = ["pytestmark"]
 WORDS = "written just before the update"
+ALERTS = "https://discord.com/api/webhooks/0/invented-alerts"
 REPOSITORY = "127.0.0.1:5000/launchplane"
 
 
@@ -41,6 +42,23 @@ print("LAST", json.dumps([row.id, row.stands, (row.saved_answer or {}).get("outc
 """
     )
     return dict(zip(("id", "stands", "outcome"), json.loads(said.rpartition("LAST|")[2]), strict=True))
+
+
+# Only the worker has the root key, so only it can open what the list holds.
+def opened_alerts() -> str:
+    worker = on_control(
+        f"docker ps -q {LANE} --filter label=launchplane.part=background-service --filter name=background-service"
+    ).strip()
+    script = """
+from odoo.addons.launchplane.keys import open_own
+key = env["launchplane.key"].search([("product_id", "=", False), ("field_name", "=", "alerts")])
+print("OPENED", open_own(env.registry, "alerts") if key.value_ids else "", sep="|")
+"""
+    return (
+        on_control(f"docker exec -i {worker} /odoo/odoo-bin shell --no-http --log-level=error", given=script)
+        .rpartition("OPENED|")[2]
+        .strip()
+    )
 
 
 # The service stays "activating" while it works and while it waits to start again. Stopping for a person fails at once.
@@ -59,7 +77,12 @@ def ends_by_itself() -> None:
 )
 @pytest.mark.usefixtures("group")
 def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -> None:
+    alerts = f"{DEPLOY}/private/alerts/discord-webhook"
+    on_control(f"mkdir -p $(dirname {alerts}) && printf {ALERTS} > {alerts} && chmod -R a+rX $(dirname {alerts})")
     release("steady")
+    wait_for(lambda: opened_alerts() == ALERTS, 90)
+    # From here on the list holds the key, and its file no longer counts.
+    on_control(f"printf invented-later-file > {alerts}")
     database = on_control(f"docker ps {LANE} --filter label=launchplane.part=database --format '{{{{.Names}}}}'").strip()
     old_server = make_old_server(on_control, database)
     write_today(WORDS)
@@ -75,6 +98,7 @@ def test_a_version_that_is_down_in_public_goes_back_by_itself_on_todays_data() -
     assert serving() == revision_of("steady")
     # The earlier version goes on with the data as the update left it. Older data never comes back.
     assert read_today() == [f"{WORDS}, changed by the update"] * 2
+    assert opened_alerts() == ALERTS
     # The update replaced the database server, and the way back runs on the new one.
     assert server_id(on_control, database) != old_server
     assert has_file_room(on_control, database)
