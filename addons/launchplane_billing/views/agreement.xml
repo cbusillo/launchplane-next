@@ -11,6 +11,23 @@
             <p>Please read it<t t-if="object.require_signature">, and sign it if everything is right</t>. If something isn't right, reply to this email.</p>
         </field>
     </record>
+    <record id="signed_email_text" model="mail.template">
+        <field name="name">Send a signed agreement</field>
+        <field name="model_id" ref="sale.model_sale_order"/>
+        <field name="subject">{{ object.company_id.name }} Order {{ object.name }}</field>
+        <field name="use_default_to" eval="True"/>
+        <field name="report_template_ids" eval="[Command.link(ref('sale.action_report_saleorder'))]"/>
+        <field name="body_html" type="html">
+            <p>Hello,</p>
+            <p>Your order <strong t-out="object.name"/> has been confirmed. Thank you for your trust.</p>
+            <p t-if="object.signature">The signed copy is attached.</p>
+        </field>
+    </record>
+    <!-- A signature counts for the paper as it was then. Odoo saves that PDF and hands out the same one from then on. -->
+    <record id="sale.action_report_saleorder" model="ir.actions.report">
+        <field name="attachment">object.signature and object.signed_on and 'Signed %s %s.pdf' % (object.name, object.signed_on.strftime('%Y-%m-%d %H%M%S'))</field>
+        <field name="attachment_use" eval="True"/>
+    </record>
     <template id="agreement_page" inherit_id="sale.sale_order_portal_template">
         <!-- Odoo shows a down payment of zero. -->
         <xpath expr="//div[contains(@t-if, 'prepayment_percent != 1.0')]" position="attributes">
@@ -35,6 +52,10 @@
         </xpath>
         <xpath expr="//td[@name='td_product_quantity']" position="attributes">
             <attribute name="class" add="text-nowrap" separator=" "/>
+        </xpath>
+        <!-- Odoo leaves the signature off every copy but the first. -->
+        <xpath expr="//div[@name='signature']/preceding-sibling::div[1]" position="attributes">
+            <attribute name="t-if">not doc.signature</attribute>
         </xpath>
     </template>
 </odoo>
