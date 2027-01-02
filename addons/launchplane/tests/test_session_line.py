@@ -413,10 +413,10 @@ class TestSeatUpdates(SessionLineCase):
         member.invalidate_recordset()
         return member
 
-    def _turn(self, answer: str, *prompts: str | None) -> None:
+    def _turn(self, answer: str, *prompts: str | None, **more: Any) -> None:  # noqa: ANN401
         for typed_by in prompts:
             self._hears("user_message", message="Go on", **({"typed_by": typed_by} if typed_by else {}))
-        self._hears("turn_complete", assistant_message=answer)
+        self._hears("turn_complete", assistant_message=answer, **more)
 
     def test_what_nobody_asked_for_folds_and_marks_nothing_unread_while_an_answer_to_the_director_stays(self) -> None:
         self._turn("**An answer to you.**", "human")
@@ -499,25 +499,47 @@ class TestSeatUpdates(SessionLineCase):
         for prompts in (["unknown"], []):
             with self.subTest(prompts=prompts):
                 before = self._reader().message_unread_counter
-                self._turn("Routine: all sites are healthy.", *prompts)
+                self._turn("Routine: all sites are healthy.", *prompts, is_by_nobody=True)
                 self.assertEqual((self._last(), self._reader().message_unread_counter), (("all sites are healthy.", True), before))
-                self._turn("All sites are healthy.", *prompts)
+                self._turn("All sites are healthy.", *prompts, is_by_nobody=True)
                 self.assertEqual(
                     (self._last(), self._reader().message_unread_counter), (("All sites are healthy.", False), before + 1)
                 )
 
-    def test_the_sign_never_folds_the_end_of_a_turn_the_director_started_or_joined(self) -> None:
+    def test_without_proof_that_nobody_took_part_the_sign_never_folds(self) -> None:
         self._knows_the_sign()
-        for prompts in (["human"], ["unknown", "human"], ["human", "unknown"], [None]):
+        for prompts in (["human"], ["unknown"], []):
             with self.subTest(prompts=prompts):
                 self._turn("Routine: it's done.", *prompts)
-                self.assertEqual(self._last(), ("it's done.", False))
+                self.assertEqual(self._last(), ("Routine: it's done.", False))
+
+    def test_the_sign_never_folds_where_launchplane_knows_that_the_director_took_part(self) -> None:
+        self._knows_the_sign()
+        for prompts in (["human"], ["unknown", "human"], ["human", "unknown"]):
+            with self.subTest(prompts=prompts):
+                self._turn("Routine: it's done.", *prompts, is_by_nobody=True)
+                self.assertFalse(self._last()[1])
         self._writes("And now?")
-        self._turn("Routine: nothing new.")
-        self.assertEqual(self._last(), ("nothing new.", False))
+        self._turn("Routine: nothing new.", is_by_nobody=True)
+        self.assertFalse(self._last()[1])
         self._answers()
-        self._turn("Routine: still nothing.", "unknown")
-        self.assertEqual(self._last(), ("still nothing.", False))
+        self._turn("Routine: still nothing.", "unknown", is_by_nobody=True)
+        self.assertFalse(self._last()[1])
+
+    def test_a_question_after_the_sign_is_still_the_one_last_asked(self) -> None:
+        self._knows_the_sign()
+        asked = TestDecisions._question_values(subject="Paint it?", choices=YES_NO)  # pyright: ignore[reportPrivateUsage]
+        question: Any = records(self.env, Question).with_user(self.seat).create([asked])
+        self._turn(f"Routine: Q{question.id}: Should I paint it?", "human")
+        self._hears("user_message", message="yes", typed_by="human")
+        self.assertEqual(question.sudo().answer, "Yes")
+
+    def test_an_older_program_that_takes_over_still_owes_the_promised_result(self) -> None:
+        self._knows_the_sign()
+        self._turn("I tell you when it's done.", "human")
+        self.assertTrue(self._begins("first"))
+        self._turn("**The release is out.**", "unknown")
+        self.assertFalse(self._last()[1])
 
     def test_the_sign_counts_in_bold_too_and_only_at_the_start(self) -> None:
         self._knows_the_sign()
@@ -526,9 +548,11 @@ class TestSeatUpdates(SessionLineCase):
             ("**Routine: all is well.** Nothing else.", ("all is well. Nothing else.", True)),
             ("routine: all is well.", ("all is well.", True)),
             ("The routine: all is well.", ("The routine: all is well.", False)),
+            ("routine:daily", ("routine:daily", False)),
+            ("Routine:", ("Routine:", False)),
         ):
             with self.subTest(said):
-                self._turn(said, "unknown")
+                self._turn(said, "unknown", is_by_nobody=True)
                 self.assertEqual(self._last(), shown)
 
     def test_a_program_that_does_not_know_the_sign_keeps_the_older_way(self) -> None:

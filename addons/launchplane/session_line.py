@@ -86,6 +86,8 @@ class Event(BaseModel):
     message: str | None = None
     typed_by: str | None = None
     assistant_message: str | None = None
+    # The client has proof from Claude Code's record that no person started or joined this turn.
+    is_by_nobody: bool = False
     command_id: str | None = None
     approval_id: str | None = Field(default=None, pattern=NAME)
     approval_kind: str | None = None

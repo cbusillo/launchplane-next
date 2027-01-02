@@ -18,7 +18,7 @@ FOLDED = '<div class="lp_formatted lp_update'
 QUIET = f"{FOLDED} lp_quiet"
 # A program that knows this sign tells its session to begin with it what changes nothing for the Director.
 ROUTINE: Final = "routine"
-SIGN: Final = re.compile(r"\s*(?:\*\*routine:\*\*\s*|(\*\*)?routine:\s*)", re.IGNORECASE)
+SIGN: Final = re.compile(r"\s*(?:\*\*routine:\*\*\s+|(\*\*)?routine:\s+)(?=\S)", re.IGNORECASE)
 SHOWN_AT_ONCE = 50
 IS_NEWS: Final = ("body", "not =like", f"{QUIET}%")
 IS_QUIET: Final = ("body", "=like", f"{QUIET}%")
@@ -27,6 +27,10 @@ IS_QUIET: Final = ("body", "=like", f"{QUIET}%")
 # The Director reads in the chat what answers him. What nobody asked for stands in the card above the box.
 def folds(started_by: str, *, owes_a_result: bool) -> bool:
     return started_by in (OTHER, TIMER) and not owes_a_result
+
+
+def without_the_sign(text: str) -> str:
+    return SIGN.sub(r"\1", text, count=1) if SIGN.match(text) else text
 
 
 def who_typed(event: Event) -> str:
@@ -68,7 +72,12 @@ class SeatUpdates(models.Model):
     def _copy(self, event: Event) -> None:
         if event.type == "user_message":
             self._start_a_turn(who_typed(event))
-        parent: Any = super()
+        said = event.assistant_message or ""
+        is_routine = bool(event.is_by_nobody and SIGN.match(said)) and folds(self._who_started_it(), owes_a_result=False)
+        if is_routine:
+            event = event.model_copy(update={"assistant_message": without_the_sign(said)})
+        line: Any = self
+        parent: Any = super(SeatUpdates, line.with_context(launchplane_is_routine=True) if is_routine else line)
         parent._copy(event)
         if event.type == "turn_complete":
             self.turn_started_by = False
@@ -112,8 +121,9 @@ class SeatUpdates(models.Model):
     def _show_finished(self, answer: str) -> None:
         started_by = self._who_started_it()
         if self.knows_the_sign:
-            said = SIGN.sub(r"\1", answer, count=1) if SIGN.match(answer) else answer
-            self._show_or_fold(said, is_routine=said != answer and folds(started_by, owes_a_result=False))
+            self.owes_a_result = started_by == DIRECTOR
+            line: Any = self
+            self._show_or_fold(answer, is_routine=bool(line.env.context.get("launchplane_is_routine")))
             return
         shown = cast(Markup, self._formatted(answer))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         is_quiet = started_by == TIMER and not opens_in_bold(shown) and not self._brings_pictures()
@@ -137,7 +147,7 @@ class SeatUpdates(models.Model):
     def _note_what_it_asks(self, text: str) -> None:
         before = self["just_asked_id"]
         parent: Any = super()
-        parent._note_what_it_asks(text)
+        parent._note_what_it_asks(without_the_sign(text))
         newest = self["chat_id"]["message_ids"][:1]
         if self["just_asked_id"] != before and str(newest["body"]).startswith(FOLDED):
             self["just_asked_id"] = False

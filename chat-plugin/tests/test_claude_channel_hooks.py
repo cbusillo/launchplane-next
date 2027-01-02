@@ -5,6 +5,7 @@ import dataclasses
 import json
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -592,6 +593,77 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
             await claude.initialize()
             await launchplane.next("hello")
             self.assertEqual(await hook(claude, "UserPromptSubmit", prompt="Go on"), "")
+
+
+class WhoTookPartTests(unittest.IsolatedAsyncioTestCase):
+    """Only a turn that is proven to be nobody's may fold in the chat."""
+
+    async def ends(self, *parts: tuple[str, str]) -> list[bool]:
+        """What the client says at the end of each turn. A part is a kind of prompt, or something that happens in the turn."""
+        ends = []
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / "session.jsonl"
+            transcript.write_text("")
+            path = str(transcript)
+            async with running_channel(features=[*FEATURES, ROUTINE]) as (claude, launchplane):
+                await claude.initialize()
+                hello = await launchplane.next("hello")
+                for number, (kind, name) in enumerate(parts):
+                    prompt, prompt_id = f"Words {number}", f"prompt-{number}"
+                    if kind == "prompt":
+                        rows: dict[str, Json] = {
+                            "timer": {"isMeta": True, "promptSource": "system", "turnOrigin": "scheduled"},
+                            "session": {"origin": {"kind": "peer"}},
+                            "person": {"origin": {"kind": "human"}},
+                            "somebody": {},
+                        }
+                        if name in rows:
+                            append(transcript, record(type="user", promptId=prompt_id, **rows[name]))
+                        prompt = "<task-notification>done</task-notification>" if name == "job" else prompt
+                        await hook(claude, "UserPromptSubmit", prompt=prompt, prompt_id=prompt_id, transcript_path=path)
+                    elif kind == "queued":
+                        at = datetime.now(UTC).isoformat()
+                        queued = {"type": "queued_command", "prompt": prompt, "timestamp": at, "origin": {"kind": name}}
+                        append(transcript, record(type="attachment", attachment=queued))
+                    elif kind == "dialog":
+                        request = open_dialog(claude, "Bash", COMMAND, transcript_path=path)
+                        card = await launchplane.next("approval_request")
+                        await launchplane.control(decision(hello, card["approval_id"], name))
+                        await hook_answer(claude, request)
+                    elif kind == "chat":
+                        identity = {key: hello[key] for key in ("session_id", "session_epoch")}
+                        await launchplane.control({"type": "command", **identity, "command_id": name, "kind": "reply", "text": "Hi"})
+                    elif kind == "stop":
+                        await hook(claude, "Stop", last_assistant_message="Done", transcript_path=path)
+                        append(transcript, stopped(f"stop-{number}"))
+                        ends.append((await launchplane.next("turn_complete"))["is_by_nobody"])
+        return ends
+
+    async def test_a_timer_a_job_and_another_session_are_nobody(self) -> None:
+        for name in ("timer", "session", "job"):
+            with self.subTest(name):
+                self.assertEqual(await self.ends(("prompt", name), ("stop", "")), [True])
+        self.assertEqual(await self.ends(("prompt", "job"), ("prompt", "session"), ("stop", "")), [True])
+
+    async def test_whoever_else_starts_or_joins_a_turn_makes_it_theirs(self) -> None:
+        for joins in (
+            ("prompt", "person"),
+            ("prompt", "somebody"),
+            ("prompt", "not recorded"),
+            ("queued", "human"),
+            ("dialog", "approved"),
+            ("dialog", "denied"),
+            ("chat", "message-1"),
+        ):
+            with self.subTest(joins):
+                self.assertEqual(await self.ends(("prompt", "job"), joins, ("stop", "")), [False])
+
+    async def test_a_turn_that_nothing_was_seen_to_start_proves_nothing(self) -> None:
+        self.assertEqual(await self.ends(("stop", "")), [False])
+
+    async def test_each_turn_counts_by_itself(self) -> None:
+        turns = (("prompt", "person"), ("stop", ""), ("prompt", "job"), ("stop", ""), ("chat", "message-1"), ("stop", ""))
+        self.assertEqual(await self.ends(*turns), [False, True, False])
 
 
 class DialogTests(unittest.IsolatedAsyncioTestCase):
